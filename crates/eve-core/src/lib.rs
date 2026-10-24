@@ -35,7 +35,9 @@ pub mod writer;
 /// Version of the core contract surface, exported for handshake diagnostics.
 pub const CORE_CONTRACT_VERSION: &str = "0.1.0";
 
-pub use envelope::{decode_envelope, encode_envelope, DecodeError, EventEnvelope, EventKind};
+pub use envelope::{
+    decode_envelope, encode_envelope, write_json_string, DecodeError, EventEnvelope, EventKind,
+};
 pub use errors::{
     CoreError, ErrorCategory, Outcome, CODE_STORAGE_QUOTA_EXCEEDED, MAX_ERROR_FIELD_LEN,
 };

@@ -23,9 +23,15 @@
 //!   the journal lock-free through [`eve_queue::read_queue`], so it is
 //!   answered while a run is still writing, and an inspection never
 //!   materialises a journal.
+//! - **The event stream is a view, not a second truth.** `--events`
+//!   writes one JSON object per record as the run journals it, so an
+//!   orchestrator can follow a run without polling a terminal. The
+//!   journal still holds the durable record; the stream is what the
+//!   journal holds, projected.
 
 use crate::session::{self, ChatSession};
 use eve_queue::{ItemDone, ItemRunner, Queue, QueueRun, RunId, RunReport, WorkItem};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Session root every queue verb falls back to when none is named: the
@@ -66,15 +72,19 @@ pub(crate) struct Plan {
     pub(crate) name: Option<String>,
     /// Text (`status`) or JSON (`status --json`) projection.
     pub(crate) json: bool,
+    /// Where the run's event stream goes (`run --events`). `-` is
+    /// stdout; any other path is a file the run truncates and writes.
+    pub(crate) events: Option<PathBuf>,
 }
 
-/// `eve queue run <queue-file> [--session-root <dir>] [--name <queue>]`
+/// `eve queue run <queue-file> [--session-root <dir>] [--name <queue>]
+/// [--events <path>]`
 /// or `eve queue status [session-root] [--name <queue>] [--json]`,
 /// parsed without touching the filesystem. Every shape outside that
 /// grammar is a usage error, so a mistyped flag can never be read as a
 /// queue file.
 pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
-    const USAGE: &str = "usage: eve queue run <queue-file> [--session-root <dir>] [--name <queue>] | eve queue status [session-root] [--name <queue>] [--json]";
+    const USAGE: &str = "usage: eve queue run <queue-file> [--session-root <dir>] [--name <queue>] [--events <path>] | eve queue status [session-root] [--name <queue>] [--json]";
     let Some(head) = args.first() else {
         return Err(USAGE.to_string());
     };
@@ -85,6 +95,7 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
     let mut root: Option<String> = None;
     let mut name: Option<String> = None;
     let mut json = false;
+    let mut events: Option<PathBuf> = None;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
@@ -117,6 +128,19 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
                 }
                 json = true;
             }
+            "--events" => {
+                if verb != Verb::Run {
+                    return Err(format!("--events does not apply to status; {USAGE}"));
+                }
+                index += 1;
+                let Some(path) = args.get(index) else {
+                    return Err(format!("--events needs a path; {USAGE}"));
+                };
+                if events.is_some() {
+                    return Err(format!("--events given twice; {USAGE}"));
+                }
+                events = Some(PathBuf::from(path));
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown queue option {other:?}; {USAGE}"));
             }
@@ -145,6 +169,7 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
                 root,
                 name,
                 json: false,
+                events,
             })
         }
         Verb::Status => {
@@ -160,6 +185,7 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
                 root,
                 name,
                 json,
+                events: None,
             })
         }
     }
@@ -292,6 +318,20 @@ fn run_queue(plan: &Plan) -> ! {
         std::process::exit(2);
     });
     let mut runner = TurnRunner { chat: &mut chat };
+    // The event stream opens *after* the queue parsed and the journal
+    // opened: a refused run writes nothing at all, not even an empty
+    // stream file.
+    let events_to_stdout = plan.events.as_deref() == Some(Path::new("-"));
+    let queue_run = match plan.events.as_deref() {
+        Some(path) => {
+            let writer = EventWriter::open(path).unwrap_or_else(|error| {
+                eprintln!("{error}");
+                std::process::exit(1);
+            });
+            queue_run.with_sink(writer)
+        }
+        None => queue_run,
+    };
     // No signal arm: Ctrl-C kills the run, the open attempt reads
     // `interrupted`, and the next `eve queue run` continues. That is
     // the resume contract, not a missing feature.
@@ -301,18 +341,75 @@ fn run_queue(plan: &Plan) -> ! {
             eprintln!("queue run failed: {error}");
             std::process::exit(1);
         });
-    print_report(&plan.root, &name, &report);
+    // With the stream on stdout, the human report goes to stderr: a
+    // pipe into `jq` must see NDJSON and nothing else.
+    if events_to_stdout {
+        let mut stderr = std::io::stderr();
+        print_report(&plan.root, &name, &report, &mut stderr);
+    } else {
+        let mut stdout = std::io::stdout();
+        print_report(&plan.root, &name, &report, &mut stdout);
+    }
     if report.failed == 0 && report.unknown == 0 && report.pending == 0 && !report.stopped {
         std::process::exit(0);
     }
     std::process::exit(1);
 }
 
+/// Where a run's event stream goes: one JSON object per record, one
+/// line each, flushed as it goes so a consumer watching the stream
+/// sees a transition while the run is still running.
+///
+/// A file is truncated when the run opens it — the stream describes
+/// *this* run — and stdout is left alone, so `--events -` keeps stdout
+/// pure NDJSON for a pipe.
+struct EventWriter {
+    file: Option<std::io::BufWriter<std::fs::File>>,
+}
+
+impl EventWriter {
+    /// Opens the stream. `-` is stdout; any other path is a file the
+    /// run truncates. The file is opened *after* the queue parsed and
+    /// the journal opened, so a refused run writes nothing at all.
+    fn open(path: &Path) -> Result<Self, String> {
+        if path == Path::new("-") {
+            return Ok(Self { file: None });
+        }
+        let file = std::fs::File::create(path)
+            .map_err(|error| format!("queue events: write {}: {error}", path.display()))?;
+        Ok(Self {
+            file: Some(std::io::BufWriter::new(file)),
+        })
+    }
+
+    /// Writes one record as one line.
+    fn write(&mut self, record: &eve_queue::QueueRecord) {
+        let line = eve_queue::record_to_json(record);
+        match self.file.as_mut() {
+            Some(file) => {
+                if file.write_all(line.as_bytes()).is_err() || file.write_all(b"\n").is_err() {
+                    return;
+                }
+                // Flushed per record: a consumer tailing the file must
+                // see the transition, not wait for the run to end.
+                let _ = file.flush();
+            }
+            None => println!("{line}"),
+        }
+    }
+}
+
+impl eve_queue::RecordSink for EventWriter {
+    fn record(&mut self, record: &eve_queue::QueueRecord) {
+        self.write(record);
+    }
+}
+
 /// One line per item from the journal just written, plus the run's
 /// totals. The lines come from a fresh replay rather than the report
 /// so the output is what was journaled, including the interrupted
 /// attempts a resumed run settled as unknown.
-fn print_report(root: &Path, name: &str, report: &RunReport) {
+fn print_report(root: &Path, name: &str, report: &RunReport, out: &mut dyn std::io::Write) {
     let projection = eve_queue::read_queue(
         &journal_dir(root, name),
         &eve_core::SessionId::new("chat").expect("static session id"),
@@ -329,9 +426,10 @@ fn print_report(root: &Path, name: &str, report: &RunReport) {
             eve_queue::ItemState::Interrupted => "interrupted (no terminal journaled)".to_string(),
             eve_queue::ItemState::Pending => "pending".to_string(),
         };
-        println!("item {} — {detail}", item.id.as_str());
+        let _ = writeln!(out, "item {} — {detail}", item.id.as_str());
     }
-    println!(
+    let _ = writeln!(
+        out,
         "queue {name} {}: {} completed, {} failed, {} unknown, {} pending of {}{}",
         report.run.as_str(),
         report.completed,
@@ -547,6 +645,28 @@ mod tests {
     }
 
     #[test]
+    fn run_takes_an_events_path_and_status_does_not() {
+        let parsed = plan(&words(&["run", "a.queue", "--events", "stream.ndjson"]))
+            .expect("the plan parses");
+        assert_eq!(parsed.events, Some(PathBuf::from("stream.ndjson")));
+        assert!(
+            plan(&words(&["run", "a.queue", "--events"])).is_err(),
+            "an events flag with no path refuses"
+        );
+        assert!(
+            plan(&words(&[
+                "run", "a.queue", "--events", "a", "--events", "b"
+            ]))
+            .is_err(),
+            "two events paths refuse"
+        );
+        assert!(
+            plan(&words(&["status", "root", "--events", "a"])).is_err(),
+            "the stream is a run's, not a status's"
+        );
+    }
+
+    #[test]
     fn status_takes_an_optional_root_name_and_json() {
         let bare = plan(&words(&["status"])).expect("bare status parses");
         assert_eq!(bare.root, PathBuf::from(DEFAULT_ROOT));
@@ -578,6 +698,7 @@ mod tests {
             root: dir.as_path().to_path_buf(),
             name: None,
             json: false,
+            events: None,
         };
         let text = status(&plan).expect("an unrereadable root is empty, not an error");
         assert_eq!(text, "");

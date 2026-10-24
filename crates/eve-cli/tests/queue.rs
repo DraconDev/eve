@@ -74,6 +74,23 @@ fn run_queue(cwd: &Path, root: &Path, file: &Path) -> Output {
     command.output().expect("eve queue run runs")
 }
 
+/// The same run, with the event stream written where the test wants
+/// it: a path, or `-` for stdout.
+fn run_queue_with_events(cwd: &Path, root: &Path, file: &Path, events: &Path) -> Output {
+    let mut command = Command::new(eve());
+    command
+        .current_dir(cwd)
+        .arg("queue")
+        .arg("run")
+        .arg(file)
+        .arg("--session-root")
+        .arg(root)
+        .arg("--events")
+        .arg(events);
+    command.env("EVE_CREDENTIALS_FILE", cwd.join("no-credentials.env"));
+    command.output().expect("eve queue run runs")
+}
+
 fn status(cwd: &Path, root: &Path, extra: &[&str]) -> Output {
     let mut command = Command::new(eve());
     command
@@ -481,5 +498,119 @@ fn a_bang_or_padded_command_shaped_task_fails_without_aborting_the_queue() {
             >= 2,
         "the queue is not abandoned: {:?}",
         journal.items
+    );
+}
+
+// --- the event stream ---
+
+#[test]
+fn a_run_writes_its_events_as_one_json_object_per_line() {
+    let dir = scratch("events");
+    let root = dir.join("sess");
+    let file = queue_file(
+        &dir,
+        "work.queue",
+        &[("one", "first thing"), ("two", "second thing")],
+    );
+    let stream = dir.join("events.ndjson");
+    let output = run_queue_with_events(&dir, &root, &file, &stream);
+    assert!(
+        output.status.success(),
+        "a clean queue exits 0, stderr: {}",
+        stderr_of(&output)
+    );
+
+    let text = std::fs::read_to_string(&stream).expect("the stream reads");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        6,
+        "open + two starts + two settles + close: {text}"
+    );
+    for line in &lines {
+        assert!(
+            line.starts_with('{') && line.ends_with('}'),
+            "every line is one JSON object: {line}"
+        );
+        assert!(
+            line.contains("\"schema\":\"eve/queue-events-v0\""),
+            "every line names its schema: {line}"
+        );
+    }
+    assert!(
+        lines[0].contains("\"event\":\"run-opened\""),
+        "the stream opens with the run: {text}"
+    );
+    assert!(
+        lines[1].contains("\"event\":\"item-started\""),
+        "then the first item starts: {text}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("\"event\":\"item-settled\"")),
+        "then an item settles: {text}"
+    );
+    assert!(
+        lines
+            .last()
+            .expect("a last line")
+            .contains("\"event\":\"run-closed\""),
+        "the stream closes with the run: {text}"
+    );
+
+    // The stream is a view of the journal: the same records, the same
+    // order, the same count.
+    let records = projection(&root, "work").records;
+    assert_eq!(lines.len(), records.len());
+    for (line, record) in lines.iter().zip(records.iter()) {
+        assert_eq!(
+            line,
+            &eve_queue::record_to_json(record),
+            "the stream and the journal must agree"
+        );
+    }
+}
+
+#[test]
+fn the_stream_on_stdout_leaves_the_report_on_stderr() {
+    let dir = scratch("events-stdout");
+    let root = dir.join("sess");
+    let file = queue_file(&dir, "work.queue", &[("one", "first thing")]);
+    let output = run_queue_with_events(&dir, &root, &file, Path::new("-"));
+    assert!(
+        output.status.success(),
+        "a clean queue exits 0, stderr: {}",
+        stderr_of(&output)
+    );
+    let stdout = stdout_of(&output);
+    for line in stdout.lines() {
+        assert!(
+            line.starts_with('{') && line.ends_with('}'),
+            "stdout is pure NDJSON when the stream is on it: {line}"
+        );
+    }
+    assert!(stdout.contains("\"event\":\"run-opened\""), "{stdout}");
+    assert!(
+        stderr_of(&output).contains("item one — completed"),
+        "the human report moves to stderr: {}",
+        stderr_of(&output)
+    );
+}
+
+#[test]
+fn a_refused_run_writes_no_stream_at_all() {
+    let dir = scratch("events-refused");
+    let root = dir.join("sess");
+    // A queue file whose stem is not a usable name refuses before the
+    // journal opens, so no stream file may exist afterwards.
+    let file = queue_file(&dir, "has space.queue", &[("one", "first thing")]);
+    let stream = dir.join("events.ndjson");
+    let output = run_queue_with_events(&dir, &root, &file, &stream);
+    assert!(!output.status.success(), "the bad stem refuses");
+    assert!(
+        !stream.exists(),
+        "a refused run writes nothing: {}",
+        stderr_of(&output)
     );
 }

@@ -29,13 +29,26 @@
 //! and the journal — never child allocation or privilege.
 //!
 //! Semantics are normative in `docs/design/headless-queue-run-v0.md`.
+//!
+//! # The event stream
+//!
+//! A run's records are durable facts, but a durable fact nobody can
+//! read while it happens is a fact an operator only learns about at
+//! the end. [`QueueRun::with_sink`] installs a live observer: it is
+//! called once per record, *after* that record is committed, so a
+//! consumer can never see a transition the journal does not hold.
+//!
+//! [`record_to_json`] projects a record onto one line of JSON — the
+//! shape an orchestrator consumes without speaking the journal's
+//! encoding. The durable record stays the truth; the projection is a
+//! view of it, never a second one.
 
 use eve_core::quota::QuotaConfig;
 use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
 use eve_core::writer::{WriteMode, WriterError};
 use eve_core::{
-    encode_envelope, BranchId, EventEnvelope, EventKind, PluginId, SchemaVersion, Sequence,
-    SessionId,
+    encode_envelope, write_json_string, BranchId, EventEnvelope, EventKind, PluginId,
+    SchemaVersion, Sequence, SessionId,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -567,6 +580,149 @@ pub enum QueueRecord {
     },
 }
 
+/// Wire schema tag for the JSON event projection of a queue run.
+///
+/// The tag travels in every projected line, so a consumer that meets a
+/// line it does not understand can say *what* it did not understand
+/// rather than guessing.
+pub const QUEUE_EVENT_SCHEMA: &str = "eve/queue-events-v0";
+
+/// One queue record as a JSON object — no trailing newline.
+///
+/// The durable record is the truth; this is a projection of it for a
+/// consumer that does not speak the journal's encoding. Identifiers
+/// are plain (the journal stores them hex-encoded because its custom
+/// entries are line-oriented), and the member names are the ones the
+/// status projection already uses, so one consumer can read both.
+///
+/// The object always carries [`QUEUE_EVENT_SCHEMA`] and an `event`
+/// member naming the record's kind.
+pub fn record_to_json(record: &QueueRecord) -> String {
+    let mut out = String::with_capacity(160);
+    out.push('{');
+    let mut first = true;
+    let member = |out: &mut String, name: &str, first: &mut bool| {
+        if !*first {
+            out.push(',');
+        }
+        *first = false;
+        write_json_string(out, name);
+        out.push(':');
+    };
+    member(&mut out, "schema", &mut first);
+    write_json_string(&mut out, QUEUE_EVENT_SCHEMA);
+    match record {
+        QueueRecord::RunOpened {
+            run,
+            digest,
+            items,
+            policy,
+        } => {
+            member(&mut out, "event", &mut first);
+            write_json_string(&mut out, "run-opened");
+            member(&mut out, "run", &mut first);
+            write_json_string(&mut out, run.as_str());
+            member(&mut out, "digest", &mut first);
+            write_json_string(&mut out, digest);
+            member(&mut out, "items", &mut first);
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_json_string(&mut out, item.as_str());
+            }
+            out.push(']');
+            member(&mut out, "policy", &mut first);
+            write_json_string(&mut out, policy.as_str());
+        }
+        QueueRecord::ItemStarted { item, run, from } => {
+            member(&mut out, "event", &mut first);
+            write_json_string(&mut out, "item-started");
+            member(&mut out, "item", &mut first);
+            write_json_string(&mut out, item.as_str());
+            member(&mut out, "run", &mut first);
+            write_json_string(&mut out, run.as_str());
+            member(&mut out, "from", &mut first);
+            match from {
+                Some(sequence) => out.push_str(&sequence.to_string()),
+                None => out.push_str("null"),
+            }
+        }
+        QueueRecord::ItemSettled {
+            item,
+            run,
+            outcome,
+            reason,
+            bytes,
+            to,
+        } => {
+            member(&mut out, "event", &mut first);
+            write_json_string(&mut out, "item-settled");
+            member(&mut out, "item", &mut first);
+            write_json_string(&mut out, item.as_str());
+            member(&mut out, "run", &mut first);
+            write_json_string(&mut out, run.as_str());
+            member(&mut out, "outcome", &mut first);
+            write_json_string(&mut out, outcome.as_str());
+            member(&mut out, "reason", &mut first);
+            write_json_string(&mut out, reason);
+            member(&mut out, "bytes", &mut first);
+            out.push_str(&bytes.to_string());
+            member(&mut out, "to", &mut first);
+            match to {
+                Some(sequence) => out.push_str(&sequence.to_string()),
+                None => out.push_str("null"),
+            }
+        }
+        QueueRecord::RunClosed {
+            run,
+            completed,
+            failed,
+            unknown,
+            pending,
+            stopped,
+        } => {
+            member(&mut out, "event", &mut first);
+            write_json_string(&mut out, "run-closed");
+            member(&mut out, "run", &mut first);
+            write_json_string(&mut out, run.as_str());
+            member(&mut out, "completed", &mut first);
+            out.push_str(&completed.to_string());
+            member(&mut out, "failed", &mut first);
+            out.push_str(&failed.to_string());
+            member(&mut out, "unknown", &mut first);
+            out.push_str(&unknown.to_string());
+            member(&mut out, "pending", &mut first);
+            out.push_str(&pending.to_string());
+            member(&mut out, "stopped", &mut first);
+            out.push_str(if *stopped { "true" } else { "false" });
+        }
+    }
+    out.push('}');
+    out
+}
+
+/// A live observer of a run's durable records.
+///
+/// The sink is called once per record, after that record is committed
+/// to the journal. A consumer therefore never sees a transition the
+/// journal does not hold, and a run that dies mid-stream leaves a
+/// journal a reader can replay.
+pub trait RecordSink {
+    /// Called once per committed record, in commit order.
+    fn record(&mut self, record: &QueueRecord);
+}
+
+impl<F> RecordSink for F
+where
+    F: FnMut(&QueueRecord),
+{
+    fn record(&mut self, record: &QueueRecord) {
+        self(record)
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -807,12 +963,27 @@ pub struct RunReport {
 /// One run of a queue file. Holds the journal for the whole run, so a
 /// second run against the same queue is refused by the session kernel
 /// lock — a queue run is single-writer, like the session it drives.
-#[derive(Debug)]
 pub struct QueueRun {
     writer: LockedSegmentWriter,
     session: SessionId,
     branch: BranchId,
     parent: Option<Sequence>,
+    /// The live observer, if one was installed. It sees every record
+    /// this run commits, after the commit.
+    sink: Option<Box<dyn RecordSink>>,
+}
+
+impl std::fmt::Debug for QueueRun {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("QueueRun")
+            .field("writer", &self.writer)
+            .field("session", &self.session)
+            .field("branch", &self.branch)
+            .field("parent", &self.parent)
+            .field("sink", &self.sink.is_some())
+            .finish()
+    }
 }
 
 impl QueueRun {
@@ -876,7 +1047,20 @@ impl QueueRun {
             session,
             branch,
             parent,
+            sink: None,
         })
+    }
+
+    /// Installs a live observer of this run's records.
+    ///
+    /// The sink is called once per record, after the record is
+    /// committed — so the observer can never report a transition the
+    /// journal does not hold. A run with no sink behaves exactly as
+    /// before: the sink is a view, never a part of the contract.
+    #[must_use]
+    pub fn with_sink(mut self, sink: impl RecordSink + 'static) -> Self {
+        self.sink = Some(Box::new(sink));
+        self
     }
 
     /// Drives every outstanding item of `queue` in file order: one
@@ -1042,6 +1226,15 @@ impl QueueRun {
             .map_err(QueueError::Journal)?;
         self.writer.commit().map_err(QueueError::Journal)?;
         self.parent = Some(sequence);
+        // The observer runs *after* the commit: a consumer must never
+        // be told about a transition the journal does not hold. A sink
+        // that panics takes the run down with it, exactly as the
+        // journal's own replay callback does — and the record it was
+        // panicking over is already durable, so the next run resumes
+        // from it.
+        if let Some(sink) = self.sink.as_mut() {
+            sink.record(record);
+        }
         Ok(sequence)
     }
 

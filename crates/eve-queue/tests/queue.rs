@@ -779,3 +779,183 @@ fn the_item_count_and_task_length_edges_are_exact_and_name_their_line() {
         other => panic!("an oversize file must be refused, got {other:?}"),
     }
 }
+
+// --- the event projection and the live sink --
+
+/// A sink that keeps what it saw. Shared, because the run takes the
+/// sink by value and the test still wants to read it afterwards.
+#[derive(Debug, Clone, Default)]
+struct Collected(std::sync::Arc<std::sync::Mutex<Vec<QueueRecord>>>);
+
+impl eve_queue::RecordSink for Collected {
+    fn record(&mut self, record: &QueueRecord) {
+        self.0
+            .lock()
+            .expect("the collector lock")
+            .push(record.clone());
+    }
+}
+
+#[test]
+fn the_projection_names_every_record_kind() {
+    let item = ItemId::new("one").expect("valid id");
+    let run = RunId::mint(1);
+    let opened = eve_queue::record_to_json(&QueueRecord::RunOpened {
+        run: run.clone(),
+        digest: "0123456789abcdef".to_string(),
+        items: vec![item.clone(), ItemId::new("two").expect("valid id")],
+        policy: RunPolicy::AllowDestructiveAsk,
+    });
+    assert_eq!(
+        opened,
+        "{\"schema\":\"eve/queue-events-v0\",\"event\":\"run-opened\",\"run\":\"run-1\",\
+         \"digest\":\"0123456789abcdef\",\"items\":[\"one\",\"two\"],\"policy\":\"allow+destructive-ask\"}"
+    );
+
+    let started = eve_queue::record_to_json(&QueueRecord::ItemStarted {
+        item: item.clone(),
+        run: run.clone(),
+        from: Some(41),
+    });
+    assert_eq!(
+        started,
+        "{\"schema\":\"eve/queue-events-v0\",\"event\":\"item-started\",\"item\":\"one\",\
+         \"run\":\"run-1\",\"from\":41}"
+    );
+
+    let without_from = eve_queue::record_to_json(&QueueRecord::ItemStarted {
+        item: item.clone(),
+        run: run.clone(),
+        from: None,
+    });
+    assert!(
+        without_from.ends_with("\"from\":null}"),
+        "an absent cursor is null, not a zero: {without_from}"
+    );
+
+    let settled = eve_queue::record_to_json(&QueueRecord::ItemSettled {
+        item: item.clone(),
+        run: run.clone(),
+        outcome: ItemOutcome::Failed,
+        reason: "turn failed: dreadful\nmultiline\ttabbed \"quoted\"".to_string(),
+        bytes: 4096,
+        to: Some(42),
+    });
+    assert_eq!(
+        settled,
+        "{\"schema\":\"eve/queue-events-v0\",\"event\":\"item-settled\",\"item\":\"one\",\
+         \"run\":\"run-1\",\"outcome\":\"failed\",\
+         \"reason\":\"turn failed: dreadful\\nmultiline\\ttabbed \\\"quoted\\\"\",\"bytes\":4096,\"to\":42}"
+    );
+
+    let closed = eve_queue::record_to_json(&QueueRecord::RunClosed {
+        run: run.clone(),
+        completed: 1,
+        failed: 1,
+        unknown: 0,
+        pending: 2,
+        stopped: true,
+    });
+    assert_eq!(
+        closed,
+        "{\"schema\":\"eve/queue-events-v0\",\"event\":\"run-closed\",\"run\":\"run-1\",\
+         \"completed\":1,\"failed\":1,\"unknown\":0,\"pending\":2,\"stopped\":true}"
+    );
+}
+
+#[test]
+fn every_projected_line_is_one_object_and_names_its_schema() {
+    let records = vec![
+        QueueRecord::RunOpened {
+            run: RunId::mint(1),
+            digest: "d".to_string(),
+            items: vec![ItemId::new("one").expect("valid id")],
+            policy: RunPolicy::Allow,
+        },
+        QueueRecord::ItemStarted {
+            item: ItemId::new("one").expect("valid id"),
+            run: RunId::mint(1),
+            from: None,
+        },
+        QueueRecord::ItemSettled {
+            item: ItemId::new("one").expect("valid id"),
+            run: RunId::mint(1),
+            outcome: ItemOutcome::Completed,
+            reason: String::new(),
+            bytes: 0,
+            to: None,
+        },
+        QueueRecord::RunClosed {
+            run: RunId::mint(1),
+            completed: 1,
+            failed: 0,
+            unknown: 0,
+            pending: 0,
+            stopped: false,
+        },
+    ];
+    for record in &records {
+        let line = eve_queue::record_to_json(record);
+        assert!(
+            line.starts_with('{') && line.ends_with('}'),
+            "a projected line is one object: {line}"
+        );
+        assert!(
+            !line.contains('\n'),
+            "a projected line never breaks: {line}"
+        );
+        assert!(
+            line.contains("\"schema\":\"eve/queue-events-v0\""),
+            "every line names its schema: {line}"
+        );
+        assert!(
+            line.contains("\"event\":\""),
+            "every line names its event: {line}"
+        );
+    }
+}
+
+#[test]
+fn the_sink_sees_every_committed_record_and_nothing_else() {
+    let dir = root("sink");
+    let queue = three_items();
+    let mut script = Script::failing(&["two"]);
+    let mut collected = Collected::default();
+    let run = QueueRun::open(
+        &journal(&dir, "probe"),
+        session(),
+        branch(),
+        JournalConfig::default(),
+        &queue,
+    )
+    .expect("the journal opens")
+    .with_sink(collected.clone());
+    run.run(&queue, RunPolicy::Allow, &StopFlag::new(), &mut script)
+        .expect("the run succeeds");
+
+    // The sink saw exactly what the journal holds: open, three starts,
+    // three settles, close.
+    let projection =
+        eve_queue::read_queue(&journal(&dir, "probe"), &session()).expect("the journal reads");
+    assert_eq!(
+        *collected.0.lock().expect("the collector lock"),
+        projection.records,
+        "the sink and the journal must agree: the stream is a view of the durable record"
+    );
+    assert_eq!(collected.0.lock().expect("the collector lock").len(), 8);
+}
+
+#[test]
+fn a_run_without_a_sink_behaves_exactly_as_before() {
+    let dir = root("no-sink");
+    let queue = three_items();
+    let mut script = Script::default();
+    let report = run_journal(
+        &journal(&dir, "probe"),
+        &queue,
+        &mut script,
+        &StopFlag::new(),
+    )
+    .expect("the run succeeds");
+    assert_eq!(report.completed, 3);
+}

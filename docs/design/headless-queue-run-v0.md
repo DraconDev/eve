@@ -20,6 +20,7 @@ continues at the first item that does not.
 
 ```
 eve queue run  <queue-file> [--session-root <dir>] [--name <queue>]
+               [--events <path>]
 eve queue status [session-root] [--name <queue>] [--json]
 ```
 
@@ -113,6 +114,59 @@ would have called corruption:
    the reader refuses rather than project a list nobody queued
    (`a_journal_that_mixes_two_queue_files_is_refused_by_both_paths`).
 4. A `RunClosed` names a run that was opened, and each run closes once.
+
+## The event stream
+
+The journal above is durable, but a durable fact nobody can read while
+it happens is a fact an operator learns about only at the end. A run
+that is heading for a hundred items and a hundred turns needs to be
+*watchable* while it runs — by something that is not a terminal, and
+without polling a process table.
+
+```
+eve queue run <queue-file> [--session-root <dir>] [--name <queue>]
+               [--events <path>]
+```
+
+`--events` writes **one JSON object per record, one line each**, as the
+run journals it. `-` is stdout; any other path is a file the run
+truncates and writes. With the stream on stdout the human report moves
+to stderr, so a pipe into `jq` sees NDJSON and nothing else.
+
+The stream is a **view of the journal, never a second truth**:
+
+- Every line is `eve_queue::record_to_json` of a record the run
+  committed. The durable record stays in the journal; the stream is what
+  the journal holds, projected.
+- The sink is called **after** the commit, so a consumer can never be
+  told about a transition the journal does not hold. A run killed
+  mid-stream leaves a journal a reader can replay.
+- A run with no `--events` behaves exactly as before. The sink is
+  optional, and a run without one writes nothing extra.
+
+Each line carries the schema tag `eve/queue-events-v0` and an `event`
+member naming the record's kind — `run-opened`, `item-started`,
+`item-settled`, `run-closed` — with the same member names the status
+projection already uses (`item`, `run`, `outcome`, `reason`, `bytes`,
+`to`, `from`), so one consumer can read both. Identifiers are plain:
+the journal stores them hex-encoded because its custom entries are
+line-oriented, and a consumer of the stream is not the journal decoder.
+
+```json
+{"schema":"eve/queue-events-v0","event":"run-opened","run":"run-1","digest":"…","items":["one"],"policy":"allow"}
+{"schema":"eve/queue-events-v0","event":"item-started","item":"one","run":"run-1","from":null}
+{"schema":"eve/queue-events-v0","event":"item-settled","item":"one","run":"run-1","outcome":"completed","reason":"","bytes":7,"to":42}
+{"schema":"eve/queue-events-v0","event":"run-closed","run":"run-1","completed":1,"failed":0,"unknown":0,"pending":0,"stopped":false}
+```
+
+A refused run writes **no** stream at all: the file is opened after the
+queue parsed and the journal opened, so a refusal leaves nothing behind.
+
+What this is not: a protocol. The stream is one file of JSON lines, not
+a socket, not a request/response surface, and not a wire contract
+between processes that can be relied on to stay shaped. It is the
+*observation* a supervisor needs — a run's transitions as they happen —
+and the journal remains the record a reader can always re-derive.
 
 ## The order is the contract
 
@@ -251,7 +305,14 @@ Two shapes are refused before a turn:
   each attempt carries the session's durable cursor
   (`the_journal_records_the_session_cursor_per_attempt`) and terminal
   text is bounded at write time, with the full length still carried
-  (`long_terminal_text_is_bounded_at_write_time`).
+  (`long_terminal_text_is_bounded_at_write_time`); the event
+  projection names every record kind and stays one object per line
+  (`the_projection_names_every_record_kind`,
+  `every_projected_line_is_one_object_and_names_its_schema`), and the
+  live sink sees exactly the records the journal holds
+  (`the_sink_sees_every_committed_record_and_nothing_else`) while a
+  run without one behaves as before
+  (`a_run_without_a_sink_behaves_exactly_as_before`).
 - `crates/eve-cli/tests/queue.rs` — the shipped binary end to end with
   the local echo provider: three queued items produce three journaled
   `completed` outcomes readable by `eve queue status`
@@ -264,9 +325,16 @@ Two shapes are refused before a turn:
   (`a_session_command_item_fails_without_aborting_the_queue`, which
   drove only the `/` half — a `!` task had never been in a queue file at
   all), and a malformed file refuses before anything runs
-  (`a_malformed_queue_file_refuses_before_anything_runs`).
+  (`a_malformed_queue_file_refuses_before_anything_runs`); the event
+  stream is one JSON object per line and agrees with the journal
+  record for record
+  (`a_run_writes_its_events_as_one_json_object_per_line`), the stream
+  on stdout keeps the human report on stderr
+  (`the_stream_on_stdout_leaves_the_report_on_stderr`), and a refused
+  run leaves no stream behind (`a_refused_run_writes_no_stream_at_all`).
 - `crates/eve-cli/src/queue.rs` — argv parsing that fails closed before
-  any filesystem work, and the per-item turn host.
+  any filesystem work, the per-item turn host, and the stream's flag
+  grammar (`run_takes_an_events_path_and_status_does_not`).
 - `crates/eve-queue/src/lib.rs` — unit fixtures for the record codec
   over every record shape including a hostile one
   (`the_record_codec_round_trips_every_shape`), the digest

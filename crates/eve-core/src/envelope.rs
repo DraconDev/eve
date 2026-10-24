@@ -199,7 +199,13 @@ fn b64_val(c: u8) -> Option<u32> {
 // encode
 // ---------------------------------------------------------------------------
 
-fn write_json_string(out: &mut String, value: &str) {
+/// Writes `value` as a quoted, escaped JSON string.
+///
+/// Public because it is *the* escaper: the envelope encoder below and
+/// every crate that projects an event onto a byte transport (the queue's
+/// NDJSON event stream) must escape a value the same way, or two
+/// surfaces would disagree about what a string is.
+pub fn write_json_string(out: &mut String, value: &str) {
     out.push('"');
     for ch in value.chars() {
         match ch as u32 {
