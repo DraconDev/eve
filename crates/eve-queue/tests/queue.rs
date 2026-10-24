@@ -840,12 +840,33 @@ fn the_projection_names_every_record_kind() {
         reason: "turn failed: dreadful\nmultiline\ttabbed \"quoted\"".to_string(),
         bytes: 4096,
         to: Some(42),
+        rss_bytes: None,
     });
     assert_eq!(
         settled,
         "{\"schema\":\"eve/queue-events-v0\",\"event\":\"item-settled\",\"item\":\"one\",\
          \"run\":\"run-1\",\"outcome\":\"failed\",\
          \"reason\":\"turn failed: dreadful\\nmultiline\\ttabbed \\\"quoted\\\"\",\"bytes\":4096,\"to\":42}"
+    );
+
+    // The worker's own memory rides the same record, and a worker whose
+    // tree could not be measured says nothing at all.
+    let measured = eve_queue::record_to_json(&QueueRecord::ItemSettled {
+        item: item.clone(),
+        run: run.clone(),
+        outcome: ItemOutcome::Completed,
+        reason: String::new(),
+        bytes: 0,
+        to: None,
+        rss_bytes: Some(1_048_576),
+    });
+    assert!(
+        measured.ends_with("\"rss_bytes\":1048576}"),
+        "the measured tree rides the record: {measured}"
+    );
+    assert!(
+        !settled.contains("rss_bytes"),
+        "an unmeasured tree is absent, not zero: {settled}"
     );
 
     let closed = eve_queue::record_to_json(&QueueRecord::RunClosed {
@@ -884,6 +905,7 @@ fn every_projected_line_is_one_object_and_names_its_schema() {
             reason: String::new(),
             bytes: 0,
             to: None,
+            rss_bytes: None,
         },
         QueueRecord::RunClosed {
             run: RunId::mint(1),
@@ -958,4 +980,196 @@ fn a_run_without_a_sink_behaves_exactly_as_before() {
     )
     .expect("the run succeeds");
     assert_eq!(report.completed, 3);
+}
+
+// --- the worker's own memory ---
+
+/// The settled items carry the resident bytes of the tree that ran
+/// them.
+///
+/// The probe is the seam, so the number in the journal is the number
+/// the probe returned: nothing between the measurement and the record
+/// may transform it, scale it, or round it.
+#[test]
+fn a_settled_item_carries_the_workers_tree_resident_bytes() {
+    let dir = root("memory");
+    let queue = three_items();
+    let mut script = Script::default();
+    let run = QueueRun::open(
+        &journal(&dir, "probe"),
+        session(),
+        branch(),
+        JournalConfig::default(),
+        &queue,
+    )
+    .expect("the journal opens")
+    .with_memory_probe(|| Some(4_242));
+    run.run(&queue, RunPolicy::Allow, &StopFlag::new(), &mut script)
+        .expect("the run succeeds");
+
+    let projection =
+        eve_queue::read_queue(&journal(&dir, "probe"), &session()).expect("the journal reads");
+    let settled: Vec<Option<u64>> = projection
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            QueueRecord::ItemSettled { rss_bytes, .. } => Some(*rss_bytes),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(settled.len(), 3, "every item settled");
+    assert!(
+        settled.iter().all(|bytes| *bytes == Some(4_242)),
+        "every settled item carries the measured tree: {settled:?}"
+    );
+
+    // And the projection a consumer reads carries it too.
+    let line = eve_queue::record_to_json(
+        projection
+            .records
+            .iter()
+            .find(|record| matches!(record, QueueRecord::ItemSettled { .. }))
+            .expect("a settled record"),
+    );
+    assert!(line.contains("\"rss_bytes\":4242"), "{line}");
+}
+
+/// The number in the journal is `eve-observe`'s own number for that
+/// tree.
+///
+/// The probe here *is* `eve-observe`'s snapshot, and it keeps what it
+/// read, so the agreement is exact rather than approximate: the
+/// journal carries the number the observer produced, not a number
+/// shaped like it.
+#[test]
+fn the_recorded_memory_is_eve_observe_s_own_number_for_the_same_tree() {
+    let dir = root("memory-observe");
+    let queue = three_items();
+    let mut script = Script::default();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let run = QueueRun::open(
+        &journal(&dir, "probe"),
+        session(),
+        branch(),
+        JournalConfig::default(),
+        &queue,
+    )
+    .expect("the journal opens")
+    .with_memory_probe({
+        let seen = seen.clone();
+        move || {
+            let value = eve_observe::process::snapshot_tree(std::process::id()).rss_bytes();
+            seen.borrow_mut().push(value);
+            value
+        }
+    });
+    run.run(&queue, RunPolicy::Allow, &StopFlag::new(), &mut script)
+        .expect("the run succeeds");
+
+    let measured = seen.borrow().clone();
+    assert_eq!(measured.len(), 3, "the probe was read once per item");
+    assert!(
+        measured.iter().all(|value| value.expect("measurable") > 0),
+        "eve-observe measured a real tree: {measured:?}"
+    );
+
+    let projection =
+        eve_queue::read_queue(&journal(&dir, "probe"), &session()).expect("the journal reads");
+    let recorded: Vec<Option<u64>> = projection
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            QueueRecord::ItemSettled { rss_bytes, .. } => Some(*rss_bytes),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        recorded, measured,
+        "the journal carries eve-observe's own numbers for the tree, in order"
+    );
+}
+
+/// The default probe measures the tree the run happens in.
+///
+/// The two numbers are the same measurement of the same tree, taken at
+/// two moments, so they agree to within the drift between those
+/// moments — and a number taken from some other tree would not.
+#[test]
+fn the_default_probe_measures_the_tree_the_run_happens_in() {
+    let dir = root("memory-default");
+    let queue = three_items();
+    let mut script = Script::default();
+    let report = run_journal(
+        &journal(&dir, "probe"),
+        &queue,
+        &mut script,
+        &StopFlag::new(),
+    )
+    .expect("the run succeeds");
+    assert_eq!(report.completed, 3);
+
+    let projection =
+        eve_queue::read_queue(&journal(&dir, "probe"), &session()).expect("the journal reads");
+    let resident = projection
+        .records
+        .iter()
+        .find_map(|record| match record {
+            QueueRecord::ItemSettled { rss_bytes, .. } => *rss_bytes,
+            _ => None,
+        })
+        .expect("the default probe measured the tree");
+    assert!(resident > 0, "a real process has a size: {resident}");
+
+    let fresh = eve_observe::process::snapshot_tree(std::process::id())
+        .rss_bytes()
+        .expect("the same tree is measurable now");
+    assert!(
+        resident * 2 >= fresh && fresh * 2 >= resident,
+        "the default agrees with eve-observe's own snapshot: {resident} vs {fresh}"
+    );
+}
+
+/// A worker whose tree cannot be measured says nothing.
+///
+/// Absent is not zero: "not measured" and "uses no memory" are
+/// different facts, and only the first one is true of a tree that
+/// could not be walked.
+#[test]
+fn a_worker_with_no_tree_reports_the_field_absent_rather_than_zero() {
+    let dir = root("memory-absent");
+    let queue = three_items();
+    let mut script = Script::default();
+    let run = QueueRun::open(
+        &journal(&dir, "probe"),
+        session(),
+        branch(),
+        JournalConfig::default(),
+        &queue,
+    )
+    .expect("the journal opens")
+    .with_memory_probe(|| None);
+    run.run(&queue, RunPolicy::Allow, &StopFlag::new(), &mut script)
+        .expect("the run succeeds");
+
+    let projection =
+        eve_queue::read_queue(&journal(&dir, "probe"), &session()).expect("the journal reads");
+    let mut checked = 0;
+    for record in &projection.records {
+        if let QueueRecord::ItemSettled { rss_bytes, .. } = record {
+            assert_eq!(*rss_bytes, None, "the field is absent, not zero");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 3, "every settled item was checked");
+
+    // And the consumer's line omits the member entirely — it does not
+    // say `"rss_bytes":0`.
+    let line = eve_queue::record_to_json(
+        projection
+            .records
+            .iter()
+            .find(|record| matches!(record, QueueRecord::ItemSettled { .. }))
+            .expect("a settled record"),
+    );
+    assert!(!line.contains("rss_bytes"), "{line}");
 }

@@ -9,6 +9,10 @@ license.workspace = true
 [dependencies]
 eve-core = { path = "../eve-core" }
 eve-plugin-api = { path = "../eve-plugin-api" }
+# The worker's own memory: a settled item records the resident bytes of
+# the process tree that ran it, because the bottleneck is gigabytes per
+# agent and not the interface.
+eve-observe = { path = "../eve-observe" }
 
 [lints]
 workspace = true

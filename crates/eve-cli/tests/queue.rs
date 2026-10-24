@@ -614,3 +614,54 @@ fn a_refused_run_writes_no_stream_at_all() {
         stderr_of(&output)
     );
 }
+
+/// The stream carries the worker's own memory.
+///
+/// This is the number the operator needs: the resident bytes of the
+/// tree that ran the item, so "which of my thirty workers is costing
+/// the machine" is answerable from the stream rather than from a
+/// process table read at the wrong moment.
+#[test]
+fn a_run_streams_the_workers_own_tree_memory() {
+    let dir = scratch("events-memory");
+    let root = dir.join("sess");
+    let file = queue_file(
+        &dir,
+        "work.queue",
+        &[("one", "first thing"), ("two", "second thing")],
+    );
+    let stream = dir.join("events.ndjson");
+    let output = run_queue_with_events(&dir, &root, &file, &stream);
+    assert!(
+        output.status.success(),
+        "a clean queue exits 0, stderr: {}",
+        stderr_of(&output)
+    );
+
+    let text = std::fs::read_to_string(&stream).expect("the stream reads");
+    let settled: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("\"event\":\"item-settled\""))
+        .collect();
+    assert_eq!(settled.len(), 2, "two items settled: {text}");
+    for line in settled {
+        let resident: u64 = line
+            .rsplit_once("\"rss_bytes\":")
+            .expect("the settled line carries the tree's bytes")
+            .1
+            .trim_end_matches('}')
+            .parse()
+            .expect("the resident bytes are a number");
+        assert!(resident > 0, "a real process has a size: {line}");
+    }
+
+    // The journal holds the same numbers: the stream is a view of it.
+    for record in &projection(&root, "work").records {
+        if let eve_queue::QueueRecord::ItemSettled { rss_bytes, .. } = record {
+            assert!(
+                rss_bytes.expect("the settled item measured its tree") > 0,
+                "the journal holds the same number"
+            );
+        }
+    }
+}

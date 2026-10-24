@@ -148,7 +148,7 @@ spawned only for the ~10% that fail or need a person.
 | rank | item | why it moves |
 | --- | --- | --- |
 | 1 | **G10** the event stream | the substrate for everything else: the state reducer, the fleet table and an external orchestrator all consume it. Nothing above it can be built without it. |
-| 2 | **N1** per-worker memory telemetry *(new)* | *"the most useful next diagnostic would be knowing your total physical RAM and which actual coding agents make up those 30–50 instances."* Eve already measures a process tree (`eve-observe`); it must become a per-worker number in the stream. |
+| 2 | **N1** per-worker memory telemetry *(new — landed)* | *"the most useful next diagnostic would be knowing your total physical RAM and which actual coding agents make up those 30–50 instances."* Eve measured a process tree (`eve-observe`); it is now a per-worker number in the stream: a settled item carries the resident bytes of the tree that ran it, absent when that tree could not be measured. |
 | 3 | **N2** the fleet table *(new)* | one viewport, one row per worker, the state machine, and the key that promotes a worker into an interactive session. Gemini's "air-traffic control tower". |
 | 4 | **G8** session branch | a hundred agents on one repository need worktree isolation and merge orchestration. Without a branch, "fork a task" is not expressible. |
 | 5 | **G4** the argv-only commands | at scale the shell *is* the control plane: `eve fleet status`, `eve goals status`, `eve queue status` must be reachable. |
@@ -184,6 +184,11 @@ the substrate and nothing else can be built on a view of it:
   `payload`), pages the bounded replay, and takes `--after <sequence>`
   as the resync point. It **reads and creates nothing** — a supervisor
   polls it with `--after` and gets exactly the events it has not seen.
+- A settled queue item carries the **resident bytes of the tree that
+  ran it** — the agent process and everything it spawned, measured
+  through `eve-observe` — so "which of my thirty workers is costing the
+  machine" is answerable from the stream. The number is **absent**
+  when the tree could not be measured: absent is not zero.
 
 What is left of G10: the **live** half of the single-session stream
 (the CLI session does not publish to the spine, so `eve events` is

@@ -90,7 +90,7 @@ newlines, tabs, or NULs cannot re-parse as a different record).
 | --- | --- |
 | `RunOpened { run, digest, items, policy }` | a driver started against this queue file, with the approval policy in force |
 | `ItemStarted { item, run, from }` | an attempt began; `from` is the session cursor before the turn |
-| `ItemSettled { item, run, outcome, reason, bytes, to }` | the attempt's single terminal: `completed`, `failed`, or `unknown`; `to` is the session cursor after the turn |
+| `ItemSettled { item, run, outcome, reason, bytes, to, rss_bytes }` | the attempt's single terminal: `completed`, `failed`, or `unknown`; `to` is the session cursor after the turn; `rss_bytes` is the resident bytes of the tree that ran the attempt, and is **absent** when that tree could not be measured |
 | `RunClosed { run, completed, failed, unknown, pending, stopped }` | the run finished, with its counts |
 
 A reader's answer is derived, never stored: an item's state is its last
@@ -155,9 +155,34 @@ line-oriented, and a consumer of the stream is not the journal decoder.
 ```json
 {"schema":"eve/queue-events-v0","event":"run-opened","run":"run-1","digest":"…","items":["one"],"policy":"allow"}
 {"schema":"eve/queue-events-v0","event":"item-started","item":"one","run":"run-1","from":null}
-{"schema":"eve/queue-events-v0","event":"item-settled","item":"one","run":"run-1","outcome":"completed","reason":"","bytes":7,"to":42}
+{"schema":"eve/queue-events-v0","event":"item-settled","item":"one","run":"run-1","outcome":"completed","reason":"","bytes":7,"to":42,"rss_bytes":4194304}
 {"schema":"eve/queue-events-v0","event":"run-closed","run":"run-1","completed":1,"failed":0,"unknown":0,"pending":0,"stopped":false}
 ```
+
+### The worker's own memory
+
+The bottleneck is **gigabytes per active agent**, not the interface, so a
+settled item carries the resident bytes of the tree that ran it: the
+agent process *and everything it spawned*, because the plugin
+subprocesses are where the memory goes. The number is read once per
+item, after the turn that item ran.
+
+It is measured through `eve-observe`, the crate that already attributes
+a process tree, and it is **absent when the tree could not be
+measured**. Absent is not zero: "not measured" and "uses no memory at
+all" are different facts, and only the first one is true of a tree that
+could not be walked. The member is omitted from the line rather than
+written as `0`.
+
+The `rss` field in the journal is **optional** in `v=1`, not a version
+bump: a record written before the worker reported its memory decodes
+as "not measured", so a journal an older Eve wrote is still a journal
+this one reads.
+
+Which tree is "the worker" is a decision, not a side effect: the
+default probe measures the process the queue runs in, and a host that
+means something else — a pool that runs each item in its own process,
+say — installs its own probe with `QueueRun::with_memory_probe`.
 
 A refused run writes **no** stream at all: the file is opened after the
 queue parsed and the journal opened, so a refusal leaves nothing behind.
@@ -312,7 +337,16 @@ Two shapes are refused before a turn:
   live sink sees exactly the records the journal holds
   (`the_sink_sees_every_committed_record_and_nothing_else`) while a
   run without one behaves as before
-  (`a_run_without_a_sink_behaves_exactly_as_before`).
+  (`a_run_without_a_sink_behaves_exactly_as_before`); the worker's own
+  memory rides the settled record
+  (`a_settled_item_carries_the_workers_tree_resident_bytes`), the number
+  in the journal is `eve-observe`'s own number for that tree
+  (`the_recorded_memory_is_eve_observe_s_own_number_for_the_same_tree`),
+  the default probe measures the tree the run happens in
+  (`the_default_probe_measures_the_tree_the_run_happens_in`), and a
+  worker whose tree cannot be measured reports the field **absent**
+  rather than zero
+  (`a_worker_with_no_tree_reports_the_field_absent_rather_than_zero`).
 - `crates/eve-cli/tests/queue.rs` — the shipped binary end to end with
   the local echo provider: three queued items produce three journaled
   `completed` outcomes readable by `eve queue status`
@@ -331,7 +365,9 @@ Two shapes are refused before a turn:
   (`a_run_writes_its_events_as_one_json_object_per_line`), the stream
   on stdout keeps the human report on stderr
   (`the_stream_on_stdout_leaves_the_report_on_stderr`), and a refused
-  run leaves no stream behind (`a_refused_run_writes_no_stream_at_all`).
+  run leaves no stream behind (`a_refused_run_writes_no_stream_at_all`),
+  and the stream carries the worker's own tree memory
+  (`a_run_streams_the_workers_own_tree_memory`).
 - `crates/eve-cli/src/queue.rs` — argv parsing that fails closed before
   any filesystem work, the per-item turn host, and the stream's flag
   grammar (`run_takes_an_events_path_and_status_does_not`).
@@ -344,4 +380,10 @@ Two shapes are refused before a turn:
   (`run_policies_round_trip`), identity shapes
   (`item_and_run_identities_reject_bad_shapes`), and an empty journal
   reading empty without creating anything
-  (`a_journal_with_no_records_reads_empty`).
+  (`a_journal_with_no_records_reads_empty`); a record written before the
+  worker reported its memory still decodes
+  (`a_record_without_the_memory_member_decodes_as_not_measured`).
+- `crates/eve-observe/tests/measure.rs` — the rule the measurement rests
+  on: a tree that cannot be walked reports no resident bytes rather than
+  a fabricated zero
+  (`a_tree_that_cannot_be_measured_reports_no_resident_bytes`).

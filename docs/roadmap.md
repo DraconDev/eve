@@ -232,8 +232,10 @@ fix, and the tasklist has been re-ranked to match:
    (`docs/design/headless-queue-run-v0.md`,
    `docs/design/session-event-stream-v0.md`).
 2. **Per-worker memory** — the diagnostic that says which runtime is
-   actually costing the gigabytes. `eve-observe` already measures a
-   process tree; it has to become a per-worker number in the stream.
+   actually costing the gigabytes. Shipped: a settled queue item
+   carries the resident bytes of the tree that ran it, measured through
+   `eve-observe`, and the number is absent — never zero — when that
+   tree could not be measured.
 3. **One fleet viewport** — a row per worker with its state, and a key
    that promotes a worker that needs a human into an interactive
    session without leaving the table.

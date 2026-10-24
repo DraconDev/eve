@@ -562,6 +562,14 @@ pub enum QueueRecord {
         bytes: u64,
         /// The host's durable cursor after the turn.
         to: Option<u64>,
+        /// The resident bytes of the process tree that ran the attempt,
+        /// when that tree could be measured.
+        ///
+        /// Absent is not zero: a worker whose tree could not be
+        /// measured says nothing rather than claiming to use no memory
+        /// at all. The field is optional in the journal too, so a
+        /// record written before this field existed still decodes.
+        rss_bytes: Option<u64>,
     },
     /// A run finished, with its counts.
     RunClosed {
@@ -656,6 +664,7 @@ pub fn record_to_json(record: &QueueRecord) -> String {
             reason,
             bytes,
             to,
+            rss_bytes,
         } => {
             member(&mut out, "event", &mut first);
             write_json_string(&mut out, "item-settled");
@@ -673,6 +682,14 @@ pub fn record_to_json(record: &QueueRecord) -> String {
             match to {
                 Some(sequence) => out.push_str(&sequence.to_string()),
                 None => out.push_str("null"),
+            }
+            // The worker's own memory, when it could be measured. The
+            // member is absent rather than zero: "not measured" and
+            // "uses no memory" are different facts, and only the first
+            // one is true of a tree that could not be walked.
+            if let Some(resident) = rss_bytes {
+                member(&mut out, "rss_bytes", &mut first);
+                out.push_str(&resident.to_string());
             }
         }
         QueueRecord::RunClosed {
@@ -721,6 +738,44 @@ where
     fn record(&mut self, record: &QueueRecord) {
         self(record)
     }
+}
+
+/// How a run measures the memory of the worker running it.
+///
+/// The bottleneck is **gigabytes per active agent**, so a settled item
+/// carries the resident bytes of the tree that ran it: the agent
+/// process plus whatever it spawned. That number is what tells an
+/// operator which of thirty workers is actually costing the machine.
+///
+/// The seam exists so the measurement is a decision, not a side
+/// effect: the default reads this process's own tree through
+/// `eve-observe`, and a host that means something else by "the
+/// worker" can say so.
+pub trait MemoryProbe {
+    /// The worker's tree's resident bytes, or `None` when the tree
+    /// could not be measured.
+    ///
+    /// `None` means "not measured". It never means zero: a tree that
+    /// could not be walked is not a tree that uses no memory.
+    fn rss_bytes(&self) -> Option<u64>;
+}
+
+impl<F> MemoryProbe for F
+where
+    F: Fn() -> Option<u64>,
+{
+    fn rss_bytes(&self) -> Option<u64> {
+        self()
+    }
+}
+
+/// The default probe: this process's own tree, through `eve-observe`.
+///
+/// The tree is the worker *and its children* — the plugin subprocesses
+/// that do the actual work are where the memory goes, so a measurement
+/// of the parent alone would report the wrong thing.
+fn own_tree_rss_bytes() -> Option<u64> {
+    eve_observe::process::snapshot_tree(std::process::id()).rss_bytes()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -781,6 +836,7 @@ fn fields(record: &QueueRecord) -> Vec<(&'static str, String)> {
             reason,
             bytes,
             to,
+            rss_bytes,
         } => {
             out.push(("kind", "item-settled".to_string()));
             out.push(("item", hex(item.as_str().as_bytes())));
@@ -792,6 +848,13 @@ fn fields(record: &QueueRecord) -> Vec<(&'static str, String)> {
                 "to",
                 to.map_or_else(|| "none".to_string(), |sequence| sequence.to_string()),
             ));
+            // Optional, and absent in the record when the worker's tree
+            // could not be measured. A record written without the field
+            // still decodes: the member is optional in `v=1`, not a
+            // version bump.
+            if let Some(resident) = rss_bytes {
+                out.push(("rss", resident.to_string()));
+            }
         }
         QueueRecord::RunClosed {
             run,
@@ -925,6 +988,9 @@ fn decode_record(body: &[u8]) -> Option<QueueRecord> {
             reason: text_field(&map, "reason")?,
             bytes: number(&map, "bytes")?,
             to: cursor_field(&map, "to")?,
+            // Optional: a record written before the worker reported its
+            // memory has no `rss` member, and that is not corruption.
+            rss_bytes: map.get("rss").and_then(|raw| raw.parse().ok()),
         }),
         "run-closed" => Some(QueueRecord::RunClosed {
             run: run_id(&map, "run")?,
@@ -971,6 +1037,8 @@ pub struct QueueRun {
     /// The live observer, if one was installed. It sees every record
     /// this run commits, after the commit.
     sink: Option<Box<dyn RecordSink>>,
+    /// How the worker running this run reports its own memory.
+    memory: Box<dyn MemoryProbe>,
 }
 
 impl std::fmt::Debug for QueueRun {
@@ -982,6 +1050,7 @@ impl std::fmt::Debug for QueueRun {
             .field("branch", &self.branch)
             .field("parent", &self.parent)
             .field("sink", &self.sink.is_some())
+            .field("memory", &self.memory.rss_bytes())
             .finish()
     }
 }
@@ -1048,6 +1117,7 @@ impl QueueRun {
             branch,
             parent,
             sink: None,
+            memory: Box::new(own_tree_rss_bytes),
         })
     }
 
@@ -1060,6 +1130,19 @@ impl QueueRun {
     #[must_use]
     pub fn with_sink(mut self, sink: impl RecordSink + 'static) -> Self {
         self.sink = Some(Box::new(sink));
+        self
+    }
+
+    /// Installs how this run measures the worker's own memory.
+    ///
+    /// The default measures this process's tree through `eve-observe`;
+    /// a host that means something else by "the worker" — a pool that
+    /// runs each item in its own process, say — installs its own
+    /// probe. The probe is read once per settled item, after the turn
+    /// that item ran.
+    #[must_use]
+    pub fn with_memory_probe(mut self, probe: impl MemoryProbe + 'static) -> Self {
+        self.memory = Box::new(probe);
         self
     }
 
@@ -1109,6 +1192,7 @@ impl QueueRun {
                 reason,
                 bytes: 0,
                 to: None,
+                rss_bytes: self.memory.rss_bytes(),
             })?;
         }
         self.append(&QueueRecord::RunOpened {
@@ -1157,6 +1241,11 @@ impl QueueRun {
                 reason,
                 bytes,
                 to,
+                // What this worker cost, measured after the turn it
+                // just ran. The number is the resident bytes of the
+                // whole tree — the agent process and everything it
+                // spawned — because that is where the gigabytes go.
+                rss_bytes: self.memory.rss_bytes(),
             })?;
         }
         let records = self.replay()?;
@@ -1788,6 +1877,16 @@ mod tests {
                 reason: "turn failed: dreadful\nmultiline\ttabbed".to_string(),
                 bytes: 4096,
                 to: Some(42),
+                rss_bytes: None,
+            },
+            QueueRecord::ItemSettled {
+                item: item.clone(),
+                run: run.clone(),
+                outcome: ItemOutcome::Completed,
+                reason: String::new(),
+                bytes: 0,
+                to: None,
+                rss_bytes: Some(1_048_576),
             },
             QueueRecord::RunClosed {
                 run: run.clone(),
@@ -1815,10 +1914,57 @@ mod tests {
             reason: "outcome=completed kind=run-opened".to_string(),
             bytes: 0,
             to: None,
+            rss_bytes: None,
         };
         let decoded = decode_record(&encode_record(&hostile).expect("hostile encodes"))
             .expect("hostile decodes");
         assert_eq!(decoded, hostile);
+    }
+
+    /// A record written before the worker reported its memory still
+    /// decodes.
+    ///
+    /// The `rss` member is optional in `v=1`, not a version bump: a
+    /// record without it decodes to "not measured", which is what it
+    /// says, and never to corruption. A journal written by an older
+    /// Eve is still a journal this one can read.
+    #[test]
+    fn a_record_without_the_memory_member_decodes_as_not_measured() {
+        let item = ItemId::new("one").expect("valid id");
+        let run = RunId::mint(1);
+        let measured = QueueRecord::ItemSettled {
+            item: item.clone(),
+            run: run.clone(),
+            outcome: ItemOutcome::Completed,
+            reason: String::new(),
+            bytes: 0,
+            to: None,
+            rss_bytes: Some(4096),
+        };
+        let encoded = encode_record(&measured).expect("the record encodes");
+        assert!(
+            String::from_utf8_lossy(&encoded).contains(" rss=4096"),
+            "the measured tree is written: {}",
+            String::from_utf8_lossy(&encoded)
+        );
+
+        // The same record with the member taken out is the shape an
+        // older writer produced.
+        let without = String::from_utf8_lossy(&encoded).replace(" rss=4096", "");
+        let decoded = decode_record(without.as_bytes()).expect("the older record decodes");
+        assert_eq!(
+            decoded,
+            QueueRecord::ItemSettled {
+                item,
+                run,
+                outcome: ItemOutcome::Completed,
+                reason: String::new(),
+                bytes: 0,
+                to: None,
+                rss_bytes: None,
+            },
+            "an older record reads as not measured, not as corruption"
+        );
     }
 
     #[test]

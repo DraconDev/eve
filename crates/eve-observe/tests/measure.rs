@@ -127,6 +127,32 @@ fn missing_platform_metrics_are_reported_not_fabricated() {
     std::fs::remove_dir_all(&empty).ok();
 }
 
+/// The tree's resident bytes, or nothing at all.
+///
+/// A tree that cannot be walked has no size, and saying "zero" would
+/// say it uses no memory — a different and false fact. The measure a
+/// consumer records is `None` in that case, and `Some` only when the
+/// measurement is whole.
+#[test]
+fn a_tree_that_cannot_be_measured_reports_no_resident_bytes() {
+    let empty = scratch_root("nophysics-rss");
+    let unmeasurable = snapshot_tree_with_proc(current_pid(), &empty);
+    assert_eq!(
+        unmeasurable.rss_bytes(),
+        None,
+        "a tree with no platform source has no size, not a size of zero"
+    );
+    std::fs::remove_dir_all(&empty).ok();
+
+    let measurable = snapshot_tree(current_pid());
+    let resident = measurable.rss_bytes().expect("this tree is measurable");
+    assert!(resident > 0, "a measurable tree has a size: {resident}");
+    assert!(
+        !measurable.missing.iter().any(|name| *name == "rss_bytes"),
+        "the measurable tree names no missing rss"
+    );
+}
+
 #[test]
 fn session_storage_attributes_files_and_reservations() {
     let root = scratch_root("session");

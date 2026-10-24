@@ -40,6 +40,27 @@ pub struct TreeSnapshot {
     pub total_rss_bytes: u64,
 }
 
+impl TreeSnapshot {
+    /// The tree's resident bytes — or `None` when the measurement is
+    /// not trustworthy.
+    ///
+    /// `total_rss_bytes` is a raw sum over the processes that *did*
+    /// report, so a tree with one unreadable `stat` yields a partial
+    /// total that looks like a whole one. This is the answer a
+    /// consumer should record: `None` says the tree's size is unknown,
+    /// which is the difference between "small" and "not measured".
+    /// The crate's standing rule — a missing platform source is
+    /// reported by name, never fabricated as zero — is what makes the
+    /// `None` branch the honest one.
+    pub fn rss_bytes(&self) -> Option<u64> {
+        if self.missing.contains(&"rss_bytes") {
+            None
+        } else {
+            Some(self.total_rss_bytes)
+        }
+    }
+}
+
 /// Host page size in bytes, asked of the kernel rather than assumed:
 /// `/proc/<pid>/stat` reports RSS in pages and never reports the page
 /// size, so a hardcoded 4096 fabricates the metric on hosts with 16

@@ -714,6 +714,7 @@ name = "eve-queue"
 version = "0.1.0"
 dependencies = [
  "eve-core",
+ "eve-observe",
  "eve-plugin-api",
 ]
 
