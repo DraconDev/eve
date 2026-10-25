@@ -1207,10 +1207,6 @@ pub(crate) struct LiveProvider {
     pub(crate) adapter: eve_provider::OpenAiAdapter,
 }
 
-/// Journaled history outgrows this before `/compact` (or the
-/// per-turn pass) has anything eligible to summarize.
-const COMPACT_BUDGET_BYTES: u64 = 64 << 10;
-
 /// One tool call parked at an Ask prompt: the gate args plus the
 /// human-readable detail the prompt shows (command line, or diff
 /// excerpt). Answered with `y` (dispatch) or `n` (dispatch to
@@ -5521,12 +5517,15 @@ impl ChatSession {
         )
         .map_err(|error| format!("loop open failed: {error}"))?
         .with_compaction(
-            eve_core::context::ContextBudget {
-                max_bytes: COMPACT_BUDGET_BYTES,
-            },
             // The summary is the model's own account of what was said:
             // a byte count says how much was elided and nothing about
             // what, and the model is the only one that can say what.
+            //
+            // There is no budget here on purpose. The session measures
+            // the conversation the model reads, so it knows which turns
+            // do not fit the model's window, and it names that range.
+            // A budget inside the loop would be a second measure of the
+            // same thing, and the two would drift.
             Box::new(crate::summary::ModelPolicy::new(Rc::clone(live_handle))),
         )
         .map_err(|error| format!("compaction attach failed: {error}"))
@@ -6109,6 +6108,27 @@ impl ChatSession {
         )
     }
 
+    /// Covers a journal range with one summary.
+    ///
+    /// The range is the conversation the model is losing: the turns
+    /// that did not fit its window. The summary stands for them, and
+    /// the model is given the summary instead.
+    ///
+    /// A failure is ordinary: the history stays journaled, the turns
+    /// stay in the conversation, and the operator is told the summary
+    /// did not happen rather than being left to notice a gap.
+    fn compact_range(&mut self, range: (u64, u64)) -> Option<eve_loop::CompactReport> {
+        let first = eve_core::versioning::Sequence::new(range.0).ok()?;
+        let last = eve_core::versioning::Sequence::new(range.1).ok()?;
+        match self.agent_loop.compact_range(first, last) {
+            Ok(report) => Some(report),
+            Err(error) => {
+                self.view.show_error(&format!("compaction failed: {error}"));
+                None
+            }
+        }
+    }
+
     /// The turn itself, without the settle that follows it.
     fn run_turn_with_pump(
         &mut self,
@@ -6228,7 +6248,26 @@ impl ChatSession {
         // one, bounded so the request still fits the model's window.
         let earlier = match (self.live.as_ref(), conversation.as_ref()) {
             (Some(provider), Some(conversation)) => {
-                conversation.bounded(self.conversation_room(provider, &context))
+                let room = self.conversation_room(provider, &context);
+                let bound = conversation.bounded(room);
+                match bound.dropped {
+                    // The model would lose turns: the account that
+                    // stands for them is written first, so this turn
+                    // carries the account rather than a gap.
+                    Some(range) => {
+                        let summarized = self
+                            .compact_range(range)
+                            .is_some_and(|report| report.done > 0);
+                        if summarized {
+                            self.view.push_system(
+                                "the model's account now stands for the turns that did not fit its window",
+                            );
+                        }
+                        let conversation = self.model_conversation();
+                        conversation.bounded(room).messages
+                    }
+                    None => bound.messages,
+                }
             }
             _ => Vec::new(),
         };
@@ -10727,9 +10766,22 @@ impl ChatSession {
         self.persist_ui_state();
     }
 
+    /// `/compact`: summarise the whole conversation now.
+    ///
+    /// The account that stands for the conversation is written by the
+    /// model that reads it back, so the turns it covers are not sent
+    /// again. A session with no model to ask writes a ledger instead: a
+    /// coverage record that says how much was elided and nothing about
+    /// what, so the turns it covers are still sent.
     fn cmd_compact(&mut self) {
-        match self.agent_loop.compact_now() {
-            Ok(report) if report.done > 0 => self.view.push_system(&format!(
+        let conversation = self.model_conversation();
+        let Some(range) = conversation.range() else {
+            self.view
+                .push_system("nothing eligible to compact (no conversation to summarise)");
+            return;
+        };
+        match self.compact_range(range) {
+            Some(report) if report.done > 0 => self.view.push_system(&format!(
                 "compacted: {} summar(ies) journaled{}",
                 report.done,
                 if report.failed > 0 {
@@ -10738,14 +10790,14 @@ impl ChatSession {
                     String::new()
                 }
             )),
-            Ok(report) if report.failed > 0 => self.view.push_system(&format!(
+            Some(report) if report.failed > 0 => self.view.push_system(&format!(
                 "compaction hook failed {} time(s); history intact, nothing journaled",
                 report.failed
             )),
-            Ok(_) => self
-                .view
-                .push_system("nothing eligible to compact (history fits the context window)"),
-            Err(error) => self.view.show_error(&format!("compact failed: {error}")),
+            Some(_) => self.view.push_system(
+                "nothing eligible to compact (the conversation is already summarised)",
+            ),
+            None => {}
         }
     }
 
@@ -15032,8 +15084,12 @@ mod tests {
     #[test]
     fn the_conversation_the_model_is_given_is_bounded() {
         let dir = scratch();
+        // Two turns, and the account that stands for the first one:
+        // the conversation outgrows the model's window, so the oldest
+        // exchange goes and the account replaces it.
         let (url, bodies, server) = script_server(vec![
             sse_text_turn("the first answer"),
+            sse_text_turn("## Goal\nthe first turn, in one line"),
             sse_text_turn("the second answer"),
         ]);
         let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
@@ -15047,21 +15103,25 @@ mod tests {
         server.join().expect("the server drains");
 
         let seen = bodies.lock().expect("records");
-        assert_eq!(seen.len(), 2, "two requests were made: {seen:?}");
+        assert_eq!(
+            seen.len(),
+            3,
+            "two turns and the account between them: {seen:?}"
+        );
         assert!(
-            !seen[1].contains("aaaaaaaaaa"),
+            !seen[2].contains("aaaaaaaaaa"),
             "the oldest exchange is the one that goes: the body holds {} bytes",
-            seen[1].len()
+            seen[2].len()
         );
         assert!(
-            seen[1].contains("bbbbbbbbbb"),
+            seen[2].contains("bbbbbbbbbb"),
             "and the turn's own question is still there: the body holds {} bytes",
-            seen[1].len()
+            seen[2].len()
         );
         assert!(
-            seen[1].len() <= crate::turn::context_budget("m1"),
+            seen[2].len() <= crate::turn::context_budget("m1"),
             "the request fits the model's window: {} bytes",
-            seen[1].len()
+            seen[2].len()
         );
     }
 
@@ -15075,12 +15135,6 @@ mod tests {
     #[test]
     fn the_compaction_summary_is_written_by_the_model_and_reaches_it() {
         let dir = scratch();
-        // A turn big enough to push the journal past the compaction
-        // budget, so there is something eligible to summarize. The first
-        // turn is small: the first journaled event is protected by
-        // sequence, so it never falls out of the window however big it
-        // is.
-        let big = format!("a big second turn {}", "b".repeat(70_000));
         let (url, bodies, server) = script_server(vec![
             sse_text_turn("the first answer"),
             sse_text_turn("the second answer"),
@@ -15088,19 +15142,30 @@ mod tests {
             sse_text_turn("the third answer"),
         ]);
         let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
-        chat.submit_with_pump("the first question", &mut |_| {}, &mut NullPump);
-        chat.submit_with_pump(&big, &mut |_| {}, &mut NullPump);
-        chat.submit_with_pump("the third question", &mut |_| {}, &mut NullPump);
+        // The room is the model's window minus this turn's question and
+        // the tool schemas. The conversation has to outgrow it before
+        // anything is summarised, so the fixture asks the session how
+        // much room there is and fills it: one exchange of that size
+        // fits, two do not.
+        let provider = chat.live.clone().expect("the session has a provider");
+        let room = chat.conversation_room(&provider, "a question");
+        let big = room * 2 / 5;
+        let first = "a".repeat(big);
+        let second = "b".repeat(big);
+        let third = "c".repeat(big);
+        chat.submit_with_pump(&first, &mut |_| {}, &mut NullPump);
+        chat.submit_with_pump(&second, &mut |_| {}, &mut NullPump);
+        chat.submit_with_pump(&third, &mut |_| {}, &mut NullPump);
         server.join().expect("the server drains");
 
         let seen = bodies.lock().expect("records");
         assert_eq!(
             seen.len(),
             4,
-            "three turns and the summary between them: {seen:?}"
+            "two turns, the account, and the turn that carries it: {seen:?}"
         );
         assert!(
-            seen[2].contains("a big second turn"),
+            seen[2].contains("aaaaaaaaaa"),
             "the summary was written from the conversation: {}",
             seen[2]
         );
@@ -15115,7 +15180,7 @@ mod tests {
             seen[3]
         );
         assert!(
-            !seen[3].contains("a big second turn"),
+            !seen[3].contains("aaaaaaaaaa"),
             "and the turn the summary stands for is not sent again: {}",
             seen[3]
         );
@@ -15124,7 +15189,7 @@ mod tests {
             chat.view
                 .lines()
                 .iter()
-                .any(|line| line.text.contains("a big second turn")),
+                .any(|line| line.text.contains("aaaaaaaaaa")),
             "the original frame is still in the transcript: the journal keeps everything"
         );
     }

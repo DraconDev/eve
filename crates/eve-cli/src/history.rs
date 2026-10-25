@@ -17,10 +17,18 @@
 //! admitted whole. Half an exchange is a conversation that starts in
 //! the middle, and a model told the answer without the question
 //! answers a question it was never asked.
+//!
+//! The bound also says what it could not hold. That is the range the
+//! session hands to the compactor: the turns the model is about to
+//! lose, named exactly, so the summary that stands for them is written
+//! about those turns and not about a byte count.
 
+use std::collections::HashSet;
 use std::path::Path;
 
-use eve_core::ids::SessionId;
+use eve_core::context::{ContextBudget, ContextEvent};
+use eve_core::ids::{BranchId, SessionId};
+use eve_core::versioning::Sequence;
 use eve_provider::{ChatMessage, ChatRole};
 
 /// One thing said in the conversation, and where it sits in the
@@ -28,6 +36,7 @@ use eve_provider::{ChatMessage, ChatRole};
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Item {
     sequence: u64,
+    branch: BranchId,
     role: ChatRole,
     text: String,
 }
@@ -71,6 +80,43 @@ impl Exchange {
             });
         }
         messages
+    }
+
+    /// Where the exchange starts in the journal.
+    ///
+    /// The first thing said in it: the question, or the answer when
+    /// there was no question.
+    fn first_sequence(&self) -> Option<u64> {
+        self.question
+            .as_ref()
+            .map(|question| question.sequence)
+            .or_else(|| self.answers.first().map(|answer| answer.sequence))
+    }
+
+    /// Where the exchange ends in the journal: the last thing said in
+    /// it.
+    fn last_sequence(&self) -> Option<u64> {
+        self.answers
+            .last()
+            .map(|answer| answer.sequence)
+            .or_else(|| self.question.as_ref().map(|question| question.sequence))
+    }
+
+    /// The branch the exchange was said on.
+    ///
+    /// An exchange with nothing said in it has no branch, and no
+    /// sequence either — the two are the same fact.
+    fn branch(&self) -> BranchId {
+        self.question
+            .as_ref()
+            .or_else(|| self.answers.first())
+            .map(|item| item.branch.clone())
+            .expect("an exchange with a sequence has something said in it")
+    }
+
+    /// The exchange's own size on the wire.
+    fn bytes(&self) -> usize {
+        crate::turn::history_bytes(&self.messages())
     }
 }
 
@@ -117,6 +163,10 @@ fn parse_summary(text: &str) -> Option<Summary> {
 /// conversation is concerned), and the model's own answers. A call's
 /// output belongs to the call's row, not to the conversation, and the
 /// loop's own bookkeeping is not said by anybody.
+///
+/// The rule for what counts as said belongs to the loop — it owns the
+/// note schemas and writes the model's answers — so it is asked here
+/// rather than kept a second time.
 fn read(root: &Path, session: &SessionId) -> (Vec<Item>, Vec<Summary>) {
     let mut items: Vec<Item> = Vec::new();
     let mut summaries: Vec<Summary> = Vec::new();
@@ -126,48 +176,34 @@ fn read(root: &Path, session: &SessionId) -> (Vec<Item>, Vec<Summary>) {
         };
         let event = record.event();
         let sequence = event.sequence.get();
-        match event.kind {
-            eve_core::EventKind::Message => {
-                // A message frame with a call id is that call's output;
-                // one without is the assistant's text.
-                if event.call.is_some() {
-                    return true;
-                }
-                let text = String::from_utf8_lossy(&event.payload);
-                items.push(Item {
-                    sequence,
-                    role: ChatRole::Assistant,
-                    text: crate::session::strip_provider_envelope(&text),
-                });
-            }
-            eve_core::EventKind::Custom => {
-                let text = String::from_utf8_lossy(&event.payload);
-                if let Some(note) = text
-                    .strip_prefix(eve_loop::USER_NOTE_SCHEMA)
-                    .and_then(|body| body.strip_prefix('\n'))
-                {
-                    items.push(Item {
-                        sequence,
-                        role: ChatRole::User,
-                        text: note.to_string(),
-                    });
-                } else if let Some(body) = text
-                    .strip_prefix(eve_loop::STEER_NOTE_SCHEMA)
-                    .and_then(|body| body.strip_prefix('\n'))
-                {
-                    // The first line is the receipt token; the rest is
-                    // the message.
-                    let (_token, message) = body.split_once('\n').unwrap_or((body, ""));
-                    items.push(Item {
-                        sequence,
-                        role: ChatRole::User,
-                        text: message.to_string(),
-                    });
-                } else if let Some(summary) = parse_summary(&text) {
-                    summaries.push(summary);
+        let branch = event.branch.clone();
+        match eve_loop::spoken(event) {
+            Some(eve_loop::Spoken::Operator(text)) => items.push(Item {
+                sequence,
+                branch,
+                role: ChatRole::User,
+                text: String::from_utf8_lossy(text).into_owned(),
+            }),
+            Some(eve_loop::Spoken::Supervisor(text)) => items.push(Item {
+                sequence,
+                branch,
+                role: ChatRole::User,
+                text: String::from_utf8_lossy(text).into_owned(),
+            }),
+            Some(eve_loop::Spoken::Model(text)) => items.push(Item {
+                sequence,
+                branch,
+                role: ChatRole::Assistant,
+                text: crate::session::strip_provider_envelope(&String::from_utf8_lossy(text)),
+            }),
+            None => {
+                if event.kind == eve_core::EventKind::Custom {
+                    let text = String::from_utf8_lossy(&event.payload);
+                    if let Some(summary) = parse_summary(&text) {
+                        summaries.push(summary);
+                    }
                 }
             }
-            _ => {}
         }
         true
     });
@@ -211,6 +247,21 @@ pub struct Conversation {
     account: Option<String>,
 }
 
+/// What the model is given, and what it is not.
+///
+/// The messages are the conversation the model reads. The dropped
+/// range is the journal stretch the room could not hold — the turns
+/// the model is about to lose — and it is what the session hands to
+/// the compactor, so the summary that stands for those turns is
+/// written about those turns.
+#[derive(Debug, Clone, Default)]
+pub struct Bound {
+    /// The messages the model is given.
+    pub messages: Vec<ChatMessage>,
+    /// The journal range of the conversation the room could not hold.
+    pub dropped: Option<(u64, u64)>,
+}
+
 impl Conversation {
     /// Reads the conversation out of the journal.
     ///
@@ -251,6 +302,20 @@ impl Conversation {
         Self { exchanges, account }
     }
 
+    /// The journal range of every exchange the conversation holds.
+    ///
+    /// This is the whole conversation, oldest exchange to newest: what
+    /// a manual compaction asks to be covered.
+    pub fn range(&self) -> Option<(u64, u64)> {
+        let first = self.exchanges.iter().find_map(|e| e.first_sequence())?;
+        let last = self
+            .exchanges
+            .iter()
+            .rev()
+            .find_map(|e| e.last_sequence())?;
+        Some((first, last))
+    }
+
     /// The conversation, bounded to `room` wire bytes.
     ///
     /// The bound drops the oldest exchanges whole, and the summary is
@@ -262,7 +327,7 @@ impl Conversation {
     /// the history existed. The summary is not truncated to fit — a
     /// summary that says less than it means is not an account — so a
     /// summary that does not fit takes the conversation with it.
-    pub fn bounded(&self, room: usize) -> Vec<ChatMessage> {
+    pub fn bounded(&self, room: usize) -> Bound {
         let mut messages: Vec<ChatMessage> = Vec::new();
         if let Some(account) = &self.account {
             messages.push(ChatMessage {
@@ -272,30 +337,54 @@ impl Conversation {
                 tool_calls: Vec::new(),
             });
         }
-        let mut used = crate::turn::history_bytes(&messages);
+        let used = crate::turn::history_bytes(&messages);
         if used > room {
             // The account does not fit, so nothing does: the model is
             // given this turn's question alone rather than half an
             // account.
-            return Vec::new();
+            return Bound::default();
         }
-        let mut admitted: Vec<&Exchange> = Vec::new();
-        for exchange in self.exchanges.iter().rev() {
-            let bytes = crate::turn::history_bytes(&exchange.messages());
-            if used.saturating_add(bytes) > room {
-                // A suffix, not a prefix: the exchange that does not
-                // fit is the end of the admission, and the older ones
-                // are older still.
-                break;
+        // The exchanges, oldest first, each one weighed whole. The
+        // selection is core's, so the rule for what fits is one rule:
+        // the newest fitting suffix, and an exchange is admitted or it
+        // is not.
+        let events: Vec<ContextEvent> = self
+            .exchanges
+            .iter()
+            .filter_map(|exchange| {
+                let sequence = exchange.first_sequence()?;
+                Some(ContextEvent {
+                    sequence: Sequence::new(sequence).expect("a journal sequence"),
+                    branch: exchange.branch(),
+                    bytes: exchange.bytes() as u64,
+                    protected: false,
+                })
+            })
+            .collect();
+        let window = ContextBudget {
+            max_bytes: room.saturating_sub(used) as u64,
+        }
+        .select(&events);
+        let admitted: HashSet<u64> = window.included.iter().map(|e| e.sequence.get()).collect();
+        let mut dropped: Option<(u64, u64)> = None;
+        for exchange in &self.exchanges {
+            let Some(first) = exchange.first_sequence() else {
+                continue;
+            };
+            if admitted.contains(&first) {
+                messages.extend(exchange.messages());
+            } else {
+                // The dropped exchanges are the oldest ones, so the
+                // range grows from the front: it names the turns the
+                // model is losing, oldest first.
+                let last = exchange.last_sequence().unwrap_or(first);
+                dropped = Some(match dropped {
+                    Some((start, _)) => (start, last),
+                    None => (first, last),
+                });
             }
-            used = used.saturating_add(bytes);
-            admitted.push(exchange);
         }
-        admitted.reverse();
-        for exchange in admitted {
-            messages.extend(exchange.messages());
-        }
-        messages
+        Bound { messages, dropped }
     }
 }
 
@@ -348,11 +437,13 @@ mod tests {
         let items = vec![
             Item {
                 sequence: 1,
+                branch: BranchId::new("b").expect("valid"),
                 role: ChatRole::User,
                 text: "first".to_string(),
             },
             Item {
                 sequence: 2,
+                branch: BranchId::new("b").expect("valid"),
                 role: ChatRole::User,
                 text: "second".to_string(),
             },
@@ -369,6 +460,7 @@ mod tests {
     fn an_answer_without_a_question_is_still_an_exchange() {
         let items = vec![Item {
             sequence: 1,
+            branch: BranchId::new("b").expect("valid"),
             role: ChatRole::Assistant,
             text: "an answer first".to_string(),
         }];
@@ -376,5 +468,68 @@ mod tests {
         assert_eq!(exchanges.len(), 1);
         assert!(exchanges[0].question.is_none());
         assert_eq!(exchanges[0].answers.len(), 1);
+    }
+
+    /// An exchange, as the conversation holds it.
+    fn exchange(sequence: u64, question: &str, answers: &[(&str, u64)]) -> Exchange {
+        Exchange {
+            question: Some(Item {
+                sequence,
+                branch: BranchId::new("b").expect("valid"),
+                role: ChatRole::User,
+                text: question.to_string(),
+            }),
+            answers: answers
+                .iter()
+                .map(|(text, sequence)| Item {
+                    sequence: *sequence,
+                    branch: BranchId::new("b").expect("valid"),
+                    role: ChatRole::Assistant,
+                    text: text.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The bound says what it could not hold.
+    ///
+    /// The dropped range is what the model is about to lose, and it is
+    /// what the session hands to the compactor: the summary that
+    /// stands for those turns is written about those turns, and not
+    /// about a byte count.
+    #[test]
+    fn the_bound_reports_the_range_it_dropped() {
+        let conversation = Conversation {
+            exchanges: vec![
+                exchange(1, "the first question", &[("the first answer", 2)]),
+                exchange(3, "the second question", &[("the second answer", 4)]),
+            ],
+            account: None,
+        };
+        // A room that holds the newest exchange and not the older one.
+        let second = conversation.exchanges[1].bytes();
+        let bound = conversation.bounded(second);
+        assert_eq!(
+            bound.dropped,
+            Some((1, 2)),
+            "the oldest exchange is the one that goes, and it is named"
+        );
+        assert_eq!(
+            bound.messages.len(),
+            2,
+            "the exchange that fit is still given, whole"
+        );
+    }
+
+    /// A conversation that fits is not dropped, and nothing is named.
+    #[test]
+    fn a_conversation_that_fits_drops_nothing() {
+        let conversation = Conversation {
+            exchanges: vec![exchange(1, "the question", &[("the answer", 2)])],
+            account: None,
+        };
+        let bound = conversation.bounded(1 << 20);
+        assert_eq!(bound.dropped, None, "nothing was left out");
+        assert_eq!(bound.messages.len(), 2);
     }
 }

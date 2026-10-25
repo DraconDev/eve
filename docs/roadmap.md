@@ -346,9 +346,15 @@ fix, and the tasklist has been re-ranked to match:
     the **summary is the model's own account**: written against a fixed
     template, carried forward from the one before, and given to the model
     *instead of* the turns it covers — so what the model loses when the
-    conversation no longer fits is what it can still read. What remains: the
-    compaction budget is still a fixed byte count rather than the model's
-    real window. (`docs/design/model-context-v0.md`.)
+    conversation no longer fits is what it can still read. The **budget**
+    landed with it: the separate compaction budget is gone, and the session
+    summarises when the conversation it measured does not fit the model's
+    window. The bound names the range it could not hold, that range is what
+    the summary covers, and the account is written *before* the turn — so
+    there is no turn in which the model is given a gap and nothing in its
+    place. A tool's output is not part of the conversation the model reads,
+    so a tool-heavy worker no longer pays a summary call per turn.
+    (`docs/design/model-context-v0.md`.)
 
 The full re-ranking, with the conversations' own numbers, is in
 [`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md)

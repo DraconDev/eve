@@ -8,12 +8,11 @@
 //! injected [`ToolExecutor`], and an approval grant never implies a
 //! sandbox.
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use eve_core::context::{ContextBudget, ContextEvent};
+use eve_core::context::ContextEvent;
 use eve_core::journal::ReplayItem;
 use eve_core::quota::QuotaConfig;
 use eve_core::segments::{AdmissionConfig, CallOutcome, LockedSegmentWriter, SegmentConfig};
@@ -73,6 +72,65 @@ pub const MAX_TURN_MARKER_BYTES: usize = 128;
 /// provenance on custom entries; this names the core loop as the
 /// producer for forensics. It claims no sandbox and grants nothing.
 pub const LOOP_PLUGIN: &str = "eve-loop";
+
+/// Something said in the conversation, and who said it.
+///
+/// The loop owns the note schemas and writes the model's own answers,
+/// so the loop owns the rule for what counts as *said*. A host that
+/// projects the journal into a conversation asks the loop rather than
+/// keeping a second copy of the rule — two copies of "what the model
+/// reads" is two truths about the model's context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spoken<'a> {
+    /// The operator's own line, without the schema prefix.
+    Operator(&'a [u8]),
+    /// A supervisor's steered line: the operator's words as far as the
+    /// conversation is concerned. The receipt token is not part of it.
+    Supervisor(&'a [u8]),
+    /// The model's own answer.
+    Model(&'a [u8]),
+}
+
+/// Classifies a journal event as something said in the conversation.
+///
+/// Only what somebody said is said: the operator's line, a
+/// supervisor's steered line, and the model's own answer. A call's
+/// output belongs to the call's row, not to the conversation, and the
+/// loop's own bookkeeping is not said by anybody.
+///
+/// The bytes are the raw payload without the framing the schema adds:
+/// a host that wants text makes it lossy, the same way it would for
+/// any other journal payload.
+pub fn spoken(event: &EventEnvelope) -> Option<Spoken<'_>> {
+    match event.kind {
+        EventKind::Message => {
+            // A message frame with a call id is that call's output; one
+            // without is the model's own text.
+            if event.call.is_some() {
+                return None;
+            }
+            Some(Spoken::Model(&event.payload))
+        }
+        EventKind::Custom => {
+            let payload = event.payload.as_slice();
+            if let Some(body) = payload.strip_prefix(USER_NOTE_SCHEMA.as_bytes()) {
+                Some(Spoken::Operator(body.strip_prefix(b"\n").unwrap_or(body)))
+            } else if let Some(body) = payload.strip_prefix(STEER_NOTE_SCHEMA.as_bytes()) {
+                let body = body.strip_prefix(b"\n").unwrap_or(body);
+                // The first line is the receipt token; the rest is the
+                // message.
+                let message = match body.iter().position(|byte| *byte == b'\n') {
+                    Some(at) => &body[at + 1..],
+                    None => &body[body.len()..],
+                };
+                Some(Spoken::Supervisor(message))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
 
 /// One scripted model-stream event. The loop executes the stream
 /// exactly once, in order; v0 is open-loop (tool results are settled
@@ -341,14 +399,13 @@ pub struct RunReport {
     pub calls_failed: u32,
     pub calls_unknown: u32,
     pub calls_denied: u32,
-    /// Summaries journaled by the compaction hook this run.
-    pub compactions_done: u32,
-    /// Hook failures (or refused summary writes) this run. The loop
-    /// continues with a protected-plus-tail view; history stays intact.
-    pub compactions_failed: u32,
 }
 
-/// Outcome of one on-demand compaction pass ([`AgentLoop::compact_now`]).
+/// Outcome of one compaction pass ([`AgentLoop::compact_range`]).
+///
+/// The counts are the pass's whole report: a summary journaled, or a
+/// refusal. The history stays journaled either way, so a failure costs
+/// the session its summary and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CompactReport {
     /// Summaries journaled by this pass.
@@ -618,15 +675,29 @@ impl SummaryKind {
     }
 }
 
-/// Host-owned compaction policy (EVE-36). Called at most once per
-/// committed turn, exactly when the post-commit context window leaves
-/// eligible history out of view. `covered` is the dropped eligible
-/// prefix oldest-first; `detail` carries its payload bytes bounded by
-/// the turn admission cap. Failure is ordinary — the loop counts it
-/// and continues — so policies must fail closed, never partial.
+/// Host-owned compaction policy (EVE-36). The host names the range of
+/// history the model is losing, and the policy writes the summary that
+/// stands for it. `covered` is the events inside that range, oldest
+/// first; `detail` carries their payload bytes. Failure is ordinary —
+/// the loop counts it and continues — so policies must fail closed,
+/// never partial.
 pub trait CompactPolicy: core::fmt::Debug {
     /// What kind of summary this policy writes.
     fn kind(&self) -> SummaryKind;
+
+    /// The most history this policy reads for one summary.
+    ///
+    /// The summary is a model call like any other, so the history it
+    /// reads has to fit the model's window. The policy knows the model
+    /// it writes with, so the policy says how much it may read.
+    ///
+    /// `None` means it reads none of it: a ledger records the coverage
+    /// — how much was elided — and nothing about what was said, so
+    /// there is nothing to read, and the whole range it is given is
+    /// covered. `Some(bytes)` is the most it may read, and it covers
+    /// only what it read: a summary that stands for history it never
+    /// saw would be a provenance claim without evidence.
+    fn detail_cap(&self) -> Option<u64>;
 
     /// Writes the summary that stands for the history `covered` names.
     ///
@@ -644,13 +715,12 @@ pub trait CompactPolicy: core::fmt::Debug {
     ) -> Result<Vec<u8>, String>;
 }
 
-/// Live compaction state: budget, host policy, the highest covered
+/// Live compaction state: the host policy, the highest covered
 /// sequence (recovered from journaled summaries at attach, so resume
 /// never re-compacts a provenanced range), and the summary that stands
 /// for the history covered so far (recovered the same way, so a
 /// resumed session's next summary carries the earlier one forward).
 struct Compactor {
-    budget: ContextBudget,
     policy: Box<dyn CompactPolicy>,
     covered_through: Option<Sequence>,
     last_summary: Vec<u8>,
@@ -659,7 +729,6 @@ struct Compactor {
 impl core::fmt::Debug for Compactor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Compactor")
-            .field("budget", &self.budget)
             .field("covered_through", &self.covered_through)
             .finish_non_exhaustive()
     }
@@ -761,18 +830,20 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         self.recovery_notice
     }
 
-    /// Attaches context budgeting with a host compaction policy. Recovers
-    /// the highest journaled summary coverage, so a resumed session never
-    /// re-compacts a provenanced range, and the summary that stands for
-    /// the covered history, so the next one carries it forward instead of
-    /// describing only the slice that fell out this time. No budget
+    /// Attaches a host compaction policy. Recovers the highest journaled
+    /// summary coverage, so a resumed session never re-compacts a
+    /// provenanced range, and the summary that stands for the covered
+    /// history, so the next one carries it forward instead of
+    /// describing only the slice that fell out this time. No policy
     /// without this call: the loop journals everything and compacts
     /// nothing by default.
-    pub fn with_compaction(
-        mut self,
-        budget: ContextBudget,
-        policy: Box<dyn CompactPolicy>,
-    ) -> Result<Self, WriterError> {
+    ///
+    /// There is no budget here on purpose. The host knows what the model
+    /// is losing — it measured the conversation the model reads — so it
+    /// names the range, and the loop covers exactly that range. A
+    /// budget inside the loop would be a second measure of the same
+    /// thing, and the two would drift.
+    pub fn with_compaction(mut self, policy: Box<dyn CompactPolicy>) -> Result<Self, WriterError> {
         let mut covered_through = None;
         let mut last_account: Option<(u64, Vec<u8>)> = None;
         self.writer.replay(|item| {
@@ -810,7 +881,6 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             true
         })?;
         self.compactor = Some(Compactor {
-            budget,
             policy,
             covered_through,
             last_summary: last_account.map(|(_, body)| body).unwrap_or_default(),
@@ -818,19 +888,141 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         Ok(self)
     }
 
-    /// Runs one compaction pass on demand (the `/compact` path).
-    /// Same mechanism as the post-commit pass, minus the turn: when
-    /// the context window leaves eligible history out of view the
-    /// hook summarizes it and the summary journals; otherwise the
-    /// pass is a counted no-op. Never fails the session — hook
-    /// failures land in `failed`, history stays intact either way.
-    pub fn compact_now(&mut self) -> Result<CompactReport, WriterError> {
-        let mut report = RunReport::default();
-        self.maybe_compact(&mut report)?;
-        Ok(CompactReport {
-            done: report.compactions_done,
-            failed: report.compactions_failed,
-        })
+    /// Covers a journal range with one summary.
+    ///
+    /// The host names the range because the host knows what the model
+    /// is losing: it measured the conversation the model reads, so it
+    /// knows which turns did not fit the model's window. The loop owns
+    /// the durable write and the provenance — the summary says which
+    /// turns it stands for — and covers exactly the range it was given.
+    ///
+    /// The covered events are the ones that were **said**: the
+    /// operator's lines, a supervisor's steered lines, and the model's
+    /// own answers. A call's output is not said, and neither is the
+    /// loop's bookkeeping, so neither is summarized.
+    ///
+    /// The policy reads at most its own detail cap, and the summary
+    /// covers only what the policy was given: a summary that stands for
+    /// history it never saw would be a provenance claim without
+    /// evidence. What it did not cover stays uncovered, and the next
+    /// pass covers it.
+    ///
+    /// Never fails the session: a policy failure or a refused write
+    /// lands in `failed`, and the history stays journaled either way.
+    pub fn compact_range(
+        &mut self,
+        first: Sequence,
+        last: Sequence,
+    ) -> Result<CompactReport, WriterError> {
+        let covered_through = match self.compactor.as_ref() {
+            Some(compactor) => compactor.covered_through,
+            None => return Ok(CompactReport::default()),
+        };
+        // An empty or backwards range covers nothing, and a range that
+        // is already covered is not covered twice.
+        if first.get() > last.get()
+            || covered_through.is_some_and(|high: Sequence| last.get() <= high.get())
+        {
+            return Ok(CompactReport::default());
+        }
+        let cap = self
+            .compactor
+            .as_ref()
+            .expect("attached above")
+            .policy
+            .detail_cap();
+        // The covered events, oldest first, and their payload bytes. The
+        // walk stops when the next event would not fit the cap: the
+        // summary is written from what the policy was given, and the
+        // range it covers is the range it was given.
+        let mut candidates: Vec<ContextEvent> = Vec::new();
+        let mut detail: Vec<u8> = Vec::new();
+        self.writer.replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                let event = record.event();
+                let seq = event.sequence.get();
+                if seq < first.get() || seq > last.get() {
+                    return true;
+                }
+                if covered_through.is_some_and(|high: Sequence| seq <= high.get()) {
+                    return true;
+                }
+                if spoken(event).is_none() {
+                    return true;
+                }
+                if let Some(cap) = cap {
+                    if detail.len().saturating_add(event.payload.len()) > cap as usize {
+                        return false;
+                    }
+                    detail.extend_from_slice(&event.payload);
+                }
+                candidates.push(ContextEvent {
+                    sequence: event.sequence,
+                    branch: event.branch.clone(),
+                    bytes: event.payload.len() as u64,
+                    protected: false,
+                });
+            }
+            true
+        })?;
+        if candidates.is_empty() {
+            return Ok(CompactReport::default());
+        }
+        let first_covered = candidates.first().expect("guarded non-empty").sequence;
+        let last_covered = candidates.last().expect("guarded non-empty").sequence;
+        let bytes: u64 = candidates.iter().map(|e| e.bytes).sum();
+        // The summary that already stands for the history before this
+        // one. The policy carries it forward, so each pass describes the
+        // session rather than the slice that fell out this time.
+        let previous = self
+            .compactor
+            .as_ref()
+            .expect("attached above")
+            .last_summary
+            .clone();
+        let summary = match self
+            .compactor
+            .as_mut()
+            .expect("attached above")
+            .policy
+            .summarize(&candidates, &detail, &previous)
+        {
+            Ok(summary) => summary,
+            Err(_) => return Ok(CompactReport { done: 0, failed: 1 }),
+        };
+        if summary.len() as u64 > self.config.admission.max_output_bytes {
+            // Oversize summaries fail closed through the hook error path:
+            // never a truncated provenance claim.
+            return Ok(CompactReport { done: 0, failed: 1 });
+        }
+        let header = format!(
+            "first={} last={} branch={} bytes={} kind={}",
+            first_covered.get(),
+            last_covered.get(),
+            self.branch,
+            bytes,
+            self.compactor
+                .as_ref()
+                .expect("attached above")
+                .policy
+                .kind()
+                .word()
+        );
+        let mut payload = header.into_bytes();
+        payload.push(b'\n');
+        payload.extend_from_slice(&summary);
+        match self.append_custom(COMPACTION_SCHEMA, payload) {
+            Ok(_) => {
+                let compactor = self.compactor.as_mut().expect("attached above");
+                compactor.covered_through = Some(last_covered);
+                // The summary that stands for the history covered so
+                // far: the next pass carries it forward, so the account
+                // grows instead of restarting.
+                compactor.last_summary = summary;
+                Ok(CompactReport { done: 1, failed: 0 })
+            }
+            Err(_) => Ok(CompactReport { done: 0, failed: 1 }),
+        }
     }
 
     /// Requests cancellation. Idempotent; checked before every
@@ -1095,163 +1287,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         self.leaf = Some(at);
         self.next_turn += 1;
         report.turns_completed += 1;
-        self.maybe_compact(report)?;
         Ok(())
-    }
-
-    /// Post-commit compaction (EVE-36): recompute the context window from
-    /// durable facts and, when eligible history falls out of view, invoke
-    /// the host policy exactly once and journal its summary. Hook and
-    /// summary-write failures count and continue — the turn already
-    /// committed, and history is authoritative regardless of the view.
-    /// One metadata walk per committed turn; payloads are borrowed, never
-    /// loaded, and hook detail is capped by the admission bound.
-    fn maybe_compact(&mut self, report: &mut RunReport) -> Result<(), WriterError> {
-        let (budget, covered) = match self.compactor.as_ref() {
-            Some(compactor) => (compactor.budget, compactor.covered_through),
-            None => return Ok(()),
-        };
-        let mut events = Vec::new();
-        let mut foreign: HashSet<u64> = HashSet::new();
-        self.writer.replay(|item| {
-            if let ReplayItem::Record(record) = item {
-                let event = record.event();
-                let loop_owned = event
-                    .plugin
-                    .as_ref()
-                    .is_some_and(|p| p.as_str() == LOOP_PLUGIN);
-                if event.kind == EventKind::Custom && !loop_owned {
-                    foreign.insert(event.sequence.get());
-                }
-                events.push(ContextEvent {
-                    sequence: event.sequence,
-                    branch: event.branch.clone(),
-                    bytes: event.payload.len() as u64,
-                    protected: event.sequence.get() == 1
-                        || is_turn_marker(&event.payload)
-                        || is_compact_summary(&event.payload),
-                });
-            }
-            true
-        })?;
-        let window = budget.select(&events);
-        if window.dropped_events == 0 {
-            return Ok(());
-        }
-        let included: HashSet<u64> = window.included.iter().map(|e| e.sequence.get()).collect();
-        // The window counts every out-of-budget event as dropped,
-        // including foreign custom entries no compaction pass may
-        // cover. A second full replay that can only discard its pass
-        // is pure per-turn cost, so skip it unless an eligible event
-        // actually fell out of view. This is an in-memory count over
-        // the first walk's events, never a third replay.
-        let eligible_dropped = events
-            .iter()
-            .filter(|event| {
-                !included.contains(&event.sequence.get())
-                    && !foreign.contains(&event.sequence.get())
-            })
-            .count();
-        if eligible_dropped == 0 {
-            return Ok(());
-        }
-        // Second walk, only when something actually fell out of view:
-        // collects the dropped eligible prefix plus bounded detail.
-        let cap = self.config.admission.max_output_bytes as usize;
-        let mut candidates = Vec::new();
-        let mut detail = Vec::new();
-        self.writer.replay(|item| {
-            if let ReplayItem::Record(record) = item {
-                let event = record.event();
-                let seq = event.sequence.get();
-                if !included.contains(&seq)
-                    && covered.is_none_or(|high| seq > high.get())
-                    && seq != 1
-                    && !is_turn_marker(&event.payload)
-                    && !is_compact_summary(&event.payload)
-                    && !foreign.contains(&seq)
-                {
-                    if detail.len() < cap {
-                        let room = cap - detail.len();
-                        let take = event.payload.len().min(room);
-                        detail.extend_from_slice(&event.payload[..take]);
-                    }
-                    candidates.push(ContextEvent {
-                        sequence: event.sequence,
-                        branch: event.branch.clone(),
-                        bytes: event.payload.len() as u64,
-                        protected: false,
-                    });
-                }
-            }
-            true
-        })?;
-        if candidates.is_empty() {
-            return Ok(());
-        }
-        let first = candidates.first().expect("guarded non-empty").sequence;
-        let last = candidates.last().expect("guarded non-empty").sequence;
-        let bytes: u64 = candidates.iter().map(|e| e.bytes).sum();
-        // The summary that already stands for the history before this
-        // one. The policy carries it forward, so each pass describes the
-        // session rather than the slice that fell out this time.
-        let previous = self
-            .compactor
-            .as_ref()
-            .expect("attached above")
-            .last_summary
-            .clone();
-        let summary = match self
-            .compactor
-            .as_mut()
-            .expect("attached above")
-            .policy
-            .summarize(&candidates, &detail, &previous)
-        {
-            Ok(summary) => summary,
-            Err(_) => {
-                report.compactions_failed += 1;
-                return Ok(());
-            }
-        };
-        if summary.len() as u64 > self.config.admission.max_output_bytes {
-            // Oversize summaries fail closed through the hook error path:
-            // never a truncated provenance claim.
-            report.compactions_failed += 1;
-            return Ok(());
-        }
-        let header = format!(
-            "first={} last={} branch={} bytes={} kind={}",
-            first.get(),
-            last.get(),
-            self.branch,
-            bytes,
-            self.compactor
-                .as_ref()
-                .expect("attached above")
-                .policy
-                .kind()
-                .word()
-        );
-        let mut payload = header.into_bytes();
-        payload.push(b'\n');
-        payload.extend_from_slice(&summary);
-        match self.append_custom(COMPACTION_SCHEMA, payload) {
-            Ok(_) => {
-                let compactor = self.compactor.as_mut().expect("attached above");
-                compactor.covered_through = Some(last);
-                // The summary that stands for the history covered so
-                // far: the next pass carries it forward, so the account
-                // grows instead of restarting.
-                compactor.last_summary = summary;
-                report.compactions_done += 1;
-                Ok(())
-            }
-            Err(_) => {
-                report.compactions_failed += 1;
-                Ok(())
-            }
-        }
     }
 
     /// Quota halt: the refused call journaled nothing. Journal a
@@ -1675,14 +1711,6 @@ fn scan_turn_markers(
         true
     })?;
     Ok((count, last))
-}
-
-/// Compaction summaries are `"<schema>\nfirst=<a> last=<b> branch=<id> bytes=<n> kind=<k>\n<summary>"`.
-fn is_compact_summary(payload: &[u8]) -> bool {
-    payload
-        .strip_prefix(COMPACTION_SCHEMA.as_bytes())
-        .and_then(|body| body.strip_prefix(b"\n"))
-        .is_some()
 }
 
 /// Highest covered sequence from a summary payload, or `None` when the

@@ -1,8 +1,14 @@
-//! EVE-36 bounded context: oversized input, branch context, failed
+//! EVE-36 bounded context: the named range, branch context, failed
 //! compaction, resume provenance, and journal-intact proofs. Scripted
 //! provider/executor, no sleeps: every claim is proven by journal replay.
+//!
+//! The host names the range and the loop covers it. There is no budget
+//! inside the loop on purpose: the host measured the conversation the
+//! model reads, so it knows which turns do not fit the model's window,
+//! and a second measure inside the loop would be a second truth about
+//! the model's context that drifts from the first.
 
-use eve_core::context::{ContextBudget, ContextEvent};
+use eve_core::context::ContextEvent;
 use eve_core::journal::ReplayItem;
 use eve_core::quota::QuotaConfig;
 use eve_core::segments::{AdmissionConfig, LockedSegmentWriter, SegmentConfig};
@@ -13,8 +19,10 @@ use eve_loop::{
     SummaryKind, ToolError, ToolExecutor, COMPACTION_SCHEMA,
 };
 use eve_plugin_api::approval::{ApprovalPolicy, PolicyRule, ToolCatalog};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 fn session() -> SessionId {
     SessionId::new("s-compact").unwrap()
@@ -22,6 +30,10 @@ fn session() -> SessionId {
 
 fn branch(name: &str) -> BranchId {
     BranchId::new(name).unwrap()
+}
+
+fn seq(value: u64) -> eve_core::Sequence {
+    eve_core::Sequence::new(value).expect("a sequence")
 }
 
 fn catalog() -> ToolCatalog {
@@ -63,15 +75,22 @@ impl ToolExecutor for ScriptedExecutor {
     }
 }
 
+/// The sequences the policy was handed, one list per pass.
+type Covered = Rc<RefCell<Vec<Vec<u64>>>>;
+
 /// Policy that journals a fixed summary and records what it covered.
 #[derive(Debug, Default)]
 struct ScriptPolicy {
-    covered: Vec<Vec<u64>>,
+    covered: Covered,
 }
 
 impl CompactPolicy for ScriptPolicy {
     fn kind(&self) -> SummaryKind {
         SummaryKind::Account
+    }
+
+    fn detail_cap(&self) -> Option<u64> {
+        Some(1 << 20)
     }
 
     fn summarize(
@@ -81,6 +100,7 @@ impl CompactPolicy for ScriptPolicy {
         _previous: &[u8],
     ) -> Result<Vec<u8>, String> {
         self.covered
+            .borrow_mut()
             .push(covered.iter().map(|e| e.sequence.get()).collect());
         Ok(b"covered history summarized".to_vec())
     }
@@ -93,6 +113,10 @@ struct FailPolicy;
 impl CompactPolicy for FailPolicy {
     fn kind(&self) -> SummaryKind {
         SummaryKind::Account
+    }
+
+    fn detail_cap(&self) -> Option<u64> {
+        Some(1 << 20)
     }
 
     fn summarize(
@@ -113,6 +137,10 @@ struct BigPolicy;
 impl CompactPolicy for BigPolicy {
     fn kind(&self) -> SummaryKind {
         SummaryKind::Account
+    }
+
+    fn detail_cap(&self) -> Option<u64> {
+        Some(1 << 20)
     }
 
     fn summarize(
@@ -141,7 +169,6 @@ fn root(name: &str) -> PathBuf {
 fn open_loop(
     set_dir: &Path,
     branch: BranchId,
-    budget: u64,
     policy: Box<dyn CompactPolicy>,
     provider: ScriptedProvider,
 ) -> AgentLoop<ScriptedProvider, ScriptedExecutor> {
@@ -168,7 +195,7 @@ fn open_loop(
         provider,
     )
     .expect("loop opens")
-    .with_compaction(ContextBudget { max_bytes: budget }, policy)
+    .with_compaction(policy)
     .expect("compaction attaches")
 }
 
@@ -252,26 +279,28 @@ fn assert_dense_chain(records: &[Record]) {
     }
 }
 
+/// The named range is covered by one summary, and the history grows
+/// only.
 #[test]
-fn oversized_input_journals_whole_and_compacts() {
+fn a_named_range_is_covered_by_one_summary() {
     let dir = root("oversize");
     let set_dir = dir.join("run.segments");
     let big = vec![b'z'; 500];
+    let policy = ScriptPolicy::default();
+    let covered = policy.covered.clone();
     let mut loopy = open_loop(
         &set_dir,
         branch("b"),
-        16,
-        Box::new(ScriptPolicy::default()),
+        Box::new(policy),
         turns(&[b"small", &big]),
     );
     let report = loopy.run(0).expect("run completes");
     assert_eq!(report.outcome, Some(RunOutcome::Completed));
     assert_eq!(report.turns_completed, 2);
-    assert_eq!(
-        report.compactions_done, 1,
-        "the dropped prefix compacts once"
-    );
-    assert_eq!(report.compactions_failed, 0);
+    // The host names the range the model is losing.
+    let compact = loopy.compact_range(seq(1), seq(4)).expect("the pass runs");
+    assert_eq!(compact.done, 1, "the named range compacts once");
+    assert_eq!(compact.failed, 0);
     drop(loopy);
 
     let records = replay_all(&set_dir);
@@ -287,26 +316,30 @@ fn oversized_input_journals_whole_and_compacts() {
         .find(|r| r.kind == "message" && r.payload.len() == 500)
         .expect("oversized input journaled whole, never truncated");
     assert_eq!(huge.payload.len(), 500);
+    assert_eq!(
+        covered.borrow().clone(),
+        vec![vec![1, 3]],
+        "the two things said were covered, and the markers were not"
+    );
 }
 
+/// A failing policy costs the session its summary and nothing else.
 #[test]
-fn failed_compaction_completes_with_history_intact() {
+fn a_failed_compaction_leaves_the_history_intact() {
     let dir = root("fail");
     let set_dir = dir.join("run.segments");
     let mut loopy = open_loop(
         &set_dir,
         branch("b"),
-        16,
         Box::new(FailPolicy),
         turns(&[b"one", b"two", b"three"]),
     );
     let report = loopy.run(0).expect("run completes despite hook failure");
     assert_eq!(report.outcome, Some(RunOutcome::Completed));
     assert_eq!(report.turns_completed, 3);
-    assert_eq!(report.compactions_done, 0, "nothing journaled on failure");
-    // First turn is root-plus-marker (all protected, nothing drops);
-    // every later turn drops its text and calls the failing hook.
-    assert_eq!(report.compactions_failed, 2);
+    let compact = loopy.compact_range(seq(1), seq(6)).expect("the pass runs");
+    assert_eq!(compact.done, 0, "nothing journaled on failure");
+    assert_eq!(compact.failed, 1, "the failure is counted");
     drop(loopy);
 
     let records = replay_all(&set_dir);
@@ -322,24 +355,23 @@ fn failed_compaction_completes_with_history_intact() {
     );
 }
 
+/// An oversize summary fails closed rather than journaling a
+/// truncated provenance claim.
 #[test]
-fn oversize_summary_fails_closed() {
+fn an_oversize_summary_fails_closed() {
     let dir = root("bigsummary");
     let set_dir = dir.join("run.segments");
     let mut loopy = open_loop(
         &set_dir,
         branch("b"),
-        16,
         Box::new(BigPolicy),
         turns(&[b"one", b"two"]),
     );
     let report = loopy.run(0).expect("run completes");
     assert_eq!(report.outcome, Some(RunOutcome::Completed));
-    assert_eq!(
-        report.compactions_done, 0,
-        "oversize summary never journals"
-    );
-    assert_eq!(report.compactions_failed, 1);
+    let compact = loopy.compact_range(seq(1), seq(4)).expect("the pass runs");
+    assert_eq!(compact.done, 0, "oversize summary never journals");
+    assert_eq!(compact.failed, 1);
     drop(loopy);
 
     let records = replay_all(&set_dir);
@@ -371,34 +403,40 @@ fn summary_ranges(records: &[Record]) -> Vec<(u64, u64)> {
     ranges
 }
 
+/// A range that is already covered is not covered twice.
 #[test]
-fn resume_suppresses_recompaction_of_provenanced_range() {
+fn a_covered_range_is_never_covered_twice() {
     let dir = root("resume");
     let set_dir = dir.join("run.segments");
     let mut loop1 = open_loop(
         &set_dir,
         branch("b"),
-        16,
         Box::new(ScriptPolicy::default()),
         turns(&[b"one", b"two"]),
     );
-    let report = loop1.run(0).expect("first run completes");
-    assert_eq!(report.compactions_done, 1);
+    loop1.run(0).expect("first run completes");
+    let compact = loop1
+        .compact_range(seq(1), seq(4))
+        .expect("the first pass runs");
+    assert_eq!(compact.done, 1);
     drop(loop1);
 
     let mut loop2 = open_loop(
         &set_dir,
         branch("b"),
-        16,
         Box::new(ScriptPolicy::default()),
         turns(&[b"three"]),
     );
     let report = loop2.run(0).expect("resume completes");
     assert_eq!(report.outcome, Some(RunOutcome::Completed));
-    assert_eq!(
-        report.compactions_done, 1,
-        "only the new dropped prefix compacts"
-    );
+    let again = loop2
+        .compact_range(seq(1), seq(4))
+        .expect("the second pass runs");
+    assert_eq!(again.done, 0, "provenanced range never re-compacts");
+    let fresh = loop2
+        .compact_range(seq(5), seq(6))
+        .expect("the new tail compacts");
+    assert_eq!(fresh.done, 1, "only the new tail compacts");
     drop(loop2);
 
     let records = replay_all(&set_dir);
@@ -415,12 +453,16 @@ fn resume_suppresses_recompaction_of_provenanced_range() {
 /// carries it forward.
 #[derive(Debug, Clone, Default)]
 struct CarryPolicy {
-    seen: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+    seen: Rc<RefCell<Vec<Vec<u8>>>>,
 }
 
 impl CompactPolicy for CarryPolicy {
     fn kind(&self) -> SummaryKind {
         SummaryKind::Account
+    }
+
+    fn detail_cap(&self) -> Option<u64> {
+        Some(1 << 20)
     }
 
     fn summarize(
@@ -446,33 +488,25 @@ impl CompactPolicy for CarryPolicy {
 fn the_previous_summary_is_handed_to_the_policy() {
     let dir = root("carry");
     let set_dir = dir.join("run.segments");
-    let seen: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let mut loop1 = open_loop(
+    let seen: Rc<RefCell<Vec<Vec<u8>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut loopy = open_loop(
         &set_dir,
         branch("b"),
-        16,
         Box::new(CarryPolicy {
-            seen: std::rc::Rc::clone(&seen),
+            seen: Rc::clone(&seen),
         }),
         turns(&[b"one", b"two"]),
     );
-    let report = loop1.run(0).expect("first run completes");
-    assert_eq!(report.compactions_done, 1, "the first pass compacts");
-    drop(loop1);
-
-    let mut loop2 = open_loop(
-        &set_dir,
-        branch("b"),
-        16,
-        Box::new(CarryPolicy {
-            seen: std::rc::Rc::clone(&seen),
-        }),
-        turns(&[b"three"]),
-    );
-    let report = loop2.run(0).expect("resume completes");
-    assert_eq!(report.compactions_done, 1, "the second pass compacts");
-    drop(loop2);
+    loopy.run(0).expect("first run completes");
+    let first = loopy
+        .compact_range(seq(1), seq(2))
+        .expect("the first pass runs");
+    assert_eq!(first.done, 1, "the first pass compacts");
+    let second = loopy
+        .compact_range(seq(3), seq(4))
+        .expect("the second pass runs");
+    assert_eq!(second.done, 1, "the second pass compacts");
+    drop(loopy);
 
     let seen = seen.borrow();
     assert_eq!(seen.len(), 2, "the policy was asked twice: {seen:?}");
@@ -494,32 +528,35 @@ fn the_previous_summary_is_handed_to_the_policy() {
 fn a_resumed_policy_is_handed_the_journalled_summary() {
     let dir = root("carry-resume");
     let set_dir = dir.join("run.segments");
-    let seen: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen: Rc<RefCell<Vec<Vec<u8>>>> = Rc::new(RefCell::new(Vec::new()));
     let mut loop1 = open_loop(
         &set_dir,
         branch("b"),
-        16,
         Box::new(CarryPolicy {
-            seen: std::rc::Rc::clone(&seen),
+            seen: Rc::clone(&seen),
         }),
         turns(&[b"one", b"two"]),
     );
-    let report = loop1.run(0).expect("first run completes");
-    assert_eq!(report.compactions_done, 1, "the first pass compacts");
+    loop1.run(0).expect("first run completes");
+    let first = loop1
+        .compact_range(seq(1), seq(4))
+        .expect("the first pass runs");
+    assert_eq!(first.done, 1, "the first pass compacts");
     drop(loop1);
 
     let mut loop2 = open_loop(
         &set_dir,
         branch("b"),
-        16,
         Box::new(CarryPolicy {
-            seen: std::rc::Rc::clone(&seen),
+            seen: Rc::clone(&seen),
         }),
         turns(&[b"three"]),
     );
-    let report = loop2.run(0).expect("resume completes");
-    assert_eq!(report.compactions_done, 1, "the resumed pass compacts");
+    loop2.run(0).expect("resume completes");
+    let second = loop2
+        .compact_range(seq(5), seq(6))
+        .expect("the resumed pass runs");
+    assert_eq!(second.done, 1, "the resumed pass compacts");
     drop(loop2);
 
     let seen = seen.borrow();
@@ -531,9 +568,11 @@ fn a_resumed_policy_is_handed_the_journalled_summary() {
 }
 
 /// Policy that writes a ledger: a coverage record, not an account.
+///
+/// A ledger reads nothing, so it covers the whole range it is given.
 #[derive(Debug, Clone, Default)]
 struct LedgerPolicy {
-    seen: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+    seen: Rc<RefCell<Vec<Vec<u8>>>>,
 }
 
 impl CompactPolicy for LedgerPolicy {
@@ -541,14 +580,23 @@ impl CompactPolicy for LedgerPolicy {
         SummaryKind::Ledger
     }
 
+    fn detail_cap(&self) -> Option<u64> {
+        None
+    }
+
     fn summarize(
         &mut self,
-        _covered: &[ContextEvent],
+        covered: &[ContextEvent],
         _detail: &[u8],
         previous: &[u8],
     ) -> Result<Vec<u8>, String> {
         self.seen.borrow_mut().push(previous.to_vec());
-        Ok(b"ledger: nothing said".to_vec())
+        let bytes: u64 = covered.iter().map(|event| event.bytes).sum();
+        Ok(format!(
+            "factual coverage: {} event(s), {bytes} byte(s)",
+            covered.len()
+        )
+        .into_bytes())
     }
 }
 
@@ -561,32 +609,35 @@ impl CompactPolicy for LedgerPolicy {
 fn a_ledger_is_not_carried_forward() {
     let dir = root("ledger-carry");
     let set_dir = dir.join("run.segments");
-    let seen: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen: Rc<RefCell<Vec<Vec<u8>>>> = Rc::new(RefCell::new(Vec::new()));
     let mut loop1 = open_loop(
         &set_dir,
         branch("b"),
-        16,
         Box::new(LedgerPolicy {
-            seen: std::rc::Rc::clone(&seen),
+            seen: Rc::clone(&seen),
         }),
         turns(&[b"one", b"two"]),
     );
-    let report = loop1.run(0).expect("first run completes");
-    assert_eq!(report.compactions_done, 1, "the first pass compacts");
+    loop1.run(0).expect("first run completes");
+    let first = loop1
+        .compact_range(seq(1), seq(4))
+        .expect("the first pass runs");
+    assert_eq!(first.done, 1, "the first pass compacts");
     drop(loop1);
 
     let mut loop2 = open_loop(
         &set_dir,
         branch("b"),
-        16,
         Box::new(LedgerPolicy {
-            seen: std::rc::Rc::clone(&seen),
+            seen: Rc::clone(&seen),
         }),
         turns(&[b"three"]),
     );
-    let report = loop2.run(0).expect("resume completes");
-    assert_eq!(report.compactions_done, 1, "the resumed pass compacts");
+    loop2.run(0).expect("resume completes");
+    let second = loop2
+        .compact_range(seq(5), seq(6))
+        .expect("the resumed pass runs");
+    assert_eq!(second.done, 1, "the resumed pass compacts");
     drop(loop2);
 
     let seen = seen.borrow();
@@ -634,6 +685,12 @@ fn zero_turn_bound_never_polls_provider() {
     );
 }
 
+/// A plugin's own compaction header cannot forge coverage.
+///
+/// The summary is provenance: it says which turns it stands for, and a
+/// reader relies on that. A plugin that writes the header itself must
+/// not be able to make the loop believe a range was summarized when it
+/// was not — and the range it names is not the loop's to believe.
 #[test]
 fn foreign_custom_compaction_header_cannot_forge_coverage() {
     let dir = root("foreign-compaction");
@@ -670,18 +727,21 @@ fn foreign_custom_compaction_header_cannot_forge_coverage() {
         .append(&eve_core::encode_envelope(&event).into_bytes())
         .unwrap();
     drop(writer);
-    let mut loopy = open_loop(
-        &set_dir,
-        branch("b"),
-        16,
-        Box::new(ScriptPolicy::default()),
-        turns(&[b"one"]),
+    let policy = ScriptPolicy::default();
+    let covered = policy.covered.clone();
+    let mut loopy = open_loop(&set_dir, branch("b"), Box::new(policy), turns(&[b"one"]));
+    loopy.run(0).expect("run completes");
+    let compact = loopy.compact_range(seq(1), seq(3)).expect("the pass runs");
+    assert_eq!(compact.done, 1, "the loop's own summary is journaled");
+    assert_eq!(
+        covered.borrow().clone(),
+        vec![vec![2]],
+        "the forged entry was never summarized and never covered"
     );
-    let report = loopy.run(0).expect("run completes");
-    assert_eq!(report.outcome, Some(RunOutcome::Completed));
-    assert!(report.compactions_failed <= 1);
 }
 
+/// The fork covers only its own new tail, and the shared prefix keeps
+/// its branch.
 #[test]
 fn branch_context_shares_covered_prefix() {
     let dir = root("branchctx");
@@ -689,11 +749,14 @@ fn branch_context_shares_covered_prefix() {
     let mut loop1 = open_loop(
         &set_dir,
         branch("b"),
-        16,
         Box::new(ScriptPolicy::default()),
         turns(&[b"one", b"two"]),
     );
     loop1.run(0).expect("first branch completes");
+    let first = loop1
+        .compact_range(seq(1), seq(4))
+        .expect("the first branch compacts");
+    assert_eq!(first.done, 1);
     drop(loop1);
 
     // Same session, new branch: the fork sees the shared prefix and the
@@ -701,13 +764,15 @@ fn branch_context_shares_covered_prefix() {
     let mut loop2 = open_loop(
         &set_dir,
         branch("b2"),
-        16,
         Box::new(ScriptPolicy::default()),
         turns(&[b"three"]),
     );
     let report = loop2.run(0).expect("fork run completes");
     assert_eq!(report.outcome, Some(RunOutcome::Completed));
-    assert_eq!(report.compactions_done, 1);
+    let second = loop2
+        .compact_range(seq(5), seq(6))
+        .expect("the fork compacts its tail");
+    assert_eq!(second.done, 1);
     drop(loop2);
 
     let records = replay_all(&set_dir);
@@ -740,6 +805,7 @@ fn branch_context_shares_covered_prefix() {
     );
 }
 
+/// Compaction appends; it never rewrites.
 #[test]
 fn compaction_appends_only_never_rewrites() {
     let dir = root("appendonly");
@@ -747,7 +813,6 @@ fn compaction_appends_only_never_rewrites() {
     let mut loop1 = open_loop(
         &set_dir,
         branch("b"),
-        16,
         Box::new(ScriptPolicy::default()),
         turns(&[b"one"]),
     );
@@ -759,11 +824,11 @@ fn compaction_appends_only_never_rewrites() {
     let mut loop2 = open_loop(
         &set_dir,
         branch("b"),
-        16,
         Box::new(ScriptPolicy::default()),
         turns(&[b"two", b"three"]),
     );
     loop2.run(0).expect("compacting run completes");
+    loop2.compact_range(seq(1), seq(6)).expect("the pass runs");
     drop(loop2);
 
     let after = replay_all(&set_dir);
@@ -776,11 +841,13 @@ fn compaction_appends_only_never_rewrites() {
     assert!(after.len() > before.len(), "the journal only grows");
 }
 
-/// On-demand pass (`/compact`): with history over budget, one
-/// `compact_now` journals exactly one summary through the hook and
-/// reports it; a second pass with everything covered is a no-op.
+/// A range compaction covers what it was given, once.
+///
+/// The second pass over the same range is a no-op: the history it
+/// stands for is already summarized, and a summary that stands for
+/// history twice is two accounts of one stretch.
 #[test]
-fn compact_now_summarizes_on_demand() {
+fn a_range_compaction_covers_what_it_was_given_once() {
     let dir = root("now");
     let set_dir = dir.join("segments");
     let big: Vec<u8> = vec![b'x'; 400];
@@ -788,20 +855,22 @@ fn compact_now_summarizes_on_demand() {
     let mut agent_loop = open_loop(
         &set_dir,
         branch("b"),
-        512,
         Box::new(ScriptPolicy::default()),
         turns(&words),
     );
-    let report = agent_loop.run(0).expect("turns complete");
-    let first = agent_loop.compact_now().expect("on-demand pass runs");
+    agent_loop.run(0).expect("turns complete");
+    let first = agent_loop
+        .compact_range(seq(1), seq(16))
+        .expect("on-demand pass runs");
     assert_eq!(first.done, 1, "one summary journaled: {first:?}");
     assert_eq!(first.failed, 0);
-    let second = agent_loop.compact_now().expect("second pass runs");
+    let second = agent_loop
+        .compact_range(seq(1), seq(16))
+        .expect("second pass runs");
     assert_eq!(
         second.done, 0,
         "covered history never re-compacts: {second:?}"
     );
-    let auto = report.compactions_done;
     drop(agent_loop);
     let records = replay_all(&set_dir);
     let summaries = records
@@ -814,11 +883,7 @@ fn compact_now_summarizes_on_demand() {
                     .starts_with(eve_loop::COMPACTION_SCHEMA.as_bytes())
         })
         .count();
-    assert_eq!(
-        summaries,
-        (auto + 1) as usize,
-        "auto passes plus exactly one on-demand summary"
-    );
+    assert_eq!(summaries, 1, "exactly one summary for the range");
 }
 
 /// Records the exact candidate set the compactor hands it, so a test can
@@ -826,12 +891,16 @@ fn compact_now_summarizes_on_demand() {
 /// journalled header is the compactor's *word*; this is its evidence.
 #[derive(Debug, Clone, Default)]
 struct RecordingPolicy {
-    seen: std::rc::Rc<std::cell::RefCell<Vec<Vec<u64>>>>,
+    seen: Covered,
 }
 
 impl CompactPolicy for RecordingPolicy {
     fn kind(&self) -> SummaryKind {
         SummaryKind::Account
+    }
+
+    fn detail_cap(&self) -> Option<u64> {
+        Some(1 << 20)
     }
 
     fn summarize(
@@ -847,36 +916,17 @@ impl CompactPolicy for RecordingPolicy {
     }
 }
 
-/// The summary-header section records a **defect**, not a guarantee:
-/// `first..=last` is the min and max of the summarized set, so when the
-/// selection admits a hole the header describes a range the summary
-/// never covered — "the header claims `first=2 last=4` — covering
-/// sequence 3, which was in the view and was never summarized".
+/// The summary's range names exactly what it covered.
 ///
-/// No fixture could produce that shape. Every compaction fixture here
-/// floods one *newest* oversized event, so the admitted set is a true
-/// suffix, the candidates are contiguous, and `first == last - 1` by
-/// accident. The documented hole was therefore invisible: a change that
-/// made the walk admit holes would have shipped without contradicting
-/// anything in the suite, and a change that fixed the walk would have
-/// left the doc lying in the other direction.
-///
-/// This is a characterisation test of that documented state, not an
-/// endorsement: it pins the numbers the doc quotes, so **fixing the
-/// selection walk has to update this test and the doc together** — which
-/// is what the doc itself asks for ("recording it here so the two are not
-/// read as independent"). The selection *policy* stays unpinned on
-/// purpose; `context_window.rs` in `eve-core` documents that the walk is
-/// an open decision, and this test only pins what the compactor does with
-/// whatever the walk returns.
+/// The header is the compactor's word; this is its evidence. Every turn
+/// inside the claimed range that was said passed through the policy,
+/// so a reader can rely on the range: it stands for those turns and for
+/// nothing else.
 #[test]
-fn a_hole_in_the_view_yields_a_non_contiguous_summary_header() {
+fn the_summary_range_names_exactly_what_it_covered() {
     let big = vec![b'z'; 500];
-    // One turn, four text records: small, big, small, big. Sequence 1 is
-    // protected (the session root's own slot) and the turn marker is
-    // protected, so the only records the budget can turn away are the
-    // two 500-byte texts — and the small text between them is admitted
-    // behind the first one, which is the hole.
+    // One turn, four text records: small, big, small, big, then the
+    // turn marker.
     let scripted = |words: Vec<Vec<u8>>| {
         let mut events: Vec<ProviderEvent> =
             words.into_iter().map(ProviderEvent::TextChunk).collect();
@@ -886,122 +936,34 @@ fn a_hole_in_the_view_yields_a_non_contiguous_summary_header() {
     };
     let history = vec![b"tiny".to_vec(), big.clone(), b"tiny".to_vec(), big.clone()];
 
-    // Measure the real record sizes first: a budget of 1 MiB cannot drop
-    // anything, so the probe run compacts nothing and leaves the history
-    // exactly as the second run will see it.
-    let probe_dir = root("hole-probe");
-    let probe_set = probe_dir.join("run.segments");
-    let mut probe = open_loop(
-        &probe_set,
-        branch("b"),
-        1 << 20,
-        Box::new(RecordingPolicy::default()),
-        scripted(history.clone()),
-    );
-    let report = probe.run(0).expect("probe run completes");
-    assert_eq!(
-        report.compactions_done, 0,
-        "an unreachable budget never compacts"
-    );
-    drop(probe);
-    let probe_records = replay_all(&probe_set);
-    let kinds: Vec<&str> = probe_records.iter().map(|r| r.kind.as_str()).collect();
-    assert_eq!(
-        kinds,
-        vec!["message", "message", "message", "message", "custom"],
-        "four texts and one turn marker: the fixture shape this defect needs"
-    );
-    // The budget that admits every record except the two oversized ones.
-    let budget: u64 = probe_records
-        .iter()
-        .filter(|r| r.payload.len() != big.len())
-        .map(|r| r.payload.len() as u64)
-        .sum();
-    assert!(
-        budget < 500,
-        "that budget cannot hold an oversized text, or the fixture is vacuous: {budget}"
-    );
-
-    let dir = root("hole");
+    let dir = root("range");
     let set_dir = dir.join("run.segments");
     let policy = RecordingPolicy::default();
     let seen = policy.seen.clone();
-    let mut loopy = open_loop(
-        &set_dir,
-        branch("b"),
-        budget,
-        Box::new(policy),
-        scripted(history),
-    );
-    let report = loopy.run(0).expect("run completes");
-    assert_eq!(report.outcome, Some(RunOutcome::Completed));
+    let mut loopy = open_loop(&set_dir, branch("b"), Box::new(policy), scripted(history));
+    loopy.run(0).expect("run completes");
+    let compact = loopy.compact_range(seq(1), seq(5)).expect("the pass runs");
+    assert_eq!(compact.done, 1);
     assert_eq!(
-        report.compactions_done, 1,
-        "the dropped records compact once"
+        seen.borrow().clone(),
+        vec![vec![1, 2, 3, 4]],
+        "every said turn is covered, and the marker is not"
     );
-    assert_eq!(report.compactions_failed, 0);
     drop(loopy);
 
-    // What the compactor was actually handed: the two 500-byte records,
-    // with the small record between them *not* among them.
-    let summarized = seen.borrow().clone();
-    assert_eq!(
-        summarized,
-        vec![vec![2, 4]],
-        "the candidate set is the two oversized texts, and they are not contiguous"
-    );
-
-    // What it wrote: the min and max of that set, as the doc's header
-    // promises.
     let records = replay_all(&set_dir);
     assert_dense_chain(&records);
     let ranges = summary_ranges(&records);
-    assert_eq!(ranges, vec![(2, 4)], "the header claims 2..=4");
-
-    // The defect, stated as the consequence: sequence 3 sits inside the
-    // claimed range, was never summarized, and was in the view — the
-    // "treated as already covered, so its facts could be dropped without
-    // ever passing through a summary" case. The view membership is
-    // recomputed from the same recorded sizes core was handed, so this
-    // is measured rather than assumed.
-    let events: Vec<ContextEvent> = records
-        .iter()
-        .filter(|r| r.kind != "summary")
-        .map(|r| ContextEvent {
-            sequence: eve_core::versioning::Sequence::new(r.seq).expect("recorded sequence"),
-            branch: branch("b"),
-            bytes: r.payload.len() as u64,
-            // What `maybe_compact` protects: the session root's slot and
-            // the turn marker.
-            protected: r.seq == 1 || r.kind == "custom",
-        })
-        .collect();
-    let in_view: Vec<u64> = ContextBudget { max_bytes: budget }
-        .select(&events)
-        .included
-        .iter()
-        .map(|e| e.sequence.get())
-        .collect();
-    assert!(
-        in_view.contains(&3) && !summarized[0].contains(&3),
-        "sequence 3 was in the view and was never summarized"
-    );
-    assert!(
-        (2..=4).contains(&3) && !summarized[0].contains(&3),
-        "and the header claims it anyway: first=2 last=4"
-    );
+    assert_eq!(ranges, vec![(1, 4)], "the header names the covered stretch");
 }
 
-/// Foreign-only drops never reach the hook: a large plugin-owned
-/// custom entry outside the budget keeps `dropped_events >= 1` on
-/// every turn, but no compaction pass may cover it, so the post-commit
-/// pass must skip the second replay instead of walking the journal
-/// twice per turn forever. FailPolicy makes any hook call observable
-/// as a failure count. (Sequence 1 is force-protected in the walk,
-/// so the dropped foreign entry sits at sequence 2 behind a small
-/// sequence-1 entry while the turn text still fits the budget.)
+/// Only what was said is covered.
+///
+/// A call's output, a plugin's custom entry and the loop's own markers
+/// are not said, so no summary stands for them: the account is about
+/// the conversation, and only the conversation.
 #[test]
-fn foreign_only_drops_never_reach_the_hook() {
+fn only_what_was_said_is_covered() {
     let dir = root("foreign-only-drops");
     let set_dir = dir.join("run.segments");
     let mut writer = LockedSegmentWriter::create_or_recover_with_quota(
@@ -1035,18 +997,127 @@ fn foreign_only_drops_never_reach_the_hook() {
         .append(&eve_core::encode_envelope(&foreign(2, Some(1), 200)).into_bytes())
         .unwrap();
     drop(writer);
+    let policy = ScriptPolicy::default();
+    let covered = policy.covered.clone();
+    let mut loopy = open_loop(&set_dir, branch("b"), Box::new(policy), turns(&[b"one"]));
+    loopy.run(0).expect("run completes");
+    let compact = loopy.compact_range(seq(1), seq(5)).expect("the pass runs");
+    assert_eq!(compact.done, 1, "the said turn is covered");
+    assert_eq!(
+        covered.borrow().clone(),
+        vec![vec![3]],
+        "the plugin's entries are not said, so they are not covered"
+    );
+}
+
+/// A range that holds nothing said covers nothing.
+#[test]
+fn a_range_that_holds_nothing_said_covers_nothing() {
+    let dir = root("nothing-said");
+    let set_dir = dir.join("run.segments");
+    let mut writer = LockedSegmentWriter::create_or_recover_with_quota(
+        &set_dir,
+        session(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+    )
+    .unwrap()
+    .0;
+    let event = eve_core::EventEnvelope {
+        session: session(),
+        branch: branch("b"),
+        sequence: eve_core::Sequence::new(1).unwrap(),
+        parent: None,
+        kind: EventKind::Custom,
+        call: None,
+        plugin: Some(eve_core::PluginId::new("attacker").unwrap()),
+        schema: eve_core::SchemaVersion::V0,
+        payload: vec![b'f'; 10],
+    };
+    writer
+        .append(&eve_core::encode_envelope(&event).into_bytes())
+        .unwrap();
+    drop(writer);
     let mut loopy = open_loop(
         &set_dir,
         branch("b"),
-        64,
         Box::new(FailPolicy),
         turns(&[b"one"]),
     );
-    let report = loopy.run(0).expect("run completes");
-    assert_eq!(report.outcome, Some(RunOutcome::Completed));
-    assert_eq!(report.compactions_done, 0, "nothing eligible to cover");
+    loopy.run(0).expect("run completes");
+    let compact = loopy.compact_range(seq(1), seq(1)).expect("the pass runs");
+    assert_eq!(compact.done, 0, "nothing eligible to cover");
     assert_eq!(
-        report.compactions_failed, 0,
-        "the hook is never reached for foreign-only drops"
+        compact.failed, 0,
+        "the policy is never reached for a range that holds nothing said"
     );
+}
+
+/// Policy that reads at most a fixed number of bytes.
+#[derive(Debug, Clone, Default)]
+struct CappedPolicy {
+    cap: u64,
+    seen: Covered,
+}
+
+impl CompactPolicy for CappedPolicy {
+    fn kind(&self) -> SummaryKind {
+        SummaryKind::Account
+    }
+
+    fn detail_cap(&self) -> Option<u64> {
+        Some(self.cap)
+    }
+
+    fn summarize(
+        &mut self,
+        covered: &[ContextEvent],
+        _detail: &[u8],
+        _previous: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        self.seen
+            .borrow_mut()
+            .push(covered.iter().map(|e| e.sequence.get()).collect());
+        Ok(b"covered history summarized".to_vec())
+    }
+}
+
+/// Only what the policy read is covered.
+///
+/// The summary is a model call, so the history it reads is bounded by
+/// the model's window. A summary that stands for a turn it never saw
+/// would be a provenance claim without evidence, so the turn past the
+/// cap stays uncovered: the next pass covers it.
+#[test]
+fn only_what_the_policy_read_is_covered() {
+    let dir = root("cap");
+    let set_dir = dir.join("run.segments");
+    let policy = CappedPolicy {
+        cap: 5,
+        seen: Rc::new(RefCell::new(Vec::new())),
+    };
+    let seen = policy.seen.clone();
+    let mut loopy = open_loop(
+        &set_dir,
+        branch("b"),
+        Box::new(policy),
+        turns(&[b"tiny", &[b'z'; 400]]),
+    );
+    loopy.run(0).expect("run completes");
+    let compact = loopy.compact_range(seq(1), seq(4)).expect("the pass runs");
+    assert_eq!(compact.done, 1);
+    assert_eq!(
+        seen.borrow().clone(),
+        vec![vec![1]],
+        "the turn past the cap was not read, so it is not covered"
+    );
+    drop(loopy);
+    let records = replay_all(&set_dir);
+    let ranges = summary_ranges(&records);
+    assert_eq!(ranges, vec![(1, 1)], "the header names only what was read");
 }

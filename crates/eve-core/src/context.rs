@@ -43,13 +43,34 @@ impl ContextBudget {
     /// entry. An oversized input is never force-fit and never an
     /// error: the view degrades to protected-only rather than lying
     /// about coverage.
+    ///
+    /// The walk is a **suffix, not a packing**: once an ordinary event
+    /// does not fit, the older ones are older still and the walk stops
+    /// there. A hole — an old small event admitted behind a newer big
+    /// one — is a view that skipped a turn, and a view that skipped a
+    /// turn is not a window: the model would be given an answer whose
+    /// question it never saw, and a summary covering the gap would
+    /// claim a turn it never summarized. Protected entries are still
+    /// admitted wherever they are: protection is about navigability,
+    /// not size.
     pub fn select(&self, events: &[ContextEvent]) -> ContextWindow {
         let mut admitted = vec![false; events.len()];
         let mut used = 0u64;
+        let mut stopped = false;
         for (index, event) in events.iter().enumerate().rev() {
-            if event.protected || used.saturating_add(event.bytes) <= self.max_bytes {
+            if event.protected {
                 admitted[index] = true;
                 used = used.saturating_add(event.bytes);
+                continue;
+            }
+            if stopped {
+                continue;
+            }
+            if used.saturating_add(event.bytes) <= self.max_bytes {
+                admitted[index] = true;
+                used = used.saturating_add(event.bytes);
+            } else {
+                stopped = true;
             }
         }
         let mut window = ContextWindow::default();
@@ -111,6 +132,44 @@ mod tests {
         let events = vec![event(1, 1, false), event(2, 1, true)];
         let window = budget.select(&events);
         assert_eq!(seqs(&window), vec![2]);
+        assert_eq!(window.dropped_events, 1);
+    }
+
+    /// The walk stops at the first event that does not fit.
+    ///
+    /// The older events are older still, so a small one behind a big one
+    /// is not admitted either: the view is the newest fitting suffix,
+    /// and a hole in it would be a turn the model never saw.
+    #[test]
+    fn the_walk_stops_at_the_first_event_that_does_not_fit() {
+        let budget = ContextBudget { max_bytes: 50 };
+        // The newest event is too big, and the old small one behind it
+        // must not be admitted either.
+        let events = vec![event(1, 10, false), event(2, 100, false)];
+        let window = budget.select(&events);
+        assert_eq!(seqs(&window), Vec::<u64>::new(), "no hole behind the gap");
+        assert_eq!(window.dropped_events, 2);
+        assert_eq!(window.dropped_bytes, 110);
+    }
+
+    /// A protected entry is admitted even when the walk has stopped.
+    ///
+    /// Protection is about navigability, not size: the root marker and
+    /// the summaries stay in the view whatever the budget says.
+    #[test]
+    fn a_protected_entry_is_admitted_behind_a_stopped_walk() {
+        let budget = ContextBudget { max_bytes: 50 };
+        let events = vec![
+            event(1, 10, true),
+            event(2, 100, false),
+            event(3, 10, false),
+        ];
+        let window = budget.select(&events);
+        assert_eq!(
+            seqs(&window),
+            vec![1, 3],
+            "the newest fits, the walk stops at the oversized one, and the protected entry is admitted anyway"
+        );
         assert_eq!(window.dropped_events, 1);
     }
 }

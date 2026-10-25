@@ -155,7 +155,7 @@ spawned only for the ~10% that fail or need a person.
 | 6 | **G6** steering and the queued follow-up *(new — landed, visible row too)* | Gemini's *"inject a steering prompt into its stdin queue"*. Shipped: the draft is separated from the execution, so what the operator types while a run works is visible while they type it; `Enter` hands it to a bounded queue that belongs to the running turn; a message past the bound is refused and handed back; a cancelled turn hands the queued messages back to the composer. **A message written during a run belongs to that run**: when the turn can carry it — a follow-up chain is alive — the message rides that turn's next model request and the model sees it mid-turn, which is steering, and the message is journalled as the user note it is. A turn that ends without carrying it runs the message as the next turn, which is the follow-up. The **recall** (`Alt+Up`, the reference implementation's `app.message.dequeue`) hands the queued messages back to the composer so they can be edited and sent again, without stopping the run — cancelling is `Esc`'s job. The queue's own visible row ships too: a row above the composer says how many messages are waiting, names the chord that takes them back, and shows the newest one's first line. |
 | 7 | **N3** a bounded-concurrency fleet *(new — landed, first slice)* | `eve fleet` today is a scripted fixture that opens every session at once. Shipped: `--concurrency` is the pool width, the briefs queue, and a worker takes the next one when it finishes — so the fleet's resident cost is the pool's and not the session count's. The **worktree** half has landed: `eve worktree` gives a worker its own working tree, and `eve fanout --worktrees` gives each of a fan-out's workers one — so a hundred agents do not fight over one `.git` and its `index.lock` (Gemini's warning, and the same fact as G8). What remains is the *fleet* using it: the fleet's own pool is a scripted fixture whose workers never touch a repository, so they have nothing to isolate yet. |
 | 8 | **G16** a contributed provider | the runtime-adapter layer: a hundred workers must be able to run different harnesses, not just different endpoints. |
-| 9 | **G5** compaction summarises *(the conversation and the summary land; the budget does not follow the model)* | a worker that forgets its own decision is a worker that repeats it. The model is given the conversation so far — the journal's exchanges before this turn, as real provider messages, bounded so the request still fits the model's window, and read from the journal so a resumed session keeps its history. And the summary is the model's **own** account of what was decided, written against Pi's six headings and carried forward from the one before, so it describes the session rather than the last slice that fell out. The model is given that account *instead of* the turns it covers. What remains is the *budget*: `COMPACT_BUDGET_BYTES` is still a fixed byte count over the journal rather than the model's real window, so it compacts far too eagerly for a million-token model and not at all for a small one. |
+| 9 | **G5** compaction summarises *(landed — the conversation, the account and the budget)* | a worker that forgets its own decision is a worker that repeats it. The model is given the conversation so far — the journal's exchanges before this turn, as real provider messages, bounded so the request still fits the model's window, and read from the journal so a resumed session keeps its history. And the summary is the model's **own** account of what was decided, written against Pi's six headings and carried forward from the one before, so it describes the session rather than the last slice that fell out. The model is given that account *instead of* the turns it covers. The **budget** landed with it: the separate compaction budget is gone, and the session summarises when the conversation it measured does not fit the model's window — the bound names the range it could not hold, and that range is what the summary covers. A tool-heavy worker no longer pays a summary call per turn, because a tool's output is not part of the conversation the model reads. |
 | 10 and below | **G1–G3, G7, G9, G11–G15, G17** | real, and worth doing — but they are *single-session ergonomics*, and they are not the bottleneck. |
 
 The frame findings (F6–F13) keep their place at the head of the queue:
@@ -496,11 +496,29 @@ that conversation; a provider that *fails* fails closed instead — the
 history stays intact, the coverage is not extended, and the turns stay
 in the model's view.
 
-**Two smaller things ride with it.** Eve's compaction budget is a fixed
-**byte** count, `COMPACT_BUDGET_BYTES = 64 << 10`
-(`crates/eve-cli/src/session.rs:1212`), not the model's window — so it
-compacts far too eagerly for a million-token model and not at all for a
-small one. And the chat-input ceiling is likewise a byte constant
+**The budget is the model's window, and it is measured over the
+conversation.** The separate compaction budget is gone.
+`COMPACT_BUDGET_BYTES = 64 << 10` was a fixed byte count over the
+*journal*, so it compacted far too eagerly for a million-token model
+and not at all for a small one — and because the journal's bytes
+include tool outputs and usage frames, a tool-heavy worker compacted
+roughly once per turn, and each compaction is now a model call. The
+session now measures the conversation the model actually reads, and
+that measurement is the trigger: when the conversation does not fit the
+model's window, the bound **names the range it could not hold**, and
+that range is what the summary covers.
+
+So the compaction is **range-driven**: the host names the range, the
+loop owns the durable write and the provenance, and there is no second
+measure of the model's context inside the loop to drift from the first
+(`AgentLoop::compact_range`; `docs/design/context-budget-v0.md`). The
+account is written *before* the turn, so there is no turn in which the
+model is given a gap and nothing in its place. And only what was
+**said** is covered — a tool's output is not part of the conversation
+the model reads, so it is not counted in it and not summarised with it
+(`only_what_was_said_is_covered`).
+
+The chat-input ceiling is still a byte constant
 (`MAX_CHAT_INPUT_BYTES = 1 << 18`, `MAX_CHAT_INPUT_BYTES_EXTENDED =
 1 << 20`, `crates/eve-cli/src/turn.rs:23`, `:35`, `:46`), which is a
 refusal ("request N bytes exceeds context budget M",
@@ -524,14 +542,18 @@ and the header now says **what kind** of summary the body is
 (`kind=account` or `kind=ledger`), so a reader knows whether the body
 stands in for the turns it covers or only records that they are gone.
 
-**Proves it shipped.** A fixture drives a session past the budget and
-asserts the summary the model receives names the goal, the decision and
+**Proves it shipped.** A fixture drives a session past the model's window
+and asserts the summary the model receives names the goal, the decision and
 the next step — not a byte count — and that the original frames are
 still in the journal afterwards. That is
 `the_compaction_summary_is_written_by_the_model_and_reaches_it`: the
 model is asked for the account against the template, the next turn is
 given the account instead of the turn it covers, and the transcript
-still shows the turn.
+still shows the turn. The range-driven contract is pinned at the loop's
+level: `a_named_range_is_covered_by_one_summary`,
+`only_what_was_said_is_covered` and
+`only_what_the_policy_read_is_covered`
+(`crates/eve-loop/tests/compact.rs`).
 
 ---
 

@@ -47,6 +47,14 @@ const TEMPLATE: &str = "\
 ## Critical Context
 [what the next turn cannot know from the repository]";
 
+/// The room the summary call keeps for the template and the account it
+/// folds in.
+///
+/// The summary is a model call like any other: the history it reads
+/// and the account so far share the model's window, and the account so
+/// far is the bigger of the two.
+const SUMMARY_RESERVE_BYTES: u64 = 32 << 10;
+
 /// The compaction policy that spends the model on the summary.
 ///
 /// The policy holds the session's live provider, so the summary is
@@ -138,6 +146,24 @@ impl eve_loop::CompactPolicy for ModelPolicy {
         } else {
             eve_loop::SummaryKind::Ledger
         }
+    }
+
+    /// The history the summary call may read.
+    ///
+    /// The summary is a model call, so the history it reads has to fit
+    /// the model's window with the template and the account so far
+    /// beside it. The policy knows the model it writes with, so the
+    /// policy says how much it may read.
+    ///
+    /// A session with no model to ask reads nothing: a ledger records
+    /// the coverage and nothing about what was said, so there is
+    /// nothing to read.
+    fn detail_cap(&self) -> Option<u64> {
+        let provider = self.live.borrow().clone()?;
+        Some(
+            (crate::turn::context_budget(&provider.model) as u64)
+                .saturating_sub(SUMMARY_RESERVE_BYTES),
+        )
     }
 
     fn summarize(

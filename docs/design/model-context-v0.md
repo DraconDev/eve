@@ -116,20 +116,34 @@ out, plus the tool schemas (`turn::history_bytes`, `turn::tools_bytes`).
 It is the same measure the request is refused with, so the room left
 for the history is the room the provider actually has.
 
-The **selection policy** here is deliberately different from the
-compaction budget's (`eve_core::context::ContextBudget::select`, whose
-walk is an open decision recorded in `docs/design/context-budget-v0.md`):
-that one packs backwards and can admit a hole, this one takes a suffix.
-Both count what they drop, and neither is allowed to claim coverage it
-does not have.
+The selection is core's (`eve_core::context::ContextBudget::select`),
+so the rule for what fits is one rule: the newest fitting suffix, and
+an exchange is admitted or it is not. The walk **stops** at the first
+event that does not fit — it does not pack an older, smaller event
+behind a newer big one, because a hole in the view is a turn the model
+never saw (`docs/design/context-budget-v0.md`).
 
-## What the compaction budget still is
+## What the bound did not fit is what the summary covers
 
-The compaction budget (`COMPACT_BUDGET_BYTES`) is still a fixed byte
-count over the **journal**, not the model's real window. It decides
-*when* the session summarizes; the model's window decides *how much* the
-model is given. Making the first follow the second is what is left of
-G5 (`docs/reviews/pi-gap-tasklist.md`).
+The bound does two things: it decides what the model is given, and it
+**names what it could not hold**. The dropped exchanges are the oldest
+ones, and their journal range is the range the session hands to the
+compactor — the summary that stands for those turns is written about
+*those turns*, not about a byte count.
+
+The account is written **before the turn**, not after it. The model
+that is about to lose a turn gets the account of that turn in the same
+request, so there is no turn in which the model is given a gap and
+nothing in its place. A compaction that fails leaves the turns where
+they were: the model loses them for that turn, the journal keeps
+them, and the next turn tries again.
+
+The compaction is therefore **range-driven**: the host measures the
+conversation the model reads and names the range; the loop owns the
+durable write and the provenance (`docs/design/context-budget-v0.md`).
+There is no separate compaction budget left — a second measure of the
+same thing would be a second truth about the model's context, and the
+two would drift.
 
 ## Tests
 
@@ -146,10 +160,13 @@ G5 (`docs/reviews/pi-gap-tasklist.md`).
 - `crates/eve-loop/tests/compact.rs`:
   `the_previous_summary_is_handed_to_the_policy` and
   `a_resumed_policy_is_handed_the_journalled_summary` — the account
-  carries forward, across a compaction and across a restart.
+  carries forward, across a compaction and across a restart;
+  `a_named_range_is_covered_by_one_summary` and
+  `only_what_was_said_is_covered` — the named range is covered, and
+  only what somebody said is in it.
 - `crates/eve-cli/src/history.rs`: the summary header that does not
-  parse is not a coverage claim, and a summary without a kind is a
-  ledger.
+  parse is not a coverage claim, a summary without a kind is a
+  ledger, and the bound names the range it dropped.
 
 ## What this does not change
 
@@ -158,6 +175,5 @@ G5 (`docs/reviews/pi-gap-tasklist.md`).
   from what was already written down.
 - The line surface's bytes. `eve chat`'s piped output is a contract and
   this change does not touch it.
-- The compaction schedule. `COMPACT_BUDGET_BYTES` still decides when
-  the session summarizes, and it is still a byte constant rather than
-  the model's window.
+- The account's authority. A ledger still replaces nothing, and a
+  summary that predates the `kind=` word is still a ledger.

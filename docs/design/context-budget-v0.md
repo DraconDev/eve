@@ -12,7 +12,7 @@ here check exactly that).
 An earlier draft of this document opened "Model context is a bounded
 view over history, never history itself", which describes an intent
 the shipped loop did not implement. In `eve-loop` the
-`ContextBudget` is consumed in exactly one place: `maybe_compact`,
+`ContextBudget` was consumed in exactly one place: `maybe_compact`,
 *after* the turn commits, to decide whether `dropped > 0` means
 compaction is due. The selected window was not fed to the provider —
 nothing between `budget.select(&events)` and the compactor's
@@ -22,24 +22,29 @@ summarizes*, not the bytes handed to a model; the turn's own
 `max_turn_bytes` and the admission bound were the byte caps actually in
 force on a turn.
 
-**That has changed, and this section has to say so.** The window is now
-fed to the provider: the model's conversation is the journal's turns
-with the covered prefix replaced by the summary that stands for it
-(`docs/design/model-context-v0.md`). What the compaction covers and
-what the model is given are the same range, so the summary is not a
-receipt — it is what the model reads instead of the history it
-summarises, and it is the model's own words.
+**That has changed twice, and this section has to say so.** The window
+is now fed to the provider: the model's conversation is the journal's
+turns with the covered prefix replaced by the summary that stands for
+it (`docs/design/model-context-v0.md`). And the loop no longer selects
+a view at all: the **host** measures the conversation the model reads
+and names the range the model is losing, and the loop covers exactly
+that range. What the compaction covers and what the model is given are
+the same range, so the summary is not a receipt — it is what the model
+reads instead of the history it summarises, and it is the model's own
+words.
 
-**The two bounds are still different, and the gap that is left is
-narrower.** The *model's* window is `turn::context_budget`, the
-per-model input ceiling: it covers this turn's question, the tool
-schemas and the conversation's earlier turns, admitted as a bounded
-suffix of whole exchanges. The *compaction* budget is still
-`COMPACT_BUDGET_BYTES`, a fixed byte count rather than the model's real
-window, so it compacts far too eagerly for a million-token model and
-not at all for a small one (`docs/reviews/pi-gap-tasklist.md`). Making
-the compaction budget follow the model's real window is what is left of
-G5.
+**The two bounds are now one.** The *model's* window is
+`turn::context_budget`, the per-model input ceiling: it covers this
+turn's question, the tool schemas and the conversation's earlier turns,
+admitted as a bounded suffix of whole exchanges. The *compaction*
+budget used to be `COMPACT_BUDGET_BYTES`, a fixed byte count over the
+journal rather than the model's real window, so it compacted far too
+eagerly for a million-token model and not at all for a small one
+(`docs/reviews/pi-gap-tasklist.md`). It is gone: the session summarises
+when the conversation it measured does not fit the model's window, and
+the range it names is the range that did not fit. A tool-heavy worker
+no longer pays a summary call per turn, because a tool's output is not
+part of the conversation the model reads and is not counted in it.
 
 ## Budgeting (core-owned, `eve_core::context`)
 
@@ -49,24 +54,31 @@ root marker — a degenerate config, still total). Given oldest-first
 selects the view:
 
 - Walk from the most recent event backward, admitting each event whose
-  byte sum still fits. **What this does not do is stop at the first
-  event that does not fit**, so the admitted set is not always a
-  suffix: a single oversized newest event leaves a hole, and older small
-  events behind it are still admitted. Concretely, with a budget of 50
-  over `[10, 100]` the window keeps the 10-byte oldest event and drops
-  the 100-byte newest one — a prefix, not a suffix. *(This corrects an
-  earlier draft, which said the view "is the admitted suffix" and cited
-  `selects_most_recent_fitting_suffix`; that describes the common case
-  where the newest events fit, not this one.)*
+  byte sum still fits. The walk **stops at the first event that does
+  not fit**: the admitted set is the newest fitting suffix, and the
+  older events are older still. It does not keep packing behind the
+  gap, and the reason is the same reason the conversation is admitted
+  whole — a hole in the view is a turn the model never saw, and a
+  summary covering the hole would claim a turn it never summarised.
+  *(This corrects an earlier draft, which said the view "is the
+  admitted suffix" and cited `selects_most_recent_fitting_suffix`;
+  that describes the common case where the newest events fit, not the
+  one where the newest event is too big. With a budget of 50 over
+  `[10, 100]` the walk now admits nothing and drops both — a suffix,
+  possibly empty.)*
 
-  The consequence is worth a decision rather than a footnote. The point
-  of a context window is that recent context wins, and the shape above
-  inverts that exactly when it matters most — a big recent tool output
-  followed by small older text drops the tool output and keeps the old
-  text. Whether the walk should stop at the first non-fitting event
-  (making the view a genuine newest-fitting suffix, and possibly empty)
-  or keep packing is a behaviour choice, not a wording fix, so it is
-  recorded here rather than changed.
+  **The walk policy was an open decision and is now decided.** The
+  decision was recorded here because the consequence was real, not
+  because it was a wording fix: "the point of a context window is that
+  recent context wins, and the shape above inverts that exactly when
+  it matters most — a big recent tool output followed by small older
+  text drops the tool output and keeps the old text". The suffix walk
+  is what ships, and `eve-core`'s tests pin it
+  (`the_walk_stops_at_the_first_event_that_does_not_fit` and
+  `a_protected_entry_is_admitted_behind_a_stopped_walk` in
+  `crates/eve-core/src/context.rs`, and
+  `the_admitted_ordinary_events_are_the_newest_fitting_suffix` in
+  `crates/eve-core/tests/context_window.rs`).
 - `protected` entries (turn markers, compaction summaries, and the
   session root) are always admitted even when the budget is blown —
   protection is about navigability, not size: an oversized input is
@@ -99,52 +111,55 @@ selects the view:
 Selection is pure: no I/O, no locks, no policy. Hosts feed it replayed
 facts; core returns which facts fit.
 
+**Where it is used now.** The loop does not select: the host names the
+range. The conversation's own bound does
+(`crates/eve-cli/src/history.rs`), with one `ContextEvent` per
+exchange so that an exchange is admitted whole.
+
 ## Compaction summaries (journaled provenance)
 
 A compaction summary is a `Custom` entry like any other, with schema
 `eve/loop-compact-v0` and plugin `eve-loop`:
 
 ```
-eve/loop-compact-v0\nfirst=<seq> last=<seq> branch=<id> bytes=<n>\n<summary>
+eve/loop-compact-v0\nfirst=<seq> last=<seq> branch=<id> bytes=<n> kind=<k>\n<summary>
 ```
 
 - `first..=last` is the covered sequence range (contiguous,
   session-wide); `bytes` is the covered byte total being summarized.
 
-  **That contiguity does not hold today**, and it is the same defect as
-  the selection walk above, seen from the provenance side. The
-  compaction walk takes every journal sequence *not* included in the
-  view, and writes `first`/`last` as the minimum and maximum of that
-  set. When the selection admits a hole, the candidates are not
-  contiguous and the header describes a range the summary never
-  covered. Concretely, over `[1:5, 2:100, 3:5, 4:100]` with a 50-byte
-  budget the view keeps `[1, 3]`, the candidates are `[2, 4]`, and the
-  header claims `first=2 last=4` — covering sequence 3, which was in
-  the view and was never summarized.
+  **The contiguity holds, and it holds for a different reason than it
+  used to.** The compaction walk used to take every journal sequence
+  *not* included in the view and write `first`/`last` as the minimum
+  and maximum of that set, so a hole in the view produced a header
+  describing a range the summary never covered — over
+  `[1:5, 2:100, 3:5, 4:100]` with a 50-byte budget the view kept
+  `[1, 3]`, the candidates were `[2, 4]`, and the header claimed
+  `first=2 last=4`, covering sequence 3, which was in the view and was
+  never summarized. That mattered because the "no summary already
+  covers this range" check reads the header: a sequence the header
+  claims but never summarized would be treated as already covered, so
+  its facts could be dropped without ever passing through a summary.
 
-  That matters because the "no summary already covers the dropped
-  prefix" check reads this range. A sequence the header claims but never
-  summarized would be treated as already covered, so its facts could be
-  dropped without ever passing through a summary. Fixing the selection
-  walk fixes this with it; recording it here so the two are not read as
-  independent. The shape is now reproducible — a single turn whose text
-  records alternate small, oversized, small, oversized hands the hook
-  `[2, 4]` and journals `first=2 last=4` with sequence 3 sitting inside
-  the claimed range
-  (`a_hole_in_the_view_yields_a_non_contiguous_summary_header`, which
-  measures the candidate set the hook actually received as well as the
-  header it wrote). It is a characterisation of this defect, not an
-  endorsement of the walk: the selection *policy* stays deliberately
-  unpinned (`every_event_is_either_included_or_dropped_and_never_both`
-  in `eve-core` records that the walk is an open decision), so **fixing
-  the walk has to move this fixture and this paragraph together**.
+  Two things changed together, as this document asked for. The
+  selection walk now stops at the first event that does not fit (see
+  "Budgeting" above), so a hole cannot be admitted; and the loop no
+  longer selects at all — the host names the range, and the loop covers
+  the said turns inside it. The header is written from the events the
+  policy was actually given, so it names what the summary stands for
+  (`the_summary_range_names_exactly_what_it_covered`).
+- `kind=` says what the summary is: `account` is the model's own words
+  and replaces the turns it covers; `ledger` is a coverage record and
+  replaces nothing. A header with no `kind=` is a ledger: the word did
+  not exist before accounts did.
 - The summary body is host-produced text, bounded like any admission
   (`max_output_bytes`); oversize summaries fail closed — the hook
   error path, not a truncated provenance claim.
-- Summaries are `protected` in every future selection, and custom
-  entries from other plugins are never eligible for coverage: only
-  the loop may summarize, and only message/admission/settlement/turn
-  facts fall inside a covered range. Foreign custom entries always
+- Only what was **said** is covered: the operator's lines, a
+  supervisor's steered lines, and the model's own answers. A call's
+  output, a plugin's custom entry and the loop's own markers are not
+  said, so no summary stands for them
+  (`only_what_was_said_is_covered`). Foreign custom entries always
   survive outside summaries
   (`foreign_custom_compaction_header_cannot_forge_coverage` — a custom
   entry wearing the compaction schema header is still not eligible,
@@ -154,38 +169,56 @@ eve/loop-compact-v0\nfirst=<seq> last=<seq> branch=<id> bytes=<n>\n<summary>
 
 ```rust
 trait CompactPolicy {
-    fn summarize(&mut self, covered: &[ContextEvent], detail: &[u8]) -> Result<Vec<u8>, String>;
+    fn kind(&self) -> SummaryKind;
+    fn detail_cap(&self) -> Option<u64>;
+    fn summarize(
+        &mut self,
+        covered: &[ContextEvent],
+        detail: &[u8],
+        previous: &[u8],
+    ) -> Result<Vec<u8>, String>;
 }
 ```
 
-- The loop calls the hook exactly when a turn's post-commit window
-  reports `dropped > 0` and no summary already covers the dropped
-  prefix. One hook call per turn at most; the hook sees event
-  metadata plus the covered payload bytes (`detail`, bounded by the
-  same admission cap — the hook never gets an unbounded dump).
-- Hook failure (error return) is ordinary: the turn still commits,
-  the next view falls back to protected-plus-tail, and the failure is
-  counted in `RunReport.compactions_failed`. No retry storm, no
-  blocked loop, no missing history — the dropped prefix stays
-  journaled and becomes eligible again next turn
-  (`failed_compaction_completes_with_history_intact`: three turns, the
-  first ineligible, two hook failures, `compactions_done == 0`, no
-  summary journaled, and the dense chain and record count unchanged).
-- `RunReport` gains `compactions_done` and `compactions_failed`.
-  Resume rebuilds nothing: the next `open` replays, the window is
-  recomputed from durable facts, and an already-journaled summary
-  suppresses re-compaction of its range (provenance survives restart)
-  (`resume_suppresses_recompaction_of_provenanced_range`). An oversize
-  summary fails closed rather than journaling truncated provenance
-  (`oversize_summary_fails_closed`), and an oversized input still
-  journals whole (`oversized_input_journals_whole_and_compacts`).
+- The **host names the range** (`AgentLoop::compact_range`), because the
+  host measured the conversation the model reads and knows which turns
+  did not fit the model's window. The loop owns the durable write and
+  the provenance. There is no budget inside the loop: a second measure
+  of the model's context would be a second truth, and the two would
+  drift.
+- `detail_cap` is how much history the policy may read. `None` means it
+  reads none of it — a ledger records the coverage and nothing about
+  what was said — and the whole range is covered. `Some(bytes)` is the
+  most it may read, and **only what it read is covered**: a summary
+  that stands for a turn it never saw would be a provenance claim
+  without evidence (`only_what_the_policy_read_is_covered`).
+- `previous` is the summary that already stands for the history before
+  this one, so the account describes the session rather than the slice
+  that fell out this time
+  (`the_previous_summary_is_handed_to_the_policy`).
+- Hook failure (error return) is ordinary: the history stays journaled,
+  the coverage is not extended, and the failure is counted in the pass's
+  report. No retry storm, no blocked loop, no missing history — the
+  turns stay in the conversation and the next pass covers them
+  (`a_failed_compaction_leaves_the_history_intact`: three turns, a
+  failing hook, `done == 0`, no summary journaled, and the dense chain
+  and record count unchanged).
+- Resume rebuilds nothing: the next `open` replays, the covered range
+  and the newest account are recovered from the journal, and an
+  already-journaled summary suppresses re-coverage of its range
+  (provenance survives restart)
+  (`a_covered_range_is_never_covered_twice`). An oversize summary
+  fails closed rather than journaling truncated provenance
+  (`an_oversize_summary_fails_closed`), and an oversized input still
+  journals whole (`a_named_range_is_covered_by_one_summary`).
 
 ## Branch context
 
-Selection walks session-wide sequence order across branches (branches
-are labels with ancestry, EVE-35): a fork's view includes the shared
-prefix tail it fits, and a summary covering `first..=last` covers both
-branches' facts in that range
+The range is named in session-wide sequence order across branches
+(branches are labels with ancestry, EVE-35): a fork sees the shared
+prefix and the already-provenanced range, and covers only its own new
+tail, and a summary covering `first..=last` covers both branches' facts
+in that range
 (`branch_context_shares_covered_prefix`). The summary header records
 the branch
 the loop was bound to when compacting — advisory, not a boundary.
@@ -193,21 +226,26 @@ the loop was bound to when compacting — advisory, not a boundary.
 ## Gates (no network, no paid calls)
 
 `crates/eve-loop/tests/compact.rs`, all against the real loop and a
-scripted provider: the oversized-input path
-(`oversized_input_journals_whole_and_compacts`), the branch-context
+scripted provider: the named-range path
+(`a_named_range_is_covered_by_one_summary`), the branch-context
 path (`branch_context_shares_covered_prefix`), the failed-compaction
-path (`failed_compaction_completes_with_history_intact`), the resume
-path (`resume_suppresses_recompaction_of_provenanced_range`), the
-oversize-summary refusal (`oversize_summary_fails_closed`), the
+path (`a_failed_compaction_leaves_the_history_intact`), the resume
+path (`a_covered_range_is_never_covered_twice`), the
+oversize-summary refusal (`an_oversize_summary_fails_closed`), the
 forged-coverage refusal
-(`foreign_custom_compaction_header_cannot_forge_coverage`), the
-on-demand summarisation entry point (`compact_now_summarizes_on_demand`),
-and the zero-turn bound (`zero_turn_bound_never_polls_provider`).
+(`foreign_custom_compaction_header_cannot_forge_coverage`), what is
+covered (`only_what_was_said_is_covered`,
+`only_what_the_policy_read_is_covered`,
+`the_summary_range_names_exactly_what_it_covered`), the on-demand
+entry point (`a_range_compaction_covers_what_it_was_given_once`), and
+the zero-turn bound (`zero_turn_bound_never_polls_provider`).
 Journal-intact proofs ride along in every case: `assert_dense_chain`
 requires the sequence chain to stay dense and the record counts are
 asserted exactly, so history is provably the same size before and
 after every compaction path. The core selection itself is unit-tested
 in `crates/eve-core/src/context.rs` (`selects_most_recent_fitting_suffix`,
 `protected_entries_always_admit_even_past_budget`,
-`zero_budget_admits_only_protected`), and the workspace-wide EVE-03
+`zero_budget_admits_only_protected`,
+`the_walk_stops_at_the_first_event_that_does_not_fit`), and the
+workspace-wide EVE-03
 gates and repeated default-parallel runs cover the rest.

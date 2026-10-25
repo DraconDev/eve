@@ -349,9 +349,11 @@ them are about Pi's side; the Eve column is unchanged.
    summary is written by the model against the same six headings
    (`crates/eve-cli/src/summary.rs`), it carries the one before it
    forward, and the model is given the account *instead of* the turns it
-   covers (`docs/design/model-context-v0.md`). What is still open is the
-   budget: Eve's compaction budget is a fixed byte count rather than
-   the model's real window.
+   covers (`docs/design/model-context-v0.md`). The budget is closed with
+   it: the session summarises when the conversation it measured does not
+   fit the model's window, the bound names the range it could not hold,
+   and that range is what the summary covers — so the schedule follows
+   the model rather than a fixed byte count over the journal.
 
 ## What this comparison is not
 

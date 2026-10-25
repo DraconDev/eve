@@ -1,13 +1,17 @@
 //! Context-window accounting is a partition: every event is included or
 //! dropped, never both and never neither.
 //!
-//! `ContextBudget::select` walks backward admitting what fits. *Which*
-//! events it admits is a policy question — whether the walk should stop
-//! at the first non-fitting event, or keep packing behind a hole, is
-//! recorded in `docs/design/context-budget-v0.md` as an open decision.
-//! This test deliberately does not pin that. It pins the part that must
-//! hold under any policy, and that the note does state: the view
-//! "degrades to protected-only rather than lying about coverage".
+//! `ContextBudget::select` walks backward admitting what fits, and it
+//! **stops at the first event that does not fit**: the view is the
+//! newest fitting suffix, not a packing with holes in it. That was an
+//! open decision once (`docs/design/context-budget-v0.md`); it is now
+//! decided, because a view with a hole in it is a view that skipped a
+//! turn — and a summary covering the hole would claim a turn it never
+//! summarized.
+//!
+//! This test pins the part that holds under any policy: the two sides
+//! partition the input, and the view degrades to protected-only rather
+//! than lying about coverage.
 //!
 //! "Not lying" is an accounting claim. `ContextWindow` reports what the
 //! view leaves out in two counters, and a compaction hook reads them to
@@ -113,4 +117,42 @@ fn the_partition_holds_across_a_spread_of_budgets() {
             "budget {max_bytes}: dropped bytes track the excluded events"
         );
     }
+}
+
+/// The admitted ordinary events are the newest fitting suffix.
+///
+/// The walk stops at the first event that does not fit, so the view
+/// never skips a turn to admit an older, smaller one behind it. A hole
+/// here would be a hole in the conversation: the model would be given
+/// an answer whose question it never saw.
+#[test]
+fn the_admitted_ordinary_events_are_the_newest_fitting_suffix() {
+    let events = vec![
+        event(2, false),
+        event(100, false),
+        event(5, false),
+        event(40, false),
+    ];
+    let window = ContextBudget { max_bytes: 50 }.select(&events);
+    let admitted: Vec<u64> = window
+        .included
+        .iter()
+        .filter(|e| !e.protected)
+        .map(|e| e.sequence.get())
+        .collect();
+    assert_eq!(
+        admitted,
+        vec![5, 40],
+        "the two newest fit, and the walk stops at the 100-byte event behind them"
+    );
+    let dropped: Vec<u64> = events
+        .iter()
+        .filter(|e| !e.protected && !window.included.contains(e))
+        .map(|e| e.sequence.get())
+        .collect();
+    assert_eq!(
+        dropped,
+        vec![2, 100],
+        "the dropped events are the oldest prefix, so a summary of them is contiguous"
+    );
 }
