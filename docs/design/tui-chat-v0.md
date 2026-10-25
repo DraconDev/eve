@@ -182,13 +182,18 @@ Top to bottom, recomputed every frame from the live area:
 4. Approval (auto, hidden when empty): the question and its risk
    marker, in as many rows as the question wraps to.
 5. Activity (1 line, hidden when empty): the run's live state, the row
-   directly above the composer.
-6. Input (3 minimum, bordered): current prompt draft with a visible
+   above the operator's queue.
+6. Queued (1 line, hidden when empty): the operator's own messages
+   waiting for the running turn — how many, the chord that takes them
+   back, and the newest one's first line. It is the row directly above
+   the composer, and it is **view state, not journal state**: the
+   journal records what was said, not what is pending.
+7. Input (3 minimum, bordered): current prompt draft with a visible
    caret, drawn at the view's char index by display width; the box grows
    with a wrapped draft — input is never truncated while the transcript
    still has rows to yield, and the caret goes with the text when the
    draft wraps onto a second row.
-7. Completion list (auto, hidden when closed): the candidates for the
+8. Completion list (auto, hidden when closed): the candidates for the
    token the caret is in, in rows of their own **directly below the
    composer** — the way the reference implementation's editor draws its
    own list, after its bottom border. The list never covers the
@@ -198,7 +203,7 @@ Top to bottom, recomputed every frame from the live area:
    while it is open. Its height is one function
    (`completion_list_height`) shared by the layout that gives it rows
    and the renderer that fills them.
-8. Status strip (0–2 lines, hidden when empty): the identity line, and
+9. Status strip (0–2 lines, hidden when empty): the identity line, and
    a state line when the state has a fact to say.
 
 Below ~8 rows the transcript may hit zero height; input and banner

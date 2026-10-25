@@ -2671,6 +2671,9 @@ impl ChatSession {
             return false;
         }
         let queued = std::mem::take(&mut self.pending_messages);
+        // The queue is empty now, so the row above the composer goes
+        // away with it.
+        self.view.set_queued(Vec::new());
         for text in queued {
             let result = self.submit_line(text, draw, pump);
             if result.quit {
@@ -2784,6 +2787,9 @@ impl ChatSession {
         }
         let queued = pending.join("\n\n");
         pending.clear();
+        // The queue is empty now, so the row above the composer goes
+        // away with it.
+        view.set_queued(Vec::new());
         let current = view.take_input();
         let combined = if current.trim().is_empty() {
             queued
@@ -2847,6 +2853,10 @@ impl ChatSession {
         }
         let count = pending.len() + 1;
         pending.push(text);
+        // The view carries the queue, so the row above the composer can
+        // show it: a queue the operator cannot see is a queue they
+        // cannot trust.
+        view.set_queued(pending.clone());
         // The line says what is waiting, not only how much: a queue
         // the operator cannot read is a queue they cannot trust. It
         // also names the chord that takes the queue back, because the
@@ -2998,6 +3008,8 @@ impl ChatSession {
         }
         let messages = std::mem::take(&mut self.pending_messages);
         let count = messages.len();
+        // The turn took them, so the row above the composer goes away.
+        self.view.set_queued(Vec::new());
         let excerpt: String = messages
             .first()
             .map(|text| text.lines().next().unwrap_or_default())
@@ -15018,6 +15030,33 @@ mod tests {
             "and the refused message is the operator's again"
         );
         assert!(chat.view.banner().is_some(), "with a reason on screen");
+    }
+
+    /// The operator's queued messages are visible in the view.
+    ///
+    /// A queue the operator cannot see is a queue they cannot trust: the
+    /// row above the composer is the queue, and the chord that takes it
+    /// back is named there. The recall empties it, and the row goes with
+    /// it.
+    #[test]
+    fn the_queued_messages_are_visible_in_the_view() {
+        let mut view = ChatView::new();
+        let mut pending = Vec::new();
+        for character in "and now the tests".chars() {
+            view.insert_char(character);
+        }
+        ChatSession::queue_pending_message(&mut view, &mut pending);
+        assert_eq!(
+            view.queued(),
+            ["and now the tests".to_string()],
+            "the queue is in the view, so the row can show it"
+        );
+
+        ChatSession::recall_pending_messages(&mut view, &mut pending);
+        assert!(
+            view.queued().is_empty(),
+            "the recalled queue is empty, and so is the row"
+        );
     }
 
     /// A cancelled turn hands the queued messages back.

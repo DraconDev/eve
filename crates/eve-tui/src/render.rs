@@ -32,6 +32,7 @@ pub(crate) fn draw(frame: &mut Frame, view: &SessionView, areas: Regions, roles:
     draw_permission(frame, view, areas.permission, roles);
     draw_banner(frame, view, areas.banner, roles);
     draw_activity(frame, view, areas.activity, roles);
+    draw_queued(frame, view, areas.queued, roles);
     draw_input(frame, view, areas.input, roles);
     draw_status(frame, view, areas.status, roles);
     // The completion list has rows of its own, directly below the
@@ -1199,6 +1200,73 @@ fn draw_activity(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Role
             elapsed,
             roles.system.resolve(Style::default()),
         ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The row for the operator's own messages waiting for the running
+/// turn.
+///
+/// The row is the queue: a queue the operator cannot see is a queue
+/// they cannot trust. It says how many are waiting, names the chord
+/// that takes them back, and shows the newest one's first line — the
+/// message the operator is most likely to want to change their mind
+/// about.
+///
+/// The row is **terminal-only**. The line surface's piped bytes are a
+/// contract, and a queue is a view of what is pending, not part of the
+/// conversation: painting it into a pipe would put a fact the journal
+/// cannot prove into the middle of a transcript.
+fn draw_queued(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let queued = view.queued();
+    if queued.is_empty() {
+        return;
+    }
+    let count = queued.len();
+    let label = if count == 1 { "message" } else { "messages" };
+    let chord = if count == 1 {
+        "alt+up takes it back"
+    } else {
+        "alt+up takes them back"
+    };
+    let newest = queued.last().map(String::as_str).unwrap_or_default();
+    let first_line = newest.lines().next().unwrap_or_default();
+    let width = usize::from(area.width);
+    // The count and the chord are the row's fixed part: they say that
+    // something is waiting and how to get it back. The excerpt gives up
+    // columns rather than either of them.
+    let fixed = display_width("queued")
+        + 1
+        + display_width(&count.to_string())
+        + 1
+        + display_width(label)
+        + 2
+        + display_width(chord);
+    let room = width.saturating_sub(fixed);
+    let excerpt = if room == 0 {
+        String::new()
+    } else {
+        fitted_activity(first_line, room)
+    };
+    let mut spans = vec![Span::styled(
+        "queued".to_string(),
+        roles.system.resolve(Style::default()),
+    )];
+    // The count is the state, and the state is the word the eye lands
+    // on: it is what the row is for.
+    spans.push(Span::styled(
+        format!(" {count} {label}"),
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(
+        format!("  {chord}"),
+        roles.system.resolve(Style::default()),
+    ));
+    if !excerpt.is_empty() {
+        spans.push(Span::raw(format!("  {excerpt}")));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }

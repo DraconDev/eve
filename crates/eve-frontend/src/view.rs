@@ -1571,6 +1571,17 @@ pub struct SessionView {
     /// `None` when the surface is idle: the row is the run's state,
     /// and there is no state to show when nothing is running.
     activity: Option<Activity>,
+    /// The operator's own messages waiting for the running turn.
+    ///
+    /// They are **view state, not journal state**: the journal records
+    /// what was said, not what is pending. A message that is waiting has
+    /// not reached the model yet, so a row that showed it as part of the
+    /// conversation would be a row the journal cannot prove.
+    ///
+    /// The row above the composer is where they are shown, because they
+    /// are the operator's words waiting for their own turn, and the
+    /// operator's eye is at the composer.
+    queued: Vec<String>,
     banner: Option<Banner>,
     permission: Option<PermissionPrompt>,
     status: Option<StatusSnapshot>,
@@ -1927,6 +1938,7 @@ impl Default for SessionView {
             results: Vec::new(),
             results_expanded: false,
             activity: None,
+            queued: Vec::new(),
             banner: None,
             permission: None,
             status: None,
@@ -2823,6 +2835,22 @@ impl SessionView {
             return None;
         }
         self.activity.as_ref()
+    }
+
+    /// The operator's messages waiting for the running turn.
+    ///
+    /// Empty when nothing is waiting: the row is the queue, and there
+    /// is no queue to show when the queue is empty.
+    pub fn queued(&self) -> &[String] {
+        &self.queued
+    }
+
+    /// Publishes the messages waiting for the running turn.
+    ///
+    /// The surface owns the queue and tells the view what is in it; the
+    /// view does not own the queue and does not decide when it changes.
+    pub fn set_queued(&mut self, messages: Vec<String>) {
+        self.queued = messages;
     }
 
     /// The run's live state, whether or not the frame shows it.

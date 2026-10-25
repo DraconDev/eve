@@ -194,9 +194,9 @@ does not repeat them. Already on record, and **not** re-filed here:
 | The key set is fixed; there is no printable map of actions | the same, #2 |
 | The masked key prompt is on the line surface, not the default one | the same, #3 |
 | No shell completion script | the same, #4 |
-| No images, no transcript search, no queued follow-up, no `@` picker | the same, #5 |
+| No images, no transcript search, no `@` picker — the queued follow-up has since landed | the same, #5 |
 | Session forking | the same, §Next moves #5 |
-| Input during a turn is not concurrent with execution (T03/T04) | `docs/design/pi-terminal-parity.md` |
+| Input during a turn is not concurrent with execution (T03/T04) — the queued follow-up has since landed | `docs/design/pi-terminal-parity.md` |
 | Ctrl+G is unmapped; the composer is a line editor | the same, the composer row |
 | The live row carries no duration, and the line loop prints nothing while a turn runs | `docs/reviews/tui-visibility-review.md` |
 | The visibility defects V1–V3 (the run's state, the call's subject, the refusal's reason) — **closed** | the same, and `docs/design/pi-terminal-parity.md` T17 |
@@ -461,7 +461,7 @@ readable as evidence rather than as an absence:
 ### The gates
 
 ```sh
-cargo test --workspace --locked --offline   # 2016 tests
+cargo test --workspace --locked --offline   # 2018 tests
 for gate in fmt check clippy msrv lints; do
     bash scripts/verify.sh "$gate"
 done

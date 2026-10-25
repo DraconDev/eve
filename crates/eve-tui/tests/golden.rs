@@ -210,6 +210,26 @@ fn states() -> Vec<State> {
             roles: None,
         },
         State {
+            name: "queued",
+            intent: "the operator's own messages waiting for the running turn: how many, the chord that takes them back, and the newest one's first line",
+            build: || {
+                let mut view = SessionView::new();
+                view.push_user("run the tests");
+                view.set_activity_with_clock(
+                    ActivityPhase::Running,
+                    Some("bash/run  cargo test --workspace".to_string()),
+                    0,
+                );
+                view.set_queued(vec![
+                    "and now the integration tests".to_string(),
+                    "then look at the slow one".to_string(),
+                ]);
+                view
+            },
+            width: None,
+            roles: None,
+        },
+        State {
             name: "activity-narrow",
             intent: "the live state at 60 columns: the subject gives up columns, the clock and the elapsed time do not",
             build: || {
