@@ -582,6 +582,42 @@ impl TurnTree {
     }
 }
 
+/// What a compaction summary is.
+///
+/// An **account** is the model's own account of the history it covers:
+/// the turns it stands for are not sent again, because the account says
+/// what they said. A **ledger** records only the coverage — how much
+/// was elided, not what was said — so the turns it covers are still
+/// worth sending, and a ledger is what a session with no model to ask
+/// writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryKind {
+    Account,
+    Ledger,
+}
+
+impl SummaryKind {
+    /// The word the summary header carries.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Account => "account",
+            Self::Ledger => "ledger",
+        }
+    }
+
+    /// The word a summary header carries, read back.
+    ///
+    /// A header with no word is a ledger: the word did not exist before
+    /// accounts did, and a summary that predates the distinction
+    /// covered its history with a count and nothing else.
+    pub fn from_word(word: &str) -> Self {
+        match word {
+            "account" => Self::Account,
+            _ => Self::Ledger,
+        }
+    }
+}
+
 /// Host-owned compaction policy (EVE-36). Called at most once per
 /// committed turn, exactly when the post-commit context window leaves
 /// eligible history out of view. `covered` is the dropped eligible
@@ -589,16 +625,35 @@ impl TurnTree {
 /// the turn admission cap. Failure is ordinary — the loop counts it
 /// and continues — so policies must fail closed, never partial.
 pub trait CompactPolicy: core::fmt::Debug {
-    fn summarize(&mut self, covered: &[ContextEvent], detail: &[u8]) -> Result<Vec<u8>, String>;
+    /// What kind of summary this policy writes.
+    fn kind(&self) -> SummaryKind;
+
+    /// Writes the summary that stands for the history `covered` names.
+    ///
+    /// `previous` is the summary that already stands for the history
+    /// *before* `covered` — empty when there is none. A policy that
+    /// writes prose needs it: each pass covers only the slice that fell
+    /// out this time, so without the previous summary the account would
+    /// describe one turn instead of the session. A policy that writes a
+    /// ledger may ignore it.
+    fn summarize(
+        &mut self,
+        covered: &[ContextEvent],
+        detail: &[u8],
+        previous: &[u8],
+    ) -> Result<Vec<u8>, String>;
 }
 
-/// Live compaction state: budget, host policy, and the highest covered
+/// Live compaction state: budget, host policy, the highest covered
 /// sequence (recovered from journaled summaries at attach, so resume
-/// never re-compacts a provenanced range).
+/// never re-compacts a provenanced range), and the summary that stands
+/// for the history covered so far (recovered the same way, so a
+/// resumed session's next summary carries the earlier one forward).
 struct Compactor {
     budget: ContextBudget,
     policy: Box<dyn CompactPolicy>,
     covered_through: Option<Sequence>,
+    last_summary: Vec<u8>,
 }
 
 impl core::fmt::Debug for Compactor {
@@ -708,14 +763,18 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
 
     /// Attaches context budgeting with a host compaction policy. Recovers
     /// the highest journaled summary coverage, so a resumed session never
-    /// re-compacts a provenanced range. No budget without this call: the
-    /// loop journals everything and compacts nothing by default.
+    /// re-compacts a provenanced range, and the summary that stands for
+    /// the covered history, so the next one carries it forward instead of
+    /// describing only the slice that fell out this time. No budget
+    /// without this call: the loop journals everything and compacts
+    /// nothing by default.
     pub fn with_compaction(
         mut self,
         budget: ContextBudget,
         policy: Box<dyn CompactPolicy>,
     ) -> Result<Self, WriterError> {
         let mut covered_through = None;
+        let mut last_account: Option<(u64, Vec<u8>)> = None;
         self.writer.replay(|item| {
             if let ReplayItem::Record(record) = item {
                 let event = record.event();
@@ -728,6 +787,23 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
                         if covered_through.is_none_or(|high: Sequence| last.get() > high.get()) {
                             covered_through = Some(last);
                         }
+                        // The newest account is the account: it was
+                        // written with the one before it. A ledger says
+                        // how much was elided and nothing about what, so
+                        // it is not carried forward — there is nothing
+                        // in it to carry.
+                        if parse_compact_kind(&event.payload) == SummaryKind::Account
+                            && last_account
+                                .as_ref()
+                                .is_none_or(|(high, _)| last.get() > *high)
+                        {
+                            last_account = Some((
+                                last.get(),
+                                parse_compact_summary(&event.payload)
+                                    .map(<[u8]>::to_vec)
+                                    .unwrap_or_default(),
+                            ));
+                        }
                     }
                 }
             }
@@ -737,6 +813,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             budget,
             policy,
             covered_through,
+            last_summary: last_account.map(|(_, body)| body).unwrap_or_default(),
         });
         Ok(self)
     }
@@ -1115,12 +1192,21 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         let first = candidates.first().expect("guarded non-empty").sequence;
         let last = candidates.last().expect("guarded non-empty").sequence;
         let bytes: u64 = candidates.iter().map(|e| e.bytes).sum();
+        // The summary that already stands for the history before this
+        // one. The policy carries it forward, so each pass describes the
+        // session rather than the slice that fell out this time.
+        let previous = self
+            .compactor
+            .as_ref()
+            .expect("attached above")
+            .last_summary
+            .clone();
         let summary = match self
             .compactor
             .as_mut()
             .expect("attached above")
             .policy
-            .summarize(&candidates, &detail)
+            .summarize(&candidates, &detail, &previous)
         {
             Ok(summary) => summary,
             Err(_) => {
@@ -1135,21 +1221,29 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             return Ok(());
         }
         let header = format!(
-            "first={} last={} branch={} bytes={}",
+            "first={} last={} branch={} bytes={} kind={}",
             first.get(),
             last.get(),
             self.branch,
-            bytes
+            bytes,
+            self.compactor
+                .as_ref()
+                .expect("attached above")
+                .policy
+                .kind()
+                .word()
         );
         let mut payload = header.into_bytes();
         payload.push(b'\n');
         payload.extend_from_slice(&summary);
         match self.append_custom(COMPACTION_SCHEMA, payload) {
             Ok(_) => {
-                self.compactor
-                    .as_mut()
-                    .expect("attached above")
-                    .covered_through = Some(last);
+                let compactor = self.compactor.as_mut().expect("attached above");
+                compactor.covered_through = Some(last);
+                // The summary that stands for the history covered so
+                // far: the next pass carries it forward, so the account
+                // grows instead of restarting.
+                compactor.last_summary = summary;
                 report.compactions_done += 1;
                 Ok(())
             }
@@ -1583,7 +1677,7 @@ fn scan_turn_markers(
     Ok((count, last))
 }
 
-/// Compaction summaries are `"<schema>\nfirst=<a> last=<b> branch=<id> bytes=<n>\n<summary>"`.
+/// Compaction summaries are `"<schema>\nfirst=<a> last=<b> branch=<id> bytes=<n> kind=<k>\n<summary>"`.
 fn is_compact_summary(payload: &[u8]) -> bool {
     payload
         .strip_prefix(COMPACTION_SCHEMA.as_bytes())
@@ -1608,6 +1702,41 @@ fn parse_compact_last(payload: &[u8]) -> Option<Sequence> {
         }
     }
     None
+}
+
+/// The kind a summary payload carries.
+///
+/// A header with no kind is a ledger: the word did not exist before
+/// accounts did, and a summary that predates the distinction covered
+/// its history with a count and nothing else.
+fn parse_compact_kind(payload: &[u8]) -> SummaryKind {
+    let Some(body) = payload
+        .strip_prefix(COMPACTION_SCHEMA.as_bytes())
+        .and_then(|body| body.strip_prefix(b"\n"))
+    else {
+        return SummaryKind::Ledger;
+    };
+    let header = body.split(|byte| *byte == b'\n').next().unwrap_or_default();
+    core::str::from_utf8(header)
+        .ok()
+        .and_then(|text| {
+            text.split(' ')
+                .find_map(|field| field.strip_prefix("kind="))
+                .map(SummaryKind::from_word)
+        })
+        .unwrap_or(SummaryKind::Ledger)
+}
+
+/// The summary text of a summary payload — everything after the header
+/// line. `None` when the payload has no summary body: a header with no
+/// body is a coverage claim with nothing behind it, and a policy that
+/// carries accounts forward must not mistake it for one.
+fn parse_compact_summary(payload: &[u8]) -> Option<&[u8]> {
+    let body = payload
+        .strip_prefix(COMPACTION_SCHEMA.as_bytes())?
+        .strip_prefix(b"\n")?;
+    let at = body.iter().position(|byte| *byte == b'\n')?;
+    Some(&body[at + 1..])
 }
 
 /// Turn-marker payloads are `"<schema>\nturn=<N> outcome=<word> parent=<p>"`.

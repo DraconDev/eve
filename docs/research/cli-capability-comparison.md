@@ -337,15 +337,21 @@ them are about Pi's side; the Eve column is unchanged.
    ordinary way an operator searches a conversation. The transcript
    search gap below stands, and the field's other members should be
    re-read for the same feature before this row is trusted.
-5. **A gap this comparison missed entirely: compaction.** Eve compacts
-   and Pi compacts, so the row looks like parity — but Eve's policy
-   makes no model call and elides the covered prefix's payload
-   (`crates/eve-cli/src/session.rs:1198-1213`), so the model is left
-   knowing only how many bytes it can no longer read, while Pi's
-   summary names the goal, the decisions and the next steps
-   (`src/core/compaction/compaction.ts:507-538`). This is the one gap
-   in the field comparison that can lose a session's meaning rather
-   than its convenience, and it is G5 in the tasklist.
+5. **A gap this comparison missed entirely: compaction — now closed.**
+   Eve compacts and Pi compacts, so the row looks like parity — but
+   Eve's policy *used to* make no model call and elide the covered
+   prefix's payload, so the model was left knowing only how many bytes
+   it can no longer read, while Pi's summary names the goal, the
+   decisions and the next steps
+   (`src/core/compaction/compaction.ts:507-538`). That was the one gap
+   in the field comparison that could lose a session's meaning rather
+   than its convenience, and it is G5 in the tasklist. It is closed: the
+   summary is written by the model against the same six headings
+   (`crates/eve-cli/src/summary.rs`), it carries the one before it
+   forward, and the model is given the account *instead of* the turns it
+   covers (`docs/design/model-context-v0.md`). What is still open is the
+   budget: Eve's compaction budget is a fixed byte count rather than
+   the model's real window.
 
 ## What this comparison is not
 

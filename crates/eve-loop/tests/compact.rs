@@ -10,7 +10,7 @@ use eve_core::writer::WriteMode;
 use eve_core::{BranchId, EventKind, SessionId};
 use eve_loop::{
     AgentLoop, CompactPolicy, ExecutorCtx, LoopConfig, Provider, ProviderEvent, RunOutcome,
-    ToolError, ToolExecutor, COMPACTION_SCHEMA,
+    SummaryKind, ToolError, ToolExecutor, COMPACTION_SCHEMA,
 };
 use eve_plugin_api::approval::{ApprovalPolicy, PolicyRule, ToolCatalog};
 use std::collections::VecDeque;
@@ -70,7 +70,16 @@ struct ScriptPolicy {
 }
 
 impl CompactPolicy for ScriptPolicy {
-    fn summarize(&mut self, covered: &[ContextEvent], _detail: &[u8]) -> Result<Vec<u8>, String> {
+    fn kind(&self) -> SummaryKind {
+        SummaryKind::Account
+    }
+
+    fn summarize(
+        &mut self,
+        covered: &[ContextEvent],
+        _detail: &[u8],
+        _previous: &[u8],
+    ) -> Result<Vec<u8>, String> {
         self.covered
             .push(covered.iter().map(|e| e.sequence.get()).collect());
         Ok(b"covered history summarized".to_vec())
@@ -82,7 +91,16 @@ impl CompactPolicy for ScriptPolicy {
 struct FailPolicy;
 
 impl CompactPolicy for FailPolicy {
-    fn summarize(&mut self, _covered: &[ContextEvent], _detail: &[u8]) -> Result<Vec<u8>, String> {
+    fn kind(&self) -> SummaryKind {
+        SummaryKind::Account
+    }
+
+    fn summarize(
+        &mut self,
+        _covered: &[ContextEvent],
+        _detail: &[u8],
+        _previous: &[u8],
+    ) -> Result<Vec<u8>, String> {
         Err("hook down".to_string())
     }
 }
@@ -93,7 +111,16 @@ impl CompactPolicy for FailPolicy {
 struct BigPolicy;
 
 impl CompactPolicy for BigPolicy {
-    fn summarize(&mut self, _covered: &[ContextEvent], _detail: &[u8]) -> Result<Vec<u8>, String> {
+    fn kind(&self) -> SummaryKind {
+        SummaryKind::Account
+    }
+
+    fn summarize(
+        &mut self,
+        _covered: &[ContextEvent],
+        _detail: &[u8],
+        _previous: &[u8],
+    ) -> Result<Vec<u8>, String> {
         Ok(vec![b'x'; 4096])
     }
 }
@@ -384,6 +411,192 @@ fn resume_suppresses_recompaction_of_provenanced_range() {
     );
 }
 
+/// Policy that records the summary it was handed and writes one that
+/// carries it forward.
+#[derive(Debug, Clone, Default)]
+struct CarryPolicy {
+    seen: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+}
+
+impl CompactPolicy for CarryPolicy {
+    fn kind(&self) -> SummaryKind {
+        SummaryKind::Account
+    }
+
+    fn summarize(
+        &mut self,
+        _covered: &[ContextEvent],
+        _detail: &[u8],
+        previous: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        self.seen.borrow_mut().push(previous.to_vec());
+        let mut summary = b"account: ".to_vec();
+        summary.extend_from_slice(previous);
+        Ok(summary)
+    }
+}
+
+/// The summary so far is handed to the policy, so the account grows
+/// instead of restarting.
+///
+/// Each pass covers only the slice that fell out this time. A policy
+/// that writes prose has to be given the earlier summary, or the
+/// summary describes one turn instead of the session.
+#[test]
+fn the_previous_summary_is_handed_to_the_policy() {
+    let dir = root("carry");
+    let set_dir = dir.join("run.segments");
+    let seen: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut loop1 = open_loop(
+        &set_dir,
+        branch("b"),
+        16,
+        Box::new(CarryPolicy {
+            seen: std::rc::Rc::clone(&seen),
+        }),
+        turns(&[b"one", b"two"]),
+    );
+    let report = loop1.run(0).expect("first run completes");
+    assert_eq!(report.compactions_done, 1, "the first pass compacts");
+    drop(loop1);
+
+    let mut loop2 = open_loop(
+        &set_dir,
+        branch("b"),
+        16,
+        Box::new(CarryPolicy {
+            seen: std::rc::Rc::clone(&seen),
+        }),
+        turns(&[b"three"]),
+    );
+    let report = loop2.run(0).expect("resume completes");
+    assert_eq!(report.compactions_done, 1, "the second pass compacts");
+    drop(loop2);
+
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 2, "the policy was asked twice: {seen:?}");
+    assert!(
+        seen[0].is_empty(),
+        "the first pass has no summary to carry: {seen:?}"
+    );
+    assert!(
+        seen[1].starts_with(b"account: "),
+        "the second pass is handed the first summary: {seen:?}"
+    );
+}
+
+/// A resumed session's policy is handed the summary the journal kept.
+///
+/// The account is durable: a session that restarts does not restart the
+/// story, it continues it.
+#[test]
+fn a_resumed_policy_is_handed_the_journalled_summary() {
+    let dir = root("carry-resume");
+    let set_dir = dir.join("run.segments");
+    let seen: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut loop1 = open_loop(
+        &set_dir,
+        branch("b"),
+        16,
+        Box::new(CarryPolicy {
+            seen: std::rc::Rc::clone(&seen),
+        }),
+        turns(&[b"one", b"two"]),
+    );
+    let report = loop1.run(0).expect("first run completes");
+    assert_eq!(report.compactions_done, 1, "the first pass compacts");
+    drop(loop1);
+
+    let mut loop2 = open_loop(
+        &set_dir,
+        branch("b"),
+        16,
+        Box::new(CarryPolicy {
+            seen: std::rc::Rc::clone(&seen),
+        }),
+        turns(&[b"three"]),
+    );
+    let report = loop2.run(0).expect("resume completes");
+    assert_eq!(report.compactions_done, 1, "the resumed pass compacts");
+    drop(loop2);
+
+    let seen = seen.borrow();
+    let last = seen.last().expect("the policy was asked");
+    assert!(
+        last.starts_with(b"account: "),
+        "the resumed policy was handed the journalled summary: {seen:?}"
+    );
+}
+
+/// Policy that writes a ledger: a coverage record, not an account.
+#[derive(Debug, Clone, Default)]
+struct LedgerPolicy {
+    seen: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+}
+
+impl CompactPolicy for LedgerPolicy {
+    fn kind(&self) -> SummaryKind {
+        SummaryKind::Ledger
+    }
+
+    fn summarize(
+        &mut self,
+        _covered: &[ContextEvent],
+        _detail: &[u8],
+        previous: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        self.seen.borrow_mut().push(previous.to_vec());
+        Ok(b"ledger: nothing said".to_vec())
+    }
+}
+
+/// A ledger is not carried forward.
+///
+/// It says how much was elided and nothing about what, so there is
+/// nothing in it to carry: the next account starts from the history,
+/// not from a count.
+#[test]
+fn a_ledger_is_not_carried_forward() {
+    let dir = root("ledger-carry");
+    let set_dir = dir.join("run.segments");
+    let seen: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut loop1 = open_loop(
+        &set_dir,
+        branch("b"),
+        16,
+        Box::new(LedgerPolicy {
+            seen: std::rc::Rc::clone(&seen),
+        }),
+        turns(&[b"one", b"two"]),
+    );
+    let report = loop1.run(0).expect("first run completes");
+    assert_eq!(report.compactions_done, 1, "the first pass compacts");
+    drop(loop1);
+
+    let mut loop2 = open_loop(
+        &set_dir,
+        branch("b"),
+        16,
+        Box::new(LedgerPolicy {
+            seen: std::rc::Rc::clone(&seen),
+        }),
+        turns(&[b"three"]),
+    );
+    let report = loop2.run(0).expect("resume completes");
+    assert_eq!(report.compactions_done, 1, "the resumed pass compacts");
+    drop(loop2);
+
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 2, "the policy was asked twice: {seen:?}");
+    assert!(
+        seen[1].is_empty(),
+        "a ledger is not carried forward: {seen:?}"
+    );
+}
+
 #[test]
 fn zero_turn_bound_never_polls_provider() {
     let dir = root("zero-turns");
@@ -617,7 +830,16 @@ struct RecordingPolicy {
 }
 
 impl CompactPolicy for RecordingPolicy {
-    fn summarize(&mut self, covered: &[ContextEvent], _detail: &[u8]) -> Result<Vec<u8>, String> {
+    fn kind(&self) -> SummaryKind {
+        SummaryKind::Account
+    }
+
+    fn summarize(
+        &mut self,
+        covered: &[ContextEvent],
+        _detail: &[u8],
+        _previous: &[u8],
+    ) -> Result<Vec<u8>, String> {
         self.seen
             .borrow_mut()
             .push(covered.iter().map(|e| e.sequence.get()).collect());

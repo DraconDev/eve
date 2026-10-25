@@ -11,31 +11,35 @@ here check exactly that).
 **What the bounded view actually bounds — corrected against the code.**
 An earlier draft of this document opened "Model context is a bounded
 view over history, never history itself", which describes an intent
-the shipped loop does not implement. In `eve-loop` the
+the shipped loop did not implement. In `eve-loop` the
 `ContextBudget` is consumed in exactly one place: `maybe_compact`,
 *after* the turn commits, to decide whether `dropped > 0` means
-compaction is due. The selected window is not fed to the provider —
+compaction is due. The selected window was not fed to the provider —
 nothing between `budget.select(&events)` and the compactor's
-candidates reads `window.included` except the dropped-prefix walk that
-builds the hook's `detail`. So today the bound governs *when the
-session summarizes*, not the bytes handed to a model; the turn's own
-`max_turn_bytes` and the admission bound are the byte caps actually in
-force on a turn. A future change that routes the window into the
-provider request would make the original sentence true, and would have
-to say so here first.
+candidates read `window.included` except the dropped-prefix walk that
+builds the hook's `detail`. So the bound governed *when the session
+summarizes*, not the bytes handed to a model; the turn's own
+`max_turn_bytes` and the admission bound were the byte caps actually in
+force on a turn.
 
-**What *does* bound the bytes handed to a model is a different bound.**
-The model's input ceiling (`turn::context_budget`) now covers the whole
-request: this turn's question, the tool schemas, and the
-conversation's earlier turns, admitted as a bounded suffix of whole
-exchanges (`docs/design/model-context-v0.md`). That bound is a *model*
-bound, not this one: it says how much the provider can be sent, while
-`ContextBudget` says how much of the journal is eligible to be
-summarized. The two are independent, and the summary this budget
-produces still does not reach the model — so what the model loses when
-the conversation no longer fits is still lost. Making the summary
-stand in for the elided history is the other half of G5, and it would
-have to change this section too.
+**That has changed, and this section has to say so.** The window is now
+fed to the provider: the model's conversation is the journal's turns
+with the covered prefix replaced by the summary that stands for it
+(`docs/design/model-context-v0.md`). What the compaction covers and
+what the model is given are the same range, so the summary is not a
+receipt — it is what the model reads instead of the history it
+summarises, and it is the model's own words.
+
+**The two bounds are still different, and the gap that is left is
+narrower.** The *model's* window is `turn::context_budget`, the
+per-model input ceiling: it covers this turn's question, the tool
+schemas and the conversation's earlier turns, admitted as a bounded
+suffix of whole exchanges. The *compaction* budget is still
+`COMPACT_BUDGET_BYTES`, a fixed byte count rather than the model's real
+window, so it compacts far too eagerly for a million-token model and
+not at all for a small one (`docs/reviews/pi-gap-tasklist.md`). Making
+the compaction budget follow the model's real window is what is left of
+G5.
 
 ## Budgeting (core-owned, `eve_core::context`)
 

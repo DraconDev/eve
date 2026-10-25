@@ -34,6 +34,7 @@ mod session;
 mod share;
 mod steer;
 mod stop;
+mod summary;
 mod tui;
 mod turn;
 mod worktree;

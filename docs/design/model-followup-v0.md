@@ -44,8 +44,8 @@ driver over the existing adapter, journal, and approval seams.
 3. **History assembly.** The follow-up request is the prior
    conversation plus, in order: this turn's question, the assistant
    turn (text plus the wire tool calls it made), then one tool message
-   per result. The prior conversation is the transcript's own
-   exchanges, bounded so the request still fits the model's window
+   per result. The prior conversation is the journal's own exchanges,
+   bounded so the request still fits the model's window
    (`docs/design/model-context-v0.md`); before that change this clause
    said "the prior conversation" and meant only this turn's question.
    `ChatMessage` gains `tool_call_id: Option<String>` for tool

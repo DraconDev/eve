@@ -968,7 +968,7 @@ fn builtin_specs() -> Vec<CommandSpec> {
             &[],
             CommandCategory::Navigation,
             CommandSurface::Session,
-            "compact eligible journal history",
+            "compact eligible history — the model writes the summary",
             "/compact",
         ),
         spec(

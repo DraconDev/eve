@@ -1200,33 +1200,11 @@ fn decode_command(args: &[u8]) -> Result<String, &'static str> {
     Ok(value)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct LiveProvider {
     pub(crate) name: String,
     pub(crate) model: String,
     pub(crate) adapter: eve_provider::OpenAiAdapter,
-}
-
-/// Factual compaction policy for chat: no model call, just a coverage
-/// ledger (which sequences this summary covers and their byte size).
-/// Original frames stay journaled — the summary marks coverage for
-/// `/resume` rebuilds, it never replaces history.
-#[derive(Debug, Default)]
-struct FactualPolicy;
-
-impl eve_loop::CompactPolicy for FactualPolicy {
-    fn summarize(
-        &mut self,
-        covered: &[eve_core::context::ContextEvent],
-        _detail: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        let bytes: u64 = covered.iter().map(|event| event.bytes).sum();
-        Ok(format!(
-            "factual coverage: {} event(s), {bytes} byte(s); payload detail elided in v0 chat",
-            covered.len()
-        )
-        .into_bytes())
-    }
 }
 
 /// Journaled history outgrows this before `/compact` (or the
@@ -2569,6 +2547,18 @@ impl ChatSession {
         self.agent_loop.reset_cancel();
     }
 
+    /// The session's live provider, and the compaction policy's share
+    /// of it.
+    ///
+    /// The summary is written by the model that reads it back, so the
+    /// policy holds the same provider — and a `/model` switch has to
+    /// reach it, or the summary would be written by the model the
+    /// session left.
+    fn set_live(&mut self, live: Option<LiveProvider>) {
+        self.live = live.clone();
+        *self.live_handle.borrow_mut() = live;
+    }
+
     /// Submits one line, exactly as the `Enter` key would.
     ///
     /// The queue delivers its messages through here, so a message the
@@ -3621,6 +3611,13 @@ pub(crate) struct ChatSession {
     queue: Rc<RefCell<VecDeque<ProviderEvent>>>,
     agent_loop: AgentLoop<QueueProvider, ChatExecutor>,
     live: Option<LiveProvider>,
+    /// The live provider, shared with the compaction policy.
+    ///
+    /// The summary is written by the model that reads it back, so the
+    /// policy holds the same provider — and a `/model` switch has to
+    /// reach it, or the summary would be written by the model the
+    /// session left.
+    live_handle: Rc<RefCell<Option<LiveProvider>>>,
     /// What the live provider's last turn proved about it, so nothing
     /// claims a liveness a failure disproved. `None` means untested
     /// this process or freshly working — both honest.
@@ -3949,6 +3946,9 @@ impl ChatSession {
         // until `/share import` stages them.
         let mcp: SharedMcp = Rc::new(RefCell::new(BTreeMap::new()));
         let share: SharedShare = Rc::new(RefCell::new(BTreeMap::new()));
+        // The live provider, shared with the compaction policy: the
+        // summary is written by the model that reads it back.
+        let live_handle: Rc<RefCell<Option<LiveProvider>>> = Rc::new(RefCell::new(live.clone()));
         let agent_loop = Self::open_loop(
             root,
             &Self::initial_session_id(),
@@ -3963,6 +3963,7 @@ impl ChatSession {
             active_loadout,
             &mcp,
             &share,
+            &live_handle,
         )?;
         let recovery_notice = agent_loop.recovery_notice();
         let goals = Some(open_goal_ledger(root)?);
@@ -4011,6 +4012,7 @@ impl ChatSession {
             queue,
             agent_loop,
             live,
+            live_handle: Rc::clone(&live_handle),
             live_failure: None,
             pending_provider: None,
             start_snapshot: None,
@@ -5028,9 +5030,10 @@ impl ChatSession {
     }
 
     /// Builds the chat loop over `root/segments`: the two-tool host
-    /// catalog, default-allow policy, factual compaction. Shared by
-    /// fresh opens and checkpoint restores — one construction path,
-    /// so a restored loop behaves exactly like a reopened session.
+    /// catalog, default-allow policy, the model's own compaction
+    /// summary. Shared by fresh opens and checkpoint restores — one
+    /// construction path, so a restored loop behaves exactly like a
+    /// reopened session.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn open_loop(
@@ -5047,6 +5050,7 @@ impl ChatSession {
         loadout: Option<ActiveLoadout>,
         mcp: &SharedMcp,
         share: &SharedShare,
+        live_handle: &Rc<RefCell<Option<LiveProvider>>>,
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         Self::open_loop_direct(
             root,
@@ -5062,6 +5066,7 @@ impl ChatSession {
             loadout,
             mcp,
             share,
+            live_handle,
         )
     }
 
@@ -5110,6 +5115,7 @@ impl ChatSession {
             None,
             &self.mcp,
             &self.share,
+            &self.live_handle,
         );
         let parked = match parked {
             Ok(parked) => parked,
@@ -5134,6 +5140,7 @@ impl ChatSession {
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
+            &self.live_handle,
         );
         let _ = std::fs::remove_dir_all(&park);
         match fresh {
@@ -5167,6 +5174,7 @@ impl ChatSession {
         loadout_root: Option<&Path>,
         mcp: &SharedMcp,
         share: &SharedShare,
+        live_handle: &Rc<RefCell<Option<LiveProvider>>>,
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         let start = std::time::Instant::now();
         loop {
@@ -5203,6 +5211,7 @@ impl ChatSession {
                 loadout,
                 mcp,
                 share,
+                live_handle,
             ) {
                 Ok(loop_) => return Ok(loop_),
                 Err(error)
@@ -5240,6 +5249,7 @@ impl ChatSession {
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
+            &self.live_handle,
         )
     }
 
@@ -5393,6 +5403,7 @@ impl ChatSession {
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
+            &self.live_handle,
         ) {
             Ok(loop_) => Ok((root, loop_, queue)),
             Err(error) => {
@@ -5417,6 +5428,7 @@ impl ChatSession {
         loadout: Option<ActiveLoadout>,
         mcp: &SharedMcp,
         share: &SharedShare,
+        live_handle: &Rc<RefCell<Option<LiveProvider>>>,
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         use eve_core::segments::AdmissionConfig;
         // The session a root journals into is the one the first
@@ -5512,7 +5524,10 @@ impl ChatSession {
             eve_core::context::ContextBudget {
                 max_bytes: COMPACT_BUDGET_BYTES,
             },
-            Box::new(FactualPolicy),
+            // The summary is the model's own account of what was said:
+            // a byte count says how much was elided and nothing about
+            // what, and the model is the only one that can say what.
+            Box::new(crate::summary::ModelPolicy::new(Rc::clone(live_handle))),
         )
         .map_err(|error| format!("compaction attach failed: {error}"))
     }
@@ -6062,40 +6077,36 @@ impl ChatSession {
         quit
     }
 
-    /// The conversation the model is given: the turns before this one.
+    /// The conversation the model is given: the journal's own turns.
     ///
     /// A worker that forgets its own decision is a worker that repeats
     /// it, so the model is told the conversation so far rather than one
     /// line at a time.
     ///
-    /// The history is **bounded**: this turn's request and the tool
-    /// schemas take their share of the model's window first — they are
-    /// what the turn is about — and what is left is what the earlier
-    /// turns may have. The bound drops the oldest exchanges whole.
+    /// It is read from the journal, so a session that restarts gives the
+    /// model the same conversation it had before: the conversation is
+    /// what was written down.
+    fn model_conversation(&self) -> crate::history::Conversation {
+        crate::history::Conversation::read(&self.root, self.agent_loop.session_id())
+    }
+
+    /// The room left for the conversation after this turn's question and
+    /// the tool schemas have taken their share of the model's window.
     ///
-    /// `end` is where this turn's own line starts: the transcript up to
-    /// there is the conversation, and everything after it belongs to
-    /// the turn in flight.
-    fn earlier_conversation(
-        &self,
-        provider: &LiveProvider,
-        context: &str,
-        end: usize,
-    ) -> Vec<eve_provider::ChatMessage> {
+    /// They take it first because they are what the turn is about, and
+    /// the schemas are re-sent on every round of a chain.
+    fn conversation_room(&self, provider: &LiveProvider, context: &str) -> usize {
         let request = eve_provider::ChatMessage {
             role: eve_provider::ChatRole::User,
             content: context.to_string(),
             tool_call_id: None,
             tool_calls: Vec::new(),
         };
-        let room = super::turn::history_budget(
+        super::turn::history_budget(
             super::turn::context_budget(&provider.model),
             std::slice::from_ref(&request),
             &self.tool_defs,
-        );
-        let lines = self.view.lines();
-        let end = end.min(lines.len());
-        crate::history::conversation(&lines[..end], room)
+        )
     }
 
     /// The turn itself, without the settle that follows it.
@@ -6151,6 +6162,11 @@ impl ChatSession {
                 return false;
             }
         };
+        // The conversation the model is given: the journal's own turns.
+        // It is read here, before this turn's note is journalled, so the
+        // model is not told the current request twice. A session with no
+        // live provider asks no model anything, so it reads nothing.
+        let conversation = self.live.as_ref().map(|_| self.model_conversation());
         if !self.journal_turn_prompt(text) {
             return false;
         }
@@ -6165,10 +6181,6 @@ impl ChatSession {
         // visibly hung.
         let live_model = self.live.as_ref().map(|live| live.model.clone());
         self.publish_activity(ActivityPhase::Streaming, live_model);
-        // The conversation the model is given is the transcript up to
-        // here. This turn's own line joins it below, and the model must
-        // not be told the current request twice.
-        let history_end = self.view.lines().len();
         self.view.push_user(text);
         for mention in &expanded.mentions {
             self.view.push_system(&format!(
@@ -6213,13 +6225,12 @@ impl ChatSession {
             self.update_status("provider", "streaming");
         }
         // The conversation the model is given: the turns before this
-        // one. A worker that forgets its own decision is a worker that
-        // repeats it, so the model is told the conversation so far —
-        // bounded, because the request and the tool schemas take their
-        // share of the model's window first.
-        let earlier = match self.live.as_ref() {
-            Some(provider) => self.earlier_conversation(provider, &context, history_end),
-            None => Vec::new(),
+        // one, bounded so the request still fits the model's window.
+        let earlier = match (self.live.as_ref(), conversation.as_ref()) {
+            (Some(provider), Some(conversation)) => {
+                conversation.bounded(self.conversation_room(provider, &context))
+            }
+            _ => Vec::new(),
         };
         let (reply, billed, tool_calls) = match &self.live {
             Some(provider) => {
@@ -8354,6 +8365,7 @@ impl ChatSession {
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
+            &self.live_handle,
         ) {
             Ok(fresh) => fresh,
             Err(error) => {
@@ -9648,11 +9660,11 @@ impl ChatSession {
                     "{provider}: logged in, but no cached model — run `eve models {provider}` then `/model <id>`"
                 )
             })?;
-        self.live = Some(LiveProvider {
+        self.set_live(Some(LiveProvider {
             name: provider.to_string(),
             model: model.clone(),
             adapter,
-        });
+        }));
         self.live_failure = None;
         // A new live pair is a new model: the gauge fills against that
         // model's window.
@@ -10572,6 +10584,7 @@ impl ChatSession {
             None,
             &self.mcp,
             &self.share,
+            &self.live_handle,
         );
         let parked = match parked {
             Ok(parked) => parked,
@@ -10842,6 +10855,7 @@ impl ChatSession {
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
+            &self.live_handle,
         ) {
             Ok(fresh) => fresh,
             Err(error) => {
@@ -11198,7 +11212,7 @@ const ECHO_TAIL: &str = "(run `eve login` for live chat)";
 /// shape is rewritten, only the envelope at the head of its context is
 /// removed, and a model that answers with markup of its own is left
 /// alone.
-fn strip_provider_envelope(text: &str) -> String {
+pub(crate) fn strip_provider_envelope(text: &str) -> String {
     const PREFIX: &str = "echo: ";
     const OPEN: &str = "<project-docs>";
     const CLOSE: &str = "</project-docs>";
@@ -15048,6 +15062,70 @@ mod tests {
             seen[1].len() <= crate::turn::context_budget("m1"),
             "the request fits the model's window: {} bytes",
             seen[1].len()
+        );
+    }
+
+    /// The compaction summary is the model's own account, and the model
+    /// is given it.
+    ///
+    /// A summary that counts bytes says how much was elided and nothing
+    /// about what. The model that reads the summary back has to be the
+    /// one that wrote it, and it has to be an account of the goal, the
+    /// decision and the next step — not a byte count.
+    #[test]
+    fn the_compaction_summary_is_written_by_the_model_and_reaches_it() {
+        let dir = scratch();
+        // A turn big enough to push the journal past the compaction
+        // budget, so there is something eligible to summarize. The first
+        // turn is small: the first journaled event is protected by
+        // sequence, so it never falls out of the window however big it
+        // is.
+        let big = format!("a big second turn {}", "b".repeat(70_000));
+        let (url, bodies, server) = script_server(vec![
+            sse_text_turn("the first answer"),
+            sse_text_turn("the second answer"),
+            sse_text_turn("## Goal\nship the thing\n\n## Key Decisions\nthe journal is the record"),
+            sse_text_turn("the third answer"),
+        ]);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        chat.submit_with_pump("the first question", &mut |_| {}, &mut NullPump);
+        chat.submit_with_pump(&big, &mut |_| {}, &mut NullPump);
+        chat.submit_with_pump("the third question", &mut |_| {}, &mut NullPump);
+        server.join().expect("the server drains");
+
+        let seen = bodies.lock().expect("records");
+        assert_eq!(
+            seen.len(),
+            4,
+            "three turns and the summary between them: {seen:?}"
+        );
+        assert!(
+            seen[2].contains("a big second turn"),
+            "the summary was written from the conversation: {}",
+            seen[2]
+        );
+        assert!(
+            seen[2].contains("## Key Decisions"),
+            "and against the template, not as a byte count: {}",
+            seen[2]
+        );
+        assert!(
+            seen[3].contains("ship the thing"),
+            "the next turn is given the summary: {}",
+            seen[3]
+        );
+        assert!(
+            !seen[3].contains("a big second turn"),
+            "and the turn the summary stands for is not sent again: {}",
+            seen[3]
+        );
+        drop(seen);
+        assert!(
+            chat.view
+                .lines()
+                .iter()
+                .any(|line| line.text.contains("a big second turn")),
+            "the original frame is still in the transcript: the journal keeps everything"
         );
     }
 
@@ -23162,7 +23240,7 @@ mod tests {
 
     /// `@path` mentions enter context: the echo reply carries the
     /// fenced file block and the view names the inclusion.
-    #[test]
+    ///
     /// A mention past the *turn* budget refuses the turn; one past the
     /// *file* budget truncates and still submits.
     ///

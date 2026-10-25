@@ -342,10 +342,13 @@ fix, and the tasklist has been re-ranked to match:
     share first, and what is left is what the earlier turns may have,
     admitted newest-exchange-first and whole, because half an exchange is a
     conversation that starts in the middle. The conversation is the
-    transcript's, so a resumed session gives the model its history too. What
-    remains: the compaction summary is still a ledger of the journal's facts
-    rather than the model's own account of what was decided, and it does not
-    stand in for the history it elides. (`docs/design/model-context-v0.md`.)
+    **journal's**, so a resumed session gives the model its history too. And
+    the **summary is the model's own account**: written against a fixed
+    template, carried forward from the one before, and given to the model
+    *instead of* the turns it covers — so what the model loses when the
+    conversation no longer fits is what it can still read. What remains: the
+    compaction budget is still a fixed byte count rather than the model's
+    real window. (`docs/design/model-context-v0.md`.)
 
 The full re-ranking, with the conversations' own numbers, is in
 [`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md)
