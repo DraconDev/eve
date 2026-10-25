@@ -1,12 +1,26 @@
-//! A session's steer inbox: the channel a supervisor steers a running
+//! A session's inboxes: the channels a supervisor reaches a running
 //! session through.
 //!
 //! The session's own queue lives in the session's memory, so a
 //! supervisor in another shell had no way to say anything to a run that
-//! was already working. This is that way: an **append-only file in the
+//! was already working. This is that way: **append-only files in the
 //! session root** that one process writes and the session reads.
 //!
-//! Four rules make it a channel rather than a file:
+//! There are **two** channels, and they are separate files with
+//! separate schemas on purpose:
+//!
+//! - The **steer inbox** carries *prompts* — words for the model. A
+//!   prompt is data.
+//! - The **command inbox** carries *commands* — the session's own
+//!   command language, dispatched exactly as a typed line is. A command
+//!   is control.
+//!
+//! One must not be able to smuggle the other: a prompt that became a
+//! command would run with the model's say-so rather than the
+//! supervisor's, and a command that became a prompt would be read as
+//! text instead of run.
+//!
+//! Four rules make a file a channel rather than a file:
 //!
 //! - **The file is addressed, not shared.** One line is one message, and
 //!   the line names the session it is for, so a root that holds more
@@ -26,6 +40,7 @@
 //!
 //! ```text
 //! eve/steer-v0 <base64 text> <token> <session>
+//! eve/cmd-v0   <base64 text> <token> <session>
 //! ```
 //!
 //! The text is base64 because a session id may contain a space and the
@@ -38,12 +53,19 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-/// The schema tag every inbox line carries.
+/// The schema tag every steer line carries.
 ///
 /// The tag travels in every line so a reader that meets a line it does
 /// not understand can say *what* it did not understand rather than
 /// guessing at a message.
 pub const STEER_SCHEMA: &str = "eve/steer-v0";
+
+/// The schema tag every command line carries.
+///
+/// A different tag from the steer inbox's on purpose: the two channels
+/// carry different things, and a line that meets the wrong reader is
+/// stepped over rather than half-understood.
+pub const COMMAND_SCHEMA: &str = "eve/cmd-v0";
 
 /// The inbox file's name inside a session root.
 ///
@@ -51,6 +73,12 @@ pub const STEER_SCHEMA: &str = "eve/steer-v0";
 /// [`crate::quota::classify_name`]): the inbox is a core-managed file
 /// in the session root, so it is accounted for like one.
 pub const INBOX_FILE: &str = "steer.inbox";
+
+/// The command inbox file's name inside a session root.
+///
+/// A separate file from the steer inbox, and accounted for the same
+/// way: a swept command inbox is a lost command.
+pub const COMMAND_FILE: &str = "command.inbox";
 
 /// The largest message text the inbox accepts, in bytes.
 ///
@@ -65,8 +93,12 @@ pub fn inbox_path(root: &Path) -> PathBuf {
 }
 
 /// One message addressed to a session.
+///
+/// The same shape carries a steer and a command: a token, the session
+/// it is for, and the text. What the text *means* is the schema's
+/// business, and the schema is the line's first field.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SteerMessage {
+pub struct InboxMessage {
     /// The delivery token: unique per message, and the receipt the
     /// session's journal keeps.
     pub token: String,
@@ -75,6 +107,12 @@ pub struct SteerMessage {
     /// The text the supervisor wrote.
     pub text: String,
 }
+
+/// A steered message is an inbox message.
+///
+/// The name is kept for the callers that speak of steers; the shape is
+/// the channel's, not the steer's.
+pub type SteerMessage = InboxMessage;
 
 /// What can go wrong at the inbox.
 #[derive(Debug)]
@@ -108,9 +146,9 @@ impl From<std::io::Error> for InboxError {
 /// the schema, the base64 text and the token carry no spaces, so the
 /// session id — the one field that may contain one — can be the rest
 /// of the line.
-fn encode_line(message: &SteerMessage) -> String {
+fn encode_line(schema: &str, message: &InboxMessage) -> String {
     format!(
-        "{STEER_SCHEMA} {} {} {}",
+        "{schema} {} {} {}",
         crate::envelope::b64_encode(message.text.as_bytes()),
         message.token,
         message.session
@@ -122,10 +160,10 @@ fn encode_line(message: &SteerMessage) -> String {
 /// Returns `None` for a line this format does not describe. A line it
 /// does not understand is not an error: the reader steps over it, so a
 /// foreign line cannot wedge the channel.
-fn decode_line(line: &str) -> Option<SteerMessage> {
+fn decode_line(schema: &str, line: &str) -> Option<InboxMessage> {
     let mut parts = line.splitn(4, ' ');
-    let schema = parts.next()?;
-    if schema != STEER_SCHEMA {
+    let found = parts.next()?;
+    if found != schema {
         return None;
     }
     let text = parts.next()?;
@@ -136,7 +174,7 @@ fn decode_line(line: &str) -> Option<SteerMessage> {
     }
     let bytes = b64_decode(text)?;
     let text = String::from_utf8(bytes).ok()?;
-    Some(SteerMessage {
+    Some(InboxMessage {
         token: token.to_string(),
         session: session.to_string(),
         text,
@@ -150,30 +188,49 @@ fn decode_line(line: &str) -> Option<SteerMessage> {
 /// writer appending at the same moment produces a second whole line
 /// rather than a half of one. A short write is refused rather than
 /// retried, because a retry would split the line in two.
-pub fn append(path: &Path, message: &SteerMessage) -> Result<(), InboxError> {
+pub fn append(path: &Path, message: &InboxMessage) -> Result<(), InboxError> {
+    append_with(STEER_SCHEMA, "steer", path, message)
+}
+
+/// Appends one command to the command inbox.
+///
+/// The same rules as the steer inbox, on a different file and under a
+/// different schema: a command is control, and it is kept apart from
+/// the prompts so that neither can be mistaken for the other.
+pub fn append_command(path: &Path, message: &InboxMessage) -> Result<(), InboxError> {
+    append_with(COMMAND_SCHEMA, "command", path, message)
+}
+
+/// Appends one message under one schema.
+fn append_with(
+    schema: &str,
+    kind: &str,
+    path: &Path,
+    message: &InboxMessage,
+) -> Result<(), InboxError> {
     if message.text.len() > MAX_MESSAGE_BYTES {
         return Err(InboxError::Refused(format!(
-            "steer message is {} bytes; the inbox takes at most {MAX_MESSAGE_BYTES}",
+            "{kind} message is {} bytes; the inbox takes at most {MAX_MESSAGE_BYTES}",
             message.text.len()
         )));
     }
     if message.token.is_empty() || message.token.chars().any(char::is_whitespace) {
-        return Err(InboxError::Refused(
-            "steer token must be non-empty and carry no whitespace".to_string(),
-        ));
+        return Err(InboxError::Refused(format!(
+            "{kind} token must be non-empty and carry no whitespace"
+        )));
     }
     if message.session.is_empty() {
-        return Err(InboxError::Refused(
-            "steer message needs a session".to_string(),
-        ));
+        return Err(InboxError::Refused(format!(
+            "{kind} message needs a session"
+        )));
     }
-    let mut line = encode_line(message);
+    let mut line = encode_line(schema, message);
     line.push('\n');
     let mut file = OpenOptions::new().append(true).create(true).open(path)?;
     let written = file.write(line.as_bytes())?;
     if written != line.len() {
         return Err(InboxError::Refused(format!(
-            "steer message was not written whole ({written} of {} bytes)",
+            "{kind} message was not written whole ({written} of {} bytes)",
             line.len()
         )));
     }
@@ -192,7 +249,27 @@ pub fn append(path: &Path, message: &SteerMessage) -> Result<(), InboxError> {
 /// A line that is not complete — the tail of a write that is still in
 /// flight — is left where it is: the offset stops before it, and the
 /// next read picks it up once the writer has finished it.
-pub fn read_from(path: &Path, offset: u64) -> Result<(Vec<SteerMessage>, u64), InboxError> {
+pub fn read_from(path: &Path, offset: u64) -> Result<(Vec<InboxMessage>, u64), InboxError> {
+    read_with(STEER_SCHEMA, path, offset)
+}
+
+/// Reads the commands from `offset`, and the offset just past them.
+///
+/// The same rules as the steer inbox, under the command schema: a line
+/// that is not a command is stepped over.
+pub fn read_commands_from(
+    path: &Path,
+    offset: u64,
+) -> Result<(Vec<InboxMessage>, u64), InboxError> {
+    read_with(COMMAND_SCHEMA, path, offset)
+}
+
+/// Reads the messages of one schema from `offset`.
+fn read_with(
+    schema: &str,
+    path: &Path,
+    offset: u64,
+) -> Result<(Vec<InboxMessage>, u64), InboxError> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         // A root that has never been steered has no inbox: that is an
@@ -224,7 +301,7 @@ pub fn read_from(path: &Path, offset: u64) -> Result<(Vec<SteerMessage>, u64), I
         }
         consumed += line.len();
         let text = String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(line));
-        if let Some(message) = decode_line(&text) {
+        if let Some(message) = decode_line(schema, &text) {
             messages.push(message);
         }
     }
@@ -398,5 +475,40 @@ mod tests {
         // A message addressed to nobody is not a message.
         assert!(append(&path, &message("t-1", "", "hi")).is_err());
         assert!(!path.exists(), "a refused message writes nothing");
+    }
+
+    /// The two channels are separate files under separate schemas.
+    ///
+    /// A prompt must not be able to smuggle a command, and a command
+    /// must not be able to pass as a prompt: the steer reader steps
+    /// over a command line, and the command reader steps over a steer
+    /// line. One file for both would make the two indistinguishable.
+    #[test]
+    fn the_two_channels_do_not_read_each_other() {
+        let dir = scratch("two-channels");
+        let steer = inbox_path(&dir);
+        let command = dir.join(COMMAND_FILE);
+        append(&steer, &message("t-1", "s-1", "a prompt")).expect("the prompt appends");
+        append_command(&command, &message("t-2", "s-1", "/tree")).expect("the command appends");
+
+        let (prompts, _) = read_from(&steer, 0).expect("the steer inbox reads");
+        assert_eq!(prompts.len(), 1, "the steer inbox holds the prompt");
+        assert_eq!(prompts[0].text, "a prompt");
+
+        let (commands, _) = read_commands_from(&command, 0).expect("the command inbox reads");
+        assert_eq!(commands.len(), 1, "the command inbox holds the command");
+        assert_eq!(commands[0].text, "/tree");
+
+        // And neither reader takes the other's line.
+        let (prompts, _) = read_from(&command, 0).expect("the steer reader reads");
+        assert!(
+            prompts.is_empty(),
+            "a command line is not a prompt: {prompts:?}"
+        );
+        let (commands, _) = read_commands_from(&steer, 0).expect("the command reader reads");
+        assert!(
+            commands.is_empty(),
+            "a prompt line is not a command: {commands:?}"
+        );
     }
 }

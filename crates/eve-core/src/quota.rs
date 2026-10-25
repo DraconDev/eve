@@ -136,11 +136,12 @@ pub fn classify_name(name: &str) -> Result<Category, WriterError> {
         Ok(Category::Snapshots)
     } else if name.ends_with(".cache") {
         Ok(Category::Caches)
-    } else if name == crate::inbox::INBOX_FILE {
-        // The steer inbox: a supervisor's channel into a running
-        // session, held in the session root. It is core-managed and
-        // durable, so it is accounted for like one — and it is not a
-        // cache: a swept inbox is a lost instruction.
+    } else if name == crate::inbox::INBOX_FILE || name == crate::inbox::COMMAND_FILE {
+        // The steer inbox and the command inbox: a supervisor's
+        // channels into a running session, held in the session root.
+        // They are core-managed and durable, so they are accounted for
+        // like one — and they are not caches: a swept inbox is a lost
+        // instruction, and a swept command inbox is a lost command.
         Ok(Category::Inbox)
     } else {
         Err(WriterError::Journal(JournalError::Corrupt(

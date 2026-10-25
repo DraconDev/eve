@@ -140,6 +140,14 @@ The inbox has a category of its own (`inbox`) for the same reason the
 journal does — it is durable, it is accounted for, and **a swept inbox
 is a lost instruction**, so it is not a cache.
 
+The **command inbox** (`command.inbox`, schema `eve/cmd-v0`) is the
+sibling of this one and is accounted for the same way: a swept command
+inbox is a lost command. It carries *commands* rather than prompts, and
+the two are separate files under separate schemas on purpose — a prompt
+is data the model reads, a command is control the session executes, and
+one must not be able to smuggle the other. See
+[`command-inbox-v0.md`](command-inbox-v0.md).
+
 ## What it is not
 
 - **Not a protocol.** The protocol v0 ABI is frozen; this is a file

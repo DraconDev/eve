@@ -102,6 +102,10 @@ pub const ARGV_ONLY_DECISIONS: &[(CommandId, &str)] = &[
         "a steer speaks to *another* session's run; the supervisor lives at a shell: run `eve steer` there",
     ),
     (
+        CommandId::Cmd,
+        "a command drives *another* session's run; the supervisor lives at a shell: run `eve cmd` there",
+    ),
+    (
         CommandId::Worktree,
         "a worktree is made for a session, by the supervisor that owns it; the session it is made for is the thing being set up, so it is made at a shell: run `eve worktree` there",
     ),
@@ -236,6 +240,7 @@ pub enum CommandId {
     Queue,
     Events,
     Steer,
+    Cmd,
     Worktree,
     Mcp,
     Share,
@@ -296,6 +301,7 @@ impl CommandId {
             Self::Queue => "queue",
             Self::Events => "events",
             Self::Steer => "steer",
+            Self::Cmd => "cmd",
             Self::Worktree => "worktree",
             Self::Mcp => "mcp",
             Self::Share => "share",
@@ -1190,6 +1196,18 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "eve steer --dir <session-root> --session <id> <message>",
         ),
         spec(
+            CommandId::Cmd,
+            &[],
+            CommandCategory::Session,
+            // Argv-only on purpose: a command is control sent to a
+            // session that is already running, and the session that
+            // would run it is the very thing a supervisor is watching
+            // from outside.
+            CommandSurface::Argv,
+            "send a command into a session that is already running",
+            "eve cmd --dir <session-root> --session <id> <command>",
+        ),
+        spec(
             CommandId::Worktree,
             &[],
             CommandCategory::Session,
@@ -1339,6 +1357,16 @@ fn spec(
         // it is addressed to and by nobody else.
         CommandId::Steer => (
             "--dir <session-root> --session <id> <message>",
+            CommandTrust::Builtin,
+            false,
+        ),
+        // Builtin, and not destructive: the command inbox is the
+        // session's own channel, and a command written into it is read
+        // by the session it is addressed to and by nobody else. The
+        // commands themselves carry their own markers, and the ones
+        // that ask a question or cannot be taken back are refused.
+        CommandId::Cmd => (
+            "--dir <session-root> --session <id> <command>",
             CommandTrust::Builtin,
             false,
         ),
@@ -1651,9 +1679,9 @@ mod tests {
         assert_eq!(
             argv_only,
             [
-                "auth", "chat", "eval", "events", "exec", "fleet", "goals", "list", "logout",
-                "models", "plugin", "queue", "replay", "run", "skills", "steer", "tui", "version",
-                "web", "worker", "worktree",
+                "auth", "chat", "cmd", "eval", "events", "exec", "fleet", "goals", "list",
+                "logout", "models", "plugin", "queue", "replay", "run", "skills", "steer", "tui",
+                "version", "web", "worker", "worktree",
             ],
             "the argv-only set is exact: a command added here must have a \
              session-side handler, and flipping one in must update this \

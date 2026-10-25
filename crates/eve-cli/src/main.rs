@@ -14,6 +14,7 @@
 
 mod branch;
 mod callargs;
+mod cmd;
 mod command_contrib;
 mod complete;
 mod events;
@@ -90,6 +91,7 @@ fn usage() -> ! {
     eprintln!("       eve queue run <queue-file> [--session-root <dir>] [--name <queue>] [--events <path>]");
     eprintln!("       eve events --dir <session-root> --session <id> [--after <sequence>] [--follow] [--poll-ms <milliseconds>]");
     eprintln!("       eve steer --dir <session-root> --session <id> <message>");
+    eprintln!("       eve cmd --dir <session-root> --session <id> <command>");
     eprintln!("       eve worktree <add|list|merge|remove> [--project <dir>] [--name <name>]");
     eprintln!("       eve queue status [session-root] [--name <queue>] [--json]");
     eprintln!("With no subcommand, eve opens the fullscreen terminal surface (and the plain");
@@ -310,6 +312,7 @@ fn main() {
         CommandId::Queue => queue::run(args.collect()),
         CommandId::Events => events::run(args.collect()),
         CommandId::Steer => steer::run(args.collect()),
+        CommandId::Cmd => cmd::run(args.collect()),
         CommandId::Worktree => worktree::run(args.collect()),
         CommandId::Fleet => fleet::run(args.collect()),
         CommandId::Fanout => {

@@ -554,7 +554,7 @@ fn the_session_root_scan_charges_each_file_class_to_its_own_category() {
 
     // One file per documented class, each of a distinct size so a
     // mis-charged class cannot accidentally produce the right number.
-    let files: [(&str, &[u8]); 8] = [
+    let files: [(&str, &[u8]); 9] = [
         ("seg-000001.evej", &[7u8; 11]),
         ("session.evej.recovery", &[8u8; 23]),
         ("session.evej.lock", &[9u8; 37]),
@@ -569,6 +569,10 @@ fn the_session_root_scan_charges_each_file_class_to_its_own_category() {
         // session. It is core-managed and durable, so it has a category
         // of its own rather than borrowing `caches`.
         (eve_core::inbox::INBOX_FILE, &[14u8; 127]),
+        // The command inbox: the same reasoning, one channel over. A
+        // swept command inbox is a lost command, so it is not a cache
+        // either.
+        (eve_core::inbox::COMMAND_FILE, &[15u8; 131]),
     ];
     for (name, bytes) in files {
         std::fs::write(dir.join(name), bytes).expect("fixture file written");
@@ -619,9 +623,10 @@ fn the_session_root_scan_charges_each_file_class_to_its_own_category() {
     );
     assert_eq!(
         after.inbox,
-        usage.inbox + cost(127),
-        "the steer inbox charges to inbox, its own category: it is durable, \
-         and a swept inbox is a lost instruction"
+        usage.inbox + cost(127) + cost(131),
+        "the steer inbox and the command inbox charge to inbox, their own \
+         category: they are durable, and a swept inbox is a lost instruction \
+         and a swept command inbox is a lost command"
     );
     assert_eq!(
         sum(after),
@@ -633,7 +638,8 @@ fn the_session_root_scan_charges_each_file_class_to_its_own_category() {
             + cost(71)
             + cost(97)
             + cost(113)
-            + cost(127),
+            + cost(127)
+            + cost(131),
         "the categories account for the whole root and nothing is double \
          counted or dropped"
     );

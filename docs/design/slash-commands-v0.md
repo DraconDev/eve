@@ -280,7 +280,7 @@ longer argv-only, both fail the suite.
 The decisions are not one kind of decision:
 
 - **Category errors.** `/run`, `/worker`, `/exec`, `/queue`,
-  `/fleet`, `/events`, `/steer`, `/worktree`, `/replay` and `/eval`
+  `/fleet`, `/events`, `/steer`, `/cmd`, `/worktree`, `/replay` and `/eval`
   drive *another* session or journal. Typing them inside a live one
   would drive the session that is watching it.
 - **An in-session form already exists.** `/goals` beside `/goal`,

@@ -17,7 +17,7 @@ competitor was installed or run.
 - **Eve** — the shipped binary in this tree and the code behind it.
   The key set was read from the session's key handler and the line
   editor, the command set from `crates/eve-cli/src/command_registry.rs`
-  (fifty-five commands in seven groups, counted on 2026-10-24), the
+  (fifty-six commands in seven groups, counted on 2026-10-24), the
   provider list from `crates/eve-provider/src/shapes.rs` (nineteen
   names: openai, anthropic, gemini, deepseek, xai, groq, mistral,
   openrouter, together, fireworks, cerebras, moonshot, minimax, qwen,
@@ -146,6 +146,7 @@ larger than Pi's.
 | Sessions persist | yes | yes | yes | yes | — | yes | — |
 | Resume a session | yes | yes | yes | yes | — | yes | — |
 | Fork / branch a session | yes (`/tree`, `/fork`) | yes (`/tree`, `/fork`) | yes (`--fork-session`) | yes (`/fork`) | — | yes | — |
+| Command a session that is already running | yes (`eve cmd`: the session's own command language, sent into a running session) | yes (RPC) | — | — | — | — | — |
 | Export a transcript | yes (JSONL) | yes (HTML, JSONL) | yes | yes | — | — | — |
 | Hosted sharing | no, by policy | yes (`/share`) | yes | yes | — | — | — |
 | Checkpoints | yes (named, durable) | — | yes (git) | yes (git) | yes (git commits) | — | — |

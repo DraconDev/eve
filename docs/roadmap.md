@@ -319,6 +319,20 @@ fix, and the tasklist has been re-ranked to match:
    knows what the session walked away from. The summary is a ledger of the
    journal's own facts; Pi writes it with the model, and that is the next
    piece. (`docs/design/session-branch-v0.md`.)
+9. **A supervisor that can drive** — watching an agent and speaking to it
+   are not the same as driving it. Shipped: `eve cmd --dir <session-root>
+   --session <id> <command>` sends the session's **own command language**
+   into a session that is already running — `/tree`, `/fork 2`,
+   `/checkpoint manual` — dispatched through the same handler a typed line
+   goes through. The steer channel carries *prompts* and this one carries
+   *commands*, and they are separate files under separate schemas on
+   purpose: a prompt is data the model reads, a command is control the
+   session executes, and one must not be able to smuggle the other. A
+   command that needs a human — the registry's approval seam — or that
+   cannot be taken back — the registry's destructive marker — is refused by
+   name, because there is nobody at the other end of the inbox to answer
+   the question or undo it. The journal is the receipt, so a command runs
+   at most once across restarts. (`docs/design/command-inbox-v0.md`.)
 
 The full re-ranking, with the conversations' own numbers, is in
 [`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md)

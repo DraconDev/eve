@@ -2883,6 +2883,93 @@ impl ChatSession {
         poll
     }
 
+    /// Reads the command inbox and takes the commands addressed to this
+    /// session.
+    fn poll_command_inbox(&mut self) -> CommandPoll {
+        // The channel follows the session: the inbox belongs to the
+        // root, and the commands are addressed to the session.
+        self.command.path = self.root.join(eve_core::inbox::COMMAND_FILE);
+        self.command.session = self.agent_loop.session_id().as_str().to_string();
+        self.command.poll()
+    }
+
+    /// Runs the commands the inbox holds for this session.
+    ///
+    /// A command is the session's own command language: the line is
+    /// resolved through the registry and dispatched exactly as a typed
+    /// line is — the same handler, the same view, the same journal.
+    ///
+    /// A command that needs a human is **refused by name**: the
+    /// registry's entry asks for approval, or the command changes state
+    /// that cannot be taken back, and there is nobody at the other end
+    /// of the inbox to answer it or to undo it. A supervisor that cannot
+    /// see why its command was dropped will send it again, so the
+    /// refusal says what was refused and why.
+    ///
+    /// Every command's receipt is journalled with its token, so a
+    /// session that restarts does not run the same command twice.
+    pub(crate) fn poll_commands(
+        &mut self,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) {
+        let poll = self.poll_command_inbox();
+        for line in &poll.refused {
+            self.view.show_error(line);
+        }
+        for command in poll.taken {
+            let outcome = self.run_one_command(&command.line, draw, pump);
+            if let Err(error) =
+                self.agent_loop
+                    .append_command_note(&command.token, outcome, &command.line)
+            {
+                self.view
+                    .show_error(&format!("command receipt not journaled: {error}"));
+            }
+        }
+    }
+
+    /// Runs one command line, and says what happened to it.
+    ///
+    /// The refusal is the interesting half: a command that cannot be
+    /// resolved, that asks a question, or that changes what cannot be
+    /// taken back is not dispatched at all.
+    fn run_one_command(
+        &mut self,
+        line: &str,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) -> &'static str {
+        let invocation = match self.commands.resolve_session(line) {
+            Ok(invocation) => invocation,
+            Err(error) => {
+                self.view.show_error(&error.to_string());
+                return "refused";
+            }
+        };
+        let Some(spec) = self.commands.spec(invocation.id) else {
+            self.view
+                .show_error(&format!("command refused: {line} is not in the registry"));
+            return "refused";
+        };
+        if spec.trust != eve_cli::command_registry::CommandTrust::Builtin {
+            self.view.show_error(&format!(
+                "command refused: {} asks a question and nobody is there to answer it",
+                spec.canonical
+            ));
+            return "refused";
+        }
+        if spec.destructive {
+            self.view.show_error(&format!(
+                "command refused: {} changes state that cannot be taken back",
+                spec.canonical
+            ));
+            return "refused";
+        }
+        self.run_slash_with_pump(line, draw, pump);
+        "ran"
+    }
+
     /// Hands the queued messages to the running turn.
     ///
     /// A message the operator wrote while the turn ran belongs to that
@@ -3243,6 +3330,53 @@ struct Steered {
     text: String,
 }
 
+/// The session's command channel: the reader's place in the command
+/// inbox, and the commands waiting on it.
+///
+/// The steer channel carries *prompts*; this one carries *commands* —
+/// the session's own command language, dispatched exactly as a typed
+/// line is. They are separate files under separate schemas on purpose:
+/// a prompt is data the model reads, and a command is control the
+/// session executes, and one must not be able to smuggle the other.
+#[derive(Debug, Clone, Default)]
+struct CommandChannel {
+    /// The command inbox file: `<root>/command.inbox`.
+    ///
+    /// It follows the session's root, exactly as the steer inbox does:
+    /// a `/new` or a `/resume` moves the root, and a channel left
+    /// pointing at the old root would read another session's commands.
+    path: PathBuf,
+    /// The session the commands are addressed to.
+    session: String,
+    /// How far the reader has read: the byte offset of the next unread
+    /// line.
+    offset: u64,
+    /// The tokens already taken: this run's, plus the ones the journal
+    /// records.
+    ///
+    /// The journal's tokens are seeded at open, which is what makes a
+    /// command run exactly once across a restart.
+    seen: BTreeSet<String>,
+}
+
+/// One command a supervisor sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Commanded {
+    /// The delivery token: the receipt the journal keeps.
+    token: String,
+    /// The command line: the session's own command language.
+    line: String,
+}
+
+/// What one poll of the command inbox found.
+#[derive(Debug, Clone, Default)]
+struct CommandPoll {
+    /// The commands addressed to this session, ready to be run.
+    taken: Vec<Commanded>,
+    /// The lines that say a command was refused, and why.
+    refused: Vec<String>,
+}
+
 /// The session's steer channel: the reader's place in the inbox, and
 /// the messages waiting on it.
 #[derive(Debug, Clone, Default)]
@@ -3365,6 +3499,66 @@ impl SteerChannel {
     }
 }
 
+impl CommandChannel {
+    /// Reads the command inbox and takes the commands addressed to this
+    /// session.
+    ///
+    /// The commands are *taken*, not run: the journal is the receipt,
+    /// and it is written when a command runs. A token the journal
+    /// already carries is skipped, so a session that restarts does not
+    /// run the same command twice — and a command that was never run is
+    /// still owed, because nothing in the journal says otherwise.
+    ///
+    /// Nothing new means no read: the inbox's length is compared with
+    /// the reader's offset first, so an idle surface costs a stat per
+    /// tick rather than a replay of the file.
+    fn poll(&mut self) -> CommandPoll {
+        let mut poll = CommandPoll::default();
+        let path = self.path.clone();
+        let session = self.session.clone();
+        // Nothing new means no read: the file's length is compared
+        // with the reader's offset, so an idle surface costs a stat per
+        // tick rather than a replay of the file. The comparison is
+        // equality, not "no more than": a file that is *shorter* than
+        // the offset has been replaced, and it is read from its start.
+        let length = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        if length == self.offset {
+            return poll;
+        }
+        let (messages, offset) = match eve_core::inbox::read_commands_from(&path, self.offset) {
+            Ok(read) => read,
+            // A read that failed is not a lost command: the offset has
+            // not moved, so the next poll reads the same lines again.
+            Err(_) => return poll,
+        };
+        self.offset = offset;
+        for message in messages {
+            if message.session != session {
+                continue;
+            }
+            if !self.seen.insert(message.token.clone()) {
+                continue;
+            }
+            // A command is the session's own command language. A line
+            // that is not one is a prompt that found the wrong door:
+            // the prompt belongs in the steer inbox, and a command
+            // channel that ran prompts would run words as control.
+            if !message.text.starts_with('/') {
+                poll.refused.push(format!(
+                    "command ignored (a command starts with /; a prompt belongs in the steer inbox): {}",
+                    message.text.lines().next().unwrap_or_default()
+                ));
+                continue;
+            }
+            poll.taken.push(Commanded {
+                token: message.token,
+                line: message.text,
+            });
+        }
+        poll
+    }
+}
+
 pub(crate) struct ChatSession {
     pub(crate) view: ChatView,
     /// The session's steer channel: the channel a supervisor steers this
@@ -3376,6 +3570,16 @@ pub(crate) struct ChatSession {
     /// cancelled. It waits for the turn that can carry it, and the
     /// journal is the receipt of that delivery.
     steer: SteerChannel,
+    /// The session's command channel: the channel a supervisor *drives*
+    /// this session through, and the commands waiting on it.
+    ///
+    /// The steer channel carries prompts and this one carries commands,
+    /// and they are separate files under separate schemas on purpose: a
+    /// prompt is data the model reads, and a command is control the
+    /// session executes. A command that needs a human is refused — there
+    /// is nobody at the other end to answer it — and the journal is the
+    /// receipt of the ones that ran.
+    command: CommandChannel,
     /// The delivery token of the line the next turn is about to run,
     /// when that line came from the steer inbox rather than from the
     /// operator.
@@ -3788,6 +3992,7 @@ impl ChatSession {
         let mut session = Self {
             view,
             steer: SteerChannel::default(),
+            command: CommandChannel::default(),
             journal_steer_token: None,
             branch_note: None,
             phase_started: std::cell::Cell::new(None),
@@ -3910,6 +4115,14 @@ impl ChatSession {
                         .steer
                         .seen
                         .extend(stats.steered_tokens.iter().cloned());
+                    // The journal's command receipts are the same
+                    // receipt for control: a command the journal
+                    // already carries ran, and a session that restarts
+                    // must not run it again.
+                    session
+                        .command
+                        .seen
+                        .extend(stats.command_tokens.iter().cloned());
                     session.next_call = session.next_call.max(stats.max_call_seq.saturating_add(1));
                     session.model_call_ids = stats.call_ids;
                     session.model_call_ids_complete = !stats.incomplete;
@@ -4548,6 +4761,15 @@ impl ChatSession {
     /// instead of hanging CI.
     pub(crate) fn exec_turn(&mut self, text: &str) -> Result<String, String> {
         let mut draw = |_: &ChatView| {};
+        // A supervisor's command that arrived while the session was
+        // idle runs before this turn: a command is control, and the turn
+        // that starts now may not be the one it meant. The headless
+        // surface honours the command channel too — a worker is a
+        // session, and a supervisor drives workers.
+        {
+            let mut pump = NullPump;
+            self.poll_commands(&mut draw, &mut pump);
+        }
         let calls_before = self.calls.borrow().len();
         // Same fork as the Enter branch: slash lines run commands,
         // everything else submits a turn. `/quit` is a session-surface
@@ -5852,6 +6074,10 @@ impl ChatSession {
             self.view.show_error(&reason);
             return false;
         }
+        // A supervisor's command that arrived while the session was
+        // idle runs now: a command is control, and the turn that is
+        // about to start may not be the one it meant.
+        self.poll_commands(draw, pump);
         self.begin_turn();
         // A supervisor's message that arrived while the session was
         // idle is taken here, so the turn that starts now can carry it.
@@ -7626,6 +7852,10 @@ impl ChatSession {
             // inside the session it would steer is a category error: the
             // session cannot steer itself from the inside.
             | CommandId::Steer
+            // A command drives *another* session's run. Typing `/cmd`
+            // inside the session it would drive is a category error: the
+            // session cannot command itself from the inside.
+            | CommandId::Cmd
             // A worktree is made *for* a session, before it starts.
             // Typing `/worktree` inside a live session is a category
             // error: the session it would prepare is the one running.
@@ -10842,6 +11072,12 @@ struct RebuildStats {
     /// receipt, so a session that restarts does not deliver those
     /// messages a second time.
     steered_tokens: BTreeSet<String>,
+    /// The delivery tokens of the commands the journal records.
+    ///
+    /// A token here is a command that ran: the journal is the receipt,
+    /// so a session that restarts does not run those commands a second
+    /// time.
+    command_tokens: BTreeSet<String>,
     /// What the replayed rounds billed, so a resumed session's strip
     /// says the tokens and the cost it has already spent.
     usage: SessionUsage,
@@ -10945,6 +11181,7 @@ fn rebuild_view_from_journal(
         call_ids: BTreeSet::new(),
         incomplete: false,
         steered_tokens: BTreeSet::new(),
+        command_tokens: BTreeSet::new(),
         usage: SessionUsage::default(),
     };
     let mut admitted: BTreeMap<String, String> = BTreeMap::new();
@@ -11009,6 +11246,18 @@ fn rebuild_view_from_journal(
                     }
                     stats.users += 1;
                     view.push_user(message);
+                } else if let Some(body) = text
+                    .strip_prefix(eve_loop::CMD_NOTE_SCHEMA)
+                    .and_then(|body| body.strip_prefix('\n'))
+                {
+                    // A command a supervisor ran: the token is the
+                    // receipt, and the command is not a line of the
+                    // conversation — it is control the session
+                    // executed, and the transcript shows what it did.
+                    let (token, _rest) = body.split_once('\n').unwrap_or((body, ""));
+                    if !token.is_empty() {
+                        stats.command_tokens.insert(token.to_string());
+                    }
                 } else if text.starts_with(eve_loop::COMPACTION_SCHEMA) {
                     stats.summaries += 1;
                     let header = text.lines().nth(1).unwrap_or("");
@@ -14395,6 +14644,138 @@ mod tests {
         );
     }
 
+    /// A supervisor's command reaches a running session.
+    ///
+    /// The command is the session's own command language, dispatched
+    /// through the same handler a typed line goes through, and the
+    /// journal is the receipt: the session that restarts does not run
+    /// the same command twice.
+    #[test]
+    fn a_supervisors_command_reaches_the_running_session() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        write_command(&chat, "c-receipt-1", "/tree");
+        chat.poll_commands(&mut |_| {}, &mut NullPump);
+
+        // The command ran: the tree is in the transcript, exactly as a
+        // typed `/tree` would put it there.
+        let rows: Vec<&str> = chat
+            .view
+            .lines()
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.contains("tree:")),
+            "the command ran: {rows:?}"
+        );
+
+        // The journal holds the receipt, with the token and the
+        // outcome.
+        let notes = command_notes(&chat);
+        assert_eq!(notes.len(), 1, "one receipt: {notes:?}");
+        assert_eq!(notes[0].0, "c-receipt-1", "the receipt carries the token");
+        assert_eq!(notes[0].1, "ran", "the receipt says what happened");
+
+        // A second poll takes nothing: the token is already seen.
+        chat.poll_commands(&mut |_| {}, &mut NullPump);
+        assert_eq!(
+            command_notes(&chat).len(),
+            1,
+            "a command already run is not run twice"
+        );
+    }
+
+    /// A command that needs a human is refused by name.
+    ///
+    /// The registry's entry for `/restore` asks for approval and the
+    /// command cannot be taken back, and there is nobody at the other
+    /// end of the inbox to answer it or undo it. The refusal says so:
+    /// a supervisor that cannot see why its command was dropped will
+    /// send it again.
+    #[test]
+    fn a_command_that_needs_a_human_is_refused() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        write_command(&chat, "c-refused-1", "/restore manual");
+        chat.poll_commands(&mut |_| {}, &mut NullPump);
+
+        let banner = chat.view.banner().cloned();
+        assert!(
+            matches!(&banner, Some(eve_frontend::view::Banner::Error(text)) if text.contains("command refused")),
+            "the refusal is said out loud: {banner:?}"
+        );
+        let notes = command_notes(&chat);
+        assert_eq!(notes.len(), 1, "the refusal is receipted too: {notes:?}");
+        assert_eq!(notes[0].1, "refused", "the receipt says it was refused");
+    }
+
+    /// A restart does not run the same command again.
+    ///
+    /// The inbox is a queue and the journal is the receipt, so the
+    /// session that comes back reads the journal and leaves the command
+    /// that already ran alone.
+    #[test]
+    fn a_restart_does_not_run_the_same_command_again() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        write_command(&chat, "c-once-1", "/tree");
+        chat.poll_commands(&mut |_| {}, &mut NullPump);
+        assert_eq!(command_notes(&chat).len(), 1, "the command ran once");
+        drop(chat);
+
+        let mut chat = session(&dir, None);
+        chat.poll_commands(&mut |_| {}, &mut NullPump);
+        assert_eq!(
+            command_notes(&chat).len(),
+            1,
+            "the receipt in the journal is what stops a second run"
+        );
+    }
+
+    /// Writes one command into the session's command inbox.
+    fn write_command(chat: &ChatSession, token: &str, line: &str) {
+        let path = chat.root.join(eve_core::inbox::COMMAND_FILE);
+        eve_core::inbox::append_command(
+            &path,
+            &eve_core::inbox::InboxMessage {
+                token: token.to_string(),
+                session: chat.agent_loop.session_id().as_str().to_string(),
+                text: line.to_string(),
+            },
+        )
+        .expect("the command is written");
+    }
+
+    /// The command receipts the journal holds: the token and the
+    /// outcome of each.
+    fn command_notes(chat: &ChatSession) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let segments = chat.root.join("segments");
+        let session = chat.agent_loop.session_id().clone();
+        eve_core::segments::replay_session_dir(&segments, &session, |item| {
+            let eve_core::journal::ReplayItem::Record(record) = item else {
+                return true;
+            };
+            let event = record.event();
+            if event.kind != eve_core::EventKind::Custom {
+                return true;
+            }
+            let text = String::from_utf8_lossy(&event.payload);
+            if let Some(body) = text
+                .strip_prefix(eve_loop::CMD_NOTE_SCHEMA)
+                .and_then(|body| body.strip_prefix('\n'))
+            {
+                let (token, rest) = body.split_once('\n').unwrap_or((body, ""));
+                let (outcome, _line) = rest.split_once('\n').unwrap_or((rest, ""));
+                out.push((token.to_string(), outcome.to_string()));
+            }
+            true
+        })
+        .expect("the journal replays");
+        out
+    }
+
     /// The summaries of abandoned branches the journal holds.
     fn abandoned_summaries(chat: &ChatSession) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
@@ -16087,9 +16468,9 @@ mod tests {
         assert_eq!(
             argv_only,
             vec![
-                "auth", "chat", "eval", "events", "exec", "fleet", "goals", "list", "logout",
-                "models", "plugin", "queue", "replay", "run", "skills", "steer", "tui", "version",
-                "web", "worker", "worktree"
+                "auth", "chat", "cmd", "eval", "events", "exec", "fleet", "goals", "list",
+                "logout", "models", "plugin", "queue", "replay", "run", "skills", "steer", "tui",
+                "version", "web", "worker", "worktree"
             ],
             "`chat` is here, not in both: it is the retired-TUI compatibility \
              command and exists to be typed at a shell, and `exec` is here \

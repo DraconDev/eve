@@ -45,6 +45,17 @@ pub const USER_NOTE_SCHEMA: &str = "eve/chat-user-v0";
 /// — a session that restarts reads it back and does not deliver the
 /// same message twice.
 pub const STEER_NOTE_SCHEMA: &str = "eve/chat-steer-v0";
+/// Journal/wire schema tag for a command a supervisor ran in this
+/// session.
+///
+/// The note is the **receipt** of the command: the command inbox says
+/// what was *asked for*, and this says what was *run*. A session that
+/// restarts reads the note and does not run the same command twice.
+///
+/// The payload is the schema, then the token, the outcome and the
+/// command line — one per line, so the command's own spaces stay
+/// inside it.
+pub const CMD_NOTE_SCHEMA: &str = "eve/chat-cmd-v0";
 /// Journal/wire schema tag for the summary of an abandoned branch.
 ///
 /// A branch is a parent pointer on the turn markers
@@ -1379,6 +1390,24 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
     pub fn append_steer_note(&mut self, token: &str, text: &str) -> Result<(), WriterError> {
         let payload = format!("{token}\n{text}");
         self.append_custom(STEER_NOTE_SCHEMA, payload.into_bytes())
+            .map(|_| ())
+    }
+
+    /// Journals the receipt of a command a supervisor ran in this
+    /// session.
+    ///
+    /// The receipt is the command's token, the outcome (`ran` or
+    /// `refused`) and the command line. The command inbox says what was
+    /// asked for; this says what was run — and a session that restarts
+    /// reads it and does not run the same command a second time.
+    pub fn append_command_note(
+        &mut self,
+        token: &str,
+        outcome: &str,
+        line: &str,
+    ) -> Result<(), WriterError> {
+        let payload = format!("{token}\n{outcome}\n{line}");
+        self.append_custom(CMD_NOTE_SCHEMA, payload.into_bytes())
             .map(|_| ())
     }
 

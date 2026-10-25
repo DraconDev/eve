@@ -147,7 +147,7 @@ spawned only for the ~10% that fail or need a person.
 
 | rank | item | why it moves |
 | --- | --- | --- |
-| 1 | **G10** the event stream *(landed — read and write)* | the substrate for everything else: the state reducer, the fleet table and an external orchestrator all consume it. Nothing above it can be built without it. **Shipped:** `eve events` projects a session's journal as NDJSON, `--follow` tails it live, and `eve steer` writes into the session's inbox so a supervisor can speak to a run that is already working. What is left of G10 is **RPC on top of it** — a general command surface over a live session, which is Pi's shape rather than Eve's. |
+| 1 | **G10** the event stream *(landed — read, write and drive)* | the substrate for everything else: the state reducer, the fleet table and an external orchestrator all consume it. Nothing above it can be built without it. **Shipped:** `eve events` projects a session's journal as NDJSON, `--follow` tails it live, `eve steer` writes into the session's inbox so a supervisor can speak to a run that is already working, and `eve cmd` writes into the session's *command* inbox so a supervisor can drive one — the session's own command language, dispatched through the same handler a typed line goes through. A command that needs a human is refused by name: there is nobody at the other end to answer it. What is left of G10 is a *protocol* — Pi's JSON-lines RPC — and that is Pi's shape rather than Eve's; Eve's is a file in the session root, offline and readable with `cat`. |
 | 2 | **N1** per-worker memory telemetry *(new — landed)* | *"the most useful next diagnostic would be knowing your total physical RAM and which actual coding agents make up those 30–50 instances."* Eve measured a process tree (`eve-observe`); it is now a per-worker number in the stream: a settled item carries the resident bytes of the tree that ran it, absent when that tree could not be measured. |
 | 3 | **N2** the fleet table *(new — landed)* | one viewport, one row per worker, the state machine, and the key that promotes a worker into an interactive session. Gemini's "air-traffic control tower". Shipped: `eve fleet status --table` renders one aligned row per worker with its state, `eve fleet promote` opens the session that worker actually ran, and the table is **live** — every session is a row from the first moment (queued, running, waiting), and `eve fleet run` writes the rows file as the fleet moves, so a supervisor in another shell watches the fleet it has now. The viewport itself can be watched now too: `eve fleet status --table --follow` repaints the table in place as the fleet moves (and appends the changed tables on a pipe, where an escape would be a contract broken), and it ends on the fleet's own `done` marker rather than waiting to be interrupted. |
 | 4 | **G8** session branch | a hundred agents on one repository need worktree isolation and merge orchestration. Without a branch, "fork a task" is not expressible. **Both halves have landed**: `eve worktree add\|list\|merge\|remove` gives each agent its own working tree beside the repository, on its own `eve/<name>` branch, and merges the work back — safely, or not at all; and the *journal* half is a branch in the session itself — the turn markers carry a parent pointer, `/tree` shows the turns as a tree, and `/fork <turn>` moves the session's tip without rewriting anything, so the abandoned path keeps its turns and is summarised. What remains is the summary's *prose*: Pi writes it with the model, Eve's is a ledger of the journal's own facts. |
@@ -218,13 +218,18 @@ the substrate and nothing else can be built on a view of it:
   by name. The inbox is core-managed, so the quota ledger gives it a
   category of its own — a swept inbox is a lost instruction.
 
-What is left of G10: **RPC on top of it**. The live half of the
+What is left of G10: a **protocol**. The live half of the
 single-session stream has landed — `eve events --follow` tails the
 journal and prints what the session journals as it runs, so a
 supervisor watches a session instead of polling it, and an idle
 session costs a stat per segment rather than a replay of its whole
 history — and the write side has landed with it, so the supervisor can
-speak to the session as well as watch it.
+speak to the session as well as watch it. The **drive** side has
+landed too: `eve cmd` sends the session's own command language into a
+running session, refused by name when the command would need a human
+(`docs/design/command-inbox-v0.md`). What is left is Pi's 33-command
+JSON-lines RPC over a session's stdin, and Eve's answer to that is a
+file in the session root rather than a wire format.
 
 ## The gaps
 
@@ -365,20 +370,20 @@ echoed, and the transcript carries no trace of it.
 
 ---
 
-### G4. Twenty-one of fifty-five commands cannot be typed in a session
+### G4. Twenty-two of fifty-six commands cannot be typed in a session
 
 **What Pi does.** Every built-in is typed in the session: the 24 in
 `BUILTIN_SLASH_COMMANDS` (`src/core/slash-commands.ts:19-44`), plus
 the extension, prompt and skill commands merged into one namespace
 with provenance.
 
-**What Eve does.** The shipped binary's own `--help` prints 55 commands,
-each tagged with a surface. Counted from that output: **21 are
+**What Eve does.** The shipped binary's own `--help` prints 56 commands,
+each tagged with a surface. Counted from that output: **22 are
 `surface=argv`, 7 are `surface=argv+session`, 27 are `surface=session`**.
-The 21 argv-only commands are `/plugin`, `/skills`, `/auth`,
-`/logout`, `/models`, `/chat`, `/eval`, `/events`, `/exec`, `/fleet`,
-`/goals`, `/list`, `/queue`, `/replay`, `/run`, `/steer`, `/tui`,
-`/version`, `/web`, `/worker` and `/worktree`.
+The 22 argv-only commands are `/plugin`, `/skills`, `/auth`,
+`/logout`, `/models`, `/chat`, `/cmd`, `/eval`, `/events`, `/exec`,
+`/fleet`, `/goals`, `/list`, `/queue`, `/replay`, `/run`, `/steer`,
+`/tui`, `/version`, `/web`, `/worker` and `/worktree`.
 
 **Landed, first slice.** Every argv-only command now carries a
 **recorded decision** — why it cannot be typed in a session and where
@@ -760,9 +765,28 @@ still owed. The inbox is core-managed: the quota ledger gives it a
 category of its own, because a swept inbox is a lost instruction. The
 contract is in `docs/design/steer-inbox-v0.md`.
 
-What is left of G10 is then **RPC on top of it**: the plugin protocol's
-own surface is unchanged, and a general command surface over a live
-session is still Pi's shape rather than Eve's.
+What is left of G10 is then a **protocol**: Pi's 33-command JSON-lines RPC
+over a session's stdin. The plugin protocol's own surface is unchanged, and
+Eve's answer is a file in the session root — offline, local, readable with
+`cat`, with no wire format to keep in step with anything.
+
+The **drive** half ships now too: `eve cmd --dir <session-root> --session
+<id> <command>` sends a *command* into a session that is already running.
+The steer channel carries **prompts** and this one carries **commands**,
+and they are separate files under separate schemas on purpose — a prompt
+is data the model reads, a command is control the session executes, and
+one must not be able to smuggle the other. A command is the session's own
+command language, resolved through the registry and dispatched through the
+same handler a typed line goes through; a command that needs a human (the
+registry's approval seam) or that cannot be taken back (the registry's
+destructive marker) is **refused by name**, because there is nobody at the
+other end of the inbox to answer the question or undo it. The journal is
+the receipt: every command leaves a note with its token and its outcome,
+so a session that restarts does not run the same command twice. Commands
+run **between turns** — on the fullscreen surface's idle tick, and at the
+start of the next turn in any surface — and not while a turn is in flight,
+because a turn owns the session's live state. The contract is in
+`docs/design/command-inbox-v0.md`.
 
 **The fix.** A JSON event stream over the same events the session
 already produces, and then RPC on top of it. The journal is already the

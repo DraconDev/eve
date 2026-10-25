@@ -165,7 +165,23 @@ pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
             Ok(true) => {
                 event::read().map_err(|error| format!("the terminal read failed: {error}"))?
             }
-            Ok(false) => continue,
+            Ok(false) => {
+                // A supervisor's command may have arrived while the
+                // surface was idle. The tick is the only thing that
+                // wakes an idle session, so this is where a command
+                // lands: the surface is between turns, which is where
+                // control belongs.
+                let mut pump = CrosstermPump;
+                {
+                    let mut draw = |view: &SessionView| {
+                        let _ = terminal.draw(|frame| {
+                            eve_tui::render::draw_in(frame, view, frame.area(), &roles)
+                        });
+                    };
+                    chat.poll_commands(&mut draw, &mut pump);
+                }
+                continue;
+            }
             Err(error) => return Err(format!("the terminal read failed: {error}")),
         };
         let input = match event {
