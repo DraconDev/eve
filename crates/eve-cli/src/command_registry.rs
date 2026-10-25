@@ -208,6 +208,8 @@ pub enum CommandId {
     Edit,
     Checkpoint,
     Restore,
+    Tree,
+    Fork,
     Compact,
     Diff,
     Undo,
@@ -266,6 +268,8 @@ impl CommandId {
             Self::Edit => "edit",
             Self::Checkpoint => "checkpoint",
             Self::Restore => "restore",
+            Self::Tree => "tree",
+            Self::Fork => "fork",
             Self::Compact => "compact",
             Self::Diff => "diff",
             Self::Undo => "undo",
@@ -938,6 +942,22 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "/restore <name>",
         ),
         spec(
+            CommandId::Tree,
+            &[],
+            CommandCategory::Navigation,
+            CommandSurface::Session,
+            "show the session's turn tree",
+            "/tree",
+        ),
+        spec(
+            CommandId::Fork,
+            &[],
+            CommandCategory::Navigation,
+            CommandSurface::Session,
+            "continue from an earlier turn",
+            "/fork <turn>",
+        ),
+        spec(
             CommandId::Compact,
             &[],
             CommandCategory::Navigation,
@@ -1260,6 +1280,8 @@ fn spec(
         CommandId::Edit => ("<path> :: <old> :: <new>", CommandTrust::Approval, true),
         CommandId::Checkpoint => ("[name]", CommandTrust::Builtin, false),
         CommandId::Restore => ("<name>", CommandTrust::Approval, true),
+        CommandId::Tree => ("", CommandTrust::Builtin, false),
+        CommandId::Fork => ("<turn>", CommandTrust::Builtin, false),
         CommandId::Compact => ("", CommandTrust::Approval, true),
         CommandId::Diff => ("", CommandTrust::Builtin, false),
         CommandId::Undo => ("", CommandTrust::Builtin, true),
@@ -1380,7 +1402,6 @@ mod tests {
         assert!(error.to_string().contains("unavailable on argv"));
     }
 
-    #[test]
     /// "Close-name suggestions are distance-ranked, then lexical,
     /// capped at three, and therefore deterministic" is three separate
     /// rules, and only the first was tested — that a suggestion

@@ -19,6 +19,7 @@ use eve_plugin_api::approval::{
 use eve_plugin_api::registry::{Activator, Contribution, ContributionKind, Disposable, Registry};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 fn session() -> SessionId {
     SessionId::new("s-loop").unwrap()
@@ -129,6 +130,42 @@ impl Provider for ScriptedProvider {
     }
 }
 
+/// A provider whose queue outlives a run.
+///
+/// A fork happens *between* turns, so the turns on either side of it
+/// need separate runs, and the queue has to survive the first one: a
+/// provider that only answers once cannot show what a fork does to the
+/// turn after it.
+#[derive(Debug, Clone)]
+struct SharedProvider {
+    events: Arc<Mutex<VecDeque<ProviderEvent>>>,
+}
+
+impl SharedProvider {
+    fn new() -> Self {
+        Self {
+            events: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Queues the events the next run will answer with.
+    fn push(&self, events: Vec<ProviderEvent>) {
+        self.events.lock().expect("queue").extend(events);
+    }
+}
+
+impl Provider for SharedProvider {
+    fn poll(&mut self, _now_ms: u64) -> ProviderEvent {
+        self.events
+            .lock()
+            .expect("queue")
+            .pop_front()
+            .unwrap_or(ProviderEvent::RunEnd)
+    }
+
+    fn cancel(&mut self) {}
+}
+
 /// Deterministic executor: per-tool scripted outputs; optionally
 /// cancels the loop when the named tool runs.
 #[derive(Debug)]
@@ -181,14 +218,18 @@ fn root(name: &str) -> PathBuf {
     root
 }
 
-fn open_loop(
+fn open_loop<P, E>(
     set_dir: &Path,
     budget: u64,
     config: LoopConfig,
     policy: ApprovalPolicy,
-    executor: ScriptedExecutor,
-    provider: ScriptedProvider,
-) -> AgentLoop<ScriptedProvider, ScriptedExecutor> {
+    executor: E,
+    provider: P,
+) -> AgentLoop<P, E>
+where
+    P: Provider,
+    E: ToolExecutor,
+{
     AgentLoop::open(
         set_dir,
         session(),
@@ -266,6 +307,35 @@ fn replay_all(writer: &mut LockedSegmentWriter) -> Vec<(u64, String, Option<Stri
     out
 }
 
+/// The markers' turn-and-outcome words, with the parent each one
+/// names checked against the journal.
+///
+/// The first marker of a journal is a root, and in a linear journal
+/// every later marker points at the marker before it. A fork's marker
+/// points somewhere else, and that is the fork fixture's business.
+fn markers_with_parents(records: &[(u64, String, Option<String>, Vec<u8>)]) -> Vec<String> {
+    let marker_seqs: Vec<u64> = records
+        .iter()
+        .filter(|(_, kind, _, payload)| {
+            kind == "custom" && payload.starts_with(TURN_MARKER_SCHEMA.as_bytes())
+        })
+        .map(|(seq, _, _, _)| *seq)
+        .collect();
+    marker_bodies(records)
+        .iter()
+        .enumerate()
+        .map(|(index, body)| {
+            let (head, parent) = body.rsplit_once(" parent=").expect("a parent is named");
+            let expected = match index {
+                0 => "root".to_string(),
+                _ => marker_seqs[index - 1].to_string(),
+            };
+            assert_eq!(parent, expected, "the marker names its parent: {body}");
+            head.to_string()
+        })
+        .collect()
+}
+
 fn marker_bodies(records: &[(u64, String, Option<String>, Vec<u8>)]) -> Vec<String> {
     records
         .iter()
@@ -322,7 +392,7 @@ fn multi_turn_run_settles_text_and_tool_calls_durably() {
         vec!["message", "admitted", "message", "settled", "custom", "message", "custom"]
     );
     assert_eq!(
-        marker_bodies(&records),
+        markers_with_parents(&records),
         vec![
             "turn=1 outcome=completed".to_string(),
             "turn=2 outcome=completed".to_string()
@@ -463,7 +533,7 @@ fn cancel_mid_call_settles_durable_unknown() {
     assert_eq!(records[1].3[1], 2, "unknown discriminant");
     assert_eq!(records[1].3[4..], b"cancelled"[..]);
     assert_eq!(
-        marker_bodies(&records),
+        markers_with_parents(&records),
         vec!["turn=1 outcome=cancelled".to_string()]
     );
 }
@@ -565,7 +635,7 @@ fn restart_replays_markers_and_resumes_numbering() {
     let mut writer = reopen(&set_dir, budget);
     let records = replay_all(&mut writer);
     assert_eq!(
-        marker_bodies(&records),
+        markers_with_parents(&records),
         vec![
             "turn=1 outcome=completed".to_string(),
             "turn=2 outcome=completed".to_string()
@@ -614,7 +684,7 @@ fn output_bound_drops_chunk_whole_and_closes_turn() {
         .collect();
     assert_eq!(text, b"1234567890", "only in-bound chunks journaled");
     assert_eq!(
-        marker_bodies(&records),
+        markers_with_parents(&records),
         vec![
             "turn=1 outcome=output-bound".to_string(),
             "turn=2 outcome=completed".to_string()
@@ -664,5 +734,186 @@ fn quota_exhaustion_halts_run_without_admitting() {
     assert!(
         records.iter().all(|(_, k, _, _)| k != "admitted"),
         "no intent journaled: {records:?}"
+    );
+}
+
+/// A fork moves the session's tip: the turn after the fork descends
+/// from the fork point, and the path the session left keeps its own
+/// turn.
+///
+/// The journal is not rewritten. A branch keeps the abandoned path
+/// rather than replacing it, so the tree the markers describe has two
+/// branches and the one that was left is still reachable.
+#[test]
+fn a_fork_makes_the_next_turn_descend_from_an_earlier_marker() {
+    let dir = root("fork");
+    let set_dir = dir.join("run.segments");
+    let budget = 1 << 20;
+    let provider = SharedProvider::new();
+    provider.push(vec![
+        ProviderEvent::TextChunk(b"one".to_vec()),
+        ProviderEvent::TurnEnd,
+        ProviderEvent::TextChunk(b"two".to_vec()),
+        ProviderEvent::TurnEnd,
+        ProviderEvent::RunEnd,
+    ]);
+    let mut loopy = open_loop(
+        &set_dir,
+        budget,
+        generous(),
+        allow_all(),
+        ScriptedExecutor::succeed(&["tool/read"], b"data"),
+        provider.clone(),
+    );
+    let report = loopy.run(0).expect("the first run completes");
+    assert_eq!(report.turns_completed, 2, "two turns so far");
+
+    let markers = loopy.turn_markers().expect("the markers read");
+    assert_eq!(markers.len(), 2, "two markers: {markers:?}");
+    assert_eq!(markers[0].parent, None, "the first turn is a root");
+    assert_eq!(
+        markers[1].parent,
+        Some(markers[0].at),
+        "the second turn descends from the first: {markers:?}"
+    );
+    let first = markers[0].at;
+
+    // Fork from the first turn: the turn that follows descends from
+    // it, and the turn that was on the path stays in the journal.
+    loopy.fork_from(first).expect("the fork is taken");
+    provider.push(vec![
+        ProviderEvent::TextChunk(b"three".to_vec()),
+        ProviderEvent::TurnEnd,
+        ProviderEvent::RunEnd,
+    ]);
+    let report = loopy.run(0).expect("the second run completes");
+    assert_eq!(report.turns_completed, 1, "the fork's turn ran: {report:?}");
+
+    let markers = loopy.turn_markers().expect("the markers read");
+    assert_eq!(markers.len(), 3, "three markers: {markers:?}");
+    assert_eq!(
+        markers[2].parent,
+        Some(first),
+        "the turn after the fork descends from the fork point: {markers:?}"
+    );
+    assert_eq!(markers[2].turn, 3, "the turn keeps its own number");
+
+    let tree = eve_loop::TurnTree::build(markers.clone());
+    assert_eq!(
+        tree.path_to(markers[2].at).len(),
+        2,
+        "the fork's path runs root to tip: {:?}",
+        tree.path_to(markers[2].at)
+    );
+    assert_eq!(
+        tree.path_to(markers[1].at).len(),
+        2,
+        "the abandoned path is still reachable: {:?}",
+        tree.path_to(markers[1].at)
+    );
+    assert_eq!(
+        tree.abandoned_by(markers[1].at, Some(markers[2].at)).len(),
+        1,
+        "forking back abandons the fork's own turn"
+    );
+}
+
+/// A fork from a frame that is not a turn is refused.
+///
+/// A fork moves the session's tip to a *turn*: a frame that is not one
+/// would put the branch somewhere the tree cannot describe, so the
+/// refusal is by name rather than a shrug.
+#[test]
+fn a_fork_from_a_frame_that_is_not_a_turn_is_refused() {
+    let dir = root("forknote");
+    let set_dir = dir.join("run.segments");
+    let budget = 1 << 20;
+    let provider = SharedProvider::new();
+    provider.push(vec![
+        ProviderEvent::TextChunk(b"one".to_vec()),
+        ProviderEvent::TurnEnd,
+        ProviderEvent::RunEnd,
+    ]);
+    let mut loopy = open_loop(
+        &set_dir,
+        budget,
+        generous(),
+        allow_all(),
+        ScriptedExecutor::succeed(&["tool/read"], b"data"),
+        provider.clone(),
+    );
+    loopy.run(0).expect("the run completes");
+    loopy
+        .append_note(b"a note, not a turn")
+        .expect("the note lands");
+    let note_at = loopy.high_water().expect("the note has a sequence");
+    let error = loopy
+        .fork_from(note_at)
+        .expect_err("a note is not a turn marker");
+    assert!(
+        matches!(error, eve_loop::ForkError::NotATurn(_)),
+        "the refusal names the reason: {error:?}"
+    );
+    assert_eq!(
+        loopy.turn_markers().expect("the markers read").len(),
+        1,
+        "the refused fork moved nothing"
+    );
+}
+
+/// The summary of an abandoned branch is journalled where a reader
+/// will find it.
+///
+/// The summary is the branch's own record of what it was doing. It is
+/// a frame in the journal, not a line of the transcript, because the
+/// transcript is what the session shows and the journal is what is
+/// kept.
+#[test]
+fn the_summary_of_an_abandoned_branch_is_journalled() {
+    let dir = root("abandoned");
+    let set_dir = dir.join("run.segments");
+    let budget = 1 << 20;
+    let provider = SharedProvider::new();
+    provider.push(vec![
+        ProviderEvent::TextChunk(b"one".to_vec()),
+        ProviderEvent::TurnEnd,
+        ProviderEvent::RunEnd,
+    ]);
+    let mut loopy = open_loop(
+        &set_dir,
+        budget,
+        generous(),
+        allow_all(),
+        ScriptedExecutor::succeed(&["tool/read"], b"data"),
+        provider.clone(),
+    );
+    loopy.run(0).expect("the run completes");
+    loopy
+        .append_abandoned_summary(
+            "turns=1..1 count=1",
+            b"turn 1 completed; you: the first line",
+        )
+        .expect("the summary lands");
+    drop(loopy);
+
+    let mut writer = reopen(&set_dir, budget);
+    let records = replay_all(&mut writer);
+    let summaries: Vec<String> = records
+        .iter()
+        .filter(|(_, kind, _, payload)| {
+            kind == "custom" && payload.starts_with(eve_loop::ABANDONED_SCHEMA.as_bytes())
+        })
+        .map(|(_, _, _, payload)| {
+            let body = payload
+                .strip_prefix(eve_loop::ABANDONED_SCHEMA.as_bytes())
+                .and_then(|body| body.strip_prefix(b"\n"))
+                .expect("the schema prefix");
+            String::from_utf8(body.to_vec()).expect("the summary is text")
+        })
+        .collect();
+    assert_eq!(
+        summaries,
+        vec!["turns=1..1 count=1\nturn 1 completed; you: the first line".to_string()],
+        "the summary says what the branch was doing: {summaries:?}"
     );
 }

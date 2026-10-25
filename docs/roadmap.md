@@ -304,6 +304,21 @@ fix, and the tasklist has been re-ranked to match:
    aborted and named when it conflicts, so the repository is left as it was
    found. `eve fanout --worktrees` gives each of a fan-out's workers its own
    tree, named after the worker's own identity. (`docs/design/worktree-v0.md.`)
+8. **A branch in the session itself** — a hundred agents do not only
+   contend for one repository; they also need to *try a different approach*
+   to the same task without destroying the first one. A snapshot is not that:
+   a snapshot restores, a branch continues from. Shipped: a turn marker now
+   carries a **parent pointer** — the journal sequence of the turn it
+   descends from — so the turns of a session are a tree read out of the
+   journal, with no second file to keep in step. `/tree` shows the turns,
+   which one the session continues on and which are on a branch it left;
+   `/fork <turn>` moves the session's tip and **rewrites nothing**, so the
+   abandoned path keeps its own turns and the original path stays
+   reachable. The branch that is left is summarised — what was asked on it
+   and what came back — and the summary rides the next turn, so the model
+   knows what the session walked away from. The summary is a ledger of the
+   journal's own facts; Pi writes it with the model, and that is the next
+   piece. (`docs/design/session-branch-v0.md`.)
 
 The full re-ranking, with the conversations' own numbers, is in
 [`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md)

@@ -45,6 +45,17 @@ pub const USER_NOTE_SCHEMA: &str = "eve/chat-user-v0";
 /// — a session that restarts reads it back and does not deliver the
 /// same message twice.
 pub const STEER_NOTE_SCHEMA: &str = "eve/chat-steer-v0";
+/// Journal/wire schema tag for the summary of an abandoned branch.
+///
+/// A branch is a parent pointer on the turn markers
+/// (`docs/design/session-branch-v0.md`): forking leaves the old path
+/// in the journal and writes down what that path was doing, so the
+/// branch the operator left is not a path that silently vanished.
+///
+/// The payload is a header line and then the summary: the header names
+/// the turns the summary covers, so a reader knows *what* is being
+/// described and not only that something was.
+pub const ABANDONED_SCHEMA: &str = "eve/loop-abandoned-v0";
 /// Largest turn-marker payload the loop will write or parse.
 pub const MAX_TURN_MARKER_BYTES: usize = 128;
 /// Provenance stamped on turn markers. The journal requires plugin
@@ -337,7 +348,7 @@ pub struct CompactReport {
 
 /// Turn-marker outcomes journaled in `eve/loop-turn-v0` payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TurnOutcome {
+pub enum TurnOutcome {
     Completed,
     OutputBound,
     Cancelled,
@@ -345,7 +356,8 @@ enum TurnOutcome {
 }
 
 impl TurnOutcome {
-    fn word(self) -> &'static str {
+    /// The word the marker payload carries.
+    pub fn word(self) -> &'static str {
         match self {
             Self::Completed => "completed",
             Self::OutputBound => "output-bound",
@@ -354,7 +366,8 @@ impl TurnOutcome {
         }
     }
 
-    fn parse(word: &str) -> Option<Self> {
+    /// Parses a marker's outcome word.
+    pub fn parse(word: &str) -> Option<Self> {
         match word {
             "completed" => Some(Self::Completed),
             "output-bound" => Some(Self::OutputBound),
@@ -362,6 +375,199 @@ impl TurnOutcome {
             "quota-halted" => Some(Self::QuotaHalted),
             _ => None,
         }
+    }
+}
+
+/// One turn marker, located in the journal.
+///
+/// A turn marker is the loop's own record of a turn's boundary, and
+/// since the branch pointer landed it also records **where the turn
+/// came from**: `parent` is the marker of the turn this one descends
+/// from. The journal is linear — frames are appended, never rewritten
+/// — so the markers' parent pointers are what make the turns a *tree*.
+///
+/// The parent is the marker's **journal sequence**, not a turn number:
+/// turn numbers count the turns of the journal, and the two branches
+/// of one fork point would otherwise share a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnMarker {
+    /// The turn's own number: 1 for the session's first turn.
+    pub turn: u32,
+    /// How the turn ended.
+    pub outcome: TurnOutcome,
+    /// Where this marker sits in the journal.
+    pub at: Sequence,
+    /// The marker of the turn this one descends from, or `None` for a
+    /// root turn.
+    pub parent: Option<Sequence>,
+}
+
+impl TurnMarker {
+    /// Parses one turn-marker payload.
+    ///
+    /// The payload is `"<schema>\nturn=<n> outcome=<word> parent=<p>"`,
+    /// where `<p>` is a journal sequence or the word `root`.
+    ///
+    /// The parent field is **optional** in what this accepts: a
+    /// journal written before the parent pointer existed carries
+    /// markers without one, and those are roots of their own chain.
+    /// Refusing them would make an old journal unreadable, which is a
+    /// worse failure than reading it as the linear chain it was.
+    pub fn parse(payload: &[u8], at: Sequence) -> Option<TurnMarker> {
+        let body = payload
+            .strip_prefix(TURN_MARKER_SCHEMA.as_bytes())?
+            .strip_prefix(b"\n")?;
+        let text = core::str::from_utf8(body).ok()?;
+        let mut turn = None;
+        let mut outcome = None;
+        let mut parent = None;
+        for field in text.split(' ') {
+            if let Some(value) = field.strip_prefix("turn=") {
+                turn = value.parse::<u32>().ok();
+            } else if let Some(value) = field.strip_prefix("outcome=") {
+                outcome = TurnOutcome::parse(value);
+            } else if let Some(value) = field.strip_prefix("parent=") {
+                parent = match value {
+                    "root" => None,
+                    other => Some(Sequence::new(other.parse::<u64>().ok()?).ok()?),
+                };
+            }
+        }
+        Some(TurnMarker {
+            turn: turn?,
+            outcome: outcome?,
+            at,
+            parent,
+        })
+    }
+}
+
+/// Why a fork was refused.
+#[derive(Debug)]
+pub enum ForkError {
+    /// The sequence is not a turn marker of this journal: a fork from a
+    /// frame that is not a turn would put the branch somewhere the tree
+    /// cannot describe.
+    NotATurn(Sequence),
+    /// The journal could not be read, so the fork cannot be trusted.
+    Journal(WriterError),
+}
+
+impl core::fmt::Display for ForkError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotATurn(sequence) => write!(
+                f,
+                "sequence {} is not a turn marker of this journal",
+                sequence.get()
+            ),
+            Self::Journal(error) => write!(f, "journal read failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ForkError {}
+
+impl From<WriterError> for ForkError {
+    fn from(error: WriterError) -> Self {
+        Self::Journal(error)
+    }
+}
+
+/// The turns of one session, as a tree.
+///
+/// The tree is read out of the journal's turn markers: each marker
+/// names the marker it descends from, so a turn's ancestors are a walk
+/// up the parent pointers and a branch is the set of turns that are
+/// *not* on the path the session continues on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnTree {
+    nodes: Vec<TurnMarker>,
+}
+
+impl TurnTree {
+    /// Builds the tree from markers in journal order.
+    pub fn build(nodes: Vec<TurnMarker>) -> TurnTree {
+        TurnTree { nodes }
+    }
+
+    /// The markers, in journal order.
+    pub fn nodes(&self) -> &[TurnMarker] {
+        &self.nodes
+    }
+
+    /// The marker at a journal sequence.
+    pub fn at(&self, at: Sequence) -> Option<&TurnMarker> {
+        self.nodes.iter().find(|node| node.at == at)
+    }
+
+    /// The marker of a turn number.
+    ///
+    /// Turn numbers are journal-wide, so a number names one marker.
+    pub fn turn(&self, turn: u32) -> Option<&TurnMarker> {
+        self.nodes.iter().find(|node| node.turn == turn)
+    }
+
+    /// The newest marker: the turn the session was on when it was last
+    /// written.
+    ///
+    /// Every marker descends from the one before it unless a fork
+    /// redirected it, and a fork's marker is newer than the branch it
+    /// left — so the newest marker is the tip of the path the session
+    /// continues on.
+    pub fn newest(&self) -> Option<&TurnMarker> {
+        self.nodes.last()
+    }
+
+    /// The turns that descend from a marker, in journal order.
+    pub fn children_of(&self, at: Sequence) -> Vec<&TurnMarker> {
+        self.nodes
+            .iter()
+            .filter(|node| node.parent == Some(at))
+            .collect()
+    }
+
+    /// The path from the root to a marker, oldest first.
+    ///
+    /// A marker whose parent is not in the tree is a root of its own
+    /// chain: the walk stops there rather than guessing where the
+    /// chain began.
+    pub fn path_to(&self, at: Sequence) -> Vec<&TurnMarker> {
+        let mut path: Vec<&TurnMarker> = Vec::new();
+        let mut seen: Vec<Sequence> = Vec::new();
+        let mut cursor = self.at(at);
+        while let Some(node) = cursor {
+            if seen.contains(&node.at) {
+                break;
+            }
+            seen.push(node.at);
+            path.push(node);
+            cursor = node.parent.and_then(|parent| self.at(parent));
+        }
+        path.reverse();
+        path
+    }
+
+    /// The turns a fork at `fork_at` leaves behind: the turns of the
+    /// current path that are **not** ancestors of `fork_at`.
+    ///
+    /// Forking back to an earlier turn of the current path abandons
+    /// everything after it. Forking *into* an abandoned branch
+    /// abandons whatever the current path did past the common
+    /// ancestor, and resumes the branch — the same rule, read the
+    /// other way round.
+    ///
+    /// A fork at the current tip abandons nothing: there was no branch
+    /// to leave.
+    pub fn abandoned_by(&self, fork_at: Sequence, current: Option<Sequence>) -> Vec<&TurnMarker> {
+        let Some(current) = current else {
+            return Vec::new();
+        };
+        let ancestors: Vec<Sequence> = self.path_to(fork_at).iter().map(|node| node.at).collect();
+        self.path_to(current)
+            .into_iter()
+            .filter(|node| !ancestors.contains(&node.at))
+            .collect()
     }
 }
 
@@ -410,6 +616,17 @@ pub struct AgentLoop<P, E> {
     cancel: Arc<AtomicBool>,
     parent: Option<Sequence>,
     next_turn: u32,
+    /// The marker of the turn this session is on: the leaf.
+    ///
+    /// The journal is append-only, so the leaf is not a pointer that
+    /// moves over history — it is the marker the *next* turn descends
+    /// from, and a fork replaces it with an earlier marker. Nothing is
+    /// rewritten when the leaf moves; the abandoned path stays in the
+    /// journal.
+    leaf: Option<Sequence>,
+    /// A fork waiting to happen: the next turn descends from this
+    /// marker rather than from the leaf.
+    pending_parent: Option<Sequence>,
     compactor: Option<Compactor>,
     /// Recovery evidence observed while opening the durable journal.
     /// The CLI projects this into its visible transcript; lower-level
@@ -451,7 +668,8 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             segment,
             quota,
         )?;
-        let next_turn = count_turn_markers(&mut writer)? + 1;
+        let (turn_count, leaf) = scan_turn_markers(&mut writer)?;
+        let next_turn = turn_count + 1;
         let parent = writer.high_water();
         Ok(Self {
             writer,
@@ -465,6 +683,8 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             cancel: Arc::new(AtomicBool::new(false)),
             parent,
             next_turn,
+            leaf,
+            pending_parent: None,
             compactor: None,
             recovery_notice,
         })
@@ -763,15 +983,28 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
     /// Journals one turn marker and commits. The marker is part of the
     /// committed turn: a crash before commit loses at most the
     /// uncommitted tail, and restart numbering replays markers only.
+    ///
+    /// The marker names its parent: the marker the turn descends from,
+    /// or `root` for the session's first turn. A pending fork wins over
+    /// the leaf — that is what a fork *is*: the next turn continues
+    /// from an earlier marker, and the path it leaves stays in the
+    /// journal.
     fn end_turn(
         &mut self,
         outcome: TurnOutcome,
         report: &mut RunReport,
     ) -> Result<(), WriterError> {
-        let payload = format!("turn={} outcome={}", self.next_turn, outcome.word());
+        let parent = self.pending_parent.take().or(self.leaf);
+        let payload = format!(
+            "turn={} outcome={} parent={}",
+            self.next_turn,
+            outcome.word(),
+            parent_word(parent)
+        );
         debug_assert!(payload.len() <= MAX_TURN_MARKER_BYTES);
-        self.append_custom(TURN_MARKER_SCHEMA, payload.into_bytes())?;
+        let at = self.append_custom(TURN_MARKER_SCHEMA, payload.into_bytes())?;
         self.writer.commit()?;
+        self.leaf = Some(at);
         self.next_turn += 1;
         report.turns_completed += 1;
         self.maybe_compact(report)?;
@@ -901,7 +1134,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         payload.push(b'\n');
         payload.extend_from_slice(&summary);
         match self.append_custom(COMPACTION_SCHEMA, payload) {
-            Ok(()) => {
+            Ok(_) => {
                 self.compactor
                     .as_mut()
                     .expect("attached above")
@@ -921,10 +1154,16 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
     /// is over budget, commit the tail unmarked WITHOUT advancing the
     /// turn number, so restart reuses it instead of slipping.
     fn end_turn_quota_halt(&mut self, report: &mut RunReport) -> Result<(), WriterError> {
-        let payload = format!("turn={} outcome=quota-halted", self.next_turn);
+        let parent = self.pending_parent.take().or(self.leaf);
+        let payload = format!(
+            "turn={} outcome=quota-halted parent={}",
+            self.next_turn,
+            parent_word(parent)
+        );
         match self.append_custom(TURN_MARKER_SCHEMA, payload.into_bytes()) {
-            Ok(()) => {
+            Ok(at) => {
                 self.writer.commit()?;
+                self.leaf = Some(at);
                 self.next_turn += 1;
                 report.turns_completed += 1;
                 Ok(())
@@ -1121,6 +1360,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
     /// the journal cannot prove.
     pub fn append_note(&mut self, payload: &[u8]) -> Result<(), WriterError> {
         self.append_custom(USER_NOTE_SCHEMA, payload.to_vec())
+            .map(|_| ())
     }
 
     /// Journals a message that arrived from outside the session — a
@@ -1139,9 +1379,106 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
     pub fn append_steer_note(&mut self, token: &str, text: &str) -> Result<(), WriterError> {
         let payload = format!("{token}\n{text}");
         self.append_custom(STEER_NOTE_SCHEMA, payload.into_bytes())
+            .map(|_| ())
     }
 
-    fn append_custom(&mut self, schema: &str, payload: Vec<u8>) -> Result<(), WriterError> {
+    /// The marker of the turn this session is on: the leaf.
+    ///
+    /// `None` before the first turn is written, and after a fork until
+    /// the fork's next turn lands.
+    pub fn leaf(&self) -> Option<Sequence> {
+        self.leaf
+    }
+
+    /// The marker the **next** turn descends from.
+    ///
+    /// That is the leaf, unless a fork is pending: a fork moves the
+    /// session's tip to an earlier marker, and the next turn continues
+    /// from there.
+    pub fn current(&self) -> Option<Sequence> {
+        self.pending_parent.or(self.leaf)
+    }
+
+    /// The turn markers of this journal, in journal order.
+    ///
+    /// A read-only walk: the journal is not touched, and a frame that
+    /// is not a turn marker is not a marker.
+    pub fn turn_markers(&mut self) -> Result<Vec<TurnMarker>, WriterError> {
+        let mut markers = Vec::new();
+        self.writer.replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                let event = record.event();
+                if event.kind == EventKind::Custom {
+                    if let Some(marker) = TurnMarker::parse(&event.payload, event.sequence) {
+                        markers.push(marker);
+                    }
+                }
+            }
+            true
+        })?;
+        Ok(markers)
+    }
+
+    /// Moves the leaf: the next turn descends from `marker` rather than
+    /// from the turn the session is on.
+    ///
+    /// The journal is not rewritten. The path the session leaves stays
+    /// in the journal with its own turns — a branch keeps the abandoned
+    /// path rather than replacing it — and the caller is expected to
+    /// write down what that path was doing before the fork's next turn
+    /// (see [`append_abandoned_summary`]).
+    ///
+    /// A marker that is not a turn marker of this journal is refused: a
+    /// fork from a frame that is not a turn would put the branch
+    /// somewhere the tree cannot describe.
+    pub fn fork_from(&mut self, marker: Sequence) -> Result<(), ForkError> {
+        let mut found = false;
+        self.writer.replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                let event = record.event();
+                if event.sequence == marker
+                    && event.kind == EventKind::Custom
+                    && is_turn_marker(&event.payload)
+                {
+                    found = true;
+                    return false;
+                }
+            }
+            true
+        })?;
+        if !found {
+            return Err(ForkError::NotATurn(marker));
+        }
+        self.pending_parent = Some(marker);
+        Ok(())
+    }
+
+    /// Writes down what an abandoned branch was doing.
+    ///
+    /// The payload is a header line naming the turns the summary
+    /// covers, then the summary itself. The summary is the branch's
+    /// own record: the journal keeps the abandoned turns, and this is
+    /// what says what they were for — without re-reading them.
+    ///
+    /// The header names the turns, so a reader knows what is being
+    /// described and not only that something was.
+    pub fn append_abandoned_summary(
+        &mut self,
+        turns: &str,
+        summary: &[u8],
+    ) -> Result<(), WriterError> {
+        let mut payload = turns.as_bytes().to_vec();
+        payload.push(b'\n');
+        payload.extend_from_slice(summary);
+        self.append_custom(ABANDONED_SCHEMA, payload)?;
+        // The summary is committed on its own: a fork is a deliberate
+        // act, and a summary that only reached the disk with the next
+        // turn would be lost if the operator closed the session here.
+        self.writer.commit()?;
+        Ok(())
+    }
+
+    fn append_custom(&mut self, schema: &str, payload: Vec<u8>) -> Result<Sequence, WriterError> {
         let mut tagged = schema.as_bytes().to_vec();
         tagged.push(b'\n');
         tagged.extend_from_slice(&payload);
@@ -1160,7 +1497,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         let raw = encode_envelope(&event).into_bytes();
         self.writer.append(&raw)?;
         self.sync_parent();
-        Ok(())
+        Ok(sequence)
     }
 
     fn intent_frame(&self, call: &CallId, tool: &str) -> Result<Vec<u8>, DispatchHalt> {
@@ -1196,20 +1533,25 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
     }
 }
 
-/// Counts durable `eve/loop-turn-v0` markers via a read-only replay.
-/// Crash tails contribute no marker, so numbering resumes exactly.
-fn count_turn_markers(writer: &mut LockedSegmentWriter) -> Result<u32, WriterError> {
+/// Counts durable `eve/loop-turn-v0` markers via a read-only replay, and
+/// finds the newest one. Crash tails contribute no marker, so numbering
+/// resumes exactly, and the leaf resumes where the journal left it.
+fn scan_turn_markers(
+    writer: &mut LockedSegmentWriter,
+) -> Result<(u32, Option<Sequence>), WriterError> {
     let mut count: u32 = 0;
+    let mut last: Option<Sequence> = None;
     writer.replay(|item| {
         if let ReplayItem::Record(record) = item {
             let event = record.event();
             if event.kind == EventKind::Custom && is_turn_marker(&event.payload) {
                 count = count.saturating_add(1);
+                last = Some(event.sequence);
             }
         }
         true
     })?;
-    Ok(count)
+    Ok((count, last))
 }
 
 /// Compaction summaries are `"<schema>\nfirst=<a> last=<b> branch=<id> bytes=<n>\n<summary>"`.
@@ -1239,20 +1581,18 @@ fn parse_compact_last(payload: &[u8]) -> Option<Sequence> {
     None
 }
 
-/// Turn-marker payloads are `"<schema>\nturn=<N> outcome=<word>"`.
+/// Turn-marker payloads are `"<schema>\nturn=<N> outcome=<word> parent=<p>"`.
 fn is_turn_marker(payload: &[u8]) -> bool {
-    payload
-        .strip_prefix(TURN_MARKER_SCHEMA.as_bytes())
-        .and_then(|body| body.strip_prefix(b"\n"))
-        .is_some_and(|body| parse_turn_marker(body).is_some())
+    TurnMarker::parse(payload, Sequence::FIRST).is_some()
 }
 
-fn parse_turn_marker(body: &[u8]) -> Option<(u32, TurnOutcome)> {
-    let text = core::str::from_utf8(body).ok()?;
-    let (turn_part, outcome_part) = text.split_once(' ')?;
-    let turn = turn_part.strip_prefix("turn=")?.parse::<u32>().ok()?;
-    let outcome = TurnOutcome::parse(outcome_part.strip_prefix("outcome=")?)?;
-    Some((turn, outcome))
+/// The parent word a marker carries: a journal sequence, or `root` for a
+/// turn that descends from nothing.
+fn parent_word(parent: Option<Sequence>) -> String {
+    match parent {
+        Some(sequence) => sequence.get().to_string(),
+        None => "root".to_string(),
+    }
 }
 
 /// Per-call settlement standing for the run report.

@@ -17,7 +17,7 @@ competitor was installed or run.
 - **Eve** — the shipped binary in this tree and the code behind it.
   The key set was read from the session's key handler and the line
   editor, the command set from `crates/eve-cli/src/command_registry.rs`
-  (fifty-three commands in seven groups, counted on 2026-10-24), the
+  (fifty-five commands in seven groups, counted on 2026-10-24), the
   provider list from `crates/eve-provider/src/shapes.rs` (nineteen
   names: openai, anthropic, gemini, deepseek, xai, groq, mistral,
   openrouter, together, fireworks, cerebras, moonshot, minimax, qwen,
@@ -145,7 +145,7 @@ larger than Pi's.
 |---|---|---|---|---|---|---|---|
 | Sessions persist | yes | yes | yes | yes | — | yes | — |
 | Resume a session | yes | yes | yes | yes | — | yes | — |
-| Fork / branch a session | no | yes (`/tree`, `/fork`) | yes (`--fork-session`) | yes (`/fork`) | — | yes | — |
+| Fork / branch a session | yes (`/tree`, `/fork`) | yes (`/tree`, `/fork`) | yes (`--fork-session`) | yes (`/fork`) | — | yes | — |
 | Export a transcript | yes (JSONL) | yes (HTML, JSONL) | yes | yes | — | — | — |
 | Hosted sharing | no, by policy | yes (`/share`) | yes | yes | — | — | — |
 | Checkpoints | yes (named, durable) | — | yes (git) | yes (git) | yes (git commits) | — | — |
@@ -281,7 +281,13 @@ coding session, weighted by how cheap the fix is.
 4. **A shell completion script** for bash, zsh and fish.
 5. **Session forking** to match `/tree` and `/fork`: Eve has a
    checkpoint ledger and a durable journal, so a branch is a journal
-   boundary rather than a file copy.
+   boundary rather than a file copy. **Landed**: the turn markers
+   carry a parent pointer, `/tree` shows the turns as a tree, and
+   `/fork <turn>` moves the session's tip without rewriting anything
+   — the abandoned path keeps its turns and is summarised
+   (`docs/design/session-branch-v0.md`). Pi's summary is written by
+   the model; Eve's is a ledger of the journal's own facts, and that
+   is the half still to come.
 
 These five are now queue items with contracts of their own, and the
 ranking above has been re-measured against Pi **1.4.0** — the version

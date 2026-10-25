@@ -184,6 +184,26 @@ execution — approval is not executability
   The function is `pub fn hotkeys(&self) -> Vec<String>`
   on `ChatSession`, so a test fixture can assert the
   listing's shape without parsing free-form text.
+- `/tree` — the session's turns as a tree. Every turn marker names
+  the turn it descends from, so the turns of a session are a tree even
+  though the journal is linear. One row per turn, oldest first: the
+  turn's number, how it ended, the turn it descends from, and two
+  marks — `current` for the turn the session continues on,
+  `abandoned` for a turn that is not on that path. The view is
+  bounded: the newest fifty rows, and the count of what was left out
+  is said out loud. A truncated view that does not say it is truncated
+  is a lie. (`docs/design/session-branch-v0.md`.)
+- `/fork <turn>` — continue the session from an earlier turn. The
+  session's tip moves to the named turn, so the next turn descends
+  from it, and **nothing is rewritten**: the path the session leaves
+  keeps its own turns in the journal, so the original path is still
+  reachable and the tree can describe both branches. Forking back
+  abandons what came after; forking *into* an abandoned branch
+  resumes it. The branch that is left is summarised — the turns it
+  covers, and what was asked on them and what came back — and the
+  summary rides the next turn's provider context, so the model knows
+  what the session walked away from. A turn number that is not a turn
+  is refused by name. (`docs/design/session-branch-v0.md`.)
 - `/import <path>` — read a JSONL file inside the session
   root and replace the visible transcript with its lines,
   but only after the operator confirms with `y`. Three

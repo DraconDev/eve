@@ -150,7 +150,7 @@ spawned only for the ~10% that fail or need a person.
 | 1 | **G10** the event stream *(landed — read and write)* | the substrate for everything else: the state reducer, the fleet table and an external orchestrator all consume it. Nothing above it can be built without it. **Shipped:** `eve events` projects a session's journal as NDJSON, `--follow` tails it live, and `eve steer` writes into the session's inbox so a supervisor can speak to a run that is already working. What is left of G10 is **RPC on top of it** — a general command surface over a live session, which is Pi's shape rather than Eve's. |
 | 2 | **N1** per-worker memory telemetry *(new — landed)* | *"the most useful next diagnostic would be knowing your total physical RAM and which actual coding agents make up those 30–50 instances."* Eve measured a process tree (`eve-observe`); it is now a per-worker number in the stream: a settled item carries the resident bytes of the tree that ran it, absent when that tree could not be measured. |
 | 3 | **N2** the fleet table *(new — landed)* | one viewport, one row per worker, the state machine, and the key that promotes a worker into an interactive session. Gemini's "air-traffic control tower". Shipped: `eve fleet status --table` renders one aligned row per worker with its state, `eve fleet promote` opens the session that worker actually ran, and the table is **live** — every session is a row from the first moment (queued, running, waiting), and `eve fleet run` writes the rows file as the fleet moves, so a supervisor in another shell watches the fleet it has now. The viewport itself can be watched now too: `eve fleet status --table --follow` repaints the table in place as the fleet moves (and appends the changed tables on a pipe, where an escape would be a contract broken), and it ends on the fleet's own `done` marker rather than waiting to be interrupted. |
-| 4 | **G8** session branch | a hundred agents on one repository need worktree isolation and merge orchestration. Without a branch, "fork a task" is not expressible. **The worktree half has landed**: `eve worktree add\|list\|merge\|remove` gives each agent its own working tree beside the repository, on its own `eve/<name>` branch, and merges the work back — safely, or not at all. What remains is the *journal* half: a session's own history forked into another (`/tree`, `/fork`). |
+| 4 | **G8** session branch | a hundred agents on one repository need worktree isolation and merge orchestration. Without a branch, "fork a task" is not expressible. **Both halves have landed**: `eve worktree add\|list\|merge\|remove` gives each agent its own working tree beside the repository, on its own `eve/<name>` branch, and merges the work back — safely, or not at all; and the *journal* half is a branch in the session itself — the turn markers carry a parent pointer, `/tree` shows the turns as a tree, and `/fork <turn>` moves the session's tip without rewriting anything, so the abandoned path keeps its turns and is summarised. What remains is the summary's *prose*: Pi writes it with the model, Eve's is a ledger of the journal's own facts. |
 | 5 | **G4** the argv-only commands | at scale the shell *is* the control plane: `eve fleet status`, `eve goals status`, `eve queue status` must be reachable. |
 | 6 | **G6** steering and the queued follow-up *(new — landed)* | Gemini's *"inject a steering prompt into its stdin queue"*. Shipped: the draft is separated from the execution, so what the operator types while a run works is visible while they type it; `Enter` hands it to a bounded queue that belongs to the running turn; a message past the bound is refused and handed back; a cancelled turn hands the queued messages back to the composer. **A message written during a run belongs to that run**: when the turn can carry it — a follow-up chain is alive — the message rides that turn's next model request and the model sees it mid-turn, which is steering, and the message is journalled as the user note it is. A turn that ends without carrying it runs the message as the next turn, which is the follow-up. The **recall** (`Alt+Up`, the reference implementation's `app.message.dequeue`) hands the queued messages back to the composer so they can be edited and sent again, without stopping the run — cancelling is `Esc`'s job. What remains is the queue's own visible row. |
 | 7 | **N3** a bounded-concurrency fleet *(new — landed, first slice)* | `eve fleet` today is a scripted fixture that opens every session at once. Shipped: `--concurrency` is the pool width, the briefs queue, and a worker takes the next one when it finishes — so the fleet's resident cost is the pool's and not the session count's. The **worktree** half has landed: `eve worktree` gives a worker its own working tree, and `eve fanout --worktrees` gives each of a fan-out's workers one — so a hundred agents do not fight over one `.git` and its `index.lock` (Gemini's warning, and the same fact as G8). What remains is the *fleet* using it: the fleet's own pool is a scripted fixture whose workers never touch a repository, so they have nothing to isolate yet. |
@@ -365,16 +365,16 @@ echoed, and the transcript carries no trace of it.
 
 ---
 
-### G4. Twenty-one of fifty-three commands cannot be typed in a session
+### G4. Twenty-one of fifty-five commands cannot be typed in a session
 
 **What Pi does.** Every built-in is typed in the session: the 24 in
 `BUILTIN_SLASH_COMMANDS` (`src/core/slash-commands.ts:19-44`), plus
 the extension, prompt and skill commands merged into one namespace
 with provenance.
 
-**What Eve does.** The shipped binary's own `--help` prints 53 commands,
+**What Eve does.** The shipped binary's own `--help` prints 55 commands,
 each tagged with a surface. Counted from that output: **21 are
-`surface=argv`, 7 are `surface=argv+session`, 25 are `surface=session`**.
+`surface=argv`, 7 are `surface=argv+session`, 27 are `surface=session`**.
 The 21 argv-only commands are `/plugin`, `/skills`, `/auth`,
 `/logout`, `/models`, `/chat`, `/eval`, `/events`, `/exec`, `/fleet`,
 `/goals`, `/list`, `/queue`, `/replay`, `/run`, `/steer`, `/tui`,
@@ -615,8 +615,8 @@ navigator over the entries
 **What Eve does.** Eve's journal is linear and durable. `/checkpoint`
 and `/restore` take named snapshots of it
 (`crates/eve-cli/src/command_registry.rs`), which is a different
-thing: a snapshot restores, a branch continues from. There is no
-`/tree`, `/fork` or `/clone`, and the words "fork" and "branch" in
+thing: a snapshot restores, a branch continues from. `/clone` is still
+absent, and the words "fork" and "branch" in
 `crates/eve-cli/src/session.rs` are about process forks and the git
 branch, not the session.
 
@@ -624,6 +624,29 @@ branch, not the session.
 append-only already, so a branch is a parent pointer on the turn
 markers plus a leaf the operator can move — and the abandoned branch
 needs a summary, exactly as Pi's does.
+
+**Landed.** The **journal half** has shipped. A turn marker now
+carries its parent: the payload is
+`turn=<N> outcome=<o> parent=<p>`, where `<p>` is the journal
+sequence of the marker the turn descends from (`root` for a turn that
+descends from nothing). The parent pointer is what makes the turns a
+tree, and the tree is read out of the journal — there is no second
+tree file to keep in step.
+
+`/tree` prints the turns with their outcomes, the turn each descends
+from, and two marks: `current` for the turn the session continues on,
+`abandoned` for a turn that is not on that path. `/fork <turn>` moves
+the session's tip: the next turn descends from the named turn, and
+**nothing is rewritten** — the path the session leaves keeps its own
+turns in the journal, so the original path is still reachable and the
+tree can describe both branches. Forking back abandons what came
+after; forking *into* an abandoned branch resumes it. The branch that
+is left is **summarised** (`eve/loop-abandoned-v0`): the summary names
+the turns it covers and what was asked on them and what came back,
+and it rides the next turn's provider context, so the model knows what
+the session walked away from. The summary is a ledger of the journal's
+own facts, not a model-written narrative — that half is still to come.
+(`docs/design/session-branch-v0.md`.)
 
 **Cost.** Large. This is the deepest structural gap in the list.
 
@@ -634,7 +657,13 @@ because it keeps the abandoned path rather than replacing it.
 **Proves it shipped.** A fixture forks from a mid-session turn, makes a
 different turn, and asserts the original path is still reachable, that
 the fork's summary names what the abandoned branch was doing, and that
-`/tree` shows both.
+`/tree` shows both. *(Landed: `a_fork_leaves_the_branch_it_left_summarised`,
+`crates/eve-cli/src/session.rs`.)*
+
+**What remains.** The summary is a ledger; Pi's is written by the
+model, and a model-written summary of the abandoned branch is the next
+piece. `/clone` — Pi's duplicate of the active branch — is also still
+absent.
 
 ---
 

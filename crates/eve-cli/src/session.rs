@@ -3383,6 +3383,15 @@ pub(crate) struct ChatSession {
     /// The token rides into the journal note, and the journal note is
     /// how a session that restarts knows a message was delivered.
     journal_steer_token: Option<String>,
+    /// What the branch this session left was doing, carried into the
+    /// next turn's provider context.
+    ///
+    /// A fork leaves a path behind, and the path's summary is what
+    /// says what that path was for. The summary is in the journal
+    /// (durable, readable with `/tree`); this field is the *carried*
+    /// copy — the note that rides the next turn, because a turn later
+    /// it would be a lie.
+    branch_note: Option<String>,
     /// When the current live phase began.
     ///
     /// The session owns the clock: the driver is the only layer that
@@ -3780,6 +3789,7 @@ impl ChatSession {
             view,
             steer: SteerChannel::default(),
             journal_steer_token: None,
+            branch_note: None,
             phase_started: std::cell::Cell::new(None),
             queue,
             agent_loop,
@@ -5910,7 +5920,12 @@ impl ChatSession {
         // provider in full. The transcript is a conversation, not an
         // inventory of what Eve put in the request.
         let request = expanded.text;
-        let context = format!("{}{}", self.docs_prefix(), request);
+        // The note about the branch the session left rides this turn:
+        // a fork is not a thing that happened to the transcript, it is
+        // what the session continues from, and the model is the one
+        // that continues.
+        let branch = self.branch_note.take().unwrap_or_default();
+        let context = format!("{}{}{}", self.docs_prefix(), branch, request);
         // Draw here: the provider's first token can be seconds away,
         // and until it arrives the frame would still show the draft in
         // the composer — as if the line had never been sent.
@@ -7544,6 +7559,8 @@ impl ChatSession {
             CommandId::Cancel => self.cmd_cancel(),
             CommandId::Usage => self.cmd_usage(),
             CommandId::Restore => self.cmd_restore(invocation.args.first().map(String::as_str)),
+            CommandId::Tree => self.cmd_tree(),
+            CommandId::Fork => self.cmd_fork(invocation.args.first().map(String::as_str)),
             CommandId::Compact => self.cmd_compact(),
             CommandId::Resume => self.cmd_resume(invocation.raw_tail.as_deref()),
             CommandId::Diff => self.cmd_diff(),
@@ -9956,6 +9973,176 @@ impl ChatSession {
             Some(other) => self
                 .view
                 .show_error(&format!("/trust takes always|never|forget, not {other:?}")),
+        }
+    }
+
+    /// `/tree`: the session's turns as a tree.
+    ///
+    /// A branch is a parent pointer on the turn markers, so the turns
+    /// of a session are a tree even though the journal is linear. The
+    /// tree says which turn the session continues on and which turns
+    /// are on a branch it left — the journal holds every turn either
+    /// way, and this is the view that says which is which.
+    fn cmd_tree(&mut self) {
+        let markers = match self.agent_loop.turn_markers() {
+            Ok(markers) => markers,
+            Err(error) => {
+                self.view.show_error(&format!("tree unavailable: {error}"));
+                return;
+            }
+        };
+        if markers.is_empty() {
+            self.view.push_system("tree: no turns yet");
+            return;
+        }
+        let tree = eve_loop::TurnTree::build(markers);
+        let current = self.agent_loop.current();
+        let tip = current.and_then(|at| tree.at(at)).map(|node| node.turn);
+        let path_marks: Vec<eve_core::Sequence> = current
+            .map(|at| {
+                tree.path_to(at)
+                    .iter()
+                    .map(|node| node.at)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let lines = crate::branch::render(&tree, current);
+        let (rows, hidden) = crate::branch::visible_rows(&lines);
+        self.view.push_system(&format!(
+            "tree: {} turn(s){}{}",
+            tree.nodes().len(),
+            match tip {
+                Some(turn) => format!(", continuing from t{turn}"),
+                None => String::new(),
+            },
+            if hidden == 0 {
+                String::new()
+            } else {
+                format!(", {hidden} earlier turn(s) not shown")
+            }
+        ));
+        for row in rows {
+            self.view.push_system(&row);
+        }
+        // The abandoned branches' summaries, when there are branches to
+        // describe: the tree says the shape, and this says what the
+        // branches were doing. A session with no branches pays no
+        // second walk of the journal.
+        if tree
+            .nodes()
+            .iter()
+            .any(|node| !path_marks.contains(&node.at))
+        {
+            let segments = self.root.join("segments");
+            let session = self.agent_loop.session_id().clone();
+            match crate::branch::summaries(&segments, &session) {
+                Ok(summaries) if !summaries.is_empty() => {
+                    self.view.push_system("summaries of abandoned branches:");
+                    for summary in summaries {
+                        for line in summary.lines() {
+                            self.view.push_system(&format!("  {line}"));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => self
+                    .view
+                    .show_error(&format!("summaries unavailable: {error}")),
+            }
+        }
+    }
+
+    /// `/fork <turn>`: continue the session from an earlier turn.
+    ///
+    /// The journal is not rewritten. The session's tip moves to the
+    /// named turn, so the next turn descends from it, and the path the
+    /// session leaves keeps its own turns in the journal — a branch
+    /// keeps the abandoned path rather than replacing it.
+    ///
+    /// The path that is left is summarised before the fork's next turn:
+    /// the summary says what that path was doing without re-reading
+    /// it, and it rides the next turn so the model knows what the
+    /// session walked away from.
+    fn cmd_fork(&mut self, arg: Option<&str>) {
+        let Some(arg) = arg.map(str::trim).filter(|arg| !arg.is_empty()) else {
+            self.view
+                .show_error("/fork needs a turn number; /tree shows them");
+            return;
+        };
+        let Ok(number) = arg.parse::<u32>() else {
+            self.view
+                .show_error(&format!("{arg:?} is not a turn number; /tree shows them"));
+            return;
+        };
+        let markers = match self.agent_loop.turn_markers() {
+            Ok(markers) => markers,
+            Err(error) => {
+                self.view.show_error(&format!("tree unavailable: {error}"));
+                return;
+            }
+        };
+        let tree = eve_loop::TurnTree::build(markers);
+        let Some(fork_at) = tree.turn(number).map(|node| node.at) else {
+            self.view
+                .show_error(&format!("no turn {number}; /tree shows them"));
+            return;
+        };
+        let current = self.agent_loop.current();
+        if current == Some(fork_at) {
+            self.view
+                .push_system(&format!("already at turn {number}; nothing to fork"));
+            return;
+        }
+        // What the fork leaves behind: the turns of the current path
+        // that are not ancestors of the fork point.
+        let abandoned = tree.abandoned_by(fork_at, current);
+        let wanted: Vec<eve_core::Sequence> = abandoned.iter().map(|node| node.at).collect();
+        let digests = match crate::branch::digests(
+            &self.root.join("segments"),
+            &self.agent_loop.session_id().clone(),
+            &wanted,
+        ) {
+            Ok(digests) => digests,
+            Err(error) => {
+                self.view.show_error(&format!("fork refused: {error}"));
+                return;
+            }
+        };
+        let summary = crate::branch::summarise(&digests);
+        let header = crate::branch::header(&digests);
+        if let Err(error) = self
+            .agent_loop
+            .append_abandoned_summary(&header, summary.as_bytes())
+        {
+            self.view.show_error(&format!("fork refused: {error}"));
+            return;
+        }
+        if let Err(error) = self.agent_loop.fork_from(fork_at) {
+            self.view.show_error(&format!("fork refused: {error}"));
+            return;
+        }
+        // The note rides the next turn: the branch is not a thing that
+        // happened to the transcript, it is what the session continues
+        // from.
+        self.branch_note = Some(format!(
+            "<abandoned-branch>\n\
+             the branch this session left after turn {number} was doing:\n\
+             {summary}\n\
+             </abandoned-branch>\n"
+        ));
+        if abandoned.is_empty() {
+            self.view.push_system(&format!(
+                "forked from turn {number}; the session continues there"
+            ));
+        } else {
+            let first = abandoned.first().map(|node| node.turn).unwrap_or(number);
+            let last = abandoned.last().map(|node| node.turn).unwrap_or(number);
+            self.view.push_system(&format!(
+                "forked from turn {number}; turns {first}-{last} are on an abandoned branch"
+            ));
+            for line in summary.lines() {
+                self.view.push_system(&format!("  {line}"));
+            }
         }
     }
 
@@ -14109,6 +14296,131 @@ mod tests {
         );
     }
 
+    /// A fork moves the session's tip and leaves the branch it left
+    /// summarised.
+    ///
+    /// The journal is not rewritten: the turns the session left keep
+    /// their own markers, the turn after the fork descends from the
+    /// fork point, and the summary says what the abandoned branch was
+    /// doing. The original path stays reachable — a branch keeps the
+    /// abandoned path rather than replacing it.
+    #[test]
+    fn a_fork_leaves_the_branch_it_left_summarised() {
+        let dir = scratch();
+        let (url, bodies, server) = capture_server(4);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        chat.submit_with_pump("first line", &mut |_| {}, &mut NullPump);
+        chat.submit_with_pump("second line", &mut |_| {}, &mut NullPump);
+        chat.submit_with_pump("third line", &mut |_| {}, &mut NullPump);
+
+        let before = chat.agent_loop.turn_markers().expect("the markers read");
+        assert_eq!(before.len(), 3, "three turns so far: {before:?}");
+        assert_eq!(before[0].parent, None, "the first turn is a root");
+        assert_eq!(
+            before[1].parent,
+            Some(before[0].at),
+            "the second turn descends from the first"
+        );
+
+        // Fork from the second turn: the third turn is what the
+        // session leaves behind.
+        type_line(&mut chat, "/fork 2");
+        chat.submit_with_pump("after the fork", &mut |_| {}, &mut NullPump);
+        server.join().expect("the server drains");
+
+        let after = chat.agent_loop.turn_markers().expect("the markers read");
+        assert_eq!(after.len(), 4, "the fork's turn is journalled: {after:?}");
+        assert_eq!(
+            after[3].parent,
+            Some(after[1].at),
+            "the turn after the fork descends from the fork point: {after:?}"
+        );
+
+        // The path the session left is still in the journal, with its
+        // own ancestors.
+        let tree = eve_loop::TurnTree::build(after.clone());
+        assert!(tree.at(after[2].at).is_some(), "the abandoned turn is kept");
+        assert_eq!(
+            tree.path_to(after[2].at).len(),
+            3,
+            "the abandoned turn still has its ancestors: {:?}",
+            tree.path_to(after[2].at)
+        );
+
+        // And the summary says what that branch was doing.
+        let summaries = abandoned_summaries(&chat);
+        assert_eq!(summaries.len(), 1, "one summary: {summaries:?}");
+        assert!(
+            summaries[0].contains("third line"),
+            "the summary names what the branch was doing: {summaries:?}"
+        );
+
+        // The turn after the fork carries the summary, so the model
+        // knows what the session walked away from.
+        let seen = bodies.lock().expect("records");
+        let last = seen.last().expect("a request");
+        assert!(
+            last.contains("third line"),
+            "the turn carries the branch's summary: {last}"
+        );
+
+        // `/tree` shows both branches: the one the session left and
+        // the one it continues on.
+        type_line(&mut chat, "/tree");
+        let rows: Vec<String> = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::System)
+            .map(|line| line.text.clone())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("t3") && row.contains("abandoned")),
+            "the tree shows the abandoned turn: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("t4") && row.contains("current")),
+            "the tree shows where the session continues: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("summaries of abandoned branches")),
+            "the tree says what the branch was doing: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("third line")),
+            "the summary is in the tree: {rows:?}"
+        );
+    }
+
+    /// The summaries of abandoned branches the journal holds.
+    fn abandoned_summaries(chat: &ChatSession) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let segments = chat.root.join("segments");
+        let session = chat.agent_loop.session_id().clone();
+        eve_core::segments::replay_session_dir(&segments, &session, |item| {
+            let eve_core::journal::ReplayItem::Record(record) = item else {
+                return true;
+            };
+            let event = record.event();
+            if event.kind != eve_core::EventKind::Custom {
+                return true;
+            }
+            let text = String::from_utf8_lossy(&event.payload);
+            if let Some(body) = text
+                .strip_prefix(eve_loop::ABANDONED_SCHEMA)
+                .and_then(|body| body.strip_prefix('\n'))
+            {
+                out.push(body.to_string());
+            }
+            true
+        })
+        .expect("the journal replays");
+        out
+    }
+
     /// A supervisor's message reaches the running turn.
     ///
     /// The message arrives in the session's inbox — another process
@@ -15795,6 +16107,7 @@ mod tests {
                 "docs",
                 "edit",
                 "export",
+                "fork",
                 "goal",
                 "hotkeys",
                 "import",
@@ -15810,6 +16123,7 @@ mod tests {
                 "status",
                 "styles",
                 "tools",
+                "tree",
                 "trust",
                 "undo"
             ],

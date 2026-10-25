@@ -50,14 +50,19 @@ every guarantee below names the contract that already provides it.
    fails closed via `fail_call`) → `settle_terminal(Settled)`; an
    executor error closes via `fail_call(Failed)`.
 4. Turn end: journal one `Custom` frame, schema
-   `eve/loop-turn-v0`, payload `turn=<N> outcome=<o>` where `o` is
-   `completed | output-bound | cancelled | quota-halted`, then
+   `eve/loop-turn-v0`, payload `turn=<N> outcome=<o> parent=<p>`
+   where `o` is
+   `completed | output-bound | cancelled | quota-halted` and `<p>` is
+   the journal sequence of the marker the turn descends from (`root`
+   for a turn that descends from nothing), then
    `commit()` (group-commit fsync, EVE-08). Markers carry
    `plugin: eve-loop` provenance — the journal requires provenance
    on custom entries, and this names the core loop as the producer
    for forensics (no sandbox claimed, nothing granted).
    `TurnEnd` with no new facts still journals its marker so restart
-   numbering cannot slip.
+   numbering cannot slip. The parent pointer is what makes the turns a
+   tree, and a branch is that tree: see
+   `docs/design/session-branch-v0.md`.
 
 ## Cancellation
 
