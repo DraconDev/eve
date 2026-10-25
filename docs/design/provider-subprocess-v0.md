@@ -31,6 +31,34 @@ Host-side driver + scripted fixture + conformance tests:
   (fixture: `scripted-provider`); the driver resolves the
   owner via `Registry::provider_owner` — unregistered names
   refuse before any spawn.
+- `provider/request` with the neutral request → the plugin takes it
+  or refuses it. This is the method that makes a **contributed**
+  provider possible: the host says what the model is asked, and the
+  plugin writes the request in its own shape and puts it on its own
+  wire. Without it, a provider whose endpoint wants its own request
+  shape would need a change to `crates/eve-provider` — the request
+  shape would travel with a release instead of with the plugin.
+
+  The body is exact-keys and flat, each value base64:
+
+  ```
+  provider/request {"model":"<b64>","messages":"<b64>","tools":"<b64>"}
+  ```
+
+  The `messages` payload is one line per message —
+  `<b64 role> <b64 content> <b64 tool_call_id>`, the last field `-`
+  when the message answers no call. The `tools` payload is one line
+  per tool — `<b64 name> <b64 description> <b64 schema>`. The wire
+  carries bytes rather than structure, so a plugin reads a request
+  without a JSON library.
+
+  The reply is exact-keys: `{"accepted":1}` (the plugin took it) or
+  `{"accepted":0}` (it will not). A refusal is a refusal, not a
+  silence: the driver reports it, so the caller learns before the
+  turn starts rather than after it produced nothing. A plugin that
+  predates this method answers `-32601`, which is the same refusal
+  seen from the other side — additive methods are safe for old
+  plugins (see `docs/design/plugin-abi-stability-v0.md`).
 - `provider/poll` with strict params `{"now_ms":<int>}` →
   exactly one event object (strict subset, no unknown fields,
   padded base64 with padding placement enforced):
@@ -141,6 +169,16 @@ event) is post-v0 work.
    the over-budget child reaped while the supervisor stays
    healthy. Plus `provider_death_through_loop_...` (see the
    v0 limitation above).
+7. `a_contributed_provider_writes_the_request_in_its_own_shape`:
+   the host hands over a request (a model, two turns, a tool),
+   and the fixture writes it in **its own** shape — `fixture-v1`,
+   with `turns` where the host has `messages` — and puts it on the
+   endpoint it was given. The test reads the bytes off that socket:
+   the request that went out is the provider's shape and carries
+   what the model is asked. Plus
+   `a_refused_request_is_refused_not_swallowed`: a fixture with no
+   endpoint has nowhere to put the request, refuses it, and the
+   driver reports the refusal instead of swallowing it.
 
 ## Non-goals
 
@@ -150,3 +188,10 @@ event) is post-v0 work.
 - No `https`, no retries, no multi-turn provider memory:
   each `SubprocessProvider` serves one turn sequence; the
   host constructs a fresh driver per run.
+- **The session does not yet drive a contributed provider.** The
+  wire carries the request and the plugin renders it, which is the
+  seam the request shape needed; what is still missing is the
+  session's own use of it — the CLI's turn path still builds the
+  request with `crates/eve-provider`'s shapes and calls its adapter
+  directly. That half is G16's next step, and until it lands this
+  is a protocol with one caller: the conformance rig.

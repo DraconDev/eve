@@ -3,7 +3,7 @@
 //! Argv-driven (parallel-safe — no process env is read):
 //!
 //! ```text
-//! fixture-provider <script-file> [die-after=N] [big]
+//! fixture-provider <script-file> [die-after=N] [big] [endpoint=host:port]
 //! ```
 //!
 //! - `die-after=N`: `exit(1)` on poll N+1 without replying
@@ -11,6 +11,10 @@
 //! - `big`: every poll returns a 128 KiB text event: frame-legal
 //!   but over the 64 KiB call-output budget, so the supervisor
 //!   kills us with `CallOutputLimit`.
+//! - `endpoint=host:port`: the provider's own wire. A request the
+//!   host hands over is written in this fixture's own request shape
+//!   and put on this endpoint, which is what a contributed provider
+//!   does with it.
 //!
 //! Script exhaustion yields `idle` forever. `eve/cancel`
 //! notifications and `provider/cancel` calls both arm the
@@ -23,6 +27,7 @@ use eve_plugin_api::{
 };
 use eve_provider_host::wire;
 use std::io::{BufRead as _, Read as _, Write as _};
+use std::net::TcpStream;
 
 const MAX_LINE: u64 = 1_048_576;
 const BIG_EVENT_BYTES: usize = 128 * 1024;
@@ -34,6 +39,7 @@ struct Fixture {
     die_after: Option<u64>,
     big_event: bool,
     cancelled: bool,
+    endpoint: Option<String>,
 }
 
 impl Fixture {
@@ -78,10 +84,90 @@ impl Fixture {
         })
     }
 
+    /// Takes the request the host hands over and puts it on this
+    /// provider's own wire, in this provider's own request shape.
+    ///
+    /// A fixture with no endpoint has nowhere to put the request, so
+    /// it refuses it: a provider that cannot answer says so rather
+    /// than accepting a request it will drop.
+    fn request(&mut self, params: &[u8]) -> Result<Vec<u8>, RpcError> {
+        let request = wire::parse_request(params).map_err(|message| RpcError {
+            code: -32602,
+            message,
+        })?;
+        let Some(endpoint) = self.endpoint.clone() else {
+            return Ok(wire::request_refused());
+        };
+        let rendered = render(&request);
+        put_on_the_wire(&endpoint, &rendered)?;
+        Ok(wire::request_ack())
+    }
+
     fn cancel(&mut self) -> Vec<u8> {
         self.cancelled = true;
         wire::cancel_ack()
     }
+}
+
+/// This provider's own request shape.
+///
+/// Deliberately not the host's: a contributed provider writes the
+/// request the way its endpoint wants it, and this endpoint wants
+/// this.
+fn render(request: &wire::Request) -> Vec<u8> {
+    let mut out = String::new();
+    out.push_str("{\"fixture-v1\":{\"model\":");
+    out.push_str(&wire::esc(&request.model));
+    out.push_str(",\"turns\":[");
+    for (index, message) in request.messages.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"who\":");
+        out.push_str(&wire::esc(&message.role));
+        out.push_str(",\"text\":");
+        out.push_str(&wire::esc(&message.content));
+        if let Some(call) = &message.tool_call_id {
+            out.push_str(",\"call\":");
+            out.push_str(&wire::esc(call));
+        }
+        out.push('}');
+    }
+    out.push_str("],\"tools\":[");
+    for (index, tool) in request.tools.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"name\":");
+        out.push_str(&wire::esc(&tool.name));
+        out.push_str(",\"about\":");
+        out.push_str(&wire::esc(&tool.description));
+        out.push_str(",\"schema\":");
+        out.push_str(&wire::esc(&tool.schema));
+        out.push('}');
+    }
+    out.push_str("]}}");
+    out.into_bytes()
+}
+
+/// Puts the rendered request on the provider's own wire.
+fn put_on_the_wire(endpoint: &str, body: &[u8]) -> Result<(), RpcError> {
+    let mut stream = TcpStream::connect(endpoint).map_err(|error| RpcError {
+        code: -32000,
+        message: format!("endpoint refused: {error}"),
+    })?;
+    let head = format!(
+        "POST /v1/chat HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .and_then(|()| stream.flush())
+        .map_err(|error| RpcError {
+            code: -32000,
+            message: format!("endpoint write failed: {error}"),
+        })
 }
 
 fn read_line(input: &mut std::io::StdinLock<'_>, what: &str) -> Option<Vec<u8>> {
@@ -150,9 +236,12 @@ fn main() {
         .expect("usage: fixture-provider <script> [die-after=N] [big]");
     let mut die_after = None;
     let mut big_event = false;
+    let mut endpoint = None;
     for flag in args {
         if let Some(n) = flag.strip_prefix("die-after=") {
             die_after = Some(n.parse::<u64>().expect("die-after=N is an integer"));
+        } else if let Some(address) = flag.strip_prefix("endpoint=") {
+            endpoint = Some(address.to_string());
         } else if flag == "big" {
             big_event = true;
         } else {
@@ -173,6 +262,7 @@ fn main() {
         die_after,
         big_event,
         cancelled: false,
+        endpoint,
     };
     // Synchronous handshake (no calls exist before it).
     let output = std::io::stdout();
@@ -200,6 +290,7 @@ fn main() {
         match frame.payload {
             Payload::Call { id, method, params } => match method.as_str() {
                 "provider/poll" => reply(&mut out, id, fixture.poll(&params)),
+                "provider/request" => reply(&mut out, id, fixture.request(&params)),
                 "provider/cancel" => reply(&mut out, id, Ok(fixture.cancel())),
                 _ => reply(&mut out, id, Err(RpcError::unknown_method())),
             },

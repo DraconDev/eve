@@ -295,6 +295,182 @@ pub enum FinishReason {
     Cancelled,
 }
 
+/// One message in the neutral request: what was said, and by whom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestMessage {
+    /// `system`, `user`, `assistant` or `tool`.
+    pub role: String,
+    pub content: String,
+    /// The call a tool result answers; absent for anything else.
+    pub tool_call_id: Option<String>,
+}
+
+/// One tool the model may call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestTool {
+    pub name: String,
+    pub description: String,
+    /// The tool's JSON schema, carried as a document.
+    pub schema: String,
+}
+
+/// The request the host hands a provider plugin.
+///
+/// The shape is neutral on purpose: it says what the model is asked,
+/// not how the request is written down. A contributed provider writes
+/// it in its own shape and puts it on its own wire — that is the whole
+/// point of contributing one, and the reason the host never renders a
+/// request for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Request {
+    /// Provider-side model id.
+    pub model: String,
+    /// The conversation, oldest first.
+    pub messages: Vec<RequestMessage>,
+    /// The tools the model may call.
+    pub tools: Vec<RequestTool>,
+}
+
+/// Encodes the request as the `provider/request` body.
+///
+/// Three flat keys, each a base64 payload: the wire carries bytes
+/// rather than structure, so a plugin reads it without a JSON library
+/// and the host never has to parse it back.
+pub fn encode_request(request: &Request) -> Vec<u8> {
+    let messages = request
+        .messages
+        .iter()
+        .map(|message| {
+            format!(
+                "{} {} {}",
+                b64encode(message.role.as_bytes()),
+                b64encode(message.content.as_bytes()),
+                match &message.tool_call_id {
+                    Some(id) => b64encode(id.as_bytes()),
+                    None => "-".to_string(),
+                }
+            )
+        })
+        .collect::<Vec<String>>()
+        .join("\n");
+    let tools = request
+        .tools
+        .iter()
+        .map(|tool| {
+            format!(
+                "{} {} {}",
+                b64encode(tool.name.as_bytes()),
+                b64encode(tool.description.as_bytes()),
+                b64encode(tool.schema.as_bytes())
+            )
+        })
+        .collect::<Vec<String>>()
+        .join("\n");
+    format!(
+        "{{\"model\":\"{}\",\"messages\":\"{}\",\"tools\":\"{}\"}}",
+        b64encode(request.model.as_bytes()),
+        b64encode(messages.as_bytes()),
+        b64encode(tools.as_bytes())
+    )
+    .into_bytes()
+}
+
+/// Parses the `provider/request` body.
+pub fn parse_request(input: &[u8]) -> Result<Request, String> {
+    let pairs = parse_flat(input)?;
+    exact_keys(&pairs, &["model", "messages", "tools"])?;
+    let model = decode_field(&take_str(&pairs, "model")?, "model")?;
+    let messages = decode_field(&take_str(&pairs, "messages")?, "messages")?;
+    let tools = decode_field(&take_str(&pairs, "tools")?, "tools")?;
+    Ok(Request {
+        model,
+        messages: parse_messages(&messages)?,
+        tools: parse_tools(&tools)?,
+    })
+}
+
+/// Parses the `provider/request` acknowledgement: the plugin took the
+/// request (`true`) or refused it (`false`).
+pub fn parse_request_ack(input: &[u8]) -> Result<bool, String> {
+    let pairs = parse_flat(input)?;
+    exact_keys(&pairs, &["accepted"])?;
+    Ok(take_int(&pairs, "accepted")? == 1)
+}
+
+/// The acknowledgement a plugin sends when it took the request.
+pub fn request_ack() -> Vec<u8> {
+    b"{\"accepted\":1}".to_vec()
+}
+
+/// The acknowledgement a plugin sends when it will not take the
+/// request.
+pub fn request_refused() -> Vec<u8> {
+    b"{\"accepted\":0}".to_vec()
+}
+
+fn decode_field(raw: &str, what: &str) -> Result<String, String> {
+    let bytes = b64decode(raw).map_err(|_| format!("malformed request: {what}"))?;
+    String::from_utf8(bytes).map_err(|_| format!("malformed request: {what}"))
+}
+
+fn parse_messages(block: &str) -> Result<Vec<RequestMessage>, String> {
+    let mut out = Vec::new();
+    for line in block.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(' ');
+        let role = decode_field(next_field(&mut fields, "role")?, "role")?;
+        let content = decode_field(next_field(&mut fields, "content")?, "content")?;
+        let raw_id = next_field(&mut fields, "tool_call_id")?;
+        let tool_call_id = if raw_id == "-" {
+            None
+        } else {
+            Some(decode_field(raw_id, "tool_call_id")?)
+        };
+        if fields.next().is_some() {
+            return Err("malformed request: message fields".to_string());
+        }
+        out.push(RequestMessage {
+            role,
+            content,
+            tool_call_id,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_tools(block: &str) -> Result<Vec<RequestTool>, String> {
+    let mut out = Vec::new();
+    for line in block.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(' ');
+        let name = decode_field(next_field(&mut fields, "name")?, "name")?;
+        let description = decode_field(next_field(&mut fields, "description")?, "description")?;
+        let schema = decode_field(next_field(&mut fields, "schema")?, "schema")?;
+        if fields.next().is_some() {
+            return Err("malformed request: tool fields".to_string());
+        }
+        out.push(RequestTool {
+            name,
+            description,
+            schema,
+        });
+    }
+    Ok(out)
+}
+
+fn next_field<'a>(
+    fields: &mut impl Iterator<Item = &'a str>,
+    what: &str,
+) -> Result<&'a str, String> {
+    fields
+        .next()
+        .ok_or_else(|| format!("malformed request: {what}"))
+}
+
 /// One polled provider event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireEvent {
@@ -495,6 +671,73 @@ mod tests {
         }
         // Whitespace is never legal, even around valid output.
         assert!(b64decode(" Zm9v").is_err());
+    }
+
+    /// The request round-trips: the host encodes it, the plugin reads
+    /// it, and neither side has to know the other's shape.
+    #[test]
+    fn the_request_round_trips_through_the_wire() {
+        let request = Request {
+            model: "a-model".to_string(),
+            messages: vec![
+                RequestMessage {
+                    role: "system".to_string(),
+                    content: "the rules".to_string(),
+                    tool_call_id: None,
+                },
+                RequestMessage {
+                    role: "user".to_string(),
+                    content: "a question with \"quotes\" and a newline\n".to_string(),
+                    tool_call_id: None,
+                },
+                RequestMessage {
+                    role: "tool".to_string(),
+                    content: "the answer".to_string(),
+                    tool_call_id: Some("call-7".to_string()),
+                },
+            ],
+            tools: vec![RequestTool {
+                name: "read".to_string(),
+                description: "read a file".to_string(),
+                schema: "{\"type\":\"object\"}".to_string(),
+            }],
+        };
+        let encoded = encode_request(&request);
+        assert_eq!(parse_request(&encoded).expect("roundtrip"), request);
+    }
+
+    /// The request body is exact-keys: a missing key, an extra key or a
+    /// value that is not base64 is refused rather than half-read.
+    #[test]
+    fn the_request_body_is_exact_keys() {
+        let request = Request::default();
+        let encoded = encode_request(&request);
+        assert!(parse_request(&encoded).is_ok());
+        for bad in [
+            &b"{}"[..],
+            b"{\"model\":\"\",\"messages\":\"\",\"tools\":\"\",\"x\":1}",
+            b"{\"model\":\"\",\"messages\":\"\"}",
+            b"{\"model\":\"not base64!\",\"messages\":\"\",\"tools\":\"\"}",
+            b"{\"model\":\"\",\"messages\":\"\",\"tools\":\"\"} trailing",
+        ] {
+            assert!(parse_request(bad).is_err(), "rejects {bad:?}");
+        }
+    }
+
+    /// The acknowledgement is exact-keys too: a plugin that says
+    /// something else has not taken the request.
+    #[test]
+    fn the_request_acknowledgement_is_exact_keys() {
+        assert_eq!(parse_request_ack(&request_ack()), Ok(true));
+        assert_eq!(parse_request_ack(&request_refused()), Ok(false));
+        for bad in [
+            &b"{}"[..],
+            b"{\"accepted\":1,\"x\":1}",
+            b"{\"accepted\":\"yes\"}",
+            b"{\"accepted\":true}",
+        ] {
+            assert!(parse_request_ack(bad).is_err(), "rejects {bad:?}");
+        }
     }
 
     #[test]

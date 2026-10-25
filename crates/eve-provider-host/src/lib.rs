@@ -220,6 +220,46 @@ impl<'a> SubprocessProvider<'a> {
         self.error.take()
     }
 
+    /// Hands the plugin the request it is to answer.
+    ///
+    /// The plugin writes the request in its own shape and puts it on
+    /// its own wire: the host says what the model is asked, not how the
+    /// bytes are laid out. That is what makes a contributed provider
+    /// possible — a provider whose endpoint wants its own request
+    /// shape would otherwise need a change to `crates/eve-provider`.
+    ///
+    /// The request is refused, not swallowed: a plugin that cannot
+    /// take it says so, and the caller learns that before the turn
+    /// starts rather than after it produced nothing.
+    pub fn send_request(&mut self, request: &wire::Request) -> Result<(), DriverError> {
+        let body = wire::encode_request(request);
+        let bytes = match self.supervisor.call(
+            &self.plugin,
+            "provider/request",
+            &body,
+            self.config.poll_deadline,
+        ) {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(failure)) => {
+                return Err(DriverError::Plugin {
+                    code: failure.code,
+                    message: head(&failure.message),
+                });
+            }
+            Err(error) => {
+                return Err(DriverError::Transport(head(&format!("{error:?}"))));
+            }
+        };
+        match wire::parse_request_ack(&bytes) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(DriverError::Plugin {
+                code: -32000,
+                message: "the provider refused the request".to_string(),
+            }),
+            Err(error) => Err(DriverError::Transport(head(&error))),
+        }
+    }
+
     /// Current turn outcome. Per-turn: when a finished turn's
     /// stream stays open, the next turn's first poll resets this
     /// to `Pending`, so a later turn's failure is never masked by

@@ -3,6 +3,7 @@
 //! (handshake, framed calls, notify, reaping) through the public
 //! driver; no sleeps, only bounded reap watches.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -372,6 +373,101 @@ fn idle_wall_budget_stalls_before_the_count_budget() {
     assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
     assert_eq!(provider.turn_outcome(), TurnOutcome::Unknown);
     assert_eq!(provider.take_error(), Some(DriverError::Stalled));
+    supervisor.shutdown_all();
+}
+
+/// A contributed provider writes the request in its own shape.
+///
+/// The host says what the model is asked — the model, the turns, the
+/// tools — and the plugin writes it the way its own endpoint wants it.
+/// That is the seam a provider contribution needs: without it, a
+/// provider whose endpoint wants its own request shape would need a
+/// change to `crates/eve-provider`, and a fleet of workers running
+/// different harnesses could not each bring its own.
+#[test]
+fn a_contributed_provider_writes_the_request_in_its_own_shape() {
+    let dir = scratch("shape");
+    // The provider's own wire: a local endpoint that stands in for the
+    // endpoint the contributed provider talks to.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("the endpoint binds");
+    let endpoint = listener.local_addr().expect("the endpoint has an address");
+    let script = vec![text_line("only")];
+    let flags = vec![format!("endpoint={endpoint}")];
+    let (mut supervisor, registry, _plugin) = launch(&dir, "p-shape", &script, &flags);
+    let mut provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+
+    let request = wire::Request {
+        model: "fixture-model".to_string(),
+        messages: vec![
+            wire::RequestMessage {
+                role: "user".to_string(),
+                content: "the first question".to_string(),
+                tool_call_id: None,
+            },
+            wire::RequestMessage {
+                role: "tool".to_string(),
+                content: "the tool said this".to_string(),
+                tool_call_id: Some("call-1".to_string()),
+            },
+        ],
+        tools: vec![wire::RequestTool {
+            name: "read".to_string(),
+            description: "read a file".to_string(),
+            schema: "{\"type\":\"object\"}".to_string(),
+        }],
+    };
+    provider
+        .send_request(&request)
+        .expect("the plugin takes the request");
+
+    // What the plugin put on its own wire.
+    let (mut stream, _) = listener.accept().expect("the provider connects");
+    let mut wire_bytes = Vec::new();
+    stream
+        .read_to_end(&mut wire_bytes)
+        .expect("the wire is read");
+    let text = String::from_utf8_lossy(&wire_bytes);
+    assert!(
+        text.contains("\"fixture-v1\""),
+        "the request is the provider's own shape: {text}"
+    );
+    assert!(
+        text.contains("the first question") && text.contains("the tool said this"),
+        "and it carries what the model is asked: {text}"
+    );
+    assert!(
+        text.contains("read") && text.contains("the tool said this"),
+        "the tool the model may call is in it: {text}"
+    );
+    assert!(
+        text.contains("\"turns\"") && !text.contains("\"messages\""),
+        "and it is the provider's shape, not the host's: {text}"
+    );
+    supervisor.shutdown_all();
+}
+
+/// The request never reaches the wire when the plugin refuses it.
+///
+/// A provider that cannot answer says so, and the caller learns that
+/// before the turn starts rather than after it produced nothing.
+#[test]
+fn a_refused_request_is_refused_not_swallowed() {
+    let dir = scratch("refused");
+    let script = vec![text_line("only")];
+    // The fixture has no endpoint, so it has nowhere to put a request.
+    let (mut supervisor, registry, _plugin) = launch(&dir, "p-refused", &script, &[]);
+    let mut provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    let error = provider
+        .send_request(&wire::Request::default())
+        .expect_err("the refusal is refused, not swallowed");
+    assert!(
+        matches!(error, DriverError::Plugin { .. }),
+        "the refusal is the plugin's own: {error:?}"
+    );
     supervisor.shutdown_all();
 }
 
