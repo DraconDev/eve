@@ -3893,6 +3893,7 @@ impl ChatSession {
         // journal the loop writer guards against foreign files.
         let project_dir = std::env::current_dir().unwrap_or_else(|_| root.to_path_buf());
         let (destructive_ask, flag_notice) = Self::read_destructive_flag();
+        let (completion_rows, completion_rows_notice) = Self::read_completion_rows();
         let (local_plugins, local_plugin_notice) = Self::read_local_plugin_config();
         let project_docs = load_project_docs(&project_dir);
         let sandbox: Rc<RefCell<Sandbox>> = Rc::new(RefCell::new(Sandbox {
@@ -3998,6 +3999,9 @@ impl ChatSession {
             .and_then(|live| model_context_window(&live.name, &live.model));
         let mut view = ChatView::new();
         view.set_palette_commands(palette_commands);
+        // The completion list's height is the operator's setting; the
+        // view clamps it to what the surface can draw.
+        view.set_completion_rows(completion_rows);
         let mut session = Self {
             view,
             steer: SteerChannel::default(),
@@ -4059,6 +4063,9 @@ impl ChatSession {
             restore_fallback_failures: 0,
         };
         if let Some(notice) = flag_notice {
+            session.view.push_system(&notice);
+        }
+        if let Some(notice) = completion_rows_notice {
             session.view.push_system(&notice);
         }
         if let Some(notice) = local_plugin_notice {
@@ -4230,6 +4237,63 @@ impl ChatSession {
     /// fails closed to prompting with a one-line notice.
     fn read_destructive_flag() -> (bool, Option<String>) {
         Self::destructive_flag_from_file(&eve_config::default_config_path())
+    }
+
+    /// Best-effort completion-list height from the user config: a
+    /// missing file means the default; anything unreadable or malformed
+    /// falls back to the default with a one-line notice.
+    ///
+    /// The value is a wish and the surface has the last word: the view
+    /// clamps it, so a config that asks for a hundred rows gets a list
+    /// the terminal can draw rather than a list that covers the
+    /// transcript.
+    fn read_completion_rows() -> (usize, Option<String>) {
+        Self::completion_rows_from_file(&eve_config::default_config_path())
+    }
+
+    fn completion_rows_from_file(path: &std::path::Path) -> (usize, Option<String>) {
+        use eve_config::parse_layer;
+        let default = eve_frontend::view::DEFAULT_COMPLETION_ROWS;
+        let text = match std::fs::read_to_string(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (default, None);
+            }
+            Err(error) => {
+                return (
+                    default,
+                    Some(format!(
+                        "user config unreadable ({error}); the completion list keeps its default height"
+                    )),
+                );
+            }
+            Ok(text) => text,
+        };
+        let entries = match parse_layer(&text, path) {
+            Err(error) => {
+                return (
+                    default,
+                    Some(format!(
+                        "user config malformed ({error}); the completion list keeps its default height"
+                    )),
+                );
+            }
+            Ok(entries) => entries,
+        };
+        for entry in &entries {
+            if entry.key == "ui.completion_rows" {
+                return match entry.value.trim().parse::<usize>() {
+                    Ok(rows) => (rows, None),
+                    Err(_) => (
+                        default,
+                        Some(format!(
+                            "ui.completion_rows is not a row count ({}); the completion list keeps its default height",
+                            entry.value
+                        )),
+                    ),
+                };
+            }
+        }
+        (default, None)
     }
 
     /// Read only user-owned plugin path/allowlist facts. A malformed
@@ -25049,6 +25113,36 @@ mod tests {
         std::fs::write(&malformed, "no equals here\n").expect("writes");
         let (flag, notice) = ChatSession::destructive_flag_from_file(&malformed);
         assert!(flag && notice.is_some(), "malformed fails closed loudly");
+    }
+
+    /// The completion list's height is a setting, and the session
+    /// reads it without an environment.
+    ///
+    /// A missing file means the default, a value that is not a row
+    /// count keeps the default and says so, and a malformed file says
+    /// so too: a setting nobody can read is a setting that is not
+    /// there, not a crash on open.
+    #[test]
+    fn the_completion_list_height_is_a_setting() {
+        let dir = scratch();
+        let (rows, notice) = ChatSession::completion_rows_from_file(&dir.join("missing"));
+        assert_eq!(rows, eve_frontend::view::DEFAULT_COMPLETION_ROWS);
+        assert!(notice.is_none(), "a missing file is not a complaint");
+        let set = dir.join("set");
+        std::fs::write(&set, "ui.completion_rows = 4\n").expect("writes");
+        let (rows, notice) = ChatSession::completion_rows_from_file(&set);
+        assert_eq!(rows, 4, "the setting is read");
+        assert!(notice.is_none());
+        let bad = dir.join("bad");
+        std::fs::write(&bad, "ui.completion_rows = many\n").expect("writes");
+        let (rows, notice) = ChatSession::completion_rows_from_file(&bad);
+        assert_eq!(rows, eve_frontend::view::DEFAULT_COMPLETION_ROWS);
+        assert!(notice.is_some(), "a value that is not a count says so");
+        let malformed = dir.join("malformed");
+        std::fs::write(&malformed, "no equals here\n").expect("writes");
+        let (rows, notice) = ChatSession::completion_rows_from_file(&malformed);
+        assert_eq!(rows, eve_frontend::view::DEFAULT_COMPLETION_ROWS);
+        assert!(notice.is_some(), "a malformed file says so");
     }
 
     /// The destructive gate asks once per session for shell under

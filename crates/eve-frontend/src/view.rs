@@ -188,6 +188,32 @@ impl CompletionCandidate {
     }
 }
 
+/// How many rows the completion list shows when nothing says otherwise.
+///
+/// A list longer than the screen is a list nobody reads, and the rows
+/// nearest the caret are the ones the operator is choosing between.
+/// Eight is enough to see the shape of the answer.
+pub const DEFAULT_COMPLETION_ROWS: usize = 8;
+/// The fewest rows a completion list may show.
+///
+/// Fewer than three and the list is a sliver: the border, one row and
+/// the line the operator is typing on.
+pub const MIN_COMPLETION_ROWS: usize = 3;
+/// The most rows a completion list may show.
+///
+/// Twenty is already more than a small terminal has, and a list that
+/// promises rows it cannot draw is a list that covers the transcript.
+pub const MAX_COMPLETION_ROWS: usize = 20;
+
+/// Clamps a requested height into the range the list can be drawn at.
+///
+/// A setting is a wish; the surface gets the last word on what it can
+/// draw, so an out-of-range value is brought into range rather than
+/// refused.
+pub fn clamp_completion_rows(rows: usize) -> usize {
+    rows.clamp(MIN_COMPLETION_ROWS, MAX_COMPLETION_ROWS)
+}
+
 /// The inline completion popup: what the token being typed can
 /// become, and which of those the operator has picked.
 ///
@@ -1645,6 +1671,12 @@ pub struct SessionView {
     /// The completion popup: what the token the caret is in can
     /// become, and which of those the operator has picked.
     completion: CompletionPopup,
+    /// How many rows the completion list shows at once.
+    ///
+    /// A setting, not a constant: the operator's own taste, carried in
+    /// the view so every renderer draws the same height. Clamped to
+    /// 3–20 when it is set, so the list is always drawable.
+    completion_rows: usize,
     /// Whether a `/` typed on an empty composer opens the command
     /// palette instead of being typed.
     ///
@@ -1958,6 +1990,7 @@ impl Default for SessionView {
             history_cursor: None,
             history_draft: None,
             completion: CompletionPopup::default(),
+            completion_rows: DEFAULT_COMPLETION_ROWS,
             palette_on_slash: true,
         }
     }
@@ -1997,6 +2030,21 @@ impl SessionView {
     /// The candidates for the token the caret is in, best first.
     pub fn completion_candidates(&self) -> &[CompletionCandidate] {
         &self.completion.candidates
+    }
+
+    /// How many rows the completion list shows at once.
+    pub fn completion_rows(&self) -> usize {
+        self.completion_rows
+    }
+
+    /// Sets how many rows the completion list shows at once.
+    ///
+    /// The value is clamped: a list that promises more rows than the
+    /// surface can draw is a list that covers the transcript, and one
+    /// that promises fewer than three is a sliver. A setting the
+    /// operator wrote is a wish; the surface gets the last word.
+    pub fn set_completion_rows(&mut self, rows: usize) {
+        self.completion_rows = clamp_completion_rows(rows);
     }
 
     /// Whether the completion popup has anything to show.
@@ -4598,5 +4646,41 @@ mod diff_view_tests {
         assert_eq!(diff.scroll(), 0, "fixture sanity: show resets scroll");
         diff.truncate_rows(2);
         assert_eq!(diff.scroll(), 0, "scroll stays 0 when it was already 0");
+    }
+}
+
+#[cfg(test)]
+mod completion_rows_tests {
+    use super::{
+        clamp_completion_rows, SessionView, DEFAULT_COMPLETION_ROWS, MAX_COMPLETION_ROWS,
+        MIN_COMPLETION_ROWS,
+    };
+
+    /// The list's height is a setting, and the default is the height
+    /// the surface has always drawn.
+    #[test]
+    fn the_default_height_is_the_one_the_surface_always_drew() {
+        let view = SessionView::new();
+        assert_eq!(view.completion_rows(), DEFAULT_COMPLETION_ROWS);
+        assert_eq!(view.completion_rows(), 8);
+    }
+
+    /// The setting is a wish; the surface has the last word.
+    ///
+    /// Fewer than three rows is a sliver, and more than twenty is more
+    /// than a small terminal has — a list that promises rows it cannot
+    /// draw covers the transcript instead.
+    #[test]
+    fn a_height_outside_the_range_is_clamped() {
+        let mut view = SessionView::new();
+        view.set_completion_rows(4);
+        assert_eq!(view.completion_rows(), 4, "a height in range is kept");
+        view.set_completion_rows(0);
+        assert_eq!(view.completion_rows(), MIN_COMPLETION_ROWS);
+        view.set_completion_rows(1);
+        assert_eq!(view.completion_rows(), MIN_COMPLETION_ROWS);
+        view.set_completion_rows(100);
+        assert_eq!(view.completion_rows(), MAX_COMPLETION_ROWS);
+        assert_eq!(clamp_completion_rows(usize::MAX), MAX_COMPLETION_ROWS);
     }
 }

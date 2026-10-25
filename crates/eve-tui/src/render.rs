@@ -10,7 +10,6 @@
 use crate::layout::{
     display_width, entry_row_count, entry_text_width, regions, tag_for, transcript_rows_readonly,
     wrap_row_text, wrap_row_text_ranges, wrap_row_text_with_caret, wrapped_rows, Regions,
-    MAX_COMPLETION_ROWS,
 };
 use crate::styles::Roles;
 use eve_frontend::view::{ChatLine, CommandPalette, DiffLine, Role, SessionView};
@@ -110,7 +109,7 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
     let selected = view
         .completion_selected_index()
         .min(candidates.len().saturating_sub(1));
-    let height = candidates.len().min(MAX_COMPLETION_ROWS).min(body);
+    let height = candidates.len().min(view.completion_rows()).min(body);
     // The window shows the pick: the list scrolls so the picked row is
     // the last one, nearest the caret.
     let first = selected.saturating_sub(height.saturating_sub(1));

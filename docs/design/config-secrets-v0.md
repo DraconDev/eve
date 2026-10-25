@@ -115,7 +115,11 @@ absolute directory holding plugin binaries),
 cleared at session start so every destructive `RunPolicy::Allow`
 promotes to `AllowDestructive` without a per-tool confirmation
 — see `crates/eve-cli/src/session.rs:2525-2533` and the
-`Destructive-ask gate` block at `crates/eve-cli/src/session.rs:2237-2242`).
+`Destructive-ask gate` block at `crates/eve-cli/src/session.rs:2237-2242`),
+`ui.completion_rows` (default 8, **clamped to 3–20** rather than
+refused: the completion list's visible height is the operator's taste,
+and the surface gets the last word on what it can draw — a list that
+promises more rows than the terminal has would cover the transcript).
 The default is `true` and stays `true` unless an operator
 explicitly sets `policy.destructive_ask = false`; the gate is
 documented here precisely so the flag is audit-visible rather
@@ -137,6 +141,11 @@ Validation (`InvalidValue`, naming the key and the constraint):
   `false`); any other value is `InvalidValue`. The default is
   `true`, so a config that omits the key still has the gate
   on.
+- `ui.completion_rows` must parse as a row count. A value outside
+  3–20 is **clamped**, not refused: the key is a taste, and the
+  surface cannot draw a list of one row or of a hundred. A value that
+  is not a number at all keeps the default and says so in the
+  session's first paint.
 - `api_key = <literal>` is not a setting at all: any key ending
   in `api_key`, `secret`, `token`, or `password` is `UnknownKey`
   with a hint pointing at the `*_env` form. Raw secrets in config

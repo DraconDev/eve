@@ -69,13 +69,6 @@ impl Regions {
     }
 }
 
-/// How many candidate rows the completion list shows at once.
-///
-/// A list longer than the screen is a list nobody reads, and the
-/// rows nearest the caret are the ones the operator is choosing
-/// between. Eight is enough to see the shape of the answer.
-pub const MAX_COMPLETION_ROWS: usize = 8;
-
 /// The rows the completion list takes, border included.
 ///
 /// One function for the layout and the renderer: the layout hands the
@@ -83,6 +76,9 @@ pub const MAX_COMPLETION_ROWS: usize = 8;
 /// number would drift into a list that draws outside its own region —
 /// over the composer, or over the transcript it was promised not to
 /// cover.
+///
+/// The height itself is the operator's setting (`ui.completion_rows`),
+/// carried in the view so every renderer draws the same list.
 ///
 /// Zero when the list is closed. A closed list is not a list with no
 /// candidates; it is no list, and it costs the transcript nothing.
@@ -95,7 +91,9 @@ pub fn completion_list_height(view: &SessionView) -> u16 {
     let rows = if view.completion_is_no_match() {
         1
     } else {
-        view.completion_candidates().len().min(MAX_COMPLETION_ROWS)
+        view.completion_candidates()
+            .len()
+            .min(view.completion_rows())
     };
     u16::try_from(rows.saturating_add(2)).unwrap_or(u16::MAX)
 }
@@ -1345,6 +1343,52 @@ mod tests {
             "and the tool strip"
         );
         assert_eq!(with.rows(), 24, "and nothing overlaps or is lost");
+    }
+
+    /// The completion list's height is the operator's setting.
+    ///
+    /// A list longer than the screen is a list nobody reads, and a
+    /// list that promises more rows than the surface can draw is a
+    /// list that covers the transcript. So the setting is clamped, and
+    /// the clamp is the surface's last word.
+    #[test]
+    fn the_completion_list_height_follows_the_setting() {
+        let mut view = view_with_everything();
+        view.insert_char('/');
+        view.set_completion_candidates(
+            (0..12)
+                .map(|index| CompletionCandidate::new(format!("/c{index}"), "a candidate"))
+                .collect(),
+        );
+        assert_eq!(
+            regions(area(24), &view).completion.height,
+            10,
+            "the default height: eight rows and the list's two border rows"
+        );
+        view.set_completion_rows(4);
+        assert_eq!(
+            regions(area(24), &view).completion.height,
+            6,
+            "four rows and the list's two border rows"
+        );
+        view.set_completion_rows(20);
+        assert_eq!(
+            regions(area(24), &view).completion.height,
+            14,
+            "twelve candidates, twelve rows, and the two border rows"
+        );
+        view.set_completion_rows(100);
+        assert_eq!(
+            regions(area(24), &view).completion.height,
+            14,
+            "a height past the clamp is clamped, not drawn"
+        );
+        view.set_completion_rows(1);
+        assert_eq!(
+            regions(area(24), &view).completion.height,
+            5,
+            "a height under the clamp is clamped too: three rows and two borders"
+        );
     }
 
     /// A closed list costs the transcript nothing.

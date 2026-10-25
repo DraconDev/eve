@@ -202,7 +202,10 @@ Top to bottom, recomputed every frame from the live area:
    are the reason the list is worth opening, so they stay on screen
    while it is open. Its height is one function
    (`completion_list_height`) shared by the layout that gives it rows
-   and the renderer that fills them.
+   and the renderer that fills them. How many rows it shows is the
+   operator's setting (`ui.completion_rows`), carried in the view so
+   every renderer draws the same list, and clamped to what the surface
+   can draw (`the_completion_list_height_follows_the_setting`).
 9. Status strip (0–2 lines, hidden when empty): the identity line, and
    a state line when the state has a fact to say.
 

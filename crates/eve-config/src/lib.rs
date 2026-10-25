@@ -249,6 +249,7 @@ fn is_known_key(key: &str) -> bool {
             | "plugins.dir"
             | "policy.destructive_ask"
             | "session.quota_bytes"
+            | "ui.completion_rows"
     )
 }
 
