@@ -154,7 +154,7 @@ spawned only for the ~10% that fail or need a person.
 | 5 | **G4** the argv-only commands | at scale the shell *is* the control plane: `eve fleet status`, `eve goals status`, `eve queue status` must be reachable. |
 | 6 | **G6** steering and the queued follow-up *(new — landed, visible row too)* | Gemini's *"inject a steering prompt into its stdin queue"*. Shipped: the draft is separated from the execution, so what the operator types while a run works is visible while they type it; `Enter` hands it to a bounded queue that belongs to the running turn; a message past the bound is refused and handed back; a cancelled turn hands the queued messages back to the composer. **A message written during a run belongs to that run**: when the turn can carry it — a follow-up chain is alive — the message rides that turn's next model request and the model sees it mid-turn, which is steering, and the message is journalled as the user note it is. A turn that ends without carrying it runs the message as the next turn, which is the follow-up. The **recall** (`Alt+Up`, the reference implementation's `app.message.dequeue`) hands the queued messages back to the composer so they can be edited and sent again, without stopping the run — cancelling is `Esc`'s job. The queue's own visible row ships too: a row above the composer says how many messages are waiting, names the chord that takes them back, and shows the newest one's first line. |
 | 7 | **N3** a bounded-concurrency fleet *(new — landed, first slice)* | `eve fleet` today is a scripted fixture that opens every session at once. Shipped: `--concurrency` is the pool width, the briefs queue, and a worker takes the next one when it finishes — so the fleet's resident cost is the pool's and not the session count's. The **worktree** half has landed: `eve worktree` gives a worker its own working tree, and `eve fanout --worktrees` gives each of a fan-out's workers one — so a hundred agents do not fight over one `.git` and its `index.lock` (Gemini's warning, and the same fact as G8). What remains is the *fleet* using it: the fleet's own pool is a scripted fixture whose workers never touch a repository, so they have nothing to isolate yet. |
-| 8 | **G16** a contributed provider *(the wire carries the request; the session does not yet drive it)* | the runtime-adapter layer: a hundred workers must be able to run different harnesses, not just different endpoints. **Shipped:** a provider plugin is handed what the model is asked and writes the request in **its own shape**, on its own wire — `provider/request` on the provider protocol (`docs/design/provider-subprocess-v0.md`). The request shape now travels with the plugin rather than with a release, so a provider whose endpoint wants its own shape no longer needs a change to `crates/eve-provider`. What is left is the session's own use of it. |
+| 8 | **G16** a contributed provider *(landed — the wire and the session)* | the runtime-adapter layer: a hundred workers must be able to run different harnesses, not just different endpoints. **Shipped, both halves:** a provider plugin is handed what the model is asked and writes the request in **its own shape**, on its own wire — `provider/request` on the provider protocol (`docs/design/provider-subprocess-v0.md`); and the **session drives it**: the turn path asks a `TurnSource` for a stream, so an endpoint pushes and a contributed provider is pulled, one polled event at a time. The request shape now travels with the plugin rather than with a release, so a provider whose endpoint wants its own shape no longer needs a change to `crates/eve-provider`. The operator picks a contributed provider by name — `/model <provider> <id>` — with no credential, because a contributed provider is not an endpoint. |
 | 9 | **G5** compaction summarises *(landed — the conversation, the account and the budget)* | a worker that forgets its own decision is a worker that repeats it. The model is given the conversation so far — the journal's exchanges before this turn, as real provider messages, bounded so the request still fits the model's window, and read from the journal so a resumed session keeps its history. And the summary is the model's **own** account of what was decided, written against Pi's six headings and carried forward from the one before, so it describes the session rather than the last slice that fell out. The model is given that account *instead of* the turns it covers. The **budget** landed with it: the separate compaction budget is gone, and the session summarises when the conversation it measured does not fit the model's window — the bound names the range it could not hold, and that range is what the summary covers. A tool-heavy worker no longer pays a summary call per turn, because a tool's output is not part of the conversation the model reads. |
 | 10 and below | **G1–G3, G7, G9, G11–G15, G17** | real, and worth doing — but they are *single-session ergonomics*, and they are not the bottleneck. |
 
@@ -1036,17 +1036,28 @@ request shape needed: the shape now travels with the plugin instead of
 with a release, and no change to `crates/eve-provider` was needed to
 prove it.
 
+**And the session drives it.** The turn path no longer knows about
+adapters: it asks a `TurnSource` for a stream
+(`crates/eve-cli/src/turn.rs`), and an endpoint pushes while a
+contributed provider is pulled — one polled event at a time
+(`crates/eve-cli/src/plugin_provider.rs`). The request crosses as the
+neutral request; the plugin renders it; the plugin's whole tool call
+crosses as one delta; an idle plugin is a heartbeat, so the operator's
+stop key is never held behind it; a refusal is a refusal, not a
+transport fault. The operator picks a contributed provider by name —
+`/model <provider> <id>` — with no credential, because a contributed
+provider is not an endpoint. The compaction summary follows the same
+rule: it is written by the model that reads it back.
+
 **The fix.** A provider contribution that a local plugin can supply,
 so the request shape travels with the plugin rather than with a
 release.
 
-**What is still open.** The session does not yet drive a contributed
-provider: the CLI's turn path still builds the request with
-`crates/eve-provider`'s shapes and calls its adapter directly. The
-protocol half is what a contributed provider needs first — the
-request has to reach the plugin before the plugin can render it — but
-until the session uses it, this is a wire with one caller: the
-conformance rig.
+**What is still open.** A contributed provider has no **catalog**: the
+model id is the plugin's business, so the endpoint paths (`eve models`,
+the model picker) describe endpoints only. The provider *protocol* is
+frozen, so a plugin that wants a request shape the neutral request
+cannot express (a multimodal turn, say) needs a post-v0 conversation.
 
 **Cost.** Large — this is the roadmap's EVE-54, not a terminal-surface
 task.

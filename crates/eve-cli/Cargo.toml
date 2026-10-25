@@ -26,6 +26,10 @@ eve-tui = { path = "../eve-tui" }
 ratatui = "0.29"
 crossterm = "0.28.1"
 eve-loop = { path = "../eve-loop" }
+# The provider-over-subprocess driver: a contributed provider is a
+# plugin the session's turns go to, and the driver is what speaks to
+# it.
+eve-provider-host = { path = "../eve-provider-host" }
 eve-mcp = { path = "../eve-mcp" }
 eve-share = { path = "../eve-share" }
 eve-skills = { path = "../eve-skills" }

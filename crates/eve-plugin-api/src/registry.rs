@@ -368,6 +368,15 @@ impl Registry {
         self.providers.get(name)
     }
 
+    /// Committed provider names in index order.
+    ///
+    /// The counterpart of [`Self::tool_names`]: a caller that offers
+    /// the operator a choice needs the names, and a caller that drives
+    /// one needs the owner it resolves to.
+    pub fn provider_names(&self) -> impl Iterator<Item = &String> {
+        self.providers.keys()
+    }
+
     /// Owning plugin of a committed hook subscription, if any.
     pub fn hook_owner(&self, name: &str) -> Option<&PluginId> {
         self.hooks.get(name)

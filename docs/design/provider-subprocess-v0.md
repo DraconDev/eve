@@ -114,6 +114,17 @@ Host-side driver + scripted fixture + conformance tests:
 - `finish/cancelled` from a NON-cancelled driver is a clean
   `Complete` (the provider ended the turn itself); `Cancelled`
   comes exclusively from the driver's own `cancel()`.
+- `poll_event(now_ms)`: **one** round trip, without the driver's own
+  idle budget. `Ok(Some(event))` is an answer, `Ok(None)` is "the
+  plugin had nothing to say" (an idle plugin, or a usage frame — a
+  fact about the turn, not an event in it). The caller that drives the
+  turn itself holds its own patience and its own heartbeat. The
+  `Provider` implementation keeps the budget for the loop, which has
+  nobody else to ask.
+- `for_plugin(supervisor, plugin, config)`: binds to a plugin that is
+  already known, without the registry. The registry answers "which
+  plugin provides this name"; a caller that already answered that
+  must not answer it again on every turn.
 
 ## Known v0 limitation: loop-level failure visibility
 
@@ -178,7 +189,72 @@ event) is post-v0 work.
    what the model is asked. Plus
    `a_refused_request_is_refused_not_swallowed`: a fixture with no
    endpoint has nowhere to put the request, refuses it, and the
-   driver reports the refusal instead of swallowing it.
+   driver reports the refusal instead of swallowing it. Plus
+   `a_driver_bound_to_a_known_plugin_needs_no_registry`: a driver
+   bound to a known plugin drives it without the registry that
+   resolved the name, and `one_poll_reports_an_idle_turn_without_ending_it`:
+   one round trip is one answer, and an idle answer ends no turn.
+
+The CLI's own tests carry the other half:
+
+- `crates/eve-cli/src/plugin_provider.rs::the_turn_path_drives_a_contributed_provider`:
+  a real plugin is spawned, the request reaches it, it writes the
+  request in **its own** shape (`fixture-v1`, `turns`) and puts it on
+  its own endpoint — and the turn that comes back (the plugin's text
+  and the plugin's whole tool call) is the turn an endpoint would
+  have produced.
+- `crates/eve-cli/src/session.rs::a_contributed_provider_is_picked_by_name`:
+  the operator names a plugin that contributes a provider, and the
+  session's turns go to that plugin — with no credential involved.
+
+## The session drives it
+
+The wire is pull-based: the host asks the plugin for one event at a
+time. The session's turn path is push-based: it wants a stream it can
+hand to the surface as the events arrive. The bridge is one seam, in
+`crates/eve-cli/src/turn.rs`:
+
+```rust
+pub trait TurnSource {
+    fn stream(
+        &mut self,
+        request: &ChatRequest,
+        cancel: &CancelFlag,
+        on_event: &mut dyn FnMut(ProviderEvent),
+    ) -> Result<FinishReason, ProviderError>;
+}
+```
+
+An endpoint implements it by pushing; a contributed provider
+implements it by pulling. The turn above the seam — the request, the
+assembly of text and tool calls, the retry, the cancel — is the same
+turn either way, so a provider whose endpoint wants its own shape is
+a different source and not a different turn.
+
+`crates/eve-cli/src/plugin_provider.rs` holds the plugin half:
+
+- the request crosses as the **neutral** request (`model`, `messages`,
+  `tools`) — what the model is asked, not how it is written down;
+- the plugin's whole tool call crosses as **one delta**, because the
+  plugin's call is whole where the endpoint's is a fragment; the turn
+  path assembles both the same way;
+- an **idle** plugin is a heartbeat, not an ending: the surface
+  repaints and the keyboard is read, so the operator's stop key is
+  never held behind the plugin. The session's poll deadline is 250 ms
+  and its patience is the endpoint's 30 seconds;
+- a **refusal** is a refusal (`ProviderError::Refused`), not a
+  transport fault: a plugin that will not take the request is not
+  asked again.
+
+The operator picks a contributed provider by name — `/model
+<provider> <id>` — with no credential: a contributed provider is not an
+endpoint, so it has none to store. The name is resolved against the
+loadout's registry (both the declared spelling and the normalized one
+reach the same plugin), and the plugin is driven through the same
+supervisor the tools run under.
+
+The compaction summary follows the same rule: it is written by the
+model that reads it back, so a contributed provider writes it too.
 
 ## Non-goals
 
@@ -188,10 +264,10 @@ event) is post-v0 work.
 - No `https`, no retries, no multi-turn provider memory:
   each `SubprocessProvider` serves one turn sequence; the
   host constructs a fresh driver per run.
-- **The session does not yet drive a contributed provider.** The
-  wire carries the request and the plugin renders it, which is the
-  seam the request shape needed; what is still missing is the
-  session's own use of it — the CLI's turn path still builds the
-  request with `crates/eve-provider`'s shapes and calls its adapter
-  directly. That half is G16's next step, and until it lands this
-  is a protocol with one caller: the conformance rig.
+- A contributed provider has no **catalog**: the model id is the
+  plugin's business, so `/model <provider> <id>` names it and the
+  provider's own name is the default. The endpoint paths
+  (`eve models`, the model picker) describe endpoints only.
+- The **provider protocol** stays frozen: the bridge changed the
+  *host's* use of it (a new `poll_event`, a new `for_plugin`), not
+  the wire. An old plugin still answers the same methods.

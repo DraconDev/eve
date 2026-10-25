@@ -374,6 +374,13 @@ under "The adjustment: scale first, not ergonomics".
 - **EVE-54: provider matrix.** OpenAI-compatible base + Anthropic,
   DeepSeek, xAI (Grok), Gemini mappings. Take: Codex's provider
   table approach — one auth shape, per-provider request shaping.
+  **Shipped, past the table:** a provider that wants its own request
+  shape is now a **plugin**, not a release — the session's turn path
+  asks a `TurnSource` for a stream, so an endpoint pushes and a
+  contributed provider is pulled
+  (`docs/design/provider-subprocess-v0.md`). What is left is the
+  catalog's own breadth: the endpoint table still lists fewer
+  providers than the shop has.
 - **EVE-55: cost/latency ledger.** Per-call usage records in the
   session journal; `eve usage` summary. Needed before agents can
   spend money unattended.

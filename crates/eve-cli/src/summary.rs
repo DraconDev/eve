@@ -172,7 +172,7 @@ impl eve_loop::CompactPolicy for ModelPolicy {
         detail: &[u8],
         previous: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let Some(provider) = self.live.borrow().clone() else {
+        let Some(mut provider) = self.live.borrow().clone() else {
             // No model to ask: the coverage is recorded and the payload
             // is elided. Nobody will read this conversation — there is
             // no model to read it — so a ledger is the honest summary.
@@ -195,14 +195,20 @@ impl eve_loop::CompactPolicy for ModelPolicy {
         };
         let cancel = CancelFlag::new();
         let mut text = String::new();
-        provider
-            .adapter
-            .stream(&request, &cancel, &mut |chunk: Chunk| {
-                if let Chunk::Text(fragment) = chunk {
+        // The summary is written by the model that reads it back, so it
+        // is written by the same provider the session is on — an
+        // endpoint or a contributed plugin, whichever answers.
+        crate::turn::TurnSource::stream(
+            &mut provider.source,
+            &request,
+            &cancel,
+            &mut |event: eve_provider::ProviderEvent| {
+                if let eve_provider::ProviderEvent::Chunk(Chunk::Text(fragment)) = event {
                     text.push_str(&fragment);
                 }
-            })
-            .map_err(|error| format!("the summary call failed: {error}"))?;
+            },
+        )
+        .map_err(|error| format!("the summary call failed: {error}"))?;
         let summary = text.trim().to_string();
         if summary.is_empty() {
             return Err("the model wrote no summary".to_string());

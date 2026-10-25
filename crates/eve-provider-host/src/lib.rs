@@ -32,6 +32,10 @@ pub const DEFAULT_MAX_IDLE_POLLS: u32 = 1000;
 pub const DEFAULT_MAX_IDLE_WALL: Duration = Duration::from_secs(60);
 /// Latched error strings are diagnostic heads, never payloads.
 pub const MAX_ERROR_CHARS: usize = 300;
+/// The code a plugin refusal carries: the plugin took the request or
+/// it did not, and the refusal is named so a caller can tell it from
+/// a plugin that failed.
+pub const REQUEST_REFUSED_CODE: i32 = -32000;
 
 /// Poll shaping knobs (all bounded; zero `max_idle_polls` means
 /// the first idle already stalls — useful in tests, loud in
@@ -191,7 +195,22 @@ impl<'a> SubprocessProvider<'a> {
             .provider_owner(provider_name)
             .cloned()
             .ok_or_else(|| ResolveError::UnknownProvider(provider_name.to_string()))?;
-        Ok(SubprocessProvider {
+        Ok(SubprocessProvider::for_plugin(supervisor, plugin, config))
+    }
+
+    /// Binds to a plugin that is already known, without the registry.
+    ///
+    /// The registry answers "which plugin provides this name". A
+    /// caller that already answered that — the session, which picked
+    /// the provider the operator named — must not answer it again on
+    /// every turn, and must not keep the registry borrowed for as
+    /// long as the provider lives.
+    pub fn for_plugin(
+        supervisor: &'a mut Supervisor,
+        plugin: PluginId,
+        config: PollConfig,
+    ) -> Self {
+        SubprocessProvider {
             supervisor,
             plugin,
             config,
@@ -202,7 +221,27 @@ impl<'a> SubprocessProvider<'a> {
             usage: UsageCounters::default(),
             last_finish: None,
             error: None,
-        })
+        }
+    }
+
+    /// One `provider/poll` round trip, without the driver's own idle
+    /// budget.
+    ///
+    /// `Ok(None)` means the plugin had nothing to say: the turn is
+    /// still live, and how long to wait for the next event is the
+    /// caller's decision. The [`Provider`] implementation below keeps
+    /// the budget for the loop, which has nobody else to ask; a
+    /// caller that drives the turn itself — the session, which has to
+    /// repaint and read the keyboard between events — asks here
+    /// instead, and holds its own patience.
+    ///
+    /// A usage frame is a fact about the turn, not an event in it: it
+    /// is accumulated in [`Self::usage`] and reported at the end.
+    pub fn poll_event(&mut self, now_ms: u64) -> Result<Option<ProviderEvent>, DriverError> {
+        match self.poll_once(now_ms)? {
+            PollStep::Yield(event) => Ok(Some(event)),
+            PollStep::Progress | PollStep::Idle => Ok(None),
+        }
     }
 
     /// Accumulated usage counters.
@@ -253,7 +292,7 @@ impl<'a> SubprocessProvider<'a> {
         match wire::parse_request_ack(&bytes) {
             Ok(true) => Ok(()),
             Ok(false) => Err(DriverError::Plugin {
-                code: -32000,
+                code: REQUEST_REFUSED_CODE,
                 message: "the provider refused the request".to_string(),
             }),
             Err(error) => Err(DriverError::Transport(head(&error))),

@@ -13,7 +13,7 @@ use eve_install::PluginInspector;
 use eve_plugin_api::approval::{ToolCatalog, ToolDescriptor};
 use eve_plugin_api::registry::{Activator, Disposable, Registry};
 use eve_supervise::{SuperviseConfig, Supervisor};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -106,6 +106,59 @@ pub(crate) struct ActiveLoadout {
     status: LoadoutStatus,
 }
 
+/// The provider half of a loadout: the plugins that contribute a
+/// provider, and the supervisor that calls them.
+///
+/// The loadout owns the children and shuts them down; the session
+/// drives a contributed provider. One handle, two holders — the same
+/// bargain the shared MCP and share maps keep, and the reason a
+/// contributed provider is not a second owner of the loadout.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedProviders {
+    /// The plugin that contributes each provider name.
+    owners: BTreeMap<String, PluginId>,
+    /// The supervisor every plugin in the loadout runs under.
+    supervisor: Option<Arc<Mutex<Supervisor>>>,
+}
+
+impl SharedProviders {
+    /// Builds the handle from a loadout's own facts.
+    pub(crate) fn new(
+        owners: BTreeMap<String, PluginId>,
+        supervisor: Arc<Mutex<Supervisor>>,
+    ) -> Self {
+        SharedProviders {
+            owners,
+            supervisor: Some(supervisor),
+        }
+    }
+
+    /// The plugin that contributes a provider name.
+    ///
+    /// The plugin declares the name; the operator types it, and the
+    /// typed form is normalized (`lm-studio` → `lm_studio`). Both
+    /// spellings must reach the same provider, so the comparison is
+    /// made on the normalized forms.
+    pub(crate) fn owner(&self, name: &str) -> Option<&PluginId> {
+        if let Some(plugin) = self.owners.get(name) {
+            return Some(plugin);
+        }
+        let wanted = eve_config::credentials::normalize_provider(name);
+        self.owners
+            .iter()
+            .find(|(declared, _)| {
+                eve_config::credentials::normalize_provider(declared).as_deref()
+                    == wanted.as_deref()
+            })
+            .map(|(_, plugin)| plugin)
+    }
+
+    /// The supervisor that calls the plugin.
+    pub(crate) fn supervisor(&self) -> Option<Arc<Mutex<Supervisor>>> {
+        self.supervisor.clone()
+    }
+}
+
 impl ActiveLoadout {
     pub(crate) fn status(&self) -> &LoadoutStatus {
         &self.status
@@ -113,6 +166,24 @@ impl ActiveLoadout {
 
     pub(crate) fn catalog(&self) -> &ToolCatalog {
         &self.catalog
+    }
+
+    /// The provider half of this loadout.
+    ///
+    /// A contributed provider is a plugin that answers in its own
+    /// shape: the registry says which plugin owns the name, and that
+    /// plugin is the provider.
+    pub(crate) fn shared_providers(&self) -> SharedProviders {
+        let owners = self
+            .registry
+            .provider_names()
+            .filter_map(|name| {
+                self.registry
+                    .provider_owner(name)
+                    .map(|plugin| (name.clone(), plugin.clone()))
+            })
+            .collect();
+        SharedProviders::new(owners, Arc::clone(&self.supervisor))
     }
 
     pub(crate) fn call(

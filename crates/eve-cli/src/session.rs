@@ -6,7 +6,8 @@
 //! drive the same function without a terminal. Lines starting with
 //! `/` dispatch to slash commands; anything else submits a turn.
 
-use crate::loadout::{self, ActiveLoadout, LoadoutName, LoadoutStatus};
+use crate::loadout::{self, ActiveLoadout, LoadoutName, LoadoutStatus, SharedProviders};
+use crate::turn::TurnSource;
 use eve_cli::command_registry::{CommandId, CommandRegistry};
 use eve_frontend::view::{
     ActivityPhase, Banner, InputKey, PaletteAction, PaletteCommand, Role, SessionView as ChatView,
@@ -1204,7 +1205,37 @@ fn decode_command(args: &[u8]) -> Result<String, &'static str> {
 pub(crate) struct LiveProvider {
     pub(crate) name: String,
     pub(crate) model: String,
-    pub(crate) adapter: eve_provider::OpenAiAdapter,
+    /// Where this provider's turns come from.
+    pub(crate) source: LiveSource,
+}
+
+/// Where a live provider's turns come from.
+///
+/// An endpoint pushes its events; a contributed provider is pulled, one
+/// polled event at a time. The turn path does not care which: both are
+/// a [`TurnSource`], so a provider that answers in its own shape is a
+/// different source and not a different turn.
+#[derive(Clone, Debug)]
+pub(crate) enum LiveSource {
+    /// An endpoint the CLI talks to itself.
+    Http(eve_provider::OpenAiAdapter),
+    /// A provider plugin: the request goes to the plugin, which
+    /// writes it in its own shape and puts it on its own wire.
+    Plugin(crate::plugin_provider::PluginProvider),
+}
+
+impl TurnSource for LiveSource {
+    fn stream(
+        &mut self,
+        request: &eve_provider::ChatRequest,
+        cancel: &eve_provider::CancelFlag,
+        on_event: &mut dyn FnMut(eve_provider::ProviderEvent),
+    ) -> Result<eve_provider::FinishReason, eve_provider::ProviderError> {
+        match self {
+            LiveSource::Http(adapter) => adapter.stream(request, cancel, on_event),
+            LiveSource::Plugin(provider) => provider.stream(request, cancel, on_event),
+        }
+    }
 }
 
 /// One tool call parked at an Ask prompt: the gate args plus the
@@ -3614,6 +3645,13 @@ pub(crate) struct ChatSession {
     /// reach it, or the summary would be written by the model the
     /// session left.
     live_handle: Rc<RefCell<Option<LiveProvider>>>,
+    /// The plugins that contribute a provider, and the supervisor that
+    /// calls them.
+    ///
+    /// A contributed provider is a plugin: the loadout owns its child
+    /// and the session drives it, so the two halves share one handle
+    /// rather than one owning the other.
+    providers: SharedProviders,
     /// What the live provider's last turn proved about it, so nothing
     /// claims a liveness a failure disproved. `None` means untested
     /// this process or freshly working — both honest.
@@ -3946,6 +3984,14 @@ impl ChatSession {
         // The live provider, shared with the compaction policy: the
         // summary is written by the model that reads it back.
         let live_handle: Rc<RefCell<Option<LiveProvider>>> = Rc::new(RefCell::new(live.clone()));
+        // The provider half of the loadout, taken before the loadout
+        // moves into the executor: the executor owns the plugin
+        // children, and the session drives a contributed provider
+        // through the same supervisor.
+        let providers = active_loadout
+            .as_ref()
+            .map(|active| active.shared_providers())
+            .unwrap_or_default();
         let agent_loop = Self::open_loop(
             root,
             &Self::initial_session_id(),
@@ -4013,6 +4059,7 @@ impl ChatSession {
             agent_loop,
             live,
             live_handle: Rc::clone(&live_handle),
+            providers,
             live_failure: None,
             pending_provider: None,
             start_snapshot: None,
@@ -6335,7 +6382,7 @@ impl ChatSession {
             }
             _ => Vec::new(),
         };
-        let (reply, billed, tool_calls) = match &self.live {
+        let (reply, billed, tool_calls) = match &mut self.live {
             Some(provider) => {
                 self.view.begin_assistant();
                 let mut messages = earlier.clone();
@@ -6346,7 +6393,7 @@ impl ChatSession {
                     tool_calls: Vec::new(),
                 });
                 match super::turn::stream_turn_with_history(
-                    &provider.adapter,
+                    &mut provider.source,
                     &provider.model,
                     messages,
                     super::turn::context_budget(&provider.model),
@@ -7591,7 +7638,7 @@ impl ChatSession {
             // it — and naming it here keeps the live row's subject from
             // borrowing the provider the streaming call holds.
             self.publish_activity(ActivityPhase::Streaming, Some(model.clone()));
-            let live = self.live.as_ref().expect("provider checked");
+            let live = self.live.as_mut().expect("provider checked");
             // The chain is priced and journaled under the model it seeded
             // with, so it must also be *streamed* by that model: a `/model`
             // that lands while the chain is paused (reachable through the
@@ -7606,7 +7653,7 @@ impl ChatSession {
                 return;
             }
             let outcome = super::turn::stream_turn_with_history(
-                &live.adapter,
+                &mut live.source,
                 &live.model,
                 history,
                 super::turn::context_budget(&live.model),
@@ -9743,39 +9790,89 @@ impl ChatSession {
         .map_err(|error| format!("{provider}: {error}"))
     }
 
+    /// The source for a named provider: an endpoint, or a plugin that
+    /// answers in its own shape.
+    ///
+    /// The endpoint comes first: a stored credential is the ordinary
+    /// answer, and a provider that has one is an endpoint. A
+    /// contributed provider comes second — it has no credential
+    /// because it is not an endpoint, and the request shape it wants
+    /// is its own.
+    fn source_for(providers: &SharedProviders, provider: &str) -> Result<LiveSource, String> {
+        match Self::adapter_for(provider) {
+            Ok(adapter) => Ok(LiveSource::Http(adapter)),
+            Err(error) => match Self::contributed_provider(providers, provider) {
+                Some(source) => Ok(LiveSource::Plugin(source)),
+                None => Err(error),
+            },
+        }
+    }
+
+    /// The contributed provider for a name, if a plugin contributes it.
+    fn contributed_provider(
+        providers: &SharedProviders,
+        provider: &str,
+    ) -> Option<crate::plugin_provider::PluginProvider> {
+        let plugin = providers.owner(provider)?.clone();
+        let supervisor = providers.supervisor()?;
+        Some(crate::plugin_provider::PluginProvider::new(
+            supervisor,
+            plugin,
+            provider.to_string(),
+        ))
+    }
+
     /// Attach a provider mid-session after an in-chat login stored
     /// its credential: build its adapter from the credential store
     /// and offer its first cached model (or the remembered project
     /// model). Fails closed with the fixing step named, so a stored
     /// key that cannot build a live provider changes nothing.
     pub(crate) fn attach_provider(&mut self, provider: &str) -> Result<String, String> {
-        let adapter = Self::adapter_for(provider)?;
-        let model = read_catalog(provider)
-            .into_iter()
-            .next()
-            .or_else(|| {
-                recall_model(&self.root)
-                    .filter(|(name, _)| name == provider)
-                    .map(|(_, model)| model)
-            })
-            .ok_or_else(|| {
-                format!(
-                    "{provider}: logged in, but no cached model — run `eve models {provider}` then `/model <id>`"
-                )
-            })?;
+        let source = Self::source_for(&self.providers, provider)?;
+        let model = match &source {
+            LiveSource::Http(_) => read_catalog(provider)
+                .into_iter()
+                .next()
+                .or_else(|| {
+                    recall_model(&self.root)
+                        .filter(|(name, _)| name == provider)
+                        .map(|(_, model)| model)
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "{provider}: logged in, but no cached model — run `eve models {provider}` then `/model <id>`"
+                    )
+                })?,
+            // A contributed provider has no catalog of its own: the
+            // model id is the plugin's business. The provider's name
+            // is the one id it is certain to understand, and
+            // `/model <provider> <id>` picks another.
+            LiveSource::Plugin(_) => recall_model(&self.root)
+                .filter(|(name, _)| name == provider)
+                .map(|(_, model)| model)
+                .unwrap_or_else(|| provider.to_string()),
+        };
+        let contributed = matches!(source, LiveSource::Plugin(_));
+        let note = if contributed {
+            format!(
+                "{provider}: contributed provider is live · model {model} (/model {provider} <id> picks another)"
+            )
+        } else {
+            format!(
+                "{provider}: logged in · model {model} is live (/model switches, /model save keeps it)"
+            )
+        };
         self.set_live(Some(LiveProvider {
             name: provider.to_string(),
             model: model.clone(),
-            adapter,
+            source,
         }));
         self.live_failure = None;
         // A new live pair is a new model: the gauge fills against that
         // model's window.
         self.refresh_context_window();
         self.update_status("session", "ready");
-        Ok(format!(
-            "{provider}: logged in · model {model} is live (/model switches, /model save keeps it)"
-        ))
+        Ok(note)
     }
 
     /// Model catalogs for the live provider plus every other provider
@@ -9848,11 +9945,6 @@ impl ChatSession {
             self.open_model_or_providers();
             return;
         }
-        let Some(live) = self.live.as_mut() else {
-            self.view
-                .push_system("/model needs a live provider (`eve login` first)");
-            return;
-        };
         // `/model <id>`: the live provider. `/model <provider> <id>`:
         // switch providers too (the multi-provider picker dispatches
         // this form; model ids cannot contain spaces, so the split is
@@ -9865,7 +9957,19 @@ impl ChatSession {
             return;
         }
         let (provider, id) = match args.as_slice() {
-            [id] => (live.name.clone(), *id),
+            // A bare id is the live provider's, so it needs one.
+            [id] => match self.live.as_ref() {
+                Some(live) => (live.name.clone(), *id),
+                None => {
+                    self.view
+                        .push_system("/model needs a live provider (`eve login` first)");
+                    return;
+                }
+            },
+            // The provider+id form names both sides, so it needs no
+            // live provider to switch away from: a session with none
+            // is pointed at one, which is how a contributed provider
+            // is picked without a credential.
             [provider, id] => {
                 // Credential keys, catalog files, and discovery all use
                 // normalized names (`lm-studio` → `lm_studio`): normalize
@@ -9898,19 +10002,32 @@ impl ChatSession {
         // target either way. A provider switch names both sides in the
         // journal; a same-provider switch keeps the old terse line the
         // journal tests pin.
-        let switched_provider = provider != live.name;
+        let switched_provider = self.live.as_ref().is_none_or(|live| live.name != provider);
         if switched_provider {
-            match Self::adapter_for(&provider) {
-                Ok(adapter) => {
-                    live.name = provider.clone();
-                    live.adapter = adapter;
-                }
+            let source = match Self::source_for(&self.providers, &provider) {
+                Ok(source) => source,
                 Err(error) => {
                     self.view.show_error(&error);
                     return;
                 }
+            };
+            if let Some(live) = self.live.as_mut() {
+                live.name = provider.clone();
+                live.source = source;
+            } else {
+                // No provider at all: the one the operator named is the
+                // one the session gets, and the id they typed is its
+                // model.
+                self.set_live(Some(LiveProvider {
+                    name: provider.clone(),
+                    model: id.to_string(),
+                    source,
+                }));
             }
         }
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
         // A same-id switch is a no-op, not a switch: journaling a
         // turn for it prints `switched model m1 -> m1` and spends a
         // provider round-trip on nothing. Confirm quietly instead —
@@ -14440,11 +14557,13 @@ mod tests {
         LiveProvider {
             name: "mock".to_string(),
             model: model.to_string(),
-            adapter: eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig {
-                idle_timeout: std::time::Duration::from_millis(idle_ms),
-                ..eve_provider::ProviderConfig::new(base_url, "k", "mock")
-            })
-            .expect("mock config"),
+            source: LiveSource::Http(
+                eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig {
+                    idle_timeout: std::time::Duration::from_millis(idle_ms),
+                    ..eve_provider::ProviderConfig::new(base_url, "k", "mock")
+                })
+                .expect("mock config"),
+            ),
         }
     }
 
@@ -16008,10 +16127,12 @@ mod tests {
         LiveProvider {
             name: "mock".to_string(),
             model: model.to_string(),
-            adapter: eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig::new(
-                base_url, "k", "mock",
-            ))
-            .expect("mock config"),
+            source: LiveSource::Http(
+                eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig::new(
+                    base_url, "k", "mock",
+                ))
+                .expect("mock config"),
+            ),
         }
     }
 
@@ -16024,12 +16145,14 @@ mod tests {
         LiveProvider {
             name: provider.to_string(),
             model: model.to_string(),
-            adapter: eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig::new(
-                "http://127.0.0.1:9/",
-                "k",
-                provider,
-            ))
-            .expect("named mock config"),
+            source: LiveSource::Http(
+                eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig::new(
+                    "http://127.0.0.1:9/",
+                    "k",
+                    provider,
+                ))
+                .expect("named mock config"),
+            ),
         }
     }
 
@@ -16042,11 +16165,13 @@ mod tests {
         LiveProvider {
             name: provider.to_string(),
             model: model.to_string(),
-            adapter: eve_provider::OpenAiAdapter::with_shape(
-                &eve_provider::ProviderConfig::new(base_url, api_key, provider),
-                eve_provider::shape_for_provider(provider),
-            )
-            .expect("fixture adapter builds"),
+            source: LiveSource::Http(
+                eve_provider::OpenAiAdapter::with_shape(
+                    &eve_provider::ProviderConfig::new(base_url, api_key, provider),
+                    eve_provider::shape_for_provider(provider),
+                )
+                .expect("fixture adapter builds"),
+            ),
         }
     }
 
@@ -16061,11 +16186,13 @@ mod tests {
         LiveProvider {
             name: "mock".to_string(),
             model: model.to_string(),
-            adapter: eve_provider::OpenAiAdapter::with_shape(
-                &eve_provider::ProviderConfig::new(base_url, "k", "mock"),
-                shape,
-            )
-            .expect("mock config"),
+            source: LiveSource::Http(
+                eve_provider::OpenAiAdapter::with_shape(
+                    &eve_provider::ProviderConfig::new(base_url, "k", "mock"),
+                    shape,
+                )
+                .expect("mock config"),
+            ),
         }
     }
 
@@ -19422,12 +19549,14 @@ mod tests {
         let live = LiveProvider {
             name: "mock_a".to_string(),
             model: "m1".to_string(),
-            adapter: eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig::new(
-                "http://127.0.0.1:9/",
-                "k",
-                "mock-a",
-            ))
-            .expect("mock config"),
+            source: LiveSource::Http(
+                eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig::new(
+                    "http://127.0.0.1:9/",
+                    "k",
+                    "mock-a",
+                ))
+                .expect("mock config"),
+            ),
         };
         let mut chat = session(&dir, Some(live));
         type_line(&mut chat, "/model");
@@ -21590,6 +21719,72 @@ mod tests {
         );
     }
 
+    /// A contributed provider is picked by name, with no credential.
+    ///
+    /// The operator names a plugin that contributes a provider and the
+    /// session's turns go to that plugin: the request shape is the
+    /// plugin's own, and no key was involved — a contributed provider
+    /// is not an endpoint, so it has no credential to store.
+    #[test]
+    fn a_contributed_provider_is_picked_by_name() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        let mut chat = session(&dir, None);
+        // The plugin that contributes the provider, spawned for real.
+        let script = dir.join("script.jsonl");
+        std::fs::write(
+            &script,
+            "{\"event\":\"text\",\"data\":\"the answer\"}\n{\"event\":\"finish\",\"reason\":\"stop\"}\n",
+        )
+        .expect("the script is written");
+        let binary = eve_test_support::binaries::sibling_bin("fixture-provider");
+        let mut supervisor = eve_supervise::Supervisor::new(eve_supervise::SuperviseConfig {
+            handshake_deadline: Duration::from_secs(5),
+            shutdown_grace: Duration::from_millis(200),
+            stderr_cap_bytes: 4096,
+            max_restarts: 0,
+            restart_base: Duration::from_millis(10),
+            restart_max: Duration::from_millis(50),
+        });
+        let plugin = eve_core::ids::PluginId::new("fixture-provider").expect("a valid plugin id");
+        supervisor
+            .spawn_supervised(
+                plugin.clone(),
+                &binary,
+                &[script.to_string_lossy().to_string()],
+            )
+            .expect("the provider spawns");
+        let mut owners = BTreeMap::new();
+        owners.insert("fixture-provider".to_string(), plugin);
+        chat.providers = SharedProviders::new(owners, std::sync::Arc::new(Mutex::new(supervisor)));
+        type_line(&mut chat, "/model fixture-provider fixture-model");
+        let live = chat.live.as_ref().expect("a live provider");
+        assert_eq!(
+            live.name, "fixture_provider",
+            "the provider is named the way every provider is named"
+        );
+        assert_eq!(live.model, "fixture-model");
+        assert!(
+            matches!(live.source, LiveSource::Plugin(_)),
+            "the session's turns go to the plugin, not to an endpoint"
+        );
+        let said = chat
+            .view
+            .lines()
+            .iter()
+            .any(|line| line.text.contains("fixture_provider/fixture-model"));
+        assert!(
+            said,
+            "and the switch is said out loud: {:?}",
+            chat.view.lines()
+        );
+    }
+
     /// A rate limit is not unreachability: a 429 means the provider
     /// answered, so the honest word is `failing`, not `unreachable`.
     /// Calling it unreachable would push the operator toward `eve login`
@@ -21600,7 +21795,7 @@ mod tests {
         let mut live = session(&dir, Some(mock_live("m1")));
         // The 429 arrives as a status error, which is a reachable
         // provider answering: `Status` never maps to `unreachable`.
-        let status = match mock_live("m1").adapter {
+        let status = match mock_live("m1").source {
             _ => eve_provider::ProviderError::Status {
                 code: 429,
                 head: "too many requests".to_string(),
@@ -23026,7 +23221,7 @@ mod tests {
         LiveProvider {
             name: name.to_string(),
             model: model.to_string(),
-            adapter,
+            source: LiveSource::Http(adapter),
         }
     }
 

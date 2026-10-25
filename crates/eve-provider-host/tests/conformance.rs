@@ -136,6 +136,53 @@ fn unregistered_provider_refuses_before_spawn() {
 }
 
 #[test]
+fn a_driver_bound_to_a_known_plugin_needs_no_registry() {
+    let dir = scratch("known-plugin");
+    let script = vec![
+        text_line("hello"),
+        "{\"event\":\"finish\",\"reason\":\"stop\"}".to_string(),
+    ];
+    let (mut supervisor, _registry, plugin) = launch(&dir, "p-known", &script, &[]);
+    // The plugin is known: the registry that resolved the name is not
+    // needed to drive it, which is what lets a caller that already
+    // resolved the provider keep driving it.
+    let mut provider = SubprocessProvider::for_plugin(&mut supervisor, plugin, config());
+    assert_eq!(
+        provider.poll(3),
+        ProviderEvent::TextChunk(b"hello".to_vec())
+    );
+    assert_eq!(provider.poll(4), ProviderEvent::TurnEnd);
+}
+
+#[test]
+fn one_poll_reports_an_idle_turn_without_ending_it() {
+    let dir = scratch("idle-poll");
+    let script = vec![text_line("hello")];
+    let (mut supervisor, registry, _plugin) = launch(&dir, "p-idle", &script, &[]);
+    let mut provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    // The script is spent: the plugin has nothing to say, and says so
+    // by being idle. One round trip is one answer, and an idle answer
+    // is not an ending — the caller decides how long to wait.
+    assert_eq!(
+        provider.poll_event(4),
+        Ok(Some(ProviderEvent::TextChunk(b"hello".to_vec()))),
+        "the first answer is the script's line"
+    );
+    assert_eq!(
+        provider.poll_event(5),
+        Ok(None),
+        "an idle plugin ends no turn"
+    );
+    assert_eq!(
+        provider.turn_outcome(),
+        TurnOutcome::Pending,
+        "and the turn is still live"
+    );
+}
+
+#[test]
 fn streams_scripted_turn() {
     let dir = scratch("stream");
     let script = vec![

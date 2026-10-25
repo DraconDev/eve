@@ -28,6 +28,7 @@ mod oauth;
 mod paint;
 mod plain;
 mod plugin;
+mod plugin_provider;
 mod queue;
 mod repo;
 mod session;
@@ -2169,14 +2170,14 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
             ready.push(session::LiveProvider {
                 name,
                 model,
-                adapter,
+                source: session::LiveSource::Http(adapter),
             });
             continue;
         };
         ready.push(session::LiveProvider {
             name,
             model,
-            adapter,
+            source: session::LiveSource::Http(adapter),
         });
     }
     select_live_provider(ready, &failures)
@@ -3523,7 +3524,7 @@ mod registry_tests {
         session::LiveProvider {
             name: name.to_string(),
             model: "test-model".to_string(),
-            adapter,
+            source: session::LiveSource::Http(adapter),
         }
     }
 

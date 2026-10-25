@@ -465,6 +465,7 @@ dependencies = [
  "eve-mcp",
  "eve-plugin-api",
  "eve-provider",
+ "eve-provider-host",
  "eve-queue",
  "eve-share",
  "eve-skills",

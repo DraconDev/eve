@@ -16,7 +16,13 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Packages whose binaries the plugin/loadout suites spawn.
-const WORKSPACE_BIN_PACKAGES: [&str; 4] = ["eve-cli", "eve-fs", "eve-bash", "eve-git"];
+const WORKSPACE_BIN_PACKAGES: [&str; 5] = [
+    "eve-cli",
+    "eve-fs",
+    "eve-bash",
+    "eve-git",
+    "eve-provider-host",
+];
 
 /// Binaries the default coding loadout resolves beside the `eve` executable.
 /// A session that spawns the loadout needs all of them, not just the one the
