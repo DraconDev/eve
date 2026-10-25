@@ -21,6 +21,7 @@ mod events;
 mod fanout;
 mod fleet;
 mod goals;
+mod history;
 mod loadout;
 mod mcp;
 mod oauth;

@@ -24,6 +24,19 @@ force on a turn. A future change that routes the window into the
 provider request would make the original sentence true, and would have
 to say so here first.
 
+**What *does* bound the bytes handed to a model is a different bound.**
+The model's input ceiling (`turn::context_budget`) now covers the whole
+request: this turn's question, the tool schemas, and the
+conversation's earlier turns, admitted as a bounded suffix of whole
+exchanges (`docs/design/model-context-v0.md`). That bound is a *model*
+bound, not this one: it says how much the provider can be sent, while
+`ContextBudget` says how much of the journal is eligible to be
+summarized. The two are independent, and the summary this budget
+produces still does not reach the model — so what the model loses when
+the conversation no longer fits is still lost. Making the summary
+stand in for the elided history is the other half of G5, and it would
+have to change this section too.
+
 ## Budgeting (core-owned, `eve_core::context`)
 
 `ContextBudget { max_bytes: u64 }` (zero refuses everything except the

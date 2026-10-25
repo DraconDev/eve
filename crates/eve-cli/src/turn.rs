@@ -16,8 +16,10 @@ use std::collections::BTreeMap;
 
 /// Total attempts per turn (1 initial + 2 retries).
 pub const MAX_ATTEMPTS: u32 = 3;
-/// Outbound chat input ceiling per turn (context budget v0:
-/// single-message turns; history truncation lands with resume).
+/// Outbound chat input ceiling per turn: the whole request, the tool
+/// schemas and the conversation's earlier turns together. The ceiling
+/// is a byte count, not the model's real window
+/// (`docs/reviews/pi-gap-tasklist.md`).
 pub const MAX_CHAT_INPUT_BYTES: usize = 1 << 18;
 /// Assembled tool-call plan bounds. These are deliberately separate
 /// from provider response limits: a provider must not make the loop
@@ -297,6 +299,26 @@ fn tools_bytes(tools: &[ToolDef]) -> usize {
     })
 }
 
+/// The bytes left for the conversation's earlier turns.
+///
+/// The budget is the model's whole input ceiling. This turn's request
+/// and the tool schemas take their share first — they are not
+/// optional, and the request is what the turn is about — and what is
+/// left is what the earlier turns may have.
+///
+/// The measure is the wire's: the same escaped length the request is
+/// counted with, so the room left over is the room the provider
+/// actually has.
+pub fn history_budget(
+    max_context_bytes: usize,
+    request: &[ChatMessage],
+    tools: &[ToolDef],
+) -> usize {
+    max_context_bytes
+        .saturating_sub(history_bytes(request))
+        .saturating_sub(tools_bytes(tools))
+}
+
 /// Bytes one string occupies on the wire, including its JSON quotes.
 ///
 /// This asks the renderer's own `esc` rather than restating its escape
@@ -306,10 +328,12 @@ fn escaped_len(value: &str) -> usize {
     eve_provider::esc(value).len()
 }
 
-/// Streams one follow-up round over an explicit history (round
-/// 1+ of a submitted line). The whole assembled history counts
-/// against the per-model budget, and a round that exceeds it
-/// ends the chain loudly before any socket opens.
+/// Streams one round over an explicit history.
+///
+/// The history *is* the request: the conversation so far, then the
+/// turn's own question. The whole assembled history counts against the
+/// per-model budget, and a request that exceeds it ends the turn
+/// loudly before any socket opens.
 pub fn stream_turn_with_history(
     adapter: &OpenAiAdapter,
     model: &str,
@@ -322,7 +346,7 @@ pub fn stream_turn_with_history(
     let bytes = history_bytes(&messages).saturating_add(tools_bytes(tools));
     if bytes > max_context_bytes {
         return Err(ProviderError::Protocol(format!(
-            "follow-up history {bytes} bytes exceeds context budget {max_context_bytes}"
+            "request {bytes} bytes exceeds context budget {max_context_bytes}"
         )));
     }
     if messages.is_empty() {

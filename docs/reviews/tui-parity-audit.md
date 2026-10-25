@@ -461,7 +461,7 @@ readable as evidence rather than as an absence:
 ### The gates
 
 ```sh
-cargo test --workspace --locked --offline   # 2018 tests
+cargo test --workspace --locked --offline   # 2026 tests
 for gate in fmt check clippy msrv lints; do
     bash scripts/verify.sh "$gate"
 done

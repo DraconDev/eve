@@ -42,8 +42,12 @@ driver over the existing adapter, journal, and approval seams.
    a mismatch needs an executor that mis-records one
    (`a_verdict_recorded_under_another_name_is_not_this_plans_success`).
 3. **History assembly.** The follow-up request is the prior
-   conversation plus, in order: the assistant turn (text plus the
-   wire tool calls it made), then one tool message per result.
+   conversation plus, in order: this turn's question, the assistant
+   turn (text plus the wire tool calls it made), then one tool message
+   per result. The prior conversation is the transcript's own
+   exchanges, bounded so the request still fits the model's window
+   (`docs/design/model-context-v0.md`); before that change this clause
+   said "the prior conversation" and meant only this turn's question.
    `ChatMessage` gains `tool_call_id: Option<String>` for tool
    role and `tool_calls: Vec<WireToolCall>` for assistant role;
    the OpenAI renderer emits `tool_call_id` and the assistant
@@ -131,6 +135,12 @@ through dispatch; names and ids are re-validated at render time
   `MAX_FOLLOWUP_ROUNDS` with a visible error and journaled
   partial history (`followup_round_bound_ends_chain_loudly`).
 - Budget: history exceeding `context_budget` ends the chain loudly.
+- The conversation reaches the model: the second request carries the
+  first exchange, a reopened session's request carries it too, and a
+  conversation that does not fit drops its oldest exchange whole
+  (`the_model_is_given_the_conversation`,
+  `a_resumed_session_still_gives_the_model_its_history`,
+  `the_conversation_the_model_is_given_is_bounded`).
 - Shape guard: follow-up history to Anthropic/Gemini shapes errors
   before any byte is sent.
 - Journal replay: a crashed-then-reopened line replays without

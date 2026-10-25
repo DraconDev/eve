@@ -6062,6 +6062,42 @@ impl ChatSession {
         quit
     }
 
+    /// The conversation the model is given: the turns before this one.
+    ///
+    /// A worker that forgets its own decision is a worker that repeats
+    /// it, so the model is told the conversation so far rather than one
+    /// line at a time.
+    ///
+    /// The history is **bounded**: this turn's request and the tool
+    /// schemas take their share of the model's window first — they are
+    /// what the turn is about — and what is left is what the earlier
+    /// turns may have. The bound drops the oldest exchanges whole.
+    ///
+    /// `end` is where this turn's own line starts: the transcript up to
+    /// there is the conversation, and everything after it belongs to
+    /// the turn in flight.
+    fn earlier_conversation(
+        &self,
+        provider: &LiveProvider,
+        context: &str,
+        end: usize,
+    ) -> Vec<eve_provider::ChatMessage> {
+        let request = eve_provider::ChatMessage {
+            role: eve_provider::ChatRole::User,
+            content: context.to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        };
+        let room = super::turn::history_budget(
+            super::turn::context_budget(&provider.model),
+            std::slice::from_ref(&request),
+            &self.tool_defs,
+        );
+        let lines = self.view.lines();
+        let end = end.min(lines.len());
+        crate::history::conversation(&lines[..end], room)
+    }
+
     /// The turn itself, without the settle that follows it.
     fn run_turn_with_pump(
         &mut self,
@@ -6129,6 +6165,10 @@ impl ChatSession {
         // visibly hung.
         let live_model = self.live.as_ref().map(|live| live.model.clone());
         self.publish_activity(ActivityPhase::Streaming, live_model);
+        // The conversation the model is given is the transcript up to
+        // here. This turn's own line joins it below, and the model must
+        // not be told the current request twice.
+        let history_end = self.view.lines().len();
         self.view.push_user(text);
         for mention in &expanded.mentions {
             self.view.push_system(&format!(
@@ -6172,13 +6212,29 @@ impl ChatSession {
         if live_selected {
             self.update_status("provider", "streaming");
         }
+        // The conversation the model is given: the turns before this
+        // one. A worker that forgets its own decision is a worker that
+        // repeats it, so the model is told the conversation so far —
+        // bounded, because the request and the tool schemas take their
+        // share of the model's window first.
+        let earlier = match self.live.as_ref() {
+            Some(provider) => self.earlier_conversation(provider, &context, history_end),
+            None => Vec::new(),
+        };
         let (reply, billed, tool_calls) = match &self.live {
             Some(provider) => {
                 self.view.begin_assistant();
-                match super::turn::stream_turn_with_tools(
+                let mut messages = earlier.clone();
+                messages.push(eve_provider::ChatMessage {
+                    role: eve_provider::ChatRole::User,
+                    content: context.clone(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                });
+                match super::turn::stream_turn_with_history(
                     &provider.adapter,
                     &provider.model,
-                    &context,
+                    messages,
                     super::turn::context_budget(&provider.model),
                     &self.tool_defs,
                     self.turn_cancel.as_ref(),
@@ -6344,7 +6400,8 @@ impl ChatSession {
         if live_selected && !tool_calls.is_empty() {
             if let Some(provider) = self.live.as_ref() {
                 let (name, model) = (provider.name.clone(), provider.model.clone());
-                chain_started = self.seed_followup(&name, &context, &reply, &tool_calls, &model);
+                chain_started =
+                    self.seed_followup(&name, &context, &reply, &tool_calls, &model, earlier);
             }
         }
         // One journaled turn per submitted line.
@@ -7202,14 +7259,14 @@ impl ChatSession {
     }
 
     /// Seeds the follow-up chain after submit's initial turn
-    /// yielded tool plans: the user context plus the assistant
-    /// turn (text plus the wire calls it made) become the history
-    /// prefix. Billing is not the chain's job — round 0 already
-    /// journaled its own `CallUsage` with its own text, and every
-    /// follow-up round does the same, so a line's usage is the sum
-    /// of its rounds. A nested submit during a paused chain never
-    /// re-seeds (its plans join the queue; history stays whole) and
-    /// bills as its own turn. Reports whether the chain seeded.
+    /// yielded tool plans: the conversation so far, then the user
+    /// context plus the assistant turn (text plus the wire calls it
+    /// made) become the history prefix. Billing is not the chain's job
+    /// — round 0 already journaled its own `CallUsage` with its own
+    /// text, and every follow-up round does the same, so a line's usage
+    /// is the sum of its rounds. A nested submit during a paused chain
+    /// never re-seeds (its plans join the queue; history stays whole)
+    /// and bills as its own turn. Reports whether the chain seeded.
     fn seed_followup(
         &mut self,
         provider: &str,
@@ -7217,6 +7274,7 @@ impl ChatSession {
         text: &str,
         plans: &[super::turn::ToolCallPlan],
         model: &str,
+        earlier: Vec<eve_provider::ChatMessage>,
     ) -> bool {
         if self.followup.is_some() {
             return false;
@@ -7229,22 +7287,26 @@ impl ChatSession {
                 arguments: String::from_utf8_lossy(&plan.args).into_owned(),
             })
             .collect();
+        // The chain carries the conversation too, not just this turn:
+        // a follow-up round is a request about the same conversation,
+        // and a model that only sees the last exchange is a model that
+        // forgets what it was asked before.
+        let mut history = earlier;
+        history.push(eve_provider::ChatMessage {
+            role: eve_provider::ChatRole::User,
+            content: context.to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        });
+        history.push(eve_provider::ChatMessage {
+            role: eve_provider::ChatRole::Assistant,
+            content: text.to_string(),
+            tool_call_id: None,
+            tool_calls: calls,
+        });
         self.followup = Some(FollowupChain {
             rounds: 0,
-            history: vec![
-                eve_provider::ChatMessage {
-                    role: eve_provider::ChatRole::User,
-                    content: context.to_string(),
-                    tool_call_id: None,
-                    tool_calls: Vec::new(),
-                },
-                eve_provider::ChatMessage {
-                    role: eve_provider::ChatRole::Assistant,
-                    content: text.to_string(),
-                    tool_call_id: None,
-                    tool_calls: calls,
-                },
-            ],
+            history,
             provider: provider.to_string(),
             model: model.to_string(),
         });
@@ -14507,7 +14569,7 @@ mod tests {
         // A turn that is still running: the chain is alive and waits
         // for its next round.
         assert!(
-            chat.seed_followup("m1", "the context", "the reply", &[], "m1"),
+            chat.seed_followup("m1", "the context", "the reply", &[], "m1", Vec::new()),
             "the chain seeds"
         );
         chat.pending_messages.push("do it differently".to_string());
@@ -14828,7 +14890,7 @@ mod tests {
         // A turn that is still running: the chain is alive and waits
         // for its next round.
         assert!(
-            chat.seed_followup("m1", "the context", "the reply", &[], "m1"),
+            chat.seed_followup("m1", "the context", "the reply", &[], "m1", Vec::new()),
             "the chain seeds"
         );
         // The supervisor writes into the inbox, from outside.
@@ -14872,6 +14934,123 @@ mod tests {
         );
     }
 
+    /// The model is given the conversation, not one line at a time.
+    ///
+    /// A worker that forgets its own decision is a worker that repeats
+    /// it: the second request carries the first exchange, so the model
+    /// can answer in the light of what came before.
+    #[test]
+    fn the_model_is_given_the_conversation() {
+        let dir = scratch();
+        let (url, bodies, server) = script_server(vec![
+            sse_text_turn("the first answer"),
+            sse_text_turn("the second answer"),
+        ]);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        chat.submit_with_pump("the first question", &mut |_| {}, &mut NullPump);
+        chat.submit_with_pump("the second question", &mut |_| {}, &mut NullPump);
+        server.join().expect("the server drains");
+
+        let seen = bodies.lock().expect("records");
+        assert_eq!(seen.len(), 2, "two requests were made: {seen:?}");
+        assert!(
+            seen[0].contains("the first question") && !seen[0].contains("the second question"),
+            "the first request carries the first question and nothing after it: {}",
+            seen[0]
+        );
+        assert!(
+            seen[1].contains("the first question"),
+            "the second request carries the earlier question: {}",
+            seen[1]
+        );
+        assert!(
+            seen[1].contains("the first answer"),
+            "and the model's own earlier answer: {}",
+            seen[1]
+        );
+        assert!(
+            seen[1].contains("the second question"),
+            "and the question it is answering now: {}",
+            seen[1]
+        );
+    }
+
+    /// A resumed session still gives the model its history.
+    ///
+    /// The conversation is the journal's, not the process's: a session
+    /// that restarts rebuilds the transcript from what it wrote down,
+    /// and the model is given that too.
+    #[test]
+    fn a_resumed_session_still_gives_the_model_its_history() {
+        let dir = scratch();
+        let (url, bodies, server) = script_server(vec![
+            sse_text_turn("the first answer"),
+            sse_text_turn("the second answer"),
+        ]);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        chat.submit_with_pump("the first question", &mut |_| {}, &mut NullPump);
+        drop(chat);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        chat.submit_with_pump("the second question", &mut |_| {}, &mut NullPump);
+        server.join().expect("the server drains");
+
+        let seen = bodies.lock().expect("records");
+        assert_eq!(seen.len(), 2, "two requests were made: {seen:?}");
+        assert!(
+            seen[1].contains("the first question"),
+            "the reopened session's request carries the earlier question: {}",
+            seen[1]
+        );
+        assert!(
+            seen[1].contains("the first answer"),
+            "and the answer the journal kept: {}",
+            seen[1]
+        );
+    }
+
+    /// The conversation the model is given is bounded, and the bound
+    /// drops the oldest exchange whole.
+    ///
+    /// The request has to fit the model's window: the turn's own
+    /// question and the tool schemas take their share first, and what
+    /// is left is what the earlier turns may have. Half an exchange is
+    /// a conversation that starts in the middle.
+    #[test]
+    fn the_conversation_the_model_is_given_is_bounded() {
+        let dir = scratch();
+        let (url, bodies, server) = script_server(vec![
+            sse_text_turn("the first answer"),
+            sse_text_turn("the second answer"),
+        ]);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        // A first turn that fills most of the model's window.
+        let first = "a".repeat(160_000);
+        chat.submit_with_pump(&first, &mut |_| {}, &mut NullPump);
+        // A second turn whose own question leaves no room for the
+        // first: the first exchange is dropped whole.
+        let second = "b".repeat(160_000);
+        chat.submit_with_pump(&second, &mut |_| {}, &mut NullPump);
+        server.join().expect("the server drains");
+
+        let seen = bodies.lock().expect("records");
+        assert_eq!(seen.len(), 2, "two requests were made: {seen:?}");
+        assert!(
+            !seen[1].contains("aaaaaaaaaa"),
+            "the oldest exchange is the one that goes: the body holds {} bytes",
+            seen[1].len()
+        );
+        assert!(
+            seen[1].contains("bbbbbbbbbb"),
+            "and the turn's own question is still there: the body holds {} bytes",
+            seen[1].len()
+        );
+        assert!(
+            seen[1].len() <= crate::turn::context_budget("m1"),
+            "the request fits the model's window: {} bytes",
+            seen[1].len()
+        );
+    }
+
     /// The journal is the receipt: a message the journal already
     /// carries is not delivered twice.
     ///
@@ -14884,7 +15063,7 @@ mod tests {
         let (url, _bodies, server) = capture_server(1);
         let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
         assert!(
-            chat.seed_followup("m1", "the context", "the reply", &[], "m1"),
+            chat.seed_followup("m1", "the context", "the reply", &[], "m1", Vec::new()),
             "the chain seeds"
         );
         let session_id = chat.agent_loop.session_id().as_str().to_string();

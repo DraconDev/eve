@@ -155,7 +155,7 @@ spawned only for the ~10% that fail or need a person.
 | 6 | **G6** steering and the queued follow-up *(new — landed, visible row too)* | Gemini's *"inject a steering prompt into its stdin queue"*. Shipped: the draft is separated from the execution, so what the operator types while a run works is visible while they type it; `Enter` hands it to a bounded queue that belongs to the running turn; a message past the bound is refused and handed back; a cancelled turn hands the queued messages back to the composer. **A message written during a run belongs to that run**: when the turn can carry it — a follow-up chain is alive — the message rides that turn's next model request and the model sees it mid-turn, which is steering, and the message is journalled as the user note it is. A turn that ends without carrying it runs the message as the next turn, which is the follow-up. The **recall** (`Alt+Up`, the reference implementation's `app.message.dequeue`) hands the queued messages back to the composer so they can be edited and sent again, without stopping the run — cancelling is `Esc`'s job. The queue's own visible row ships too: a row above the composer says how many messages are waiting, names the chord that takes them back, and shows the newest one's first line. |
 | 7 | **N3** a bounded-concurrency fleet *(new — landed, first slice)* | `eve fleet` today is a scripted fixture that opens every session at once. Shipped: `--concurrency` is the pool width, the briefs queue, and a worker takes the next one when it finishes — so the fleet's resident cost is the pool's and not the session count's. The **worktree** half has landed: `eve worktree` gives a worker its own working tree, and `eve fanout --worktrees` gives each of a fan-out's workers one — so a hundred agents do not fight over one `.git` and its `index.lock` (Gemini's warning, and the same fact as G8). What remains is the *fleet* using it: the fleet's own pool is a scripted fixture whose workers never touch a repository, so they have nothing to isolate yet. |
 | 8 | **G16** a contributed provider | the runtime-adapter layer: a hundred workers must be able to run different harnesses, not just different endpoints. |
-| 9 | **G5** compaction summarises | a worker that forgets its own decision is a worker that repeats it. |
+| 9 | **G5** compaction summarises *(the conversation lands; the summary does not)* | a worker that forgets its own decision is a worker that repeats it. The model is now given the conversation so far — the exchanges before this turn, as real provider messages, bounded so the request still fits the model's window, and read from the transcript so a resumed session keeps its history. What remains is the *summary*: the compaction still writes a coverage ledger rather than the model's own account of what was decided, and the ledger does not stand in for the history it elides. |
 | 10 and below | **G1–G3, G7, G9, G11–G15, G17** | real, and worth doing — but they are *single-session ergonomics*, and they are not the bottleneck. |
 
 The frame findings (F6–F13) keep their place at the head of the queue:
@@ -452,9 +452,23 @@ is right: a budget admits the most recent fitting suffix
 summary is a **protected** event that replaces the covered prefix
 (`crates/eve-loop/src/lib.rs:801`, `:808`).
 
-**The policy is the gap.** `FactualPolicy` is *"no model call, just a
-coverage ledger"* (`crates/eve-cli/src/session.rs:1198-1200`), and what
-it writes is:
+**The first half has landed: the model is given the conversation.** A
+turn's request used to carry exactly one message — the operator's line —
+so the model saw no earlier turn at all and could not know what it had
+already decided. The request now carries the exchanges that came
+before, as real provider messages, bounded so the request still fits
+the model's window: this turn's question and the tool schemas take
+their share first, and what is left is what the earlier turns may have,
+admitted newest-exchange-first and whole. The conversation is the
+transcript's, so a resumed session gives the model its history too
+(`docs/design/model-context-v0.md`; the fixtures are
+`the_model_is_given_the_conversation`,
+`a_resumed_session_still_gives_the_model_its_history` and
+`the_conversation_the_model_is_given_is_bounded`).
+
+**The policy is still the gap.** `FactualPolicy` is *"no model call,
+just a coverage ledger"* (`crates/eve-cli/src/session.rs:1198-1200`),
+and what it writes is:
 
 > `factual coverage: {n} event(s), {bytes} byte(s); payload detail
 > elided in v0 chat`
@@ -463,7 +477,10 @@ it writes is:
 
 **The model is told how many bytes it can no longer read, and nothing
 else.** It does not know what it agreed, what it decided, or what it
-was about to do. Pi's summary answers all three.
+was about to do. Pi's summary answers all three. The conversation now
+reaches the model — but only the part that still fits the window: the
+summary the compaction writes does not replace it, so what the model
+loses is still lost.
 
 **The fix is smaller than it looks.** The loop already gathers the
 covered prefix's payload, bounded by the admission cap, and hands it to
@@ -480,9 +497,12 @@ the seam is already there.
 compacts far too eagerly for a million-token model and not at all for a
 small one. And the chat-input ceiling is likewise a byte constant
 (`MAX_CHAT_INPUT_BYTES = 1 << 18`, `MAX_CHAT_INPUT_BYTES_EXTENDED =
-1 << 20`, `crates/eve-cli/src/turn.rs:21`, `:33`, `:44`), which is a
-refusal ("input N bytes exceeds context budget M",
-`crates/eve-cli/src/turn.rs:247`) rather than a compaction.
+1 << 20`, `crates/eve-cli/src/turn.rs:23`, `:35`, `:46`), which is a
+refusal ("request N bytes exceeds context budget M",
+`crates/eve-cli/src/turn.rs:347`) rather than a compaction. The ceiling
+now covers the conversation's earlier turns as well as the turn's own
+question (`docs/design/model-context-v0.md`), so it refuses a little
+earlier than it did when a request was one message.
 
 **Cost.** Medium-large, and it is the one gap here that can lose a
 session's meaning rather than its convenience.

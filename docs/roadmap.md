@@ -333,6 +333,19 @@ fix, and the tasklist has been re-ranked to match:
    name, because there is nobody at the other end of the inbox to answer
    the question or undo it. The journal is the receipt, so a command runs
    at most once across restarts. (`docs/design/command-inbox-v0.md`.)
+10. **A model that remembers** — a worker that forgets its own decision is a
+    worker that repeats it, and a request that carried one message could not
+    remember anything. Shipped: a turn's request now carries the exchanges
+    that came before it, as real provider messages — the operator's lines and
+    the model's own answers, oldest first — bounded so the request still fits
+    the model's window: this turn's question and the tool schemas take their
+    share first, and what is left is what the earlier turns may have,
+    admitted newest-exchange-first and whole, because half an exchange is a
+    conversation that starts in the middle. The conversation is the
+    transcript's, so a resumed session gives the model its history too. What
+    remains: the compaction summary is still a ledger of the journal's facts
+    rather than the model's own account of what was decided, and it does not
+    stand in for the history it elides. (`docs/design/model-context-v0.md`.)
 
 The full re-ranking, with the conversations' own numbers, is in
 [`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md)
