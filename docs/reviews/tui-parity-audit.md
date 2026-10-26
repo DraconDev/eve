@@ -1,7 +1,9 @@
 # The terminal surface against Pi — a ruthless audit
 
-**Status:** 2026-10-21, against Eve revision `4ef463a7` and the
-installed `@earendil-works/pi-coding-agent` **1.3.0**.
+**Status:** 2026-10-26, against Eve revision `3c6a0e09` and the
+installed `@earendil-works/pi-coding-agent` **1.3.0**. F8 has landed
+with its golden (`crates/eve-tui/tests/golden/tool.snap` row 18 reads
+`done  Took 4.2s`); F9, F11 and F12 remain open.
 
 ## What this is
 
