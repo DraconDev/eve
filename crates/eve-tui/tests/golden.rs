@@ -181,6 +181,14 @@ fn states() -> Vec<State> {
                     "notes.txt",
                     "path escapes the plugin root",
                 );
+                // The settled row carries its duration: the golden pins
+                // the words on screen, so a renderer that drops `Took`
+                // fails the suite rather than silently changing the strip.
+                view.settle_tool(
+                    "shell",
+                    ToolStatus::Done,
+                    std::time::Duration::from_millis(4200),
+                );
                 view
             },
             width: None,

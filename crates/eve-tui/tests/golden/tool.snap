@@ -17,7 +17,7 @@ row 14 | Rs-Rs--[                                                               
 row 15 | Rs-Rs--[                                                                                ]
 row 16 | Rs-Rs--[                                                                                ]
 row 17 | Rs-Rs--[                                                                                ]
-row 18 | Rs-Rs--[shell  cargo test --workspace  ] Gn-Rs--[done] Rs-Rs--[                                             ]
+row 18 | Rs-Rs--[shell  cargo test --workspace  ] Gn-Rs--[done] Rs-Rs--[  ] Gn-Rs--[Took 4.2s] Rs-Rs--[                                  ]
 row 19 | Rs-Rs--[read  crates/eve-core/src/lib.rs  ] Cy-Rs--[running] Rs-Rs--[                                       ]
 row 20 | Rs-Rs--[write  notes.txt  ] Rd-Rs--[failed: path escapes the plugin root] Rs-Rs--[                          ]
 row 21 | Rs-Rs--[┌──────────────────────────────────────────────────────────────────────────────┐]
