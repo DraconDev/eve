@@ -238,6 +238,26 @@ fn states() -> Vec<State> {
             roles: None,
         },
         State {
+            name: "scrollback",
+            intent: "the transcript scrollbar: history past the window, the thumb showing how far up the operator has read",
+            build: || {
+                let mut view = SessionView::new();
+                for index in 0..40 {
+                    view.push_user(&format!("question {index}"));
+                    view.begin_assistant();
+                    view.append_chunk("answer");
+                }
+                // The frame measured forty rows above the window, and
+                // the operator read twenty up: the thumb sits between
+                // the track's ends rather than at either.
+                view.set_max_scroll(40);
+                view.scroll_up(20);
+                view
+            },
+            width: None,
+            roles: None,
+        },
+        State {
             name: "activity-narrow",
             intent: "the live state in the border at 60 columns: the subject gives up columns, the clock and the elapsed time do not",
             build: || {

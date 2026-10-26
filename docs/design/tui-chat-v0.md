@@ -171,7 +171,9 @@ Top to bottom, recomputed every frame from the live area:
 1. Transcript (flex): role-tagged lines (`you:` / `eve:` / `sys:`),
    oldest-first, pinned to the latest line unless the user scrolled.
    Wrapped continuation rows render bare text at column 0 — only the
-   first row of a line carries its tag. The operator's rows are a
+   first row of a line carries its tag. While history reaches past the
+   window, the transcript's right column carries the scrollbar, whose
+   thumb shows how far up the operator has read. The operator's rows are a
    block: they are painted on a background that reaches the right
    margin, so a long message is a region rather than a wall of tagged
    text, and the assistant's rows stay plain

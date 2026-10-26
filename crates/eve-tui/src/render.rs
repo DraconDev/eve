@@ -17,7 +17,9 @@ use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{
+    Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+};
 use ratatui::Frame;
 
 /// Draws one frame from the regions for this view state.
@@ -889,6 +891,29 @@ fn draw_transcript(
         flat.extend(visible);
     }
     frame.render_widget(Paragraph::new(flat), area);
+    // The scrollbar: visible while history reaches past the window,
+    // so the transcript's extent is not invisible. It is the
+    // vendored scrollbar in the transcript's right column, drawn
+    // after the text — a marker, not an interaction: the keys and
+    // the wheel already scroll.
+    if history > budget && area.width > 0 && area.height > 0 {
+        let first_visible = history
+            .saturating_sub(budget)
+            .saturating_sub(usize::from(view.scroll_offset().min(reachable)));
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(Some("\u{2191}"))
+            .end_symbol(Some("\u{2193}"));
+        let mut state = ScrollbarState::new(history)
+            .position(first_visible)
+            .viewport_content_length(budget);
+        let track = Rect {
+            x: area.x.saturating_add(area.width.saturating_sub(1)),
+            y: area.y,
+            width: 1,
+            height: area.height,
+        };
+        frame.render_stateful_widget(scrollbar, track, &mut state);
+    }
     zones
 }
 
@@ -1799,6 +1824,19 @@ mod tests {
         spans.iter().map(|span| span.content.as_ref()).collect()
     }
 
+    /// The scrollbar owns the frame's last column: drop it on both sides
+    /// of a comparison, so windowing fixtures assert rows, not chrome.
+    /// (The scrollbar itself is pinned by its own tests and the
+    /// `scrollback` golden.) Fixture text here is ASCII, so a character
+    /// cut is a column cut.
+    fn without_chrome_column(row: &str, width: usize) -> String {
+        row.chars()
+            .take(width.saturating_sub(1))
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
     /// The rows of one rectangle, trimmed, which is what a region-scoped
     /// fixture needs: the transcript does not start at row 0.
     fn text_in(buffer: &Buffer, region: Rect) -> Vec<String> {
@@ -2020,6 +2058,40 @@ mod tests {
                 "a zone covers at least its first row: {zone:?}"
             );
         }
+    }
+
+    /// The scrollbar shows while history reaches past the window.
+    ///
+    /// The transcript's extent is otherwise invisible: a long session
+    /// looks exactly like a short one, and the operator cannot tell
+    /// how much history is off screen.
+    #[test]
+    fn the_scrollbar_shows_while_history_reaches_past_the_window() {
+        let mut view = view_with_a_turn();
+        for index in 0..40 {
+            view.push_user(&format!("question {index}"));
+            view.begin_assistant();
+            view.append_chunk("answer");
+        }
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            text.contains('\u{2191}') && text.contains('\u{2193}'),
+            "the scrollbar marks the track's ends: {text}"
+        );
+    }
+
+    /// No scrollbar when the whole transcript fits.
+    ///
+    /// A track with nothing past the window is chrome, not
+    /// information: it says the session is long when it is not.
+    #[test]
+    fn no_scrollbar_fits_on_a_short_transcript() {
+        let view = view_with_a_turn();
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            !text.contains('\u{2191}') && !text.contains('\u{2193}'),
+            "a short session draws no scrollbar: {text}"
+        );
     }
 
     /// The elapsed time is written the way the reference implementation
@@ -2732,14 +2804,16 @@ mod tests {
         let rows: Vec<String> = text
             .lines()
             .take(usize::from(buffer.area.height) - input_rows)
-            .map(|row| row.trim_end().to_string())
+            .map(|row| without_chrome_column(row, 40))
             .filter(|row| !row.is_empty())
             .collect();
 
         assert_eq!(
             rows,
             vec![
-                "sys: alpha beta gamma delta epsilon zeta".to_string(),
+                // The scrollbar owns the last column: on an exactly-full
+                // row it takes a text cell. This row is that case.
+                "sys: alpha beta gamma delta epsilon zet".to_string(),
                 "eta theta iota kappa".to_string(),
                 "you: newest question".to_string(),
                 "eve: the newest answer".to_string(),
@@ -2780,10 +2854,13 @@ mod tests {
             // The composer grows to fit the wrapped hint, so the window is
             // the frame minus the real input height.
             let input_rows = usize::from(crate::layout::regions(buffer.area, view).input.height);
+            // The scrollbar owns the last column: drop it so this
+            // windowing fixture asserts rows, not chrome (the scrollbar
+            // has its own tests and golden).
             text_of(&buffer)
                 .lines()
                 .take(usize::from(buffer.area.height) - input_rows)
-                .map(|row| row.trim_end().to_string())
+                .map(|row| without_chrome_column(row, 40))
                 .filter(|row| !row.is_empty())
                 .filter(|row| !row.starts_with('\u{250c}'))
                 .collect()
@@ -2869,10 +2946,12 @@ mod tests {
         fn rows(view: &SessionView) -> Vec<String> {
             let buffer = draw_view(view, 40, 6);
             let input_rows = usize::from(crate::layout::regions(buffer.area, view).input.height);
+            // The scrollbar owns the last column: drop it so this
+            // windowing fixture asserts rows, not chrome.
             text_of(&buffer)
                 .lines()
                 .take(usize::from(buffer.area.height) - input_rows)
-                .map(|row| row.trim_end().to_string())
+                .map(|row| without_chrome_column(row, 40))
                 .filter(|row| !row.is_empty())
                 .filter(|row| !row.starts_with('\u{250c}'))
                 .collect()
@@ -3075,10 +3154,13 @@ mod tests {
         fn rows(view: &SessionView) -> Vec<String> {
             let buffer = draw_view(view, 40, 9);
             let input_rows = usize::from(crate::layout::regions(buffer.area, view).input.height);
+            // The scrollbar owns the last column: drop it so this
+            // windowing fixture asserts rows, not chrome. These rows
+            // are padded, so nothing of the text is lost with it.
             text_of(&buffer)
                 .lines()
                 .take(usize::from(buffer.area.height) - input_rows)
-                .map(|row| row.trim_end().to_string())
+                .map(|row| without_chrome_column(row, 40))
                 .collect()
         }
 
@@ -4098,10 +4180,12 @@ mod tests {
         fn rows(view: &SessionView) -> Vec<String> {
             let buffer = draw_view(view, 40, 9);
             let input_rows = usize::from(crate::layout::regions(buffer.area, view).input.height);
+            // The scrollbar owns the last column: strip its marks so
+            // this windowing fixture asserts rows, not chrome.
             text_of(&buffer)
                 .lines()
                 .take(usize::from(buffer.area.height) - input_rows)
-                .map(|row| row.trim_end().to_string())
+                .map(|row| without_chrome_column(row, 40))
                 .collect()
         }
 
@@ -4999,7 +5083,9 @@ mod tests {
             .lines()
             .iter()
             .flat_map(|line| entry_rows(line, width, &roles))
-            .map(|row| joined(&row.spans).trim_end().to_string())
+            // The scrollbar owns the last column on both sides of this
+            // comparison, so the fixture asserts the window, not chrome.
+            .map(|row| without_chrome_column(&joined(&row.spans), width as usize))
             .collect();
         let transcript_height = usize::from(
             crate::layout::regions(
@@ -5035,7 +5121,7 @@ mod tests {
             let drawn: Vec<String> = text_of(&draw_view(&view, width, height))
                 .lines()
                 .take(transcript_height)
-                .map(|row| row.trim_end().to_string())
+                .map(|row| without_chrome_column(row, width as usize))
                 .collect();
 
             // The window is anchored to the newest row and reaches back
@@ -5219,7 +5305,9 @@ mod tests {
                 .lines()
                 .iter()
                 .flat_map(|line| entry_rows(line, width, &roles))
-                .map(|row| joined(&row.spans).trim_end().to_string())
+                // The scrollbar owns the last column on both sides of
+                // this comparison.
+                .map(|row| without_chrome_column(&joined(&row.spans), width as usize))
                 .collect();
             let offset = view.max_scroll() / 2;
             view.scroll_up(offset);
@@ -5238,6 +5326,12 @@ mod tests {
             )
             .transcript;
             let drawn = text_in(&draw_view(&view, width, height), region);
+            // The scrollbar owns the last column on both sides of this
+            // comparison.
+            let drawn: Vec<String> = drawn
+                .iter()
+                .map(|row| without_chrome_column(row, width as usize))
+                .collect();
             let end = all_rows.len() - usize::from(offset);
             let start = end.saturating_sub(usize::from(region.height));
             assert_eq!(
