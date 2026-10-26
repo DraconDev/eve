@@ -29,6 +29,7 @@ use ratatui::Terminal;
 
 use crate::session::{ChatSession, TurnPump};
 use eve_frontend::view::{InputKey, SessionView};
+use eve_tui::render::PromptZone;
 
 /// How long the loop waits for a key before it repaints.
 ///
@@ -122,6 +123,37 @@ impl TurnPump for CrosstermPump {
 }
 
 /// Run the fullscreen surface over `chat` until the operator leaves.
+/// Wrap the transcript's prompt zones in OSC 133, on the fullscreen
+/// surface only.
+///
+/// The zones come from the renderer, which knows which rows are the
+/// operator's and the assistant's text; the bytes go here, beside
+/// the line surface's contract, which no escape may reach
+/// (`docs/design/plain-cli-v0.md`). The reference implementation
+/// wraps both messages the same way: `ESC ] 133 ; A` opens the zone
+/// and `ESC ] 133 ; B` plus `ESC ] 133 ; C` closes it. The sequences
+/// are zero-width directives — the cursor is saved and restored
+/// around the one positioning write, so the caret never moves.
+fn emit_prompt_zones(zones: &[PromptZone]) -> Result<(), String> {
+    use std::io::Write;
+    let mut stdout = std::io::stdout();
+    for zone in zones {
+        crossterm::queue!(
+            stdout,
+            crossterm::cursor::SavePosition,
+            crossterm::cursor::MoveTo(0, zone.top),
+            crossterm::style::Print("\x1b]133;A\x07"),
+            crossterm::cursor::MoveTo(0, zone.bottom),
+            crossterm::style::Print("\x1b]133;B\x07\x1b]133;C\x07"),
+            crossterm::cursor::RestorePosition
+        )
+        .map_err(|error| format!("the prompt zones could not be written: {error}"))?;
+    }
+    stdout
+        .flush()
+        .map_err(|error| format!("the prompt zones could not be flushed: {error}"))
+}
+
 ///
 /// Returns whether every turn that ran succeeded, the same answer the
 /// plain loop gives, so the two surfaces report the same run.
@@ -158,8 +190,15 @@ pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
         }
         {
             let view = &chat.view;
-            let _ =
-                terminal.draw(|frame| eve_tui::render::draw_in(frame, view, frame.area(), &roles));
+            // The zones ride the frame: the renderer knows which rows
+            // are conversation, and these bytes are best-effort
+            // annotations — a terminal that cannot take them must
+            // never cost the operator the frame itself.
+            let mut zones = Vec::new();
+            let _ = terminal.draw(|frame| {
+                zones = eve_tui::render::draw_in(frame, view, frame.area(), &roles);
+            });
+            let _ = emit_prompt_zones(&zones);
         }
         let event = match event::poll(IDLE_TICK) {
             Ok(true) => {
@@ -174,9 +213,11 @@ pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
                 let mut pump = CrosstermPump;
                 {
                     let mut draw = |view: &SessionView| {
+                        let mut zones = Vec::new();
                         let _ = terminal.draw(|frame| {
-                            eve_tui::render::draw_in(frame, view, frame.area(), &roles)
+                            zones = eve_tui::render::draw_in(frame, view, frame.area(), &roles);
                         });
+                        let _ = emit_prompt_zones(&zones);
                     };
                     chat.poll_commands(&mut draw, &mut pump);
                 }
@@ -203,8 +244,11 @@ pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
             // the frame it draws is the frame the operator is looking
             // at while a turn streams.
             let mut draw = |view: &SessionView| {
-                let _ = terminal
-                    .draw(|frame| eve_tui::render::draw_in(frame, view, frame.area(), &roles));
+                let mut zones = Vec::new();
+                let _ = terminal.draw(|frame| {
+                    zones = eve_tui::render::draw_in(frame, view, frame.area(), &roles);
+                });
+                let _ = emit_prompt_zones(&zones);
             };
             chat.handle_input_with_pump(input, &mut draw, &mut pump)
         };

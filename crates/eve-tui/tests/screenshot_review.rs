@@ -201,7 +201,9 @@ fn render_at_with_roles(view: &SessionView, height: u16, roles: &Roles) -> Buffe
     let backend = TestBackend::new(WIDTH, height);
     let mut terminal = Terminal::new(backend).expect("a test backend opens without a TTY");
     terminal
-        .draw(|frame| draw_in(frame, view, frame.area(), roles))
+        .draw(|frame| {
+            draw_in(frame, view, frame.area(), roles);
+        })
         .expect("the frame draws");
     terminal.backend().buffer().clone()
 }

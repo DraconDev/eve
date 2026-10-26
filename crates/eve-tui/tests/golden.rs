@@ -641,7 +641,9 @@ fn draw_at_with(view: &SessionView, width: u16, height: u16, roles: &Roles) -> B
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("a test backend opens without a TTY");
     terminal
-        .draw(|frame| draw_in(frame, view, frame.area(), roles))
+        .draw(|frame| {
+            draw_in(frame, view, frame.area(), roles);
+        })
         .expect("the frame draws");
     terminal.backend().buffer().clone()
 }

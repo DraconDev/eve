@@ -33,7 +33,9 @@ fn draw(view: &SessionView) -> Buffer {
     let backend = TestBackend::new(WIDTH, HEIGHT);
     let mut terminal = Terminal::new(backend).expect("a test backend opens without a TTY");
     terminal
-        .draw(|frame| draw_in(frame, view, frame.area(), &Roles::defaults()))
+        .draw(|frame| {
+            draw_in(frame, view, frame.area(), &Roles::defaults());
+        })
         .expect("the frame draws");
     terminal.backend().buffer().clone()
 }

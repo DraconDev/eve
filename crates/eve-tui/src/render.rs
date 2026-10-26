@@ -25,8 +25,13 @@ use ratatui::Frame;
 /// There is no retained layout between frames: the caller recomputes
 /// `regions` and this function recomputes nothing, so the two cannot
 /// drift apart.
-pub(crate) fn draw(frame: &mut Frame, view: &SessionView, areas: Regions, roles: &Roles) {
-    draw_transcript(frame, view, areas.transcript, roles);
+pub(crate) fn draw(
+    frame: &mut Frame,
+    view: &SessionView,
+    areas: Regions,
+    roles: &Roles,
+) -> Vec<PromptZone> {
+    let zones = draw_transcript(frame, view, areas.transcript, roles);
     draw_tools(frame, view, areas.tools, roles);
     draw_permission(frame, view, areas.permission, roles);
     draw_banner(frame, view, areas.banner, roles);
@@ -46,6 +51,23 @@ pub(crate) fn draw(frame: &mut Frame, view: &SessionView, areas: Regions, roles:
     draw_help(frame, view, areas.transcript);
     draw_diff(frame, view, areas.transcript);
     draw_palette(frame, view, areas.transcript, roles);
+    zones
+}
+
+/// One transcript entry's prompt zone: the frame-absolute rows its
+/// visible text covers, so the fullscreen driver can wrap the entry in
+/// the terminal's prompt zones (OSC 133). The renderer only computes
+/// the rows — writing escapes is the driver's job, beside the line
+/// surface's byte contract, which no escape may reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptZone {
+    /// Whether the entry is the operator's or the assistant's: both
+    /// are wrapped, and the census reads them apart.
+    pub role: Role,
+    /// First frame-absolute row of the entry's visible text.
+    pub top: u16,
+    /// Last frame-absolute row of the entry's visible text.
+    pub bottom: u16,
 }
 
 /// The completion list: the candidates for the token the caret is in.
@@ -673,8 +695,13 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles
 
 /// The regions for `view` in `area`, for callers that have not computed
 /// them yet.
-pub fn draw_in(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
-    draw(frame, view, regions(area, view), roles);
+pub fn draw_in(
+    frame: &mut Frame,
+    view: &SessionView,
+    area: Rect,
+    roles: &Roles,
+) -> Vec<PromptZone> {
+    draw(frame, view, regions(area, view), roles)
 }
 
 /// The transcript: one tagged row per line, wrapped continuation rows
@@ -684,9 +711,14 @@ pub fn draw_in(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles)
 /// transcript's length — so a long session costs the same per frame as
 /// a short one, unless the operator has scrolled: then the window moves
 /// up by the view's offset, bounded by the rows that exist.
-fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
+fn draw_transcript(
+    frame: &mut Frame,
+    view: &SessionView,
+    area: Rect,
+    roles: &Roles,
+) -> Vec<PromptZone> {
     if area.height == 0 || area.width == 0 {
-        return;
+        return Vec::new();
     }
     let lines = view.lines();
     let budget = usize::from(area.height);
@@ -704,7 +736,7 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
     // appear above its own head — and would pin the transcript to the
     // oldest rows when it overflowed, hiding the answer the operator is
     // waiting for.
-    let mut blocks: Vec<Vec<Line>> = Vec::new();
+    let mut blocks: Vec<(Option<usize>, Vec<Line>)> = Vec::new();
     let mut budget_left = budget;
     // The window is anchored to the newest rows and moves up from there:
     // the transcript's last `budget` rows, less the rows the operator has
@@ -772,7 +804,7 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
         skipped -= dropped;
         let end = rows.len() - usize::from(dropped);
         let start = end.saturating_sub(budget_left);
-        blocks.push(rows[start..end].to_vec());
+        blocks.push((Some(index), rows[start..end].to_vec()));
         budget_left -= end - start;
         // The window reached the fold while reading back: mark it.
         // Blocks accumulate newest-first, so pushing the frame after
@@ -784,7 +816,7 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
             if let Some(frame) = fold_frame.as_ref() {
                 let frame_rows = entry_rows(frame, area.width, roles);
                 let take = frame_rows.len().min(budget_left);
-                blocks.push(frame_rows[..take].to_vec());
+                blocks.push((None, frame_rows[..take].to_vec()));
                 budget_left -= take;
             }
         }
@@ -800,26 +832,64 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
         // drawn; too tall for the room left, it is not drawn either —
         // a card cut in half by the window is a broken box.
         if card_rows > skipped && usize::from(card_rows) <= budget_left {
-            blocks.push(card);
+            blocks.push((None, card));
         }
     }
     blocks.reverse();
-    let mut rows: Vec<Line> = blocks.into_iter().flatten().collect();
+    // Oldest first now, each block knowing the entry it came from —
+    // or nothing, for the fold frame and the start card, which are
+    // markers rather than conversation.
+    let ordered: Vec<(Option<usize>, Vec<Line>)> = blocks;
     // Bottom-anchored with a fold: the window is the frame plus the
     // newest tail rows that fit beside it. Older tail rows trimmed
     // here are not lost — they sit one scroll-up away in scrollback.
+    let mut skipped = 0usize;
+    let mut head: Vec<(Option<usize>, Vec<Line>)> = Vec::new();
     if stuck_to_bottom && fold_boundary.is_some() {
         if let Some(frame) = fold_frame.as_ref() {
             let frame_rows = entry_rows(frame, area.width, roles);
             let room = budget.saturating_sub(frame_rows.len());
-            let skip = rows.len().saturating_sub(room);
-            rows = frame_rows
-                .into_iter()
-                .chain(rows.into_iter().skip(skip))
-                .collect();
+            let total: usize = ordered.iter().map(|(_, block)| block.len()).sum();
+            skipped = total.saturating_sub(room);
+            if !frame_rows.is_empty() {
+                head.push((None, frame_rows));
+            }
         }
     }
-    frame.render_widget(Paragraph::new(rows), area);
+    // Walk the final order, dropping the trimmed head rows, and note
+    // where each operator or assistant entry's visible rows land: the
+    // frame-absolute rows the driver wraps in prompt zones.
+    let mut zones = Vec::new();
+    let mut flat: Vec<Line> = Vec::new();
+    let mut row = area.y;
+    let mut to_skip = skipped;
+    for (entry, block) in head.into_iter().chain(ordered) {
+        let visible: Vec<Line> = if to_skip == 0 {
+            block
+        } else {
+            let drop = to_skip.min(block.len());
+            to_skip -= drop;
+            block.into_iter().skip(drop).collect()
+        };
+        if visible.is_empty() {
+            continue;
+        }
+        if let Some(index) = entry {
+            let line = &lines[index];
+            if matches!(line.role, Role::User | Role::Assistant) && !line.text.is_empty() {
+                let len = u16::try_from(visible.len()).unwrap_or(u16::MAX);
+                zones.push(PromptZone {
+                    role: line.role,
+                    top: row,
+                    bottom: row.saturating_add(len).saturating_sub(1),
+                });
+            }
+        }
+        row = row.saturating_add(u16::try_from(visible.len()).unwrap_or(u16::MAX));
+        flat.extend(visible);
+    }
+    frame.render_widget(Paragraph::new(flat), area);
+    zones
 }
 
 /// One transcript line as rendered rows: the first row carries the role
@@ -1917,6 +1987,41 @@ mod tests {
             "the border says how many draft lines are hidden: {text}"
         );
     }
+    /// The transcript's prompt zones cover the operator's and the
+    /// assistant's entries, and nothing else.
+    ///
+    /// The driver wraps exactly these rows in OSC 133, so a zone that
+    /// missed an entry would leave it invisible to the terminal, and
+    /// a zone on a system row would mark bytes that are not
+    /// conversation.
+    #[test]
+    fn the_prompt_zones_cover_the_operator_and_the_assistant() {
+        let mut view = view_with_a_turn();
+        view.push_user("second");
+        view.begin_assistant();
+        view.append_chunk("reply");
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal opens");
+        let mut zones = Vec::new();
+        terminal
+            .draw(|frame| {
+                zones = draw_in(frame, &view, frame.area(), &Roles::defaults());
+            })
+            .expect("frame draws");
+        let roles: Vec<Role> = zones.iter().map(|zone| zone.role).collect();
+        assert_eq!(
+            roles,
+            vec![Role::User, Role::Assistant, Role::User, Role::Assistant],
+            "every operator and assistant entry is zoned: {zones:?}"
+        );
+        for zone in &zones {
+            assert!(
+                zone.top <= zone.bottom,
+                "a zone covers at least its first row: {zone:?}"
+            );
+        }
+    }
+
     /// The elapsed time is written the way the reference implementation
     /// writes its durations.
     #[test]
@@ -3099,7 +3204,9 @@ mod tests {
         let backend = TestBackend::new(area.width, area.height);
         let mut terminal = Terminal::new(backend).expect("test terminal opens");
         terminal
-            .draw(|frame| draw_in(frame, &view, area, &Roles::defaults()))
+            .draw(|frame| {
+                draw_in(frame, &view, area, &Roles::defaults());
+            })
             .expect("frame draws");
         let position = terminal
             .get_cursor_position()
@@ -3380,7 +3487,9 @@ mod tests {
         let backend = TestBackend::new(area.width, area.height);
         let mut terminal = Terminal::new(backend).expect("test terminal opens");
         terminal
-            .draw(|frame| draw_in(frame, &view, area, &Roles::defaults()))
+            .draw(|frame| {
+                draw_in(frame, &view, area, &Roles::defaults());
+            })
             .expect("frame draws");
         let cursor = terminal
             .get_cursor_position()

@@ -15,9 +15,11 @@ It sets up its own scratch directory and its own scripted provider,
 runs the shipped binary against it, and writes into `<out-dir>`:
 
   live-raw-escapes.txt  the census: every escape sequence family the
-                        surface put on the wire. This is the capture,
-                        and it is byte-stable: a re-run against the
-                        same tree reproduces it exactly.
+                        surface put on the wire. The families are stable
+                        across re-runs and OSC 52 arrives exactly once;
+                        the OSC 133 count moves with the repaint timing,
+                        so a re-run reproduces the families and the
+                        control, not the exact zone count.
 
 `--raw PATH` additionally writes the raw pty bytes, with the control
 bytes spelled out, to PATH. It is the evidence the census is read
@@ -30,7 +32,7 @@ default.
 The census is what a reader checks for `ESC]133;`, and it carries a
 positive control — the surface's `/copy` writes OSC 52 to stdout, so
 a census that shows OSC 52 proves the capture sees OSC sequences at
-all, which is what makes an absent OSC 133 meaningful. Grouping the
+all, which is what makes the OSC 133 count meaningful. Grouping the
 CSI sequences into families (SGR, cursor position, erase, mode) is
 what makes the census stable: the individual cursor positions move
 with the streaming, the families do not.
@@ -70,7 +72,7 @@ PROMPT = "look at the project and run the tests"
 # census that shows none of them is a capture that failed; the file
 # says so rather than reading as an absence.
 WATCHED = {
-    "\x1b]133;": "OSC 133 — the terminal's prompt zone (Pi emits it; Eve does not)",
+    "\x1b]133;": "OSC 133 — the terminal's prompt zone (both emit it)",
     "\x1b]52;": "OSC 52 — the clipboard write (Eve's /copy emits it)",
 }
 
@@ -292,7 +294,8 @@ def main(argv: list[str]) -> int:
     # as the provider streams, and how many repaints fit in the window
     # depends on how fast the machine is. The *families* do not move,
     # and the OSC counts are exact: the surface writes OSC 52 once per
-    # /copy and never writes OSC 133. So the census reports the CSI
+    # /copy and wraps the transcript's user and assistant entries in
+    # OSC 133 zones on every repaint. So the census reports the CSI
     # families as present-or-absent and the OSC families with their
     # exact counts, which is what makes this file byte-reproducible.
     with open(f"{out}/live-raw-escapes.txt", "w", encoding="utf-8") as handle:
@@ -303,13 +306,14 @@ def main(argv: list[str]) -> int:
         handle.write("# told to /copy. The /copy is the control: it is the one command\n")
         handle.write("# that writes an OSC, so a census that shows OSC 52 proves the\n")
         handle.write("# capture reads OSC sequences off the wire at all — which is what\n")
-        handle.write("# makes an absent OSC 133 evidence rather than a missing capture.\n")
+        handle.write("# makes the OSC 133 count evidence rather than a missing capture.\n")
         handle.write("#\n")
         handle.write("# The CSI families are listed as present. Their counts are not:\n")
         handle.write("# the surface repaints as the provider streams, so how many\n")
         handle.write("# repaints land in the capture window depends on the host's\n")
-        handle.write("# timing. The families themselves do not vary. The OSC counts\n")
-        handle.write("# are exact.\n")
+        handle.write("# timing. The families themselves do not vary. OSC 52 arrives\n")
+        handle.write("# exactly once per /copy; the OSC 133 count moves with how many\n")
+        handle.write("# repaints fit in the capture window.\n")
         handle.write(f"#\n# families: {len(seen)}\n\n")
         for kind, count, detail in seen:
             if kind.startswith("OSC"):

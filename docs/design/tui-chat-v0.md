@@ -175,7 +175,9 @@ Top to bottom, recomputed every frame from the live area:
    block: they are painted on a background that reaches the right
    margin, so a long message is a region rather than a wall of tagged
    text, and the assistant's rows stay plain
-   (`docs/design/tui-revival-v0.md`, "the operator's message").
+   (`docs/design/tui-revival-v0.md`, "the operator's message"). On the
+   fullscreen surface only, the operator's and the assistant's rows
+   carry the terminal's prompt zones (`the_prompt_zones_cover_the_operator_and_the_assistant`).
 2. Tool strip (auto, hidden when empty): one row per tool call,
    `name status` with `pending|running|done|failed`. A settled call
    says how long it took — `Took 4.2s` — in the shape a duration is
