@@ -1,0 +1,8 @@
+run report: session
+outcome: done
+
+transcript:
+you: run the tests
+
+calls:
+bash/run  sleep 8  done  Took 4.2s

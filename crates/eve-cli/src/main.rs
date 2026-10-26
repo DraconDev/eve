@@ -31,6 +31,7 @@ mod plugin;
 mod plugin_provider;
 mod queue;
 mod repo;
+mod report;
 mod session;
 mod share;
 mod steer;
