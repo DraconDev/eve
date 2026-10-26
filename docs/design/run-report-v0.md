@@ -1,0 +1,51 @@
+# Static run report (non-TUI surfaces) — spec
+
+**Status:** spec only; nothing renders this yet.
+
+## Problem
+
+Without the fullscreen TUI there is no single artifact showing what a run
+did. The transcript lives in the view, per-call durations live only in
+the TUI tool row (`ToolRow::took`, `docs/reviews/tui-parity-audit.md` F8),
+approvals live as inline `[y/n]` questions plus `sys:` verdict rows, and
+tokens/cost live in the usage ledger (`eve usage`). `eve replay` prints a
+raw event census, not a rendered transcript. Operators who never open the
+TUI need one static page per run: transcript, calls, durations,
+approvals, spend.
+
+## What it is
+
+`eve report` renders the settled state of a finished run as static text:
+
+1. Header: session id/name, model, loadout, when the run settled, overall
+   outcome (done / failed / cancelled).
+2. Transcript: user and assistant text in order, plain, no escapes.
+3. Calls: one row per settled call — tool name, arguments, outcome, and
+   `Took …` from the measured `took` fact (same `4.2s` / `1m 30s` shape
+   the TUI strip uses, one rule not two).
+4. Results: collapsed by the same policy as the TUI row — first K lines
+   plus `… (N more lines)` and the byte count; full bytes stay in the
+   journal/`export` JSONL.
+5. Approvals: one row per approval — tool, scope, decision, policy source.
+6. Spend: billed turns, tokens in/out, estimated cost (the `eve usage`
+   rows, scoped to this run).
+
+## Constraints (non-negotiable)
+
+- Pipes stay plain: the line loop's piped bytes are a contract
+  (`docs/design/plain-cli-v0.md`). Pretty output goes to a terminal or
+  to `--out <file>` only, never to a redirected stdout unasked.
+- No new terminal library in the render path: the pretty printer reads
+  the settled `ChatView`/journal, like `/copy` reads
+  `last_assistant_text`/`last_result_text`. Static text first; colour is
+  an optional terminal-only layer on top, never the content.
+- Durations are facts at settle time: read `took`, never a clock at
+  render time.
+
+## Proof it shipped
+
+- `docs/reviews/live-run-report.txt`: a checked-in sample report from a
+  scripted fixture run (sleep call, approval, billed turn).
+- Fixture: a test that settles a scripted run and asserts the report
+  carries the call row with `Took`, the approval row, and the spend row.
+- `bash scripts/verify.sh test` and `bash scripts/test-gates.sh` pass.
