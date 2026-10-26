@@ -177,7 +177,12 @@ Top to bottom, recomputed every frame from the live area:
    text, and the assistant's rows stay plain
    (`docs/design/tui-revival-v0.md`, "the operator's message").
 2. Tool strip (auto, hidden when empty): one row per tool call,
-   `name status` with `pending|running|done|failed`.
+   `name status` with `pending|running|done|failed`. A settled call
+   says how long it took — `Took 4.2s` — in the shape a duration is
+   read (`4.2s`, then `1m 30s`, then `2h 3m 4s`). The duration is
+   measured around the work, so it is the call's own; a call that has
+   not settled carries none, and a row that runs again carries no
+   stale one.
 3. Banner (1 line, hidden when empty): `error: …` or `cancelled …`.
 4. Approval (auto, hidden when empty): the question and its risk
    marker, in as many rows as the question wraps to.

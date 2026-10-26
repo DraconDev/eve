@@ -14,7 +14,7 @@
 set -euo pipefail
 
 eve_bin="${1:-target/debug/eve}"
-if ! command -v tmux >/dev/null 2>&1; then
+if [ ! -x /run/current-system/sw/bin/tmux ]; then
   # Not a pass: the script exists to prove a real terminal survives the
   # resize gauntlet, and walking zero sizes proves nothing. Skipping it
   # silently was a gate that could only ever report success.
@@ -46,7 +46,25 @@ fi
 sizes=(80x24 60x14 40x10 20x5 13x7 3x3 2x3 1x1 1x0 0x24 0x0 200x60)
 session="eve-resize-$$"
 workdir="$(mktemp -d)"
-trap 'tmux kill-session -t "$session" 2>/dev/null || true; rm -rf "$workdir"' EXIT
+# Run on a PRIVATE tmux socket, never the operator's default server.
+#
+# This script creates and kills sessions. On the default socket that is the
+# operator's live session, so a resize run could destroy unrelated work -- the
+# failure documented in ~/.tmux/incident-20261009/ROOT-CAUSE.md. It also matters
+# for the measurements: the default server applies the operator's own tmux.conf,
+# whose status bar changes the pane height the matrix is asserting about.
+# EVE_TMUX_SOCKET overrides the socket name.
+tmux_socket="${EVE_TMUX_SOCKET:-eve-resize-$$}"
+tmux() { /run/current-system/sw/bin/tmux -L "$tmux_socket" "$@"; }
+# kill-server normally unlinks the socket, but a server that died on its own
+# (this script deliberately resizes it down to 1x1) can leave the file behind;
+# without the explicit rm every run leaked one into $XDG_RUNTIME_DIR. The path
+# matches tmux's own resolution: $TMUX_TMPDIR, else $XDG_RUNTIME_DIR, else /tmp.
+tmux_socket_dir="${TMUX_TMPDIR:-${XDG_RUNTIME_DIR:-/tmp}}/tmux-$(id -u)"
+trap 'tmux kill-session -t "$session" 2>/dev/null || true;
+      tmux kill-server 2>/dev/null || true;
+      rm -f "$tmux_socket_dir/$tmux_socket";
+      rm -rf "$workdir"' EXIT
 
 tmux new-session -d -s "$session" -x 80 -y 24 -c "$workdir" \
   "$eve_bin tui; echo EXITED-\$?; sleep 60"

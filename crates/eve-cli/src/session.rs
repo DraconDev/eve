@@ -457,7 +457,7 @@ impl Disposable for ShareHandle {
 }
 
 pub(crate) struct ChatExecutor {
-    calls: Rc<RefCell<Vec<(String, bool)>>>,
+    calls: Rc<RefCell<Vec<CallSummary>>>,
     limits: Rc<RefCell<ShellLimits>>,
     last_output: Rc<RefCell<Vec<u8>>>,
     /// Why the last call failed, in the executor's own words.
@@ -535,6 +535,28 @@ impl ChatExecutor {
         args: &[u8],
         live: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<u8>, eve_loop::ToolError> {
+        // The duration is measured around the work: it is a fact at
+        // settle time, and the strip reads it from the call that ran
+        // rather than from a clock asked afterwards. Every arm of the
+        // call — the ones that worked and the ones that were refused
+        // — settles through here, so the record is made once.
+        let started = std::time::Instant::now();
+        let outcome = self.run_call_inner(name, args, live);
+        self.calls.borrow_mut().push(CallSummary {
+            name: name.to_string(),
+            ok: outcome.is_ok(),
+            took: started.elapsed(),
+        });
+        outcome
+    }
+
+    /// The call's own work: every arm, and no record of it.
+    fn run_call_inner(
+        &mut self,
+        name: &str,
+        args: &[u8],
+        live: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<u8>, eve_loop::ToolError> {
         // MCP tools dispatch before the loadout check: their names
         // live in the merged loop catalog (so the gate approves them
         // like any cataloged tool), but no loadout owns them.
@@ -542,7 +564,6 @@ impl ChatExecutor {
             let server = rest.split('/').next().unwrap_or_default();
             let mut conns = self.mcp.borrow_mut();
             let Some(conn) = conns.get_mut(server) else {
-                self.calls.borrow_mut().push((name.to_string(), false));
                 // Unreachable through the loop (the gate denies
                 // tools its catalog no longer lists), but a direct
                 // executor caller still gets a refusal, not a panic.
@@ -554,18 +575,15 @@ impl ChatExecutor {
                 .map_err(|_| eve_loop::ToolError::Failed(b"args not UTF-8".to_vec()))?;
             match conn.client.execute(name, args_text) {
                 Ok(output) => {
-                    self.calls.borrow_mut().push((name.to_string(), true));
                     *self.last_output.borrow_mut() = output.clone();
                     return Ok(output);
                 }
                 Err(error) => {
-                    self.calls.borrow_mut().push((name.to_string(), false));
                     return Err(eve_loop::ToolError::Failed(error.to_string().into_bytes()));
                 }
             }
         }
         if name != SHELL_TOOL && name != EDIT_TOOL && self.loadout_catalog.get(name).is_none() {
-            self.calls.borrow_mut().push((name.to_string(), false));
             return Err(eve_loop::ToolError::Unavailable(
                 "chat catalogs only the active coding loadout tools",
             ));
@@ -576,31 +594,26 @@ impl ChatExecutor {
         let sandbox = self.sandbox.borrow().clone();
         if let Some(catalog_entry) = self.loadout_catalog.get(name) {
             if let Err(reason) = sandbox.check_loadout_tool(name) {
-                self.calls.borrow_mut().push((name.to_string(), false));
                 return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
             }
             let plugin = catalog_entry.plugin.clone();
             let Some(loadout) = self.loadout.as_ref() else {
-                self.calls.borrow_mut().push((name.to_string(), false));
                 return Err(eve_loop::ToolError::Unavailable(
                     "coding loadout subprocess is not active",
                 ));
             };
             match loadout.call(&plugin, name, args, live) {
                 Ok(Ok(output)) => {
-                    self.calls.borrow_mut().push((name.to_string(), true));
                     *self.last_output.borrow_mut() = output.clone();
                     return Ok(output);
                 }
                 Ok(Err(failure)) => {
-                    self.calls.borrow_mut().push((name.to_string(), false));
                     return Err(eve_loop::ToolError::Failed(
                         format!("{name} refused: {} {}", failure.code, failure.message)
                             .into_bytes(),
                     ));
                 }
                 Err(error) => {
-                    self.calls.borrow_mut().push((name.to_string(), false));
                     return Err(eve_loop::ToolError::Failed(error.to_string().into_bytes()));
                 }
             }
@@ -612,7 +625,6 @@ impl ChatExecutor {
         // executability — refuse with the reason, not a confusing
         // shell-decode failure.
         if self.share.borrow().contains_key(name) {
-            self.calls.borrow_mut().push((name.to_string(), false));
             return Err(eve_loop::ToolError::Failed(
                 format!(
                     "shared tool {name} has no local implementation; install the owning plugin"
@@ -624,20 +636,17 @@ impl ChatExecutor {
             match decode_command(args) {
                 Ok(command) => {
                     if let Err(reason) = sandbox.check_shell() {
-                        self.calls.borrow_mut().push((name.to_string(), false));
                         return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
                     }
                     let limits = *self.limits.borrow();
                     match run_shell(&command, limits.timeout, limits.cap, sandbox.workdir()) {
                         Ok(output) => output,
                         Err(reason) => {
-                            self.calls.borrow_mut().push((name.to_string(), false));
                             return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
                         }
                     }
                 }
                 Err(reason) => {
-                    self.calls.borrow_mut().push((name.to_string(), false));
                     return Err(eve_loop::ToolError::Unavailable(reason));
                 }
             }
@@ -645,7 +654,6 @@ impl ChatExecutor {
             match decode_edit(args) {
                 Ok(edit) => match sandbox.checked_edit(&edit) {
                     Err(reason) => {
-                        self.calls.borrow_mut().push((name.to_string(), false));
                         return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
                     }
                     Ok(checked) => match apply_edit(&checked) {
@@ -661,18 +669,15 @@ impl ChatExecutor {
                             applied.diff
                         }
                         Err(reason) => {
-                            self.calls.borrow_mut().push((name.to_string(), false));
                             return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
                         }
                     },
                 },
                 Err(reason) => {
-                    self.calls.borrow_mut().push((name.to_string(), false));
                     return Err(eve_loop::ToolError::Unavailable(reason));
                 }
             }
         };
-        self.calls.borrow_mut().push((name.to_string(), true));
         *self.last_output.borrow_mut() = output.as_bytes().to_vec();
         Ok(output.into_bytes())
     }
@@ -1199,6 +1204,22 @@ fn decode_command(args: &[u8]) -> Result<String, &'static str> {
         return Err("shell args must be {\"command\": ...}");
     }
     Ok(value)
+}
+
+/// One settled call: what it was, whether it worked, and how long it
+/// took.
+///
+/// The duration is measured around the work, in the executor, and
+/// carried here: the strip says `Took 4.2s` because the call knows
+/// how long it took, not because a clock was asked later.
+#[derive(Clone, Debug)]
+pub(crate) struct CallSummary {
+    /// The tool's name.
+    pub(crate) name: String,
+    /// Whether the call worked.
+    pub(crate) ok: bool,
+    /// How long the call took.
+    pub(crate) took: std::time::Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -3705,7 +3726,7 @@ pub(crate) struct ChatSession {
     /// Which surface this session was opened for. The first paint
     /// names that surface's keys.
     surface: Surface,
-    calls: Rc<RefCell<Vec<(String, bool)>>>,
+    calls: Rc<RefCell<Vec<CallSummary>>>,
     root: PathBuf,
     /// Shared shell bounds (see [`ShellLimits`]).
     shell_limits: Rc<RefCell<ShellLimits>>,
@@ -3917,7 +3938,7 @@ impl ChatSession {
         live: Option<LiveProvider>,
         surface: Surface,
     ) -> Result<Self, String> {
-        let calls: Rc<RefCell<Vec<(String, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+        let calls: Rc<RefCell<Vec<CallSummary>>> = Rc::new(RefCell::new(Vec::new()));
         let queue: Rc<RefCell<VecDeque<ProviderEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
         let shell_limits: Rc<RefCell<ShellLimits>> = Rc::new(RefCell::new(ShellLimits {
             timeout: SHELL_TIMEOUT,
@@ -4854,7 +4875,7 @@ impl ChatSession {
     fn turn_failure(&self, first_line: usize, first_call: usize) -> Option<String> {
         if self.calls.borrow()[first_call..]
             .iter()
-            .any(|(_, success)| !success)
+            .any(|call| !call.ok)
         {
             return Some("tool execution failed or was refused".to_string());
         }
@@ -4929,7 +4950,7 @@ impl ChatSession {
             self.poll_fanout();
         }
         let submitted_calls = &self.calls.borrow()[calls_before..];
-        if submitted_calls.iter().any(|(_, success)| !success) {
+        if submitted_calls.iter().any(|call| !call.ok) {
             return Err("tool execution failed or was refused".to_string());
         }
         if let Some(banner) = self.view.banner() {
@@ -5147,7 +5168,7 @@ impl ChatSession {
         root: &Path,
         session: &eve_core::SessionId,
         queue: &Rc<RefCell<VecDeque<ProviderEvent>>>,
-        calls: &Rc<RefCell<Vec<(String, bool)>>>,
+        calls: &Rc<RefCell<Vec<CallSummary>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
         shell_output: &Rc<RefCell<Vec<u8>>>,
         last_failure: &Rc<RefCell<Option<String>>>,
@@ -5271,7 +5292,7 @@ impl ChatSession {
         root: &Path,
         session: &eve_core::SessionId,
         queue: &Rc<RefCell<VecDeque<ProviderEvent>>>,
-        calls: &Rc<RefCell<Vec<(String, bool)>>>,
+        calls: &Rc<RefCell<Vec<CallSummary>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
         shell_output: &Rc<RefCell<Vec<u8>>>,
         last_failure: &Rc<RefCell<Option<String>>>,
@@ -5525,7 +5546,7 @@ impl ChatSession {
         root: &Path,
         session: &eve_core::SessionId,
         queue: &Rc<RefCell<VecDeque<ProviderEvent>>>,
-        calls: &Rc<RefCell<Vec<(String, bool)>>>,
+        calls: &Rc<RefCell<Vec<CallSummary>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
         shell_output: &Rc<RefCell<Vec<u8>>>,
         last_failure: &Rc<RefCell<Option<String>>>,
@@ -6585,14 +6606,15 @@ impl ChatSession {
                     // paths agree.
                     self.view.append_chunk(&strip_provider_envelope(&reply));
                 }
-                for (name, ok) in self.calls.borrow().iter() {
-                    self.view.set_tool(
-                        name,
-                        if *ok {
+                for call in self.calls.borrow().iter() {
+                    self.view.settle_tool(
+                        &call.name,
+                        if call.ok {
                             ToolStatus::Done
                         } else {
                             ToolStatus::Failed
                         },
+                        call.took,
                     );
                 }
                 true
@@ -7501,12 +7523,12 @@ impl ChatSession {
     fn plan_result(
         name: &str,
         output: &[u8],
-        verdict: Option<(String, bool)>,
+        verdict: Option<CallSummary>,
         record: Option<eve_plugin_api::approval::ApprovalRecord>,
         reason: Option<&str>,
     ) -> (bool, String) {
         match (verdict, record) {
-            (Some((seen, true)), _) if seen == name => {
+            (Some(verdict), _) if verdict.ok && verdict.name == name => {
                 (true, String::from_utf8_lossy(output).into_owned())
             }
             (_, Some(record)) if !record.decision.is_grant() => (
@@ -7860,14 +7882,15 @@ impl ChatSession {
     /// Mirrors executor outcomes onto the tool strip (same rows the
     /// model-turn path paints).
     fn sync_tool_strip(&mut self) {
-        for (name, ok) in self.calls.borrow().iter() {
-            self.view.set_tool(
-                name,
-                if *ok {
+        for call in self.calls.borrow().iter() {
+            self.view.settle_tool(
+                &call.name,
+                if call.ok {
                     ToolStatus::Done
                 } else {
                     ToolStatus::Failed
                 },
+                call.took,
             );
         }
     }
@@ -13002,6 +13025,40 @@ mod tests {
         assert!(!answer.is_empty(), "and the turn really ran: {answer:?}");
     }
 
+    /// A settled call carries how long it took.
+    ///
+    /// The duration is measured around the work, so the strip's row
+    /// says it: a row that says what the call did and whether it
+    /// worked, but not how long, leaves the operator guessing whether
+    /// the call was quick or stuck.
+    #[test]
+    fn a_settled_call_carries_its_duration() {
+        let mut draw = |_: &ChatView| {};
+        let dir = scratch();
+        let turns = vec![sse_tool_turn(
+            "running the plan",
+            "call-1",
+            SHELL_TOOL,
+            "{\"command\":\"sleep 0.2; printf ok\"}",
+        )];
+        let (base_url, _bodies, server) = script_server(turns);
+        let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+        live.apply_policy_rule(PolicyRule::Ask);
+        type_line(&mut live, "run it");
+        // The shell is destructive, so it asks first: the call only
+        // runs once the operator answers.
+        live.handle_key_with_pump(InputKey::Char('y'), &mut draw, &mut NullPump);
+        let row = live.view.tools().first().expect("a tool row");
+        let took = row
+            .took
+            .expect("the settled call carries its duration: {row:?}");
+        assert!(
+            took >= Duration::from_millis(100),
+            "the duration is the call's own: {took:?}"
+        );
+        server.join().expect("server drains");
+    }
+
     /// The session input path answers a pending approval, and deny runs
     /// nothing.
     ///
@@ -16669,7 +16726,8 @@ mod tests {
             session
                 .calls
                 .borrow()
-                .contains(&(String::from("peer/greet"), false)),
+                .iter()
+                .any(|call| call.name == "peer/greet" && !call.ok),
             "the refusal arm ran: {:?}",
             *session.calls.borrow()
         );
@@ -22757,7 +22815,7 @@ mod tests {
     #[test]
     fn a_model_cannot_reach_a_goal_mutation_through_the_executor() {
         let dir = scratch();
-        let calls: Rc<RefCell<Vec<(String, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+        let calls: Rc<RefCell<Vec<CallSummary>>> = Rc::new(RefCell::new(Vec::new()));
         let output: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
         let mut executor = ChatExecutor {
             calls: Rc::clone(&calls),
@@ -22800,7 +22858,7 @@ mod tests {
             "each refusal is recorded as a failed call"
         );
         assert!(
-            calls.borrow().iter().all(|(_, ok)| !*ok),
+            calls.borrow().iter().all(|call| !call.ok),
             "no goal call is ever recorded as executed: {:?}",
             calls.borrow()
         );
@@ -24813,7 +24871,11 @@ mod tests {
         let (success, text) = ChatSession::plan_result(
             "fs/read",
             b"",
-            Some(("fs/read".to_string(), false)),
+            Some(CallSummary {
+                name: "fs/read".to_string(),
+                ok: false,
+                took: std::time::Duration::ZERO,
+            }),
             None,
             Some("path escapes the plugin root"),
         );
@@ -25257,7 +25319,12 @@ mod tests {
             banner_text(&session)
         );
         assert_eq!(
-            *session.calls.borrow(),
+            session
+                .calls
+                .borrow()
+                .iter()
+                .map(|call| (call.name.clone(), call.ok))
+                .collect::<Vec<_>>(),
             vec![
                 (EDIT_TOOL.to_string(), false),
                 (EDIT_TOOL.to_string(), true)
@@ -28213,7 +28280,11 @@ mod tests {
         let (success, text) = ChatSession::plan_result(
             "tool/shell",
             b"someone else's output",
-            Some(("tool/edit".to_string(), true)),
+            Some(CallSummary {
+                name: "tool/edit".to_string(),
+                ok: true,
+                took: std::time::Duration::ZERO,
+            }),
             Some(grant),
             None,
         );
@@ -28236,7 +28307,11 @@ mod tests {
         let (success, _) = ChatSession::plan_result(
             "tool/shell",
             b"",
-            Some(("tool/edit".to_string(), false)),
+            Some(CallSummary {
+                name: "tool/edit".to_string(),
+                ok: false,
+                took: std::time::Duration::ZERO,
+            }),
             None,
             None,
         );
@@ -28253,7 +28328,11 @@ mod tests {
             "tool/shell",
             b"mine
 ",
-            Some(("tool/shell".to_string(), true)),
+            Some(CallSummary {
+                name: "tool/shell".to_string(),
+                ok: true,
+                took: std::time::Duration::ZERO,
+            }),
             None,
             None,
         );
@@ -28279,7 +28358,11 @@ mod tests {
         let (success, text) = ChatSession::plan_result(
             "tool/edit",
             b"",
-            Some(("tool/edit".to_string(), true)),
+            Some(CallSummary {
+                name: "tool/edit".to_string(),
+                ok: true,
+                took: std::time::Duration::ZERO,
+            }),
             Some(grant),
             None,
         );
@@ -28289,7 +28372,11 @@ mod tests {
         let (success, text) = ChatSession::plan_result(
             "tool/shell",
             b"hi\n",
-            Some(("tool/shell".to_string(), true)),
+            Some(CallSummary {
+                name: "tool/shell".to_string(),
+                ok: true,
+                took: std::time::Duration::ZERO,
+            }),
             None,
             None,
         );

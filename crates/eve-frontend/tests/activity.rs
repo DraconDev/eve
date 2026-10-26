@@ -188,3 +188,49 @@ fn a_call_that_is_not_failing_carries_no_reason() {
     assert!(row.reason.is_empty(), "a success has no reason: {row:?}");
     assert_eq!(row.subject, "b.txt");
 }
+
+#[test]
+fn a_settled_call_carries_how_long_it_took() {
+    let mut view = SessionView::new();
+    view.set_tool_detail("bash/run", ToolStatus::Running, "sleep 8", "");
+    view.settle_tool(
+        "bash/run",
+        ToolStatus::Done,
+        std::time::Duration::from_millis(4200),
+    );
+    let row = view.tools().first().expect("a tool row");
+    assert_eq!(
+        row.took,
+        Some(std::time::Duration::from_millis(4200)),
+        "the row carries how long the call took: {row:?}"
+    );
+}
+
+#[test]
+fn a_call_that_has_not_settled_carries_no_duration() {
+    let mut view = SessionView::new();
+    view.set_tool_detail("bash/run", ToolStatus::Running, "sleep 8", "");
+    let row = view.tools().first().expect("a tool row");
+    assert!(
+        row.took.is_none(),
+        "a duration is a fact at settle time: {row:?}"
+    );
+}
+
+#[test]
+fn a_call_that_runs_again_carries_no_stale_duration() {
+    let mut view = SessionView::new();
+    view.settle_tool(
+        "bash/run",
+        ToolStatus::Done,
+        std::time::Duration::from_millis(4200),
+    );
+    // The same tool runs again: the row is describing a call that has
+    // not settled, so the old duration must not sit next to it.
+    view.set_tool_detail("bash/run", ToolStatus::Running, "sleep 8", "");
+    let row = view.tools().first().expect("a tool row");
+    assert!(
+        row.took.is_none(),
+        "a running call has no settled duration: {row:?}"
+    );
+}

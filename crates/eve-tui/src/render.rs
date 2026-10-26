@@ -1101,6 +1101,17 @@ fn draw_tools(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) 
                 status,
                 style_for_tool(row.status.token(), roles),
             ));
+            // The settled call says how long it took: a row that says
+            // what it did and whether it worked, but not how long,
+            // leaves the operator guessing whether it was quick or
+            // stuck.
+            if let Some(took) = row.took {
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(
+                    format!("Took {}", format_elapsed(took)),
+                    style_for_tool(row.status.token(), roles),
+                ));
+            }
             Line::from(spans)
         })
         .collect();
@@ -1907,6 +1918,28 @@ mod tests {
         assert!(
             text.contains("path escapes the plugin root"),
             "and the reason the call failed: {text}"
+        );
+    }
+
+    /// The settled call says how long it took.
+    ///
+    /// A row that says what the call did and whether it worked, but
+    /// not how long, leaves the operator guessing whether the call was
+    /// quick or stuck.
+    #[test]
+    fn the_tool_strip_says_how_long_the_call_took() {
+        let mut view = view_with_a_turn();
+        view.set_tool_detail("bash/run", ToolStatus::Running, "sleep 8", "");
+        view.settle_tool(
+            "bash/run",
+            ToolStatus::Done,
+            std::time::Duration::from_millis(4200),
+        );
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            text.contains("bash/run  sleep 8  done  Took 4.2s"),
+            "the settled row says how long the call took: {text}"
         );
     }
 

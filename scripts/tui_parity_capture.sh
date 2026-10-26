@@ -26,7 +26,25 @@ PORT="${EVE_PARITY_PORT:-8931}"
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/eve-parity-capture.XXXXXX")
 SESSION="eve-parity-$$"
 
-if ! command -v tmux >/dev/null 2>&1; then
+# Run on a PRIVATE tmux socket, never the operator's default server.
+#
+# History: these captures used to create and kill sessions on whatever server
+# the ambient $TMUX pointed at. That is the operator's live session, so a
+# capture run could destroy 40+ windows of unrelated work -- the failure mode
+# documented in ~/.tmux/incident-20261009/ROOT-CAUSE.md. A private socket makes
+# this script unable to reach the live server even by accident, and it also
+# makes captures reproducible: the default server carries the operator's own
+# config (status bar, pane-border-style, extended-keys), which would otherwise
+# bleed into the frames.
+#
+# EVE_TMUX_SOCKET overrides the socket name.
+TMUX_SOCKET="${EVE_TMUX_SOCKET:-eve-parity-$$}"
+tmux() { /run/current-system/sw/bin/tmux -L "$TMUX_SOCKET" "$@"; }
+# Make the isolated socket observable in the log, so a capture can never be
+# mistaken for one taken against the live server.
+echo "tui-parity-capture: private tmux socket -L $TMUX_SOCKET" >&2
+
+if [ ! -x /run/current-system/sw/bin/tmux ]; then
     echo "tmux is not installed: the live frames cannot be captured" >&2
     exit 2
 fi
@@ -42,6 +60,9 @@ fi
 mkdir -p "$OUT"
 cleanup() {
     tmux kill-session -t "$SESSION" 2>/dev/null || true
+    # Private server only -- set by the function above, so this cannot reach
+    # the operator's default server.
+    tmux kill-server 2>/dev/null || true
     if [ -f "$ROOT/provider.pid" ]; then
         kill "$(cat "$ROOT/provider.pid")" 2>/dev/null || true
     fi

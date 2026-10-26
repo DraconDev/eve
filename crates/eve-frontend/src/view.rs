@@ -5,6 +5,7 @@
 //! multiple frontends can consume without owning runtime effects.
 
 use crate::FrontendEvent;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputKey {
@@ -1059,6 +1060,15 @@ pub struct ToolRow {
     /// path escapes the plugin root`, and the second one is the one an
     /// operator can act on.
     pub reason: String,
+    /// How long the settled call took.
+    ///
+    /// None for a call that has not settled: a duration is a fact at
+    /// settle time, so there is nothing to show before it, and a
+    /// replayed row has none because the journal does not carry one.
+    ///
+    /// The fact is carried, not written: the renderer says it in the
+    /// shape a duration is read, so the shape lives in one place.
+    pub took: Option<Duration>,
 }
 
 /// What the run is doing right now.
@@ -3247,6 +3257,7 @@ impl SessionView {
                 status,
                 subject: String::new(),
                 reason: String::new(),
+                took: None,
             });
         }
         if let Some(row) = self.tools.iter_mut().find(|row| row.name == name) {
@@ -3272,6 +3283,7 @@ impl SessionView {
                 status,
                 subject: String::new(),
                 reason: String::new(),
+                took: None,
             });
         }
         let Some(row) = self.tools.iter_mut().find(|row| row.name == name) else {
@@ -3281,11 +3293,37 @@ impl SessionView {
         if !subject.is_empty() {
             row.subject = subject.to_string();
         }
+        // A row that is being described again is a call that has not
+        // settled: the old duration must not sit next to it.
+        row.took = None;
         row.reason = if status == ToolStatus::Failed {
             reason.to_string()
         } else {
             String::new()
         };
+    }
+
+    /// Records that the call named settled, and how long it took.
+    ///
+    /// The duration is a fact at settle time: it needs no clock here,
+    /// because the caller measured it. A row that is running again has
+    /// no settled duration, so the detail setter clears it and this is
+    /// the only place one is written.
+    pub fn settle_tool(&mut self, name: &str, status: ToolStatus, took: Duration) {
+        if !self.tools.iter().any(|row| row.name == name) {
+            self.tools.push(ToolRow {
+                name: name.to_string(),
+                status,
+                subject: String::new(),
+                reason: String::new(),
+                took: Some(took),
+            });
+        }
+        let Some(row) = self.tools.iter_mut().find(|row| row.name == name) else {
+            return;
+        };
+        row.status = status;
+        row.took = Some(took);
     }
 
     /// Records why a call failed, on the row that call owns.
