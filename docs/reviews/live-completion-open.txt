@@ -2,7 +2,7 @@
 │ ask how to use or extend Eve — it explains its own features                                      │
 │ model  openai/mock-model is live · /model switches                                               │
 │ keys   type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help ·     │
-│        Ctrl+T expand · Ctrl+D leaves · `y`/`n` approves                                          │
+│        Ctrl+T expand · Esc interrupts a turn · Ctrl+D leaves · `y`/`n` approves                  │
 │ note   Eve is not a sandbox — run untrusted repos in a container                                 │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 
@@ -19,12 +19,12 @@
 
 
 
-┌ completions — ↑/↓ pick · Tab accept ─────────────────────────────────────────────────────────────┐
-│/model   show or switch the active model (across authed providers)                                │
-│/import  replace the view with the contents of a JSONL file inside the session root (y/n)         │
-└──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │/mo                                                                                               │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌ completions · 1/2 — ↑/↓ pick · Tab accept ───────────────────────────────────────────────────────┐
+│/model   [id]    show or switch the active model (across authed providers)                        │
+│/import  <path>  replace the view with the contents of a JSONL file inside the session root (y/n) │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ~/project · (main)
 trust undecided · policy allow+destructive-ask · openai/mock-model

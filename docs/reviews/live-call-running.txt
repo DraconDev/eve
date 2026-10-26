@@ -3,7 +3,7 @@
 │ ask how to use or extend Eve — it explains its own features                                      │
 │ model  openai/mock-model is live · /model switches                                               │
 │ keys   type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help ·     │
-│        Ctrl+T expand · Ctrl+D leaves · `y`/`n` approves                                          │
+│        Ctrl+T expand · Esc interrupts a turn · Ctrl+D leaves · `y`/`n` approves                  │
 │ note   Eve is not a sandbox — run untrusted repos in a container                                 │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 you: look at the project and run the tests
@@ -21,7 +21,7 @@ call: bash/run  command=sleep 8 && printf 'ok\n'
 
 
 
-fs/read  README.md  failed: fs/read refused: -32011 outside-root: path escapes the plugin root
+fs/read  README.md  failed: fs/read refused: -32011 outside-root: path escapes the plugin root  Took
 bash/run  sleep 8 && printf 'ok\n'  running
 ⠋ running  bash/run  sleep 8 && printf 'ok\n'  0.0s
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
@@ -34,7 +34,7 @@ trust undecided · policy allow+destructive-ask · openai/mock-model
 │ ask how to use or extend Eve — it explains its own features                                      │
 │ model  openai/mock-model is live · /model switches                                               │
 │ keys   type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help ·     │
-│        Ctrl+T expand · Ctrl+D leaves · `y`/`n` approves                                          │
+│        Ctrl+T expand · Esc interrupts a turn · Ctrl+D leaves · `y`/`n` approves                  │
 │ note   Eve is not a sandbox — run untrusted repos in a container                                 │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 you: look at the project and run the tests
@@ -52,7 +52,7 @@ call: bash/run  command=sleep 8 && printf 'ok\n'
 
 
 
-fs/read  README.md  failed: fs/read refused: -32011 outside-root: path escapes the plugin root
+fs/read  README.md  failed: fs/read refused: -32011 outside-root: path escapes the plugin root  Took
 bash/run  sleep 8 && printf 'ok\n'  running
 ⠙ running  bash/run  sleep 8 && printf 'ok\n'  0.0s
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
@@ -65,7 +65,7 @@ trust undecided · policy allow+destructive-ask · openai/mock-model
 │ ask how to use or extend Eve — it explains its own features                                      │
 │ model  openai/mock-model is live · /model switches                                               │
 │ keys   type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help ·     │
-│        Ctrl+T expand · Ctrl+D leaves · `y`/`n` approves                                          │
+│        Ctrl+T expand · Esc interrupts a turn · Ctrl+D leaves · `y`/`n` approves                  │
 │ note   Eve is not a sandbox — run untrusted repos in a container                                 │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 you: look at the project and run the tests
@@ -83,7 +83,7 @@ call: bash/run  command=sleep 8 && printf 'ok\n'
 
 
 
-fs/read  README.md  failed: fs/read refused: -32011 outside-root: path escapes the plugin root
+fs/read  README.md  failed: fs/read refused: -32011 outside-root: path escapes the plugin root  Took
 bash/run  sleep 8 && printf 'ok\n'  running
 ⠹ running  bash/run  sleep 8 && printf 'ok\n'  0.0s
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐

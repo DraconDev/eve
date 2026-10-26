@@ -324,7 +324,7 @@ start_line_surface
 # A slash prefix opens the menu, and the menu is drawn under the
 # prompt as a bare block of names.
 tmux send-keys -t "$SESSION" -l "/"
-wait_for_paint "▌"
+wait_for_paint "commands ·"
 tmux capture-pane -t "$SESSION" -p > "$OUT/live-line-menu.txt"
 
 # A call that settles, and the frame that shows what came back in the

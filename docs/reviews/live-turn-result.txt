@@ -2,7 +2,7 @@
 │ ask how to use or extend Eve — it explains its own features                                      │
 │ model  openai/mock-model is live · /model switches                                               │
 │ keys   type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help ·     │
-│        Ctrl+T expand · Ctrl+D leaves · `y`/`n` approves                                          │
+│        Ctrl+T expand · Esc interrupts a turn · Ctrl+D leaves · `y`/`n` approves                  │
 │ note   Eve is not a sandbox — run untrusted repos in a container                                 │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 you: !seq 1 14
@@ -22,7 +22,7 @@ sys: [approval tool/shell: AllowedByAsk — approver allowed]
 
 
 
-tool/shell  seq 1 14  done
+tool/shell  seq 1 14  done  Took 0.0s
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Ask anything…  ·  / for commands  ·  Enter to send                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
