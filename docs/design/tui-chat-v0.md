@@ -186,19 +186,22 @@ Top to bottom, recomputed every frame from the live area:
 3. Banner (1 line, hidden when empty): `error: …` or `cancelled …`.
 4. Approval (auto, hidden when empty): the question and its risk
    marker, in as many rows as the question wraps to.
-5. Activity (1 line, hidden when empty): the run's live state, the row
-   above the operator's queue.
-6. Queued (1 line, hidden when empty): the operator's own messages
+5. Queued (1 line, hidden when empty): the operator's own messages
    waiting for the running turn — how many, the chord that takes them
    back, and the newest one's first line. It is the row directly above
    the composer, and it is **view state, not journal state**: the
    journal records what was said, not what is pending.
-7. Input (3 minimum, bordered): current prompt draft with a visible
+6. Input (3 minimum, bordered): current prompt draft with a visible
    caret, drawn at the view's char index by display width; the box grows
    with a wrapped draft — input is never truncated while the transcript
    still has rows to yield, and the caret goes with the text when the
-   draft wraps onto a second row.
-8. Completion list (auto, hidden when closed): the candidates for the
+   draft wraps onto a second row. The run's live state lives in the
+   box's top border, where it costs no row: the clock's marker, the
+   phase, what it acts on and how long the phase has run
+   (`the_composer_border_names_the_phase_and_what_it_acts_on`), and
+   `↑ N more` when the draft scrolls past the box
+   (`a_scrolled_draft_says_how_many_lines_it_hides`).
+7. Completion list (auto, hidden when closed): the candidates for the
    token the caret is in, in rows of their own **directly below the
    composer** — the way the reference implementation's editor draws its
    own list, after its bottom border. The list never covers the
@@ -211,7 +214,7 @@ Top to bottom, recomputed every frame from the live area:
    operator's setting (`ui.completion_rows`), carried in the view so
    every renderer draws the same list, and clamped to what the surface
    can draw (`the_completion_list_height_follows_the_setting`).
-9. Status strip (0–2 lines, hidden when empty): the identity line, and
+8. Status strip (0–2 lines, hidden when empty): the identity line, and
    a state line when the state has a fact to say.
 
 Below ~8 rows the transcript may hit zero height; input and banner

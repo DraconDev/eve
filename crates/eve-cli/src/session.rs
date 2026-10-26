@@ -3151,7 +3151,7 @@ impl ChatSession {
 
     /// Repaints the frame while a run is live.
     ///
-    /// The live row's clock advances with every repaint, so the row's
+    /// The live state's clock advances with every repaint, so the title's
     /// marker moves while the run works. That is the difference
     /// between a frame that is working and a frame that is stuck: a
     /// provider that takes ten seconds to answer used to look exactly
@@ -3211,7 +3211,7 @@ impl ChatSession {
     /// it hands the turn back to — the same two lines the provider's
     /// own heartbeat runs:
     ///
-    /// - the frame ticks, so the live row's marker moves;
+    /// - the frame ticks, so the border's marker moves;
     /// - the keyboard is read, so a stop pressed now reaches the call
     ///   the operator is looking at instead of landing on whatever is
     ///   pending after it.
@@ -6328,7 +6328,7 @@ impl ChatSession {
         // next turn rather than the next frame.
         self.branch = crate::repo::branch(&self.project_dir).unwrap_or_default();
         self.update_status("input", "receiving");
-        // The run is live from here: the live row says so, so a
+        // The run is live from here: the border says so, so a
         // provider that takes its time is visibly working rather than
         // visibly hung.
         let live_model = self.live.as_ref().map(|live| live.model.clone());
@@ -6782,7 +6782,7 @@ impl ChatSession {
                 .clone();
             // The call is waiting, not running: the strip says
             // "pending", and the prompt beside it says what the call
-            // is. The live row stays out of the way while the prompt
+            // is. The border title stands aside while the prompt
             // is up — the prompt *is* the state.
             self.view.set_tool_detail(
                 &name,
@@ -7301,7 +7301,7 @@ impl ChatSession {
         // inherit a previous call's grant or output.
         let approval_start = self.agent_loop.approval_log().len();
         self.shell_output.borrow_mut().clear();
-        // The call is about to run: the strip says so, and the live row
+        // The call is about to run: the strip says so, and the border
         // names what is running. Both come from the call's own
         // arguments, so the row and the question agree.
         let subject = crate::callargs::subject(name, args);
@@ -7657,7 +7657,7 @@ impl ChatSession {
             self.update_status("provider", "streaming");
             self.view.begin_assistant();
             // The chain's model is the live one — the check below proves
-            // it — and naming it here keeps the live row's subject from
+            // it — and naming it here keeps the border title's subject from
             // borrowing the provider the streaming call holds.
             self.publish_activity(ActivityPhase::Streaming, Some(model.clone()));
             let live = self.live.as_mut().expect("provider checked");
@@ -8052,6 +8052,7 @@ impl ChatSession {
             CommandId::Loadout => self.cmd_loadout(invocation.args.first().map(String::as_str)),
             CommandId::Tools => self.cmd_tools(),
             CommandId::Status => self.cmd_status(),
+            CommandId::Report => self.cmd_report(),
             CommandId::Styles => self.cmd_styles(invocation.args.first().map(String::as_str)),
             // Leaving is a session-level answer, not a view answer:
             // the driver owns the terminal guard and restores it on
@@ -9192,6 +9193,19 @@ impl ChatSession {
             }
         }
         self.view.push_system(&self.posture_line());
+    }
+
+    /// `/report`: print a static report of the settled run.
+    ///
+    /// The transcript, the calls with their measured durations, and
+    /// the spend, as static text: what the fullscreen surface shows
+    /// while the run moves, for the operator who never opens it. The
+    /// renderer reads settled facts, never a clock, so the report
+    /// cannot disagree with the frame (`crate::report`).
+    fn cmd_report(&mut self) {
+        let outcome = if self.run_failed { "failed" } else { "done" };
+        let report = crate::report::render_run_report(&self.view, outcome);
+        self.view.push_system(&report);
     }
 
     /// `/goal` tracks the session-owned goal ledger: bare `/goal`
@@ -13055,6 +13069,43 @@ mod tests {
         assert!(
             took >= Duration::from_millis(100),
             "the duration is the call's own: {took:?}"
+        );
+        server.join().expect("server drains");
+    }
+
+    /// `/report` prints the settled run as static text.
+    ///
+    /// The transcript, the calls with their measured durations, and
+    /// the outcome, in one system block: what the fullscreen surface
+    /// shows while the run moves, for the operator who never opens it.
+    #[test]
+    fn the_report_command_prints_the_settled_run() {
+        let mut draw = |_: &ChatView| {};
+        let dir = scratch();
+        let turns = vec![sse_tool_turn(
+            "running the plan",
+            "call-1",
+            SHELL_TOOL,
+            "{\"command\":\"sleep 0.2; printf ok\"}",
+        )];
+        let (base_url, _bodies, server) = script_server(turns);
+        let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+        live.apply_policy_rule(PolicyRule::Ask);
+        type_line(&mut live, "run it");
+        // The shell is destructive, so it asks first: the call only
+        // runs once the operator answers.
+        live.handle_key_with_pump(InputKey::Char('y'), &mut draw, &mut NullPump);
+        live.run_slash("/report", &mut draw);
+        let transcript = live
+            .view
+            .lines()
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            transcript.contains("run report:") && transcript.contains("Took"),
+            "the report names the run and how long its call took: {transcript}"
         );
         server.join().expect("server drains");
     }
@@ -17109,6 +17160,7 @@ mod tests {
                 "policy",
                 "quit",
                 "reload",
+                "report",
                 "restore",
                 "session",
                 "status",
@@ -18930,6 +18982,29 @@ mod tests {
         assert!(
             surface.contains(&"reload"),
             "/reload must be discoverable as a session command: {surface:?}"
+        );
+    }
+
+    /// `/report` is a session command: it reads the settled view of
+    /// the session the operator is looking at, and a session command
+    /// reached from a shell has no session — so the registry resolves
+    /// it on the session surface and refuses it on argv.
+    #[test]
+    fn report_is_in_the_session_surface_list() {
+        let registry = eve_cli::command_registry::CommandRegistry::builtins()
+            .expect("builtin registry builds");
+        let surface: Vec<&str> = registry
+            .all_session_commands()
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert!(
+            surface.contains(&"report"),
+            "/report must be discoverable as a session command: {surface:?}"
+        );
+        assert!(
+            registry.resolve_argv(&["report".to_string()]).is_err(),
+            "/report from a shell is refused: it reads a live session"
         );
     }
 

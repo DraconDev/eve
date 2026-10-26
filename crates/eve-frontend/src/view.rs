@@ -1088,7 +1088,7 @@ pub struct Activity {
     /// The frame's clock: how many times the frame has been drawn
     /// since the run went live.
     ///
-    /// The live row's marker is read from it, so a frame that is
+    /// The border's marker is read from it, so a frame that is
     /// working says so. A frame that is drawn only when the run has
     /// something to say cannot: a provider that takes ten seconds to
     /// answer looks exactly like a wedged one.

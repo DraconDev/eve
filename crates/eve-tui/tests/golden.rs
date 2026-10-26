@@ -196,12 +196,12 @@ fn states() -> Vec<State> {
         },
         State {
             name: "activity",
-            intent: "the run's live state: the phase, what it acts on, the clock's marker and how long the phase has run",
+            intent: "the run's live state in the composer's top border: the phase, what it acts on, the clock's marker and how long the phase has run, costing no row",
             build: || {
                 let mut view = SessionView::new();
                 view.push_user("run the tests");
                 // The clock is pinned: the marker is read from it, so a
-                // golden that carries the live row must not race the
+                // golden that carries the border state must not race the
                 // frame's own repaints.
                 view.set_activity_with_clock(
                     ActivityPhase::Running,
@@ -239,7 +239,7 @@ fn states() -> Vec<State> {
         },
         State {
             name: "activity-narrow",
-            intent: "the live state at 60 columns: the subject gives up columns, the clock and the elapsed time do not",
+            intent: "the live state in the border at 60 columns: the subject gives up columns, the clock and the elapsed time do not",
             build: || {
                 let mut view = SessionView::new();
                 view.push_user("run the tests");

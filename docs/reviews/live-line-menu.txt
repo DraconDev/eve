@@ -6,13 +6,13 @@
 │ note   Eve is not a sandbox — run untrusted repos in a container                                 │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 eve> /
-┌ commands · 28 of 38 ──────────────────────────────────────────────────────────────────┐
-│ /cancel      /checkpoint  /compact     /continue    /copy        /diff        /docs   │
-│ /edit        /export      /fanout      /fork        /goal        /h           /help   │
-│ /hotkeys     /import      /loadout     /login       /mcp         /model       /name   │
-│ /new         /policy      /quit        /reload      /restore     /resume      /session│
-│ … +10 more                                                                            │
-└───────────────────────────────────────────────────────────────────────────────────────┘
+┌ commands · 28 of 39 ─────────────────────────────────────────────────────────────────┐
+│ /cancel      /checkpoint  /compact     /continue    /copy        /diff        /docs  │
+│ /edit        /export      /fanout      /fork        /goal        /h           /help  │
+│ /hotkeys     /import      /loadout     /login       /mcp         /model       /name  │
+│ /new         /policy      /quit        /reload      /report      /restore     /resume│
+│ … +11 more                                                                           │
+└──────────────────────────────────────────────────────────────────────────────────────┘
 
 
 

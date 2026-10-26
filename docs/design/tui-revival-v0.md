@@ -172,8 +172,8 @@ operation happened, and the failure is a failure on both.
 ### The run's live state
 
 The frame carries one live line: the phase the run is in, and what it
-is acting on. It sits directly above the composer, and it exists only
-while a run is live.
+is acting on. It lives in the composer's top border, where it costs
+no row of the frame, and it exists only while a run is live.
 
 ```
 ⠋ running  bash/run  cargo test --workspace
@@ -193,14 +193,14 @@ strip is identity has been widened: the strip's cap has grown a second
 line, and the strip now says where the session is and what it has
 spent as well as who it is talking to ("The strip's two lines" below).
 A run's phase is still neither identity nor state — it changes every
-few seconds and it is about the run, not the session — so it stays on
-the live line, where the frame's clock already says that something is
+few seconds and it is about the run, not the session — so it stays in
+the border, where the frame's clock already says that something is
 happening.
 
-The live line is the answer, and it is drawn at every phase change:
+The border title is the answer, and it is drawn at every phase change:
 the turn's start, the turn settling, a call's start, the follow-up
 round. A pending approval prompt is the state while it is up — it
-names the call and asks the question — so the live line stands aside
+names the call and asks the question — so the border stands aside
 rather than saying the same thing twice.
 
 **The clock.** The leading marker is the frame's clock: it advances
@@ -221,7 +221,7 @@ its time costs the surface a repaint too, and a stop pressed while it
 runs reaches the call (`docs/design/subprocess-supervision-v0.md`,
 "the wait yields").
 
-**The duration.** The live line carries how long the current phase
+**The duration.** The border title carries how long the current phase
 has been running: `streaming  mock-model  4.0s`. It is the frame's own
 reading of the elapsed time — the driver owns the clock and pushes the
 reading into the frame when it draws, so the frame carries one reading
@@ -321,7 +321,7 @@ bash/run  cargo test --workspace  done
 
 The subject is the fact an operator needs — which file, which command
 — and a tool's name is not that fact. The subject is derived from the
-call's own arguments, in one place, so the row, the live line and the
+call's own arguments, in one place, so the row, the border title and the
 approval question cannot disagree about what the call was.
 
 A refusal carries the reason the executor gave. The reason was
@@ -468,12 +468,12 @@ on a machine they do not own.
 - The list's own behaviour — the rows it shows, the highlighted one,
   and the scroll that keeps the pick visible — is asserted by
   `crates/eve-tui/tests/completion.rs`.
-- The live line, the tool rows and the approval question are asserted
+- The border state, the tool rows and the approval question are asserted
   by the `activity` golden frames
   (`crates/eve-tui/tests/golden/activity.snap`,
   `activity-narrow.snap`, `tool.snap`, `approval.snap`) and by the
-  renderer's own fixtures: the phase and its subject are drawn, an
-  idle frame draws no live line, a tool row carries its subject and
+  renderer's own fixtures: the phase and its subject are drawn in the border, an
+  idle frame draws no live state, a tool row carries its subject and
   its reason, and the approval question keeps its risk marker at
   80 columns.
 - The strip's two lines are asserted where they live: the state

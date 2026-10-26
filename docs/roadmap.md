@@ -60,7 +60,7 @@ sandboxed. The next phases are:
    instead of blocking out the idle deadline, and the supervisor's
    response wait yields the same way, so a silent provider or a slow
    call costs the surface a repaint and not a frozen frame, and the
-   live row's marker moves while the model thinks or a child works
+   border's marker moves while the model thinks or a child works
    (`docs/design/provider-v0.md`, "the read yields";
    `docs/design/subprocess-supervision-v0.md`, "the wait yields"). A
    call that asks for it can now be stopped: the wait asks the caller
@@ -81,7 +81,7 @@ sandboxed. The next phases are:
    shape rather than by colour — at a monochrome terminal as well, where
    the shipped theme's reversal carries what a background cannot
    (`docs/design/tui-revival-v0.md`, "the operator's message").
-   And the live row says how long the phase has been running: the
+   And the border says how long the phase has been running: the
    elapsed time is the frame's own reading of it, pushed in by the
    driver that owns the clock, so the number on the screen and the
    number the frame holds cannot disagree. It moves once a second, so a

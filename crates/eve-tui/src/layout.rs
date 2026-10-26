@@ -22,18 +22,12 @@ pub struct Regions {
     pub tools: Rect,
     pub permission: Rect,
     pub banner: Rect,
-    /// One row for the run's live state, directly above the composer.
-    ///
-    /// Zero rows when there is no live state to show: the row exists
-    /// while a run is running and takes nothing from the transcript
-    /// when it is not.
-    pub activity: Rect,
     /// One row for the operator's own messages waiting for the running
     /// turn, directly above the composer.
     ///
     /// Zero rows when nothing is waiting: the row is the queue, and an
-    /// empty queue is no row at all. It sits between the live state and
-    /// the composer, because it is the operator's words waiting for
+    /// empty queue is no row at all. It sits directly above the
+    /// composer, because it is the operator's words waiting for
     /// their own turn, and the operator's eye is at the composer.
     pub queued: Rect,
     pub input: Rect,
@@ -61,7 +55,6 @@ impl Regions {
             + self.tools.height
             + self.permission.height
             + self.banner.height
-            + self.activity.height
             + self.queued.height
             + self.input.height
             + self.completion.height
@@ -799,7 +792,7 @@ pub const fn overlay_body_height(height: u16) -> u16 {
 /// over.
 ///
 /// The heights are decided in the contract's priority order — strip,
-/// composer, live state, queue, approval, banner, tool strip, transcript
+/// composer, queue, approval, banner, tool strip, transcript
 /// —
 /// and then placed in the order the frame stacks them. The two orders
 /// are not the same, and the difference is the completion list: it
@@ -837,15 +830,12 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
     let input_height = wanted.min(remaining);
     remaining -= input_height;
 
-    // The run's live state sits just above the operator's queue: it is
-    // the line that changes while the run changes, and the composer's
-    // neighbourhood is where the operator's eye already is. It takes a
-    // row only when there is a state to show.
-    let activity_height = u16::from(u8::from(view.activity().is_some())).min(remaining);
-    remaining -= activity_height;
+    // The run's live state costs no row: it lives in the composer's
+    // top border, where it moves without taking a row from the
+    // transcript.
 
     // The operator's own messages waiting for the turn take one row
-    // between the live state and the composer: a queue the operator
+    // directly above the composer: a queue the operator
     // cannot see is a queue they cannot trust, and this one is theirs —
     // the chord takes it back.
     let queued_height = u16::from(u8::from(!view.queued().is_empty())).min(remaining);
@@ -910,23 +900,13 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
 
     // The operator's own messages waiting for the turn take the row
     // directly above the composer: they are the operator's words waiting
-    // for their own turn, and the operator's eye is at the composer. The
-    // live state sits above them, because the queue is the thing the
-    // operator is about to act on.
+    // for their own turn, and the operator's eye is at the composer.
     row -= queued_height;
     let queued = Rect {
         x: area.x,
         y: row,
         width: area.width,
         height: queued_height,
-    };
-
-    row -= activity_height;
-    let activity = Rect {
-        x: area.x,
-        y: row,
-        width: area.width,
-        height: activity_height,
     };
 
     row -= permission_height;
@@ -965,7 +945,6 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
         tools,
         permission,
         banner,
-        activity,
         queued,
         input,
         completion,
@@ -1058,10 +1037,6 @@ mod tests {
         assert_eq!(regions.queued.height, 1);
         assert_eq!(regions.input.height, INPUT_MIN_ROWS);
         assert_eq!(regions.rows(), 24);
-        // The live state has no row here: an approval question takes its
-        // place, because the question is the state the operator has to
-        // answer.
-        assert_eq!(regions.activity.height, 0);
         // Bottom-up: input last on screen, transcript first. The queue
         // is directly above the composer.
         assert_eq!(regions.input.y, 21);
@@ -1072,21 +1047,15 @@ mod tests {
         assert_eq!(regions.transcript.y, 0);
     }
 
-    /// The operator's queued messages take one row between the live
-    /// state and the composer — and nothing at all when the queue is
-    /// empty.
+    /// The operator's queued messages take one row directly above the
+    /// composer — and nothing at all when the queue is empty.
     ///
     /// The row is the queue: a queue the operator cannot see is a queue
     /// they cannot trust. It comes out of the transcript's share, like
     /// every other row the frame takes, and the composer keeps its
     /// place.
-    ///
-    /// The order is pinned with a live state on screen too, because the
-    /// queue is *between* the two: a row that jumped above the live
-    /// state would still be one row tall and still fit, and only the
-    /// order would be wrong.
     #[test]
-    fn the_queued_row_sits_between_the_live_state_and_the_composer() {
+    fn the_queued_row_sits_directly_above_the_composer() {
         let mut view = SessionView::new();
         let quiet = regions(area(24), &view);
         assert_eq!(quiet.queued.height, 0, "an empty queue is no row");
@@ -1106,20 +1075,19 @@ mod tests {
         );
         assert_eq!(busy.rows(), 24, "and nothing overlaps or is lost");
 
-        // With a live state on screen the queue still sits between the
-        // two, and the live state keeps its row above it.
+        // With a live state on screen the queue is still directly
+        // above the composer, and the live state costs no row: it
+        // lives in the composer's top border.
         view.set_activity(ActivityPhase::Running, Some("bash/run".to_string()));
         let running = regions(area(24), &view);
-        assert_eq!(running.activity.height, 1, "the live state keeps its row");
         assert_eq!(
             running.queued.y,
             running.input.y - 1,
             "the queue is still directly above the composer"
         );
         assert_eq!(
-            running.activity.y,
-            running.queued.y - 1,
-            "and the live state is above the queue"
+            running.transcript.height, busy.transcript.height,
+            "the live state takes no row from the transcript"
         );
         assert_eq!(running.rows(), 24, "and still nothing overlaps or is lost");
     }
@@ -1263,7 +1231,6 @@ mod tests {
                             ("tools", found.tools),
                             ("permission", found.permission),
                             ("banner", found.banner),
-                            ("activity", found.activity),
                             ("input", found.input),
                             ("completion", found.completion),
                             ("status", found.status),
@@ -1328,10 +1295,6 @@ mod tests {
         assert_eq!(
             with.input.height, without.input.height,
             "the composer keeps its rows"
-        );
-        assert_eq!(
-            with.activity.height, without.activity.height,
-            "and so does the live state"
         );
         assert_eq!(
             with.permission.height, without.permission.height,

@@ -134,6 +134,7 @@ the code remains the final syntax authority.
 | `resume` | session | both | `continue` | `[session-id]` | builtin | no |
 | `version` | session | argv | — | — | builtin | no |
 | `status` (`state`) | session | session | `state` | — | builtin | no |
+| `report` | session | session | — | — | builtin | no |
 | `login` | provider | argv | — | `<provider> [base-url]` | builtin | no |
 | `auth` | provider | argv | — | `check [provider]` | builtin | no |
 | `logout` | provider | argv | — | `<provider>` | builtin | no |

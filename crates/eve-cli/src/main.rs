@@ -342,6 +342,7 @@ fn main() {
         | CommandId::Loadout
         | CommandId::Tools
         | CommandId::Status
+        | CommandId::Report
         | CommandId::Styles
         | CommandId::New
         | CommandId::Name

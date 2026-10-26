@@ -30,7 +30,6 @@ pub(crate) fn draw(frame: &mut Frame, view: &SessionView, areas: Regions, roles:
     draw_tools(frame, view, areas.tools, roles);
     draw_permission(frame, view, areas.permission, roles);
     draw_banner(frame, view, areas.banner, roles);
-    draw_activity(frame, view, areas.activity, roles);
     draw_queued(frame, view, areas.queued, roles);
     draw_input(frame, view, areas.input, roles);
     draw_status(frame, view, areas.status, roles);
@@ -1118,10 +1117,10 @@ fn draw_tools(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) 
     frame.render_widget(Paragraph::new(rows), area);
 }
 
-/// The live row's clock marker: the spinner Pi's loader ticks, at the
+/// The live state's clock marker: the spinner Pi's loader ticks, at the
 /// cadence the frame ticks.
 ///
-/// The marker is the row's proof that the frame is working. A row
+/// The marker is the title's proof that the frame is working. A title
 /// that only says "running" cannot tell a slow provider from a wedged
 /// one — both look the same, because a frame that is drawn only when
 /// the run has something to say never moves.
@@ -1137,39 +1136,31 @@ fn clock_marker(clock: u64) -> &'static str {
 /// One row, directly above the composer. The phase leads, because it
 /// is the answer to "what is happening", and the subject follows,
 /// because it is the answer to "to what".
+/// The run's live state, drawn in the composer's top border: the same
+/// marker, phase, subject and elapsed the old live row carried, fitted
+/// to the border's width.
 ///
-/// The row carries the clock's marker: the frame's own proof that it
-/// is working. The marker and the phase never give up columns — they
-/// are what says a run is live at all — and the subject is the detail
-/// a narrow frame loses.
+/// The border is the only place the state can move without costing a
+/// row: a state row takes the transcript's row every frame the run is
+/// live, and the operator reads the composer anyway. The marker and
+/// the phase never give up columns — they are what says a run is live
+/// at all — and the subject is the detail a narrow frame loses.
 ///
-/// The row carries the phase's elapsed time too: how long this step
-/// has been running. It is the frame's own reading of it (see
+/// The elapsed time comes last, the way the reference implementation
+/// writes its timing: after the thing it times, not in the middle
+/// of it. It is the frame's own reading of it (see
 /// [`eve_frontend::view::Activity::elapsed`]), so the number on the
 /// screen and the number the frame holds cannot disagree — and the
 /// driver owns the clock, so the renderer never reaches for one.
-fn draw_activity(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
-    let Some(activity) = view.activity() else {
-        return;
-    };
+fn live_border_title(
+    activity: &eve_frontend::view::Activity,
+    width: usize,
+    roles: &Roles,
+) -> Line<'static> {
     let marker = clock_marker(activity.clock);
     let phase = activity.phase.word();
     let subject = activity.subject.as_deref().unwrap_or("");
     let elapsed = format_elapsed(activity.elapsed);
-    let width = usize::from(area.width);
-    // The marker, the phase and the elapsed are the row's fixed part:
-    // they say a run is live at all, and for how long, so they never
-    // give up columns. The subject gives up columns rather than the
-    // phase: the phase is two words, and a row that says "running"
-    // without saying what is running has thrown away the half that
-    // answers the question.
-    //
-    // The elapsed time comes last, the way the reference implementation
-    // writes its timing: after the thing it times, not in the middle
-    // of it.
     let fixed = display_width(marker) + 1 + display_width(&elapsed) + 4;
     let head_room = width.saturating_sub(fixed);
     let phase = if head_room == 0 {
@@ -1192,7 +1183,7 @@ fn draw_activity(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Role
     if !phase.is_empty() {
         spans.push(Span::raw(" "));
         // The phase is the emphasised word: it is the state, and the
-        // state is what the row is for. The subject after it is the
+        // state is what the title is for. The subject after it is the
         // detail.
         spans.push(Span::styled(
             phase,
@@ -1211,7 +1202,7 @@ fn draw_activity(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Role
             roles.system.resolve(Style::default()),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    Line::from(spans)
 }
 
 /// The row for the operator's own messages waiting for the running
@@ -1285,7 +1276,7 @@ fn draw_queued(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles)
 /// 30s` and `2h 3m 4s`.
 ///
 /// The reference implementation writes its durations this way
-/// (`formatToolDuration`), and the live row writes its reading the
+/// (`formatToolDuration`), and the border title writes its reading the
 /// same way. The reading the frame carries is whole seconds, so it
 /// reads `4.0s`; the form itself is the reference's.
 fn format_elapsed(elapsed: std::time::Duration) -> String {
@@ -1302,7 +1293,7 @@ fn format_elapsed(elapsed: std::time::Duration) -> String {
     format!("{}h {}m {}s", minutes / 60, minutes % 60, remainder)
 }
 
-/// The live row's text, cut to `width` columns at a word boundary.
+/// The live state's text, cut to `width` columns at a word boundary.
 ///
 /// The cut keeps whole words and says that it cut: a row that ends in
 /// half a command is a row the operator cannot read, and one that ends
@@ -1444,11 +1435,11 @@ fn draw_status(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles)
 
 /// The bordered composer. Its height is already the caller's decision
 /// (see `layout::regions`), so this only draws.
-fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect, _roles: &Roles) {
+fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     if area.height == 0 {
         return;
     }
-    let block = Block::default().borders(Borders::ALL);
+    let mut block = Block::default().borders(Borders::ALL);
     let inner_width = usize::from(area.width.saturating_sub(2)).max(1);
     // The block is already sized for the draft; drawing more rows than
     // fit would be clipped by the widget, so the draft is truncated to
@@ -1474,6 +1465,14 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect, _roles: &Roles)
         None => clipped_draft(draft, inner_width, rows),
     };
     let caret = view.cursor().min(shown.chars().count());
+    // How many draft rows the box hides: the wrap of the full text
+    // against the rows the box actually has. A scrolled draft says so
+    // in the border, so a cut draft never reads as a short one.
+    let full_text = match view.composer_hint() {
+        Some(hint) => hint.to_string(),
+        None => draft.to_string(),
+    };
+    let hidden = wrapped_rows(&full_text, inner_width).saturating_sub(rows);
     // These rows are this crate's wrap engine's, not a widget's own
     // wrapper. The box's height has always come from that engine — a
     // draft that wraps to three rows gets three rows of box — so letting
@@ -1498,6 +1497,19 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect, _roles: &Roles)
     } else {
         rows.into_iter().map(Line::from).collect()
     };
+    // The run's live state lives in the top border, where it costs no
+    // row of the frame: the marker, the phase and the elapsed time,
+    // fitted to the border's width.
+    if let Some(activity) = view.activity() {
+        let title_width = usize::from(area.width.saturating_sub(2));
+        block = block.title_top(live_border_title(activity, title_width, roles));
+    }
+    // A draft scrolled past the box says so in the same border: the
+    // hidden count is a fact of the wrap, not a second look at a
+    // clock, so it cannot disagree with the rows on screen.
+    if hidden > 0 {
+        block = block.title_top(Line::from(format!("\u{2191} {hidden} more")).right_aligned());
+    }
     frame.render_widget(Paragraph::new(lines).block(block), area);
 
     let inner = Rect {
@@ -1786,13 +1798,14 @@ mod tests {
         view
     }
 
-    /// The run's live state is drawn, and it says what the run is
-    /// doing.
+    /// The run's live state is drawn in the composer's border, and it
+    /// says what the run is doing.
     ///
-    /// The row is the answer to "what is going on", so a frame that
-    /// leaves the operator guessing is a frame that failed at its job.
+    /// The border is the answer to "what is going on", so a frame
+    /// that leaves the operator guessing is a frame that failed at its
+    /// job — and it costs no row of the frame to say it.
     #[test]
-    fn the_live_state_names_the_phase_and_what_it_acts_on() {
+    fn the_composer_border_names_the_phase_and_what_it_acts_on() {
         let mut view = view_with_a_turn();
         view.set_activity(
             ActivityPhase::Running,
@@ -1802,35 +1815,35 @@ mod tests {
         let text = text_of(&buffer);
         assert!(
             text.contains("running  bash/run  cargo test --workspace"),
-            "the live row says what is running: {text}"
+            "the border title says what is running: {text}"
         );
     }
 
-    /// An idle surface draws no live row at all.
+    /// An idle surface draws no live state at all.
     ///
-    /// A row that is always there is a row the operator learns to
-    /// ignore, and the one moment it must be read is the moment
-    /// something is running.
+    /// A border title that is always there is a title the operator
+    /// learns to ignore, and the one moment it must be read is the
+    /// moment something is running.
     #[test]
-    fn an_idle_surface_draws_no_live_row() {
+    fn an_idle_surface_draws_no_live_state() {
         let view = view_with_a_turn();
         let buffer = draw_view(&view, 80, 24);
         let text = text_of(&buffer);
         assert!(
             !text.contains("running") && !text.contains("streaming"),
-            "an idle frame has no live row: {text}"
+            "an idle frame has no live state: {text}"
         );
     }
 
-    /// The live row carries the clock's marker, and the marker moves
+    /// The border carries the clock's marker, and the marker moves
     /// with the clock.
     ///
-    /// The marker is the frame's proof that it is working: a row that
-    /// only says "running" cannot tell a slow provider from a wedged
-    /// one, because both look the same when the frame is drawn only
-    /// when the run has something to say.
+    /// The marker is the frame's proof that it is working: a title
+    /// that only says "running" cannot tell a slow provider from a
+    /// wedged one, because both look the same when the frame is drawn
+    /// only when the run has something to say.
     #[test]
-    fn the_live_row_carries_the_clock_s_marker() {
+    fn the_composer_border_carries_the_clock_s_marker() {
         let mut view = view_with_a_turn();
         view.set_activity(
             ActivityPhase::Running,
@@ -1839,7 +1852,7 @@ mod tests {
         let first = text_of(&draw_view(&view, 80, 24));
         assert!(
             first.contains('⠋'),
-            "the live row carries the clock's marker: {first}"
+            "the border title carries the clock's marker: {first}"
         );
         view.tick_activity();
         let second = text_of(&draw_view(&view, 80, 24));
@@ -1862,14 +1875,14 @@ mod tests {
         );
     }
 
-    /// The live row carries how long the phase has been running.
+    /// The border carries how long the phase has been running.
     ///
     /// The duration is the answer to "is it stuck?", and it is the
     /// frame's own reading of it: the driver pushes the elapsed time
-    /// into the frame and the row reads it from there, so the number
+    /// into the frame and the border reads it from there, so the number
     /// on the screen and the number the frame holds cannot disagree.
     #[test]
-    fn the_live_row_carries_the_phase_s_elapsed_time() {
+    fn the_composer_border_carries_the_phase_s_elapsed_time() {
         let mut view = view_with_a_turn();
         view.set_activity(
             ActivityPhase::Running,
@@ -1879,10 +1892,31 @@ mod tests {
         let text = text_of(&draw_view(&view, 80, 24));
         assert!(
             text.contains("4.0s"),
-            "the live row says how long the phase has been running: {text}"
+            "the border title says how long the phase has been running: {text}"
         );
     }
 
+    /// A draft scrolled past the box says how many lines it hides.
+    ///
+    /// The hidden count is a fact of the wrap: a draft that is cut
+    /// without saying so reads as a short draft, and the border is
+    /// where the box confesses.
+    #[test]
+    fn a_scrolled_draft_says_how_many_lines_it_hides() {
+        let mut view = view_with_a_turn();
+        for _ in 0..60 {
+            for character in "word ".chars() {
+                view.insert_char(character);
+            }
+        }
+        // Four wrapped rows in a box with room for three: the frame is
+        // short, so the box is clamped and one row hides.
+        let text = text_of(&draw_view(&view, 80, 5));
+        assert!(
+            text.contains("\u{2191} 1 more"),
+            "the border says how many draft lines are hidden: {text}"
+        );
+    }
     /// The elapsed time is written the way the reference implementation
     /// writes its durations.
     #[test]
@@ -1964,9 +1998,9 @@ mod tests {
         );
     }
 
-    /// The live row is cut at a word boundary, and says it was cut.
+    /// The border title is cut at a word boundary, and says it was cut.
     #[test]
-    fn the_live_row_is_cut_at_a_word_boundary() {
+    fn the_live_title_is_cut_at_a_word_boundary() {
         assert_eq!(
             fitted_activity("running  bash/run  cargo test", 40),
             "running  bash/run  cargo test",

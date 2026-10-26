@@ -140,6 +140,13 @@ execution — approval is not executability
   dependency; the temp lives next to the target, in the
   process's own filesystem, and is removed by the guard on
   every exit path.
+- `/report` — print a static report of the settled run: the header,
+  the transcript, one row per settled call with its measured `Took`
+  duration, and the spend. The renderer reads settled facts, never a
+  clock (`crates/eve-cli/src/report.rs`), and the output is plain
+  text with no escape sequences, so it is safe on a pipe — the
+  pretty print for the operator who never opens the fullscreen
+  surface.
 - `/reload` — re-read `styles.toml` and the project
   context docs loaded at startup and post one reporting
   line summarizing what changed. The session is inert: the

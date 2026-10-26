@@ -394,9 +394,9 @@ fn previous_first_paint_to_tsv() {
 }
 
 /// A frame mid-run: the tool strip says what each call acted on and
-/// why one failed, and the live row says what is running now.
+/// why one failed, and the composer's border says what is running now.
 ///
-/// The pair this review needs: the same run before the live row
+/// The pair this review needs: the same run before the border state
 /// existed is `docs/reviews/tui-visibility-review.md`'s "before", and
 /// this is the "after".
 fn live_run() -> SessionView {
