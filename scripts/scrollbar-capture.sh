@@ -19,11 +19,9 @@ EVE="$HERE/target/debug/eve"
 SESSION="eve-scroll-$$"
 TMUX_SOCKET="${EVE_TMUX_SOCKET:-eve-scroll-$$}"
 tmux() { /run/current-system/sw/bin/tmux -L "$TMUX_SOCKET" "$@"; }
-# The cleanup below ends with `kill-server` on this socket, so the
-# socket must be ours alone: if a server already answers there — the
-# shared default server via a careless EVE_TMUX_SOCKET, or a stale
-# socket from a crashed run — this script would otherwise terminate
-# sessions it never created. Fail closed before creating anything.
+# The socket must be ours alone: sharing it with another session
+# would put a stranger's panes next to the capture, and a stranger's
+# teardown next to ours. Fail closed before creating anything.
 if tmux list-sessions >/dev/null 2>&1; then
     echo "scrollbar-capture: refusing TMUX_SOCKET=$TMUX_SOCKET: a server already answers there; unset EVE_TMUX_SOCKET or pick a free name" >&2
     exit 2
@@ -32,8 +30,12 @@ echo "scrollbar-capture: private tmux socket -L $TMUX_SOCKET" >&2
 
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/eve-scroll-capture.XXXXXX")
 cleanup() {
+    # Only the session this run created: the server is left alone.
+    # A `kill-server` here would terminate whatever else shares the
+    # socket — including a second capture started with the same
+    # EVE_TMUX_SOCKET — so it is never called. A tmux server with no
+    # sessions left exits on its own, which is the whole cleanup.
     tmux kill-session -t "$SESSION" 2>/dev/null || true
-    tmux kill-server 2>/dev/null || true
     rm -rf "$ROOT"
 }
 trap cleanup EXIT
