@@ -19,9 +19,9 @@
      -  CSI h       set a mode
      -  CSI H       cursor position
      -  CSI m       SGR (colour and attributes)
-  1197  OSC 133     the terminal's prompt zone
+  1215  OSC 133     the terminal's prompt zone
      1  OSC 52      the clipboard write
 
 # The two the audit asks about:
-#   OSC 133      1197   OSC 133 — the terminal's prompt zone (both emit it)
+#   OSC 133      1215   OSC 133 — the terminal's prompt zone (both emit it)
 #   OSC 52          1   OSC 52 — the clipboard write (Eve's /copy emits it)
