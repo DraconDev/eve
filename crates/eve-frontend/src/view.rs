@@ -862,8 +862,13 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
             if taken.is_empty() {
                 break;
             }
+            // The taken bytes leave `rest`: the length is read before
+            // the take empties it, or `rest` never shrinks and a word
+            // longer than the width spins forever — which is what a
+            // narrow window did to the start card.
+            let consumed = taken.len();
             rows.push(std::mem::take(&mut taken));
-            rest = rest[taken.len()..].to_string();
+            rest = rest[consumed..].to_string();
         }
         current = rest;
     }

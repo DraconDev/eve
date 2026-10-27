@@ -1,0 +1,27 @@
+# Twenty echo-fallback exchanges on the fullscreen surface: history
+# reaches past the 24-row window, so the transcript carries the
+# scrollbar in its right column (the track ends and the thumb).
+eve: echo: scroll check number 11 (run eve login for live chat)                ↑
+you: scroll check number 12                                                    ║
+eve: echo: scroll check number 12 (run eve login for live chat)                ║
+you: scroll check number 13                                                    ║
+eve: echo: scroll check number 13 (run eve login for live chat)                ║
+you: scroll check number 14                                                    ║
+eve: echo: scroll check number 14 (run eve login for live chat)                ║
+you: scroll check number 15                                                    ║
+eve: echo: scroll check number 15 (run eve login for live chat)                █
+you: scroll check number 16                                                    █
+eve: echo: scroll check number 16 (run eve login for live chat)                █
+you: scroll check number 17                                                    █
+eve: echo: scroll check number 17 (run eve login for live chat)                █
+you: scroll check number 18                                                    ║
+eve: echo: scroll check number 18 (run eve login for live chat)                ║
+you: scroll check number 19                                                    ║
+eve: echo: scroll check number 19 (run eve login for live chat)                ║
+you: scroll check number 20                                                    ║
+eve: echo: scroll check number 20 (run eve login for live chat)                ↓
+┌──────────────────────────────────────────────────────────────────────────────┐
+│Ask anything…  ·  / for commands  ·  Enter to send                            │
+└──────────────────────────────────────────────────────────────────────────────┘
+~/project · (main)
+trust undecided · policy allow+destructive-ask · echo/local

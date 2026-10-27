@@ -99,6 +99,12 @@ done
 if ((failed == 0)); then
   tmux resize-window -t "$session" -x 80 -y 24
   sleep 1
+  # The walk typed a draft so the composer has rows to fight for, and
+  # Ctrl-D on a non-empty draft is ignored by contract (it leaves on an
+  # empty draft only) — clear it first, or the exit check below tests
+  # the draft instead of the gauntlet.
+  tmux send-keys -t "$session" C-c
+  sleep 1
   tmux send-keys -t "$session" C-d
   sleep 2
   if tmux capture-pane -pe -t "$session" | grep -q "EXITED-0"; then
