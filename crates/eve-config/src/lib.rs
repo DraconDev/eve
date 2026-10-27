@@ -250,6 +250,7 @@ fn is_known_key(key: &str) -> bool {
             | "policy.destructive_ask"
             | "session.quota_bytes"
             | "ui.completion_rows"
+            | "ui.tui_mode"
     )
 }
 

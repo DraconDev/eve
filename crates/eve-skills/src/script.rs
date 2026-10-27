@@ -398,11 +398,17 @@ fn spawn_drain(
 ///
 /// - Complete write: returns `Ok(())`. The child has been given
 ///   the full params document.
-/// - Partial write (the child exited before draining stdin, or
-///   an IO error): returns `SkillError::Io` with the script path
-///   and the OS detail. A truncated params document is a protocol
-///   desync, so it is surfaced -- not silently discarded as the
-///   previous `let _` did.
+/// - Closed pipe (`BrokenPipe`): returns `Ok(())`. The script
+///   exited without reading all of stdin, which is ordinary: a tool
+///   that ignores its params (`echo out`) closes stdin on exit, and
+///   the kernel reports the unfinished write as EPIPE. The document
+///   it did not want was not corrupted by the child exiting -- the
+///   `wait` below reports what the script actually did, and turning
+///   a script's own success into a host `Io` error was a race: the
+///   same script passed or failed depending on whether the parent
+///   won the write. Every other IO error stays fatal.
+/// - Other IO error: returns `SkillError::Io` with the script path
+///   and the OS detail.
 /// - Timeout: kills the child (process group on Unix, the child
 ///   on non-Unix), waits on it, and returns `SkillError::TimedOut`
 ///   with the caller's deadline. Killing the child closes the
@@ -432,6 +438,11 @@ fn write_stdin_deadline(
     }
     match rx.recv_timeout(deadline) {
         Ok(Ok(())) => Ok(()),
+        // The child exited before draining stdin. That is the script's
+        // prerogative -- a tool with no params to read closes stdin and
+        // exits -- so it is not a host error. The caller's `wait` and
+        // output drains report what the script actually did.
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         Ok(Err(error)) => Err(SkillError::Io {
             path: script,
             detail: format!("stdin write failed: {error}"),
@@ -602,6 +613,32 @@ mod tests {
         assert_eq!(result.output, b"{\"msg\":\"hi\"}");
         assert_eq!(result.exit_code, 0);
         assert!(!result.truncated);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    /// A script that never reads its params still succeeds.
+    ///
+    /// A tool whose input document is empty ignores stdin and exits, so
+    /// the parent's write hits a closed pipe. That is the script's
+    /// business, not a host failure: EPIPE here means "exited without
+    /// reading", and the child's own status and output say what
+    /// happened. Treating it as an `Io` error made this same script pass
+    /// or fail depending on which side won the race — it failed roughly
+    /// one full-workspace run in three before the fix.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_that_never_reads_stdin_still_succeeds() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
+        let dir = skill_dir("run-no-read", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        executable(&dir, "echo.sh", "#!/bin/sh\necho done\n");
+        let skill = parse_skill_dir(&dir).expect("parses");
+        // Larger than the pipe buffer, so the write cannot finish before
+        // the child exits and the closed pipe is actually reached.
+        let params = "x".repeat(256 * 1024);
+        let result = run_skill_tool(&skill, "echo", &params, Duration::from_secs(10))
+            .expect("a script that ignores stdin is not a host error");
+        assert_eq!(result.exit_code, 0, "the child's own status stands");
+        assert_eq!(result.output, b"done\n", "its output is still reported");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
     }
 

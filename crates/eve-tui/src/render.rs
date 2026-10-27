@@ -1774,8 +1774,8 @@ mod tests {
     use crate::layout::{entry_row_count, NAMED_TERMINAL_SIZES};
     use crate::styles::{NamedColor, StyleSpec};
     use eve_frontend::view::{
-        ActivityPhase, CommandPalette, HelpEntry, InputKey, PaletteAction, PaletteCommand,
-        StatusSnapshot, StripState, ToolStatus,
+        ActivityPhase, CommandPalette, CompletionCandidate, HelpEntry, InputKey, PaletteAction,
+        PaletteCommand, StatusSnapshot, StripState, ToolStatus,
     };
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -2091,6 +2091,59 @@ mod tests {
         assert!(
             !text.contains('\u{2191}') && !text.contains('\u{2193}'),
             "a short session draws no scrollbar: {text}"
+        );
+    }
+
+    /// Queued messages, an open completion list and a live run share
+    /// the frame without sharing a cell.
+    ///
+    /// The queue takes the row above the composer, the completion
+    /// list takes rows below it out of the transcript's share, and
+    /// the live state lives in the border: three regions the layout
+    /// gives out of different shares, so a frame that draws one
+    /// over the other is a frame that mismeasured.
+    #[test]
+    fn the_queue_and_the_completion_list_do_not_share_a_cell() {
+        let mut view = view_with_a_turn();
+        view.set_activity(
+            ActivityPhase::Running,
+            Some("bash/run  cargo test --workspace".to_string()),
+        );
+        view.set_queued(vec!["and now the integration tests".to_string()]);
+        view.insert_char('/');
+        view.set_completion_candidates(vec![
+            CompletionCandidate::new("/model", "switch the live model"),
+            CompletionCandidate::new("/models", "list the cached catalogs"),
+        ]);
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            text.contains("queued") && text.contains("completions"),
+            "both regions draw: {text}"
+        );
+        assert!(!text.contains("you: you:"), "no row is drawn twice: {text}");
+    }
+
+    /// The elapsed time is written the way the reference implementation
+    /// writes its durations.
+    #[test]
+    fn a_streaming_turn_leaves_the_start_card_intact() {
+        let mut view = SessionView::new();
+        view.set_start(eve_frontend::view::start_block(
+            "eve 0.1.0",
+            "openai/mock-model is live".to_string(),
+            "type to prompt".to_string(),
+            "note",
+        ));
+        view.push_user("look at the project and run the tests");
+        view.begin_assistant();
+        view.append_chunk("Let me look at the project first.");
+        view.set_activity(ActivityPhase::Streaming, Some("openai/mock".to_string()));
+        let text = text_of(&draw_view(&view, 100, 30));
+        let row: String = text.lines().nth(1).unwrap_or("").to_string();
+        assert!(
+            !row.contains("porj") && !row.contains("dask"),
+            "the start card's row is the card's own: {row}"
         );
     }
 

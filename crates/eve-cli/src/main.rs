@@ -50,6 +50,7 @@ fn usage() -> ! {
         "       eve exec [session-root] [--sandbox off|workspace|read-only] [--] <prompt...>"
     );
     eprintln!("       eve usage [session-root]");
+    eprintln!("       eve report [session-root] [--out <file>]");
     eprintln!("       eve fanout <session-root> <workers> <task words...>");
     eprintln!("       eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b]");
     eprintln!(
@@ -255,6 +256,17 @@ fn main() {
             }
             run_usage(Path::new(&dir.unwrap_or_else(|| ".eve-chat".to_string())));
         }
+        CommandId::Report => {
+            let rest: Vec<String> = args.collect();
+            let (dir, out) = match rest.as_slice() {
+                [] => (".eve-chat".to_string(), None),
+                [dir] if dir != "--out" => (dir.clone(), None),
+                [flag, path] if flag == "--out" => (".eve-chat".to_string(), Some(path.clone())),
+                [dir, flag, path] if flag == "--out" => (dir.clone(), Some(path.clone())),
+                _ => usage(),
+            };
+            run_report(Path::new(&dir), out.as_deref());
+        }
         CommandId::Models => {
             let rest: Vec<String> = args.collect();
             let (provider, force_refresh) = match rest
@@ -342,7 +354,6 @@ fn main() {
         | CommandId::Loadout
         | CommandId::Tools
         | CommandId::Status
-        | CommandId::Report
         | CommandId::Styles
         | CommandId::New
         | CommandId::Name
@@ -2220,7 +2231,13 @@ fn run_tui(root: &Path) {
         eprintln!("{error}");
         std::process::exit(1);
     });
-    let mut chat = session::ChatSession::open_fullscreen(root, live).unwrap_or_else(|error| {
+    let regular = session::ChatSession::read_tui_mode().0;
+    let mut chat = if regular {
+        session::ChatSession::open_regular(root, live)
+    } else {
+        session::ChatSession::open_fullscreen(root, live)
+    }
+    .unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(1);
     });
@@ -3241,6 +3258,68 @@ fn run_usage(root: &Path) {
     }
 }
 
+/// `eve report [session-root] [--out <file>]`: renders the settled
+/// state of a finished run as static text: the header, the transcript,
+/// the calls with their measured durations, the results, the approvals
+/// the gate decided, and the spend. The same document `/report` renders
+/// from the live view, read back from the journal instead.
+///
+/// **Pipes stay plain.** Pretty output goes to a terminal or to the
+/// file the operator names, never to a redirected stdout unasked
+/// (`docs/design/plain-cli-v0.md`): a redirected stdout without
+/// `--out` is refused rather than filled, and `--out` refuses to
+/// overwrite.
+fn run_report(root: &Path, out: Option<&str>) {
+    use std::io::IsTerminal;
+    let facts = session::ChatSession::report_facts_for_journal(root).unwrap_or_else(|error| {
+        eprintln!("report: {error}");
+        std::process::exit(1);
+    });
+    let report = crate::report::render_run_report(&facts);
+    match deliver_report_text(&report, out, std::io::stdout().is_terminal()) {
+        Ok(Some(wrote)) => println!("{wrote}"),
+        Ok(None) => print!("{report}"),
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Delivers a rendered report: to the file the operator named, or to
+/// the terminal. A redirected stdout without `--out` is refused
+/// rather than filled — pretty output never goes to a pipe unasked.
+/// The `terminal` parameter is the caller's own reading: the caller
+/// owns the check, so a test can pin it.
+///
+/// Returns the confirmation to print when a file was written, or
+/// `None` when the caller should print the report itself (terminal).
+fn deliver_report_text(
+    report: &str,
+    out: Option<&str>,
+    terminal: bool,
+) -> Result<Option<String>, String> {
+    if let Some(path) = out {
+        let path = Path::new(path);
+        if path.exists() {
+            return Err(format!(
+                "report: {} already exists, refusing to overwrite",
+                path.display()
+            ));
+        }
+        std::fs::write(path, report.as_bytes())
+            .map_err(|error| format!("report: could not write {}: {error}", path.display()))?;
+        return Ok(Some(format!("report: wrote {}", path.display())));
+    }
+    if !terminal {
+        return Err(
+            "report: a redirected stdout stays plain, so the report goes to a file: use --out <file>"
+                .to_string(),
+        );
+    }
+    Ok(None)
+}
+
 /// `eve models <provider>`: fetches the live catalog, prints ids,
 /// and caches them for the web and headless projections. The wire shape follows the provider
 /// name; an empty stored URL falls back to the documented `https://`
@@ -3394,8 +3473,9 @@ mod login_tests {
 #[cfg(test)]
 mod registry_tests {
     use super::{
-        dollars_per_million_to_micro, extract_overlay_rates, extract_overlay_windows,
-        parse_registry_ids, registry_cache_fresh, registry_url, select_live_provider, session,
+        deliver_report_text, dollars_per_million_to_micro, extract_overlay_rates,
+        extract_overlay_windows, parse_registry_ids, registry_cache_fresh, registry_url,
+        select_live_provider, session,
     };
 
     #[test]
@@ -3546,6 +3626,59 @@ mod registry_tests {
         assert!(select_live_provider(Vec::new(), &[])
             .expect("empty discovery is intentional echo")
             .is_none());
+    }
+
+    #[test]
+    fn a_pipe_without_out_is_refused_not_filled() {
+        let error = deliver_report_text("run report\n", None, false)
+            .expect_err("a redirected stdout gets no report");
+        assert!(
+            error.contains("--out"),
+            "the refusal names the way out: {error}"
+        );
+    }
+
+    #[test]
+    fn a_terminal_without_out_gets_the_report() {
+        assert_eq!(
+            deliver_report_text("run report\n", None, true),
+            Ok(None),
+            "the caller prints the report itself"
+        );
+    }
+
+    #[test]
+    fn out_writes_the_file_and_refuses_to_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "eve-report-delivery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duty| duty.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("run-report.txt");
+        let confirmation =
+            deliver_report_text("run report\n", Some(path.to_str().expect("path")), true)
+                .expect("file delivery works on a pipe too")
+                .expect("a file write confirms");
+        assert!(
+            std::fs::read_to_string(&path).expect("report written") == "run report\n",
+            "the file carries the report"
+        );
+        assert!(
+            confirmation.contains("wrote"),
+            "the caller prints a confirmation"
+        );
+        let error = deliver_report_text("changed\n", Some(path.to_str().expect("path")), true)
+            .expect_err("an existing file is never overwritten");
+        assert!(error.contains("refusing to overwrite"), "{error}");
+        assert!(
+            std::fs::read_to_string(&path).expect("report kept") == "run report\n",
+            "the first report stands"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

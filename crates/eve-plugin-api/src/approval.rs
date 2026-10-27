@@ -479,6 +479,17 @@ pub struct ApprovalRecord {
     pub plugin: Option<PluginId>,
     pub decision: ApprovalDecision,
     pub detail: String,
+    /// What the approval covered: the call's arguments, as the text
+    /// the operator was asked about.
+    ///
+    /// An approval without its scope says only that a tool was
+    /// allowed, which is not the same fact: "allowed `bash/run`" and
+    /// "allowed `bash/run` on *this* command" are different grants,
+    /// and a run report that shows the first where the second
+    /// happened is understating what was approved. The scope is the
+    /// raw argument text, capped — the reader that presents it
+    /// decides how to word it.
+    pub scope: String,
 }
 
 /// A dispatchable grant: the tool and its owning plugin.
@@ -572,12 +583,17 @@ impl ApprovalGate {
     /// grants only through the three allow decisions; all denials are
     /// `Err` and must prevent dispatch.
     pub fn check(&mut self, tool: &str, args: &[u8]) -> Result<ApprovalGrant, ApprovalError> {
+        // The scope every record of this check carries: the arguments
+        // the decision was about. Computed once, here, so all the
+        // records of one check agree on what was being approved.
+        let scope = scope_text(args);
         let Some(entry) = self.catalog.get(tool) else {
             self.record(
                 tool,
                 None,
                 ApprovalDecision::UnknownTool,
                 "no catalog entry",
+                &scope,
             );
             return Err(ApprovalError::UnknownTool {
                 tool: tool.to_string(),
@@ -590,6 +606,7 @@ impl ApprovalGate {
                 Some(&plugin),
                 ApprovalDecision::SchemaRejected,
                 &reason,
+                &scope,
             );
             return Err(ApprovalError::SchemaRejected {
                 tool: tool.to_string(),
@@ -603,6 +620,7 @@ impl ApprovalGate {
                     Some(&plugin),
                     ApprovalDecision::AllowedByPolicy,
                     "policy allow",
+                    &scope,
                 );
                 Ok(ApprovalGrant {
                     tool: tool.to_string(),
@@ -615,6 +633,7 @@ impl ApprovalGate {
                     Some(&plugin),
                     ApprovalDecision::DeniedByPolicy,
                     "policy deny",
+                    &scope,
                 );
                 Err(ApprovalError::Denied {
                     tool: tool.to_string(),
@@ -622,7 +641,7 @@ impl ApprovalGate {
                     reason: "policy denies this tool".to_string(),
                 })
             }
-            PolicyRule::Ask => self.check_ask(tool, &plugin, args),
+            PolicyRule::Ask => self.check_ask(tool, &plugin, args, &scope),
         }
     }
 
@@ -631,6 +650,7 @@ impl ApprovalGate {
         tool: &str,
         plugin: &PluginId,
         args: &[u8],
+        scope: &str,
     ) -> Result<ApprovalGrant, ApprovalError> {
         if self.session_approved.contains(tool) {
             self.record(
@@ -638,6 +658,7 @@ impl ApprovalGate {
                 Some(plugin),
                 ApprovalDecision::AllowedBySession,
                 "session approval",
+                scope,
             );
             return Ok(ApprovalGrant {
                 tool: tool.to_string(),
@@ -650,6 +671,7 @@ impl ApprovalGate {
                 Some(plugin),
                 ApprovalDecision::DeniedHeadless,
                 "no approver installed",
+                scope,
             );
             return Err(ApprovalError::Denied {
                 tool: tool.to_string(),
@@ -666,6 +688,7 @@ impl ApprovalGate {
                     Some(plugin),
                     ApprovalDecision::AllowedByAsk,
                     "approver allowed",
+                    scope,
                 );
                 Ok(ApprovalGrant {
                     tool: tool.to_string(),
@@ -678,6 +701,7 @@ impl ApprovalGate {
                     Some(plugin),
                     ApprovalDecision::DeniedByAsk,
                     "approver refused",
+                    scope,
                 );
                 Err(ApprovalError::Denied {
                     tool: tool.to_string(),
@@ -692,6 +716,7 @@ impl ApprovalGate {
                     Some(plugin),
                     ApprovalDecision::DeniedHookFailed,
                     &detail,
+                    scope,
                 );
                 Err(ApprovalError::Denied {
                     tool: tool.to_string(),
@@ -708,6 +733,7 @@ impl ApprovalGate {
         plugin: Option<&PluginId>,
         decision: ApprovalDecision,
         detail: &str,
+        scope: &str,
     ) {
         let seq = self.next_seq;
         self.next_seq = seq.saturating_add(1);
@@ -717,6 +743,7 @@ impl ApprovalGate {
             plugin: plugin.cloned(),
             decision,
             detail: detail.to_string(),
+            scope: scope.to_string(),
         });
     }
 
@@ -781,4 +808,23 @@ impl ApprovalGate {
     pub fn restore_session_approvals(&mut self, tools: Vec<String>) {
         self.session_approved.extend(tools);
     }
+}
+
+/// The scope of one approval: the call's arguments as text, capped.
+///
+/// The cap keeps a huge argument blob from turning the audit log into
+/// a transcript of every file the session read. The text is lossy on
+/// purpose: an approval's scope is a label, and a label that refused
+/// to exist because the bytes were not UTF-8 would be a missing fact
+/// where a rough one is still a fact.
+fn scope_text(args: &[u8]) -> String {
+    const SCOPE_MAX: usize = 512;
+    let mut out = String::new();
+    for chunk in String::from_utf8_lossy(args).chars() {
+        if out.len() >= SCOPE_MAX {
+            break;
+        }
+        out.push(chunk);
+    }
+    out
 }

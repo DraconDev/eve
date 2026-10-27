@@ -1,6 +1,8 @@
 # Static run report (non-TUI surfaces) — spec
 
-**Status:** spec only; nothing renders this yet.
+**Status:** landed. `/report` renders the live view's settled facts
+and `eve report [session-root] [--out <file>]` renders a finished
+run's journal through the same renderer (`crate::report`).
 
 ## Problem
 

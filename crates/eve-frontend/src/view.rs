@@ -973,6 +973,86 @@ fn result_row_text(header: &str, result: &str, expanded: bool) -> String {
     format!("{header}\n{shown}\n{}", result_marker(hidden))
 }
 
+/// One approval the gate decided, kept for the run report.
+///
+/// The transcript already carries the decision as a system line
+/// (`[approval bash/run: AllowedByAsk — ...]`), and that line is what
+/// the operator reads while the run moves. The report is a different
+/// reading of the same fact: one row per approval, with the tool, the
+/// scope that was asked about, the decision, and the policy source that
+/// produced it. Parsing the line back into those fields would make the
+/// report depend on a wording it does not own, so the fact is kept
+/// structured and the line is drawn from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalFact {
+    /// The tool the approval was about.
+    pub tool: String,
+    /// The scope the approval covered: the command, the path, the
+    /// operation the operator was asked about.
+    pub scope: String,
+    /// The decision, in the gate's own words (`AllowedByAsk`).
+    pub decision: String,
+    /// The detail the gate recorded with the decision.
+    pub detail: String,
+}
+
+/// One call's settled facts, as the run report reads them.
+///
+/// The transcript has one row per call — two calls to the same tool
+/// are two rows — so the report's call rows are these, one per call.
+/// The strip above the transcript is a *summary*: one row per tool,
+/// which is the right shape for a glance and the wrong shape for a
+/// record of what ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallRecord {
+    /// The transcript row the call owns.
+    pub row: usize,
+    /// The tool's name.
+    pub name: String,
+    /// The call's arguments as the row shows them.
+    pub arguments: String,
+    /// How the call ended.
+    pub status: ToolStatus,
+    /// Why it failed, when it failed.
+    pub reason: String,
+    /// How long the call took, measured around the work.
+    pub took: Option<Duration>,
+}
+
+/// One call the executor ran, as the view settles it.
+///
+/// Plain fields, no `eve-cli` import: the view settles its own rows
+/// from the facts the executor hands over, and the executor keeps its
+/// own record. The optional row is the transcript row the call owns;
+/// when the executor knows it, the settle cannot mistake one call for
+/// another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettleRecord {
+    /// The transcript row the call owns, when the executor knows it.
+    pub row: Option<usize>,
+    /// The tool's name.
+    pub name: String,
+    /// Whether the call worked.
+    pub ok: bool,
+    /// Why it failed, when it failed.
+    pub reason: String,
+    /// How long the call took, measured around the work.
+    pub took: Duration,
+}
+
+/// One call's settled result, as the run report reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultFact {
+    /// The call's own header: the tool's name and its arguments.
+    pub header: String,
+    /// The whole result the executor produced.
+    pub text: String,
+    /// The result's length in bytes.
+    pub bytes: usize,
+    /// How many lines the result has.
+    pub lines: usize,
+}
+
 /// One call's settled result, kept beside the transcript row it
 /// belongs to.
 ///
@@ -1595,6 +1675,19 @@ pub struct SessionView {
     /// the whole result, so the chord can redraw the row either way
     /// without asking the executor again.
     results: Vec<CallResult>,
+    /// One record per call, in the order the calls happened.
+    ///
+    /// The strip holds one row per *tool*; this holds one per *call*,
+    /// which is the granularity the transcript has and the granularity
+    /// a report of what ran needs.
+    calls: Vec<CallRecord>,
+    /// The approvals the gate decided, in the order it decided them.
+    ///
+    /// Kept beside the transcript rather than parsed out of it: the
+    /// report reads one row per approval, and a report that had to
+    /// recognise a line's wording to find the fact would break the
+    /// moment the wording changed.
+    approvals: Vec<ApprovalFact>,
     /// Whether the results are drawn expanded.
     ///
     /// One flag for every result, like the reference implementation's
@@ -1978,6 +2071,8 @@ impl Default for SessionView {
             start: None,
             tools: Vec::new(),
             results: Vec::new(),
+            calls: Vec::new(),
+            approvals: Vec::new(),
             results_expanded: false,
             activity: None,
             queued: Vec::new(),
@@ -2994,6 +3089,100 @@ impl SessionView {
         });
     }
 
+    /// Records an approval the gate decided, and draws it.
+    ///
+    /// The transcript line is the same text the session has always
+    /// pushed, so the running surface and the pipe see no change; the
+    /// structured fact is what the run report reads. `scope` is the
+    /// call the approval was about (the command, the path), and
+    /// `decision` is the gate's own word for the verdict
+    /// (`AllowedByAsk`, `DeniedByPolicy`).
+    pub fn push_approval(&mut self, tool: &str, scope: &str, decision: &str, detail: &str) {
+        self.record_approval(tool, scope, decision, detail);
+        self.push_system(&format!("[approval {tool}: {decision} — {detail}]"));
+    }
+
+    /// Records an approval the gate decided, without drawing it.
+    ///
+    /// A denial is shown as the assistant line the loop journals plus
+    /// the error — a second system line saying the same thing would be
+    /// the transcript arguing with itself. The report still reads the
+    /// fact, because a run that was refused is a run that happened.
+    pub fn record_approval(&mut self, tool: &str, scope: &str, decision: &str, detail: &str) {
+        self.approvals.push(ApprovalFact {
+            tool: tool.to_string(),
+            scope: scope.to_string(),
+            decision: decision.to_string(),
+            detail: detail.to_string(),
+        });
+    }
+
+    /// The approvals the gate decided, in order.
+    pub fn approvals(&self) -> &[ApprovalFact] {
+        &self.approvals
+    }
+
+    /// The result text as a row draws it when it is **collapsed**: the
+    /// preview and, when something is hidden, the marker.
+    ///
+    /// The report collapses a result by the same rule the row uses, so
+    /// it calls this rather than carrying its own copy of the policy:
+    /// two copies of a collapse rule are two rules, and the report
+    /// would eventually disagree with the screen about what the
+    /// operator was shown.
+    pub fn collapsed_result_text(header: &str, result: &str) -> String {
+        result_row_text(header, result, false)
+    }
+
+    /// Settles one call the executor ran: its own row, its own
+    /// outcome, its own duration.
+    ///
+    /// The executor's record carries the full facts — the call's own
+    /// row is found by matching the call when it has one, and by the
+    /// transcript row when it does not. A call the loop never
+    /// dispatched (no durable id) still settles its row: the row is
+    /// part of the transcript whether or not the journal has a frame
+    /// for it.
+    pub fn settle_call_record(&mut self, call: &SettleRecord) {
+        let found = match call.row {
+            Some(row) => self.calls.iter_mut().find(|entry| entry.row == row),
+            None => self
+                .calls
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.name == call.name),
+        };
+        let Some(entry) = found else {
+            return;
+        };
+        entry.status = if call.ok {
+            ToolStatus::Done
+        } else {
+            ToolStatus::Failed
+        };
+        entry.reason = call.reason.clone();
+        entry.took = Some(call.took);
+    }
+
+    /// The settled results of the calls, in the order the calls
+    /// happened.
+    ///
+    /// The transcript row carries the *drawn* result — the preview and
+    /// its marker, or the whole thing — and this carries the whole
+    /// result, so the report can say how much there was to say and
+    /// apply the same collapse policy the row applies.
+    pub fn call_results(&self) -> Vec<ResultFact> {
+        self.results
+            .iter()
+            .map(|entry| ResultFact {
+                header: entry.header.clone(),
+                bytes: entry.text.len(),
+                lines: entry.text.trim_end_matches('\n').lines().count(),
+                text: entry.text.clone(),
+            })
+            .collect()
+    }
+
     /// The greeting the session opened with, if it opened with one.
     pub fn start(&self) -> Option<&StartBlock> {
         self.start.as_ref()
@@ -3044,7 +3233,77 @@ impl SessionView {
             role: Role::Call,
             text,
         });
-        self.lines.len() - 1
+        let row = self.lines.len() - 1;
+        self.calls.push(CallRecord {
+            row,
+            name: name.to_string(),
+            arguments: arguments.to_string(),
+            status: ToolStatus::Pending,
+            reason: String::new(),
+            took: None,
+        });
+        row
+    }
+
+    /// Settles one call row: how it ended, why it failed, and how long
+    /// it took.
+    ///
+    /// The row is the call's own, so two calls to the same tool settle
+    /// separately — which is the difference between a record of what
+    /// ran and a summary of what was used.
+    pub fn settle_call(
+        &mut self,
+        row: usize,
+        status: ToolStatus,
+        reason: &str,
+        took: Option<Duration>,
+    ) {
+        let Some(call) = self.calls.iter_mut().find(|call| call.row == row) else {
+            return;
+        };
+        call.status = status;
+        call.reason = reason.to_string();
+        call.took = took;
+    }
+
+    /// Settles one call row from its journaled run fact: the arguments
+    /// the journal did not carry at admission, plus the outcome.
+    ///
+    /// The admission frame carries the tool's name but not its
+    /// arguments, so a replayed row starts with an empty argument
+    /// string. The run fact carries what the call acted on, and the
+    /// row is updated to say it — otherwise a resumed session would
+    /// show a transcript of bare tool names where the recorded
+    /// session showed what each call did.
+    pub fn settle_call_fact(
+        &mut self,
+        row: usize,
+        arguments: &str,
+        status: ToolStatus,
+        reason: &str,
+        took: Option<Duration>,
+    ) {
+        let Some(call) = self.calls.iter_mut().find(|call| call.row == row) else {
+            return;
+        };
+        if !arguments.is_empty() {
+            call.arguments = arguments.to_string();
+            // The line draws what the row says: a resumed row that
+            // learned its arguments re-renders its own text, so the
+            // transcript reads like the recorded session.
+            let text = format!("{}  {arguments}", call.name);
+            if let Some(line) = self.lines.get_mut(call.row) {
+                line.text = text;
+            }
+        }
+        call.status = status;
+        call.reason = reason.to_string();
+        call.took = took;
+    }
+
+    /// The settled calls, in the order they happened.
+    pub fn calls(&self) -> &[CallRecord] {
+        &self.calls
     }
 
     /// Attaches a settled result to the call row at `row`.
@@ -3376,6 +3635,13 @@ impl SessionView {
         self.re_stick();
         self.lines.clear();
         self.tools.clear();
+        // The per-call rows and the approval facts belong to the lines
+        // they were recorded with, the same way the results do: a row
+        // that outlived its line would be a call the transcript no
+        // longer shows, and a replay that rebuilt the lines without
+        // clearing these would double every fact.
+        self.calls.clear();
+        self.approvals.clear();
         // The results belong to the rows they were attached to, and
         // the rows are gone: a result that outlived its row would be
         // a reply the transcript no longer shows.

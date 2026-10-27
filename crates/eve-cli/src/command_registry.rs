@@ -1017,9 +1017,13 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandId::Report,
             &[],
             CommandCategory::Session,
-            CommandSurface::Session,
+            // Both surfaces on purpose: the shell form reads any
+            // finished run's journal, and the session form reads
+            // *this* run's settled view — the one the operator is
+            // looking at when they ask what happened.
+            CommandSurface::Both,
             "print a static report of the settled run",
-            "/report",
+            "eve report [session-root] [--out <file>]",
         ),
         spec(
             CommandId::Styles,

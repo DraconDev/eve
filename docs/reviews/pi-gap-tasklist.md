@@ -379,7 +379,7 @@ with provenance.
 
 **What Eve does.** The shipped binary's own `--help` prints 57 commands,
 each tagged with a surface. Counted from that output: **22 are
-`surface=argv`, 7 are `surface=argv+session`, 28 are `surface=session`**.
+`surface=argv`, 8 are `surface=argv+session`, 27 are `surface=session`**.
 The 22 argv-only commands are `/plugin`, `/skills`, `/auth`,
 `/logout`, `/models`, `/chat`, `/cmd`, `/eval`, `/events`, `/exec`,
 `/fleet`, `/goals`, `/list`, `/queue`, `/replay`, `/run`, `/steer`,

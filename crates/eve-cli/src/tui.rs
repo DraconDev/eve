@@ -23,11 +23,11 @@ use std::time::Duration;
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
 use ratatui::Terminal;
 
-use crate::session::{ChatSession, TurnPump};
+use crate::session::{ChatSession, Surface, TurnPump};
 use eve_frontend::view::{InputKey, SessionView};
 use eve_tui::render::PromptZone;
 
@@ -134,21 +134,31 @@ impl TurnPump for CrosstermPump {
 /// and `ESC ] 133 ; B` plus `ESC ] 133 ; C` closes it. The sequences
 /// are zero-width directives — the cursor is saved and restored
 /// around the one positioning write, so the caret never moves.
+///
+/// The regular surface does not emit them: per-frame markers on the
+/// main screen corrupted the grid of the tmux this was measured
+/// against, while the fullscreen surface stayed clean across every
+/// capture. Scrollback readability there comes from the exit print
+/// instead.
 fn emit_prompt_zones(zones: &[PromptZone]) -> Result<(), String> {
     use std::io::Write;
-    let mut stdout = std::io::stdout();
+    // One write for all zones: the bytes are well-formed either way,
+    // but a burst of tiny writes multiplies the scheduler interleavings
+    // the terminal has to survive, and a zone marker split across a
+    // flush boundary is exactly the kind of thing a grid gets wrong.
+    let mut out = String::new();
     for zone in zones {
-        crossterm::queue!(
-            stdout,
-            crossterm::cursor::SavePosition,
-            crossterm::cursor::MoveTo(0, zone.top),
-            crossterm::style::Print("\x1b]133;A\x07"),
-            crossterm::cursor::MoveTo(0, zone.bottom),
-            crossterm::style::Print("\x1b]133;B\x07\x1b]133;C\x07"),
-            crossterm::cursor::RestorePosition
-        )
-        .map_err(|error| format!("the prompt zones could not be written: {error}"))?;
+        out.push_str("\x1b7");
+        out.push_str(&format!("\x1b[{};1H", zone.top.saturating_add(1)));
+        out.push_str("\x1b]133;A\x07");
+        out.push_str(&format!("\x1b[{};1H", zone.bottom.saturating_add(1)));
+        out.push_str("\x1b]133;B\x07\x1b]133;C\x07");
+        out.push_str("\x1b8");
     }
+    let mut stdout = std::io::stdout();
+    stdout
+        .write_all(out.as_bytes())
+        .map_err(|error| format!("the prompt zones could not be written: {error}"))?;
     stdout
         .flush()
         .map_err(|error| format!("the prompt zones could not be flushed: {error}"))
@@ -157,12 +167,44 @@ fn emit_prompt_zones(zones: &[PromptZone]) -> Result<(), String> {
 ///
 /// Returns whether every turn that ran succeeded, the same answer the
 /// plain loop gives, so the two surfaces report the same run.
+/// Prepares the surface for its first frame.
+///
+/// The regular surface draws on the main screen, where the cells
+/// behind the frame are the shell's, not blank. Ratatui writes only
+/// what differs from the previous buffer, and a space in the default
+/// style differs from *nothing*, so on the first frame every gap in a
+/// row keeps whatever the shell left there -- the start board's prose
+/// came out interleaved with the prompt line it was drawn over
+/// ("ask how to useporjextend Eve"). Clearing once at startup resets
+/// the back buffer, which makes the first draw write every cell; the
+/// buffers then describe the real screen and later frames can skip
+/// what genuinely did not change.
+///
+/// The alternate screen does not need this: entering it is already a
+/// blank screen, and clearing it would flash the operator's previous
+/// content away for nothing.
+fn prepare_surface<B: Backend>(terminal: &mut Terminal<B>, fullscreen: bool) -> Result<(), String> {
+    if fullscreen {
+        return Ok(());
+    }
+    terminal
+        .clear()
+        .map_err(|error| format!("the surface could not be cleared: {error}"))
+}
+
 pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
     // The guard restores the terminal on every exit path — clean
     // return, error, or panic — so an operator is never left in raw
     // mode on a machine they do not own.
-    let mut guard = eve_tui::term::guard_stdout()
-        .map_err(|error| format!("the terminal surface needs a terminal: {error}"))?;
+    let mut guard = if chat.surface() == Surface::Regular {
+        // No alternate screen, no mouse capture: the terminal's own
+        // scrollback holds the transcript, and selection and the
+        // wheel stay the terminal's.
+        eve_tui::term::guard_stdout_regular()
+    } else {
+        eve_tui::term::guard_stdout()
+    }
+    .map_err(|error| format!("the terminal surface needs a terminal: {error}"))?;
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = match Terminal::new(backend) {
         Ok(terminal) => terminal,
@@ -172,6 +214,15 @@ pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
         }
     };
     let roles = load_roles();
+    // Prompt zones go out on the fullscreen surface only: the regular
+    // surface keeps the main screen's bytes to what the frame draws,
+    // and scrollback readability there comes from the exit print
+    // instead.
+    let fullscreen = chat.surface() == Surface::Fullscreen;
+    if let Err(error) = prepare_surface(&mut terminal, fullscreen) {
+        guard.restore();
+        return Err(error);
+    }
     // The completion list is this surface's shape: a `/` is typed and
     // the list under the caret completes it, rather than a modal that
     // swallows the keystroke. The plain line surface leaves the
@@ -198,7 +249,9 @@ pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
             let _ = terminal.draw(|frame| {
                 zones = eve_tui::render::draw_in(frame, view, frame.area(), &roles);
             });
-            let _ = emit_prompt_zones(&zones);
+            if fullscreen {
+                let _ = emit_prompt_zones(&zones);
+            }
         }
         let event = match event::poll(IDLE_TICK) {
             Ok(true) => {
@@ -217,7 +270,9 @@ pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
                         let _ = terminal.draw(|frame| {
                             zones = eve_tui::render::draw_in(frame, view, frame.area(), &roles);
                         });
-                        let _ = emit_prompt_zones(&zones);
+                        if fullscreen {
+                            let _ = emit_prompt_zones(&zones);
+                        }
                     };
                     chat.poll_commands(&mut draw, &mut pump);
                 }
@@ -248,7 +303,9 @@ pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
                 let _ = terminal.draw(|frame| {
                     zones = eve_tui::render::draw_in(frame, view, frame.area(), &roles);
                 });
-                let _ = emit_prompt_zones(&zones);
+                if fullscreen {
+                    let _ = emit_prompt_zones(&zones);
+                }
             };
             chat.handle_input_with_pump(input, &mut draw, &mut pump)
         };
@@ -257,7 +314,41 @@ pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
         }
     }
     guard.restore();
+    if chat.surface() == Surface::Regular {
+        // The run lived on the main screen, so park the cursor on the
+        // last row first: the caret is wherever the composer left it,
+        // and printing from there would overwrite the frame. Each
+        // line printed from the last row scrolls instead, so the
+        // transcript lands in the scrollback and the shell prompt
+        // comes back on a clean line.
+        use std::io::Write;
+        let size = terminal
+            .size()
+            .map_err(|error| format!("the terminal size is unavailable: {error}"))?;
+        let mut stdout = std::io::stdout();
+        let _ = crossterm::execute!(
+            stdout,
+            crossterm::cursor::MoveTo(0, size.height.saturating_sub(1))
+        );
+        let _ = stdout.flush();
+        print!("{}", transcript_text(&chat.view));
+    }
     Ok(!chat.run_failed())
+}
+
+/// The transcript as plain tagged lines, for the regular surface's
+/// exit print: one `you:` / `eve:` / `sys:` line per entry, wrapped
+/// continuation rows bare at column 0 — the transcript as the
+/// transcript reads it, with no escape sequences, so scrollback stays
+/// text.
+fn transcript_text(view: &SessionView) -> String {
+    let mut out = String::new();
+    for line in view.lines() {
+        out.push_str(line.role.tag());
+        out.push_str(&line.text);
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -288,6 +379,85 @@ mod tests {
             input_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT)),
             Some(InputKey::Up),
             "a shifted up is still the caret"
+        );
+    }
+
+    /// The regular surface's first frame writes every cell.
+    ///
+    /// This is the invariant the start board broke on the main screen:
+    /// the surface draws over the shell's cells, and ratatui emits only
+    /// what differs from the previous buffer -- a space in the default
+    /// style equals a fresh buffer's cell, so the gaps inside a row
+    /// were never written and the prompt text behind them showed
+    /// through ("ask how to useporjextend Eve"). The fix is the
+    /// one-time clear in `prepare_surface`, the same function `run`
+    /// calls, so removing the clear from the production path fails
+    /// this test.
+    #[test]
+    fn the_first_regular_frame_repaints_the_cells_behind_it() {
+        use ratatui::backend::TestBackend;
+
+        // A screen the shell already wrote to: the start board's prose
+        // gaps are exactly these cells.
+        let mut terminal = Terminal::new(TestBackend::with_lines([
+            "stale shell line",
+            "stale shell line",
+        ]))
+        .expect("an in-memory terminal");
+        // The production path, not a copy of it.
+        prepare_surface(&mut terminal, false).expect("the surface is prepared");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                frame.render_widget(ratatui::widgets::Paragraph::new("ok"), area);
+            })
+            .expect("the frame draws");
+        let backend = terminal.backend();
+        let buffer = backend.buffer();
+        assert_eq!(buffer[(0, 0)].symbol(), "o", "the drawn text is there");
+        assert_eq!(
+            buffer[(2, 0)].symbol(),
+            " ",
+            "the cell beside it is written, not left showing the shell's text"
+        );
+    }
+
+    /// The fullscreen surface never clears: entering the alternate
+    /// screen is already a blank screen, and clearing would flash the
+    /// operator's previous content away for nothing.
+    #[test]
+    fn the_fullscreen_surface_does_not_clear_the_screen() {
+        use ratatui::backend::TestBackend;
+
+        let mut terminal = Terminal::new(TestBackend::with_lines([
+            "previous content",
+            "previous content",
+        ]))
+        .expect("an in-memory terminal");
+        prepare_surface(&mut terminal, true).expect("the surface is prepared");
+        let backend = terminal.backend();
+        let buffer = backend.buffer();
+        assert_eq!(
+            buffer[(0, 0)].symbol(),
+            "p",
+            "the alternate screen keeps what was there; entering it is the blank"
+        );
+    }
+
+    /// The regular surface's exit print is the transcript as plain
+    /// tagged lines: one tagged row per entry, no escape sequences.
+    /// Scrollback keeps what the session said, and a pipe stays a
+    /// pipe because no escape is ever written.
+    #[test]
+    fn the_exit_print_is_the_transcript_as_tagged_lines() {
+        let mut view = SessionView::new();
+        view.push_user("run the tests");
+        view.begin_assistant();
+        view.append_chunk("done");
+        assert_eq!(
+            transcript_text(&view),
+            "you: run the tests\neve: done\n",
+            "role tags, plain text, one line per entry"
         );
     }
 }

@@ -215,6 +215,57 @@ pub fn guard_stdout() -> Result<TerminalGuard, String> {
     TerminalGuard::enter(enter_stdout, leave_stdout)
 }
 
+/// The regular surface's enter list: raw mode only.
+///
+/// No alternate screen, so the terminal's own scrollback holds the
+/// transcript. No mouse capture, so selection and the wheel stay the
+/// terminal's: a regular surface that captured the mouse would hand
+/// the operator a screen they can neither select from nor scroll.
+/// One step, so there is nothing to roll back past raw mode itself.
+pub fn enter_steps_regular() -> Vec<TerminalStep> {
+    vec![("raw mode", || {
+        crossterm::terminal::enable_raw_mode()
+            .map_err(|error| format!("raw mode unavailable: {error}"))
+    })]
+}
+
+/// The regular surface's leave list: raw mode only.
+///
+/// **Only what it took.** The regular surface enters raw mode and
+/// nothing else -- no alternate screen, no mouse capture -- so its
+/// teardown restores exactly that. Releasing a mouse capture or
+/// leaving an alternate screen the surface never entered is not a
+/// harmless no-op: those modes may belong to an enclosing program,
+/// and taking them away on the way out breaks the caller's terminal
+/// state. A surface that hands the terminal back the way it found it
+/// is the whole contract of the regular mode.
+pub fn leave_steps_regular() -> Vec<TerminalStep> {
+    vec![("cooked mode", || {
+        crossterm::terminal::disable_raw_mode()
+            .map_err(|error| format!("cooked mode unavailable: {error}"))
+    })]
+}
+
+/// Leaves raw mode, and only raw mode. Idempotent: running it twice
+/// is safe, and it is safe on a terminal that was never in raw mode.
+pub fn leave_stdout_regular() {
+    for (_, step) in leave_steps_regular() {
+        let _ = step();
+    }
+}
+
+/// Enters raw mode for the regular surface and hands back the guard
+/// that will leave it. Teardown is [`leave_stdout_regular`]: the
+/// surface restores the raw mode it acquired and leaves the mouse
+/// capture and alternate screen alone, because it never took them.
+pub fn guard_stdout_regular() -> Result<TerminalGuard, String> {
+    TerminalGuard::enter(enter_stdout_regular, leave_stdout_regular)
+}
+
+fn enter_stdout_regular() -> Result<(), String> {
+    crossterm::terminal::enable_raw_mode().map_err(|error| format!("raw mode unavailable: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +363,23 @@ mod tests {
         );
     }
 
+    /// The regular surface enters raw mode and nothing else.
+    ///
+    /// An alternate screen would take the transcript out of the
+    /// scrollback the mode exists to keep, and a mouse capture would
+    /// take selection and the wheel with it. So the regular list is
+    /// one step, and the test pins the count, not merely the absence:
+    /// a second step added here would silently re-take what the mode
+    /// promises to leave alone.
+    #[test]
+    fn the_regular_surface_enters_raw_mode_only() {
+        let enter: Vec<&str> = enter_steps_regular()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(enter, vec!["raw mode"]);
+    }
+
     #[test]
     fn restoring_a_terminal_that_was_never_entered_is_harmless() {
         // The real teardown must tolerate being called on a terminal
@@ -319,6 +387,39 @@ mod tests {
         // defensively, and a panic there would be the worst possible
         // time to find out.
         leave_stdout();
+    }
+
+    /// The regular surface's teardown restores only what it took.
+    ///
+    /// The regular surface enters raw mode and nothing else, so its
+    /// teardown is raw mode and nothing else. Releasing a mouse
+    /// capture or leaving an alternate screen it never entered is not
+    /// a harmless no-op: those modes can belong to an enclosing
+    /// program, and the surface handing the terminal back broken is
+    /// worse than the surface never taking it.
+    #[test]
+    fn the_regular_teardown_restores_only_the_raw_mode_it_took() {
+        let leave: Vec<&str> = leave_steps_regular()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            leave,
+            vec!["cooked mode"],
+            "raw mode is the only thing the regular surface changes"
+        );
+        let enter: Vec<&str> = enter_steps_regular()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(enter, vec!["raw mode"], "and raw mode is what it takes");
+        // The full teardown is a different list, and the regular one
+        // must not be it: the names pin which steps exist at all.
+        let full: Vec<&str> = leave_steps().into_iter().map(|(name, _)| name).collect();
+        assert!(
+            !full.contains(&"mouse capture") || leave.len() < full.len(),
+            "the regular teardown is strictly smaller than the full one"
+        );
     }
 
     /// The teardown releases mouse capture, before anything else.

@@ -458,6 +458,14 @@ impl Disposable for ShareHandle {
 
 pub(crate) struct ChatExecutor {
     calls: Rc<RefCell<Vec<CallSummary>>>,
+    /// The transcript row each in-flight call owns, by durable call id.
+    ///
+    /// The dispatcher reserves the row when the call is admitted and
+    /// the executor learns it when the loop runs, so the settle joins
+    /// the row — not a name, which two calls to the same tool would
+    /// share. Shared the same way `last_output` is: the executor has
+    /// no view and the session has no view into it.
+    rows: Rc<RefCell<std::collections::HashMap<String, usize>>>,
     limits: Rc<RefCell<ShellLimits>>,
     last_output: Rc<RefCell<Vec<u8>>>,
     /// Why the last call failed, in the executor's own words.
@@ -505,7 +513,7 @@ impl eve_loop::ToolExecutor for ChatExecutor {
     /// that never moves.
     fn execute_with_live(
         &mut self,
-        _ctx: &eve_loop::ExecutorCtx,
+        ctx: &eve_loop::ExecutorCtx,
         name: &str,
         args: &[u8],
         live: &mut dyn FnMut() -> bool,
@@ -516,7 +524,7 @@ impl eve_loop::ToolExecutor for ChatExecutor {
         self.last_output.borrow_mut().clear();
         self.last_failure.borrow_mut().take();
         self.applied_edits.borrow_mut().clear();
-        let outcome = self.run_call(name, args, live);
+        let outcome = self.run_call(ctx, name, args, live);
         if let Err(error) = &outcome {
             *self.last_failure.borrow_mut() = Some(failure_reason(error));
         }
@@ -531,6 +539,7 @@ impl ChatExecutor {
     /// call failed is recorded in one place, whatever arm refused it.
     fn run_call(
         &mut self,
+        ctx: &eve_loop::ExecutorCtx,
         name: &str,
         args: &[u8],
         live: &mut dyn FnMut() -> bool,
@@ -542,10 +551,27 @@ impl ChatExecutor {
         // — settles through here, so the record is made once.
         let started = std::time::Instant::now();
         let outcome = self.run_call_inner(name, args, live);
+        let reason = match &outcome {
+            Ok(_) => String::new(),
+            Err(error) => failure_reason(error),
+        };
+        // The dispatcher reserved this call's transcript row under its
+        // durable id: the settle joins the row, not a name, so two
+        // calls to the same tool settle separately. The reservation is
+        // consumed — a row settles once — and a call the loop never
+        // dispatched (no id) keeps the name fallback.
+        let row = ctx
+            .call()
+            .and_then(|call| self.rows.borrow_mut().remove(call.as_str()));
         self.calls.borrow_mut().push(CallSummary {
             name: name.to_string(),
             ok: outcome.is_ok(),
             took: started.elapsed(),
+            call: ctx.call().map(|call| call.as_str().to_string()),
+            subject: crate::callargs::subject(name, args),
+            arguments: crate::callargs::detail(args, CALL_ARGS_MAX).unwrap_or_default(),
+            reason,
+            row,
         });
         outcome
     }
@@ -1220,6 +1246,20 @@ pub(crate) struct CallSummary {
     pub(crate) ok: bool,
     /// How long the call took.
     pub(crate) took: std::time::Duration,
+    /// The durable call id, when the loop dispatched this call.
+    ///
+    /// The id is what joins the settled call to the journal's own
+    /// call frames, so a report read from disk and a report read from
+    /// the screen talk about the same call.
+    pub(crate) call: Option<String>,
+    /// What the call acted on: the path, the command, the subject.
+    pub(crate) subject: String,
+    /// The call's arguments as the transcript row shows them.
+    pub(crate) arguments: String,
+    /// Why the call failed, when it failed.
+    pub(crate) reason: String,
+    /// The transcript row the call owns, when the dispatcher knows it.
+    pub(crate) row: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -3727,6 +3767,10 @@ pub(crate) struct ChatSession {
     /// names that surface's keys.
     surface: Surface,
     calls: Rc<RefCell<Vec<CallSummary>>>,
+    /// The transcript row each dispatched call owns, by durable call
+    /// id. Reserved at dispatch, read at settle: the row map is how a
+    /// settle joins its row without a shared name.
+    call_rows: Rc<RefCell<std::collections::HashMap<String, usize>>>,
     root: PathBuf,
     /// Shared shell bounds (see [`ShellLimits`]).
     shell_limits: Rc<RefCell<ShellLimits>>,
@@ -3882,6 +3926,16 @@ pub(crate) struct ChatSession {
     /// on `&mut self`, which is the shape `handle_input_with_pump`
     /// needs at the point `Esc` arrives.
     pending_fanout: Option<PendingFanout>,
+    /// When the last run settled, in milliseconds since the epoch.
+    ///
+    /// The report's header dates the run, and a run's date is a fact
+    /// about when it ended — not a clock read at render time, which
+    /// would date every report the moment it was asked for.
+    run_settled_at: Option<u64>,
+    /// How far the run-fact drain has read the approval log.
+    approval_cursor: usize,
+    /// How far the run-fact drain has read the executor's call records.
+    call_cursor: usize,
     #[cfg(test)]
     /// Number of deliberate real-root reopen failures for restore
     /// rollback tests. Production has no fault-injection state.
@@ -3905,6 +3959,9 @@ pub(crate) enum Surface {
     Plain,
     /// The fullscreen terminal surface.
     Fullscreen,
+    /// The regular terminal surface: the fullscreen frame on the main
+    /// screen, so the terminal's own scrollback holds the transcript.
+    Regular,
 }
 
 impl Surface {
@@ -3914,7 +3971,7 @@ impl Surface {
             Self::Plain => {
                 "type to prompt · / commands · Tab completes · ↑ history · Esc interrupts a turn · /quit or Ctrl+D to leave · `y`/`n` approves"
             }
-            Self::Fullscreen => {
+            Self::Fullscreen | Self::Regular => {
                 "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Esc interrupts a turn · Ctrl+D leaves · `y`/`n` approves"
             }
         }
@@ -3932,6 +3989,11 @@ impl ChatSession {
         Self::open_for(root, live, Surface::Fullscreen)
     }
 
+    /// Open a session for the regular terminal surface.
+    pub(crate) fn open_regular(root: &Path, live: Option<LiveProvider>) -> Result<Self, String> {
+        Self::open_for(root, live, Surface::Regular)
+    }
+
     /// Open a session for a named surface.
     pub(crate) fn open_for(
         root: &Path,
@@ -3939,6 +4001,8 @@ impl ChatSession {
         surface: Surface,
     ) -> Result<Self, String> {
         let calls: Rc<RefCell<Vec<CallSummary>>> = Rc::new(RefCell::new(Vec::new()));
+        let call_rows: Rc<RefCell<std::collections::HashMap<String, usize>>> =
+            Rc::new(RefCell::new(std::collections::HashMap::new()));
         let queue: Rc<RefCell<VecDeque<ProviderEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
         let shell_limits: Rc<RefCell<ShellLimits>> = Rc::new(RefCell::new(ShellLimits {
             timeout: SHELL_TIMEOUT,
@@ -3953,6 +4017,7 @@ impl ChatSession {
         let project_dir = std::env::current_dir().unwrap_or_else(|_| root.to_path_buf());
         let (destructive_ask, flag_notice) = Self::read_destructive_flag();
         let (completion_rows, completion_rows_notice) = Self::read_completion_rows();
+        let (_tui_regular, tui_mode_notice) = Self::read_tui_mode();
         let (local_plugins, local_plugin_notice) = Self::read_local_plugin_config();
         let project_docs = load_project_docs(&project_dir);
         let sandbox: Rc<RefCell<Sandbox>> = Rc::new(RefCell::new(Sandbox {
@@ -4018,6 +4083,7 @@ impl ChatSession {
             &Self::initial_session_id(),
             &queue,
             &calls,
+            &call_rows,
             &shell_limits,
             &shell_output,
             &last_failure,
@@ -4090,6 +4156,7 @@ impl ChatSession {
             run_failed: false,
             surface,
             calls,
+            call_rows,
             root: root.to_path_buf(),
             project_dir,
             project_docs,
@@ -4125,6 +4192,9 @@ impl ChatSession {
             turn_cancel: std::rc::Rc::new(eve_provider::CancelFlag::new()),
             fanout_stop: eve_fanout::StopFlag::new(),
             pending_fanout: None,
+            run_settled_at: None,
+            approval_cursor: 0,
+            call_cursor: 0,
             #[cfg(test)]
             restore_open_failures: 0,
             #[cfg(test)]
@@ -4134,6 +4204,9 @@ impl ChatSession {
             session.view.push_system(&notice);
         }
         if let Some(notice) = completion_rows_notice {
+            session.view.push_system(&notice);
+        }
+        if let Some(notice) = tui_mode_notice {
             session.view.push_system(&notice);
         }
         if let Some(notice) = local_plugin_notice {
@@ -4373,6 +4446,59 @@ impl ChatSession {
             Ok(config) => (config, None),
             Err(error) => (None, Some(format!("local plugins disabled ({error})"))),
         }
+    }
+
+    /// Whether the terminal surface runs fullscreen or regular: the
+    /// operator's `ui.tui_mode` setting, `fullscreen` by default. An
+    /// unknown value keeps fullscreen and says so, because a surface
+    /// the operator did not ask for is worse than the default they
+    /// know.
+    pub(crate) fn read_tui_mode() -> (bool, Option<String>) {
+        Self::tui_mode_from_file(&eve_config::default_config_path())
+    }
+
+    fn tui_mode_from_file(path: &std::path::Path) -> (bool, Option<String>) {
+        use eve_config::parse_layer;
+        let text = match std::fs::read_to_string(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (false, None);
+            }
+            Err(error) => {
+                return (
+                    false,
+                    Some(format!(
+                        "user config unreadable ({error}); the terminal surface stays fullscreen"
+                    )),
+                );
+            }
+            Ok(text) => text,
+        };
+        let entries = match parse_layer(&text, path) {
+            Err(error) => {
+                return (
+                    false,
+                    Some(format!(
+                        "user config malformed ({error}); the terminal surface stays fullscreen"
+                    )),
+                );
+            }
+            Ok(entries) => entries,
+        };
+        for entry in &entries {
+            if entry.key == "ui.tui_mode" {
+                return match entry.value.trim() {
+                    "regular" => (true, None),
+                    "fullscreen" => (false, None),
+                    other => (
+                        false,
+                        Some(format!(
+                            "ui.tui_mode is not a surface ({other}); the terminal surface stays fullscreen"
+                        )),
+                    ),
+                };
+            }
+        }
+        (false, None)
     }
 
     /// Whether contributed prompt-asset commands may load: the EVE-83
@@ -5169,6 +5295,7 @@ impl ChatSession {
         session: &eve_core::SessionId,
         queue: &Rc<RefCell<VecDeque<ProviderEvent>>>,
         calls: &Rc<RefCell<Vec<CallSummary>>>,
+        call_rows: &Rc<RefCell<std::collections::HashMap<String, usize>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
         shell_output: &Rc<RefCell<Vec<u8>>>,
         last_failure: &Rc<RefCell<Option<String>>>,
@@ -5185,6 +5312,7 @@ impl ChatSession {
             session,
             queue,
             calls,
+            call_rows,
             shell_limits,
             shell_output,
             last_failure,
@@ -5234,6 +5362,7 @@ impl ChatSession {
             &session_id,
             &self.queue,
             &self.calls,
+            &self.call_rows,
             &self.shell_limits,
             &self.shell_output,
             &self.last_failure,
@@ -5259,6 +5388,7 @@ impl ChatSession {
             &session_id,
             &self.queue,
             &self.calls,
+            &self.call_rows,
             &self.shell_limits,
             &self.shell_output,
             &self.last_failure,
@@ -5293,6 +5423,7 @@ impl ChatSession {
         session: &eve_core::SessionId,
         queue: &Rc<RefCell<VecDeque<ProviderEvent>>>,
         calls: &Rc<RefCell<Vec<CallSummary>>>,
+        call_rows: &Rc<RefCell<std::collections::HashMap<String, usize>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
         shell_output: &Rc<RefCell<Vec<u8>>>,
         last_failure: &Rc<RefCell<Option<String>>>,
@@ -5330,6 +5461,7 @@ impl ChatSession {
                 session,
                 queue,
                 calls,
+                call_rows,
                 shell_limits,
                 shell_output,
                 last_failure,
@@ -5368,6 +5500,7 @@ impl ChatSession {
             &self.agent_loop.session_id().clone(),
             queue,
             &self.calls,
+            &self.call_rows,
             &self.shell_limits,
             &self.shell_output,
             &self.last_failure,
@@ -5522,6 +5655,7 @@ impl ChatSession {
             &self.agent_loop.session_id().clone(),
             &queue,
             &self.calls,
+            &self.call_rows,
             &self.shell_limits,
             &self.shell_output,
             &self.last_failure,
@@ -5547,6 +5681,7 @@ impl ChatSession {
         session: &eve_core::SessionId,
         queue: &Rc<RefCell<VecDeque<ProviderEvent>>>,
         calls: &Rc<RefCell<Vec<CallSummary>>>,
+        call_rows: &Rc<RefCell<std::collections::HashMap<String, usize>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
         shell_output: &Rc<RefCell<Vec<u8>>>,
         last_failure: &Rc<RefCell<Option<String>>>,
@@ -5633,6 +5768,7 @@ impl ChatSession {
             },
             ChatExecutor {
                 calls: Rc::clone(calls),
+                rows: Rc::clone(call_rows),
                 limits: Rc::clone(shell_limits),
                 last_output: Rc::clone(shell_output),
                 last_failure: Rc::clone(last_failure),
@@ -5989,6 +6125,15 @@ impl ChatSession {
     /// exits non-zero whether it was driven by a pipe or by a person.
     pub(crate) fn run_failed(&self) -> bool {
         self.run_failed
+    }
+
+    /// Which surface this session was opened for.
+    ///
+    /// The driver reads it to decide the terminal lifecycle: the
+    /// regular surface skips the alternate screen and the mouse
+    /// capture, so the terminal's own scrollback holds the transcript.
+    pub(crate) fn surface(&self) -> Surface {
+        self.surface
     }
 
     /// Record that this run had a failure.
@@ -6606,17 +6751,11 @@ impl ChatSession {
                     // paths agree.
                     self.view.append_chunk(&strip_provider_envelope(&reply));
                 }
-                for call in self.calls.borrow().iter() {
-                    self.view.settle_tool(
-                        &call.name,
-                        if call.ok {
-                            ToolStatus::Done
-                        } else {
-                            ToolStatus::Failed
-                        },
-                        call.took,
-                    );
-                }
+                // The strip and the per-call rows settle together,
+                // and the run facts drain to the journal with them: one
+                // function for every settle path, so a model-turn call
+                // and a host-dispatched call leave the same record.
+                self.sync_tool_strip();
                 true
             }
             Ok(report) => {
@@ -7314,6 +7453,15 @@ impl ChatSession {
         // calls to the same tool are two rows.
         let arguments = crate::callargs::detail(args, CALL_ARGS_MAX).unwrap_or_default();
         let row = self.view.push_call(name, &arguments);
+        // The executor learns the row it owns: the settle joins the
+        // row, not a name, so two calls to the same tool settle
+        // separately and the report's rows are the transcript's rows.
+        // A pending placeholder rides with it — the executor replaces
+        // it with the settled facts when the call lands, so the drain
+        // only reads rows the work actually finished.
+        self.executor_row_map()
+            .borrow_mut()
+            .insert(call_id.to_string(), row);
         self.publish_activity(
             ActivityPhase::Running,
             Some(Self::call_label(name, &subject)),
@@ -7372,6 +7520,16 @@ impl ChatSession {
             Some(record) if record.decision.is_grant() => {
                 let output = self.shell_output.borrow().clone();
                 if output.is_empty() {
+                    // The grant happened even though nothing came back:
+                    // the fact is recorded without a second line, the
+                    // way a denial is, because the failure line below
+                    // already says what the operator reads.
+                    self.view.record_approval(
+                        name,
+                        &record.scope,
+                        &format!("{:?}", record.decision),
+                        &record.detail,
+                    );
                     // The reason is the executor's own: the settle frame
                     // journals it, and the surface used to point at the
                     // journal instead of saying it. Say it.
@@ -7398,13 +7556,21 @@ impl ChatSession {
                 // reply, so the pipe's bytes do not move: the
                 // output is the output, wherever it is read from.
                 self.view.attach_result(row, &output);
-                self.view.push_system(&format!(
-                    "[approval {name}: {:?} — {}]",
-                    record.decision, record.detail
-                ));
+                self.view.push_approval(
+                    name,
+                    &record.scope,
+                    &format!("{:?}", record.decision),
+                    &record.detail,
+                );
                 true
             }
             Some(record) => {
+                self.view.record_approval(
+                    name,
+                    &record.scope,
+                    &format!("{:?}", record.decision),
+                    &record.detail,
+                );
                 let line = format!("denied {name} ({:?}): {}", record.decision, record.detail);
                 self.queue.borrow_mut().extend(
                     vec![ProviderEvent::TextChunk(line.as_bytes().to_vec())]
@@ -7879,10 +8045,100 @@ impl ChatSession {
         KeyResult::redraw()
     }
 
+    /// Journals the run facts that appeared since the last drain: the
+    /// approvals the gate decided, and the calls that settled.
+    ///
+    /// The journal already carries the transcript, the call frames, the
+    /// call outputs and the billed usage. What it did not carry was
+    /// the *duration* of a call and the *verdict* of an approval, and
+    /// a run report reads both
+    /// (`docs/design/run-report-v0.md`). So each fact is journaled
+    /// when it happens, under one schema, and a finished run stays
+    /// reportable after the session that ran it is gone.
+    ///
+    /// The drain is a cursor, not a flag: the approval log and the
+    /// executor's call records are both append-only, so the facts that
+    /// are new are the ones past the last read.
+    ///
+    /// A journal that refuses a fact is reported to the operator and
+    /// the drain does not advance past it: the fact is still owed, and
+    /// a run whose facts cannot be recorded cannot be reported.
+    fn drain_run_facts(&mut self) {
+        let new_approvals: Vec<eve_plugin_api::approval::ApprovalRecord> = self
+            .agent_loop
+            .approval_log()
+            .iter()
+            .skip(self.approval_cursor)
+            .cloned()
+            .collect();
+        let calls: Vec<CallSummary> = self
+            .calls
+            .borrow()
+            .iter()
+            .skip(self.call_cursor)
+            .cloned()
+            .collect();
+        let mut approvals_done = 0usize;
+        let mut calls_done = 0usize;
+        for record in &new_approvals {
+            let scope = record.scope.clone();
+            let fact = eve_loop::RunFact::Approval {
+                tool: record.tool.clone(),
+                scope: scope.clone(),
+                decision: format!("{:?}", record.decision),
+                detail: record.detail.clone(),
+            };
+            if let Err(error) = self.agent_loop.append_run_fact(&fact) {
+                self.view.show_error(&format!(
+                    "approval fact not journaled: {error} (the report will miss it)"
+                ));
+                break;
+            }
+            approvals_done += 1;
+        }
+        for call in &calls {
+            let Some(id) = call.call.clone() else {
+                // A call with no durable id is a call the loop did not
+                // dispatch — a direct executor call from a test or a
+                // plugin — so there is no journal frame to join it to.
+                // It still counts as read: skipping it advances past
+                // it, so the drain does not owe it forever.
+                calls_done += 1;
+                continue;
+            };
+            let fact = eve_loop::RunFact::Call {
+                call: id,
+                tool: call.name.clone(),
+                subject: call.subject.clone(),
+                arguments: call.arguments.clone(),
+                status: if call.ok { "done" } else { "failed" }.to_string(),
+                took_ms: call.took.as_millis() as u64,
+                reason: call.reason.clone(),
+            };
+            if let Err(error) = self.agent_loop.append_run_fact(&fact) {
+                self.view.show_error(&format!(
+                    "call fact not journaled: {error} (the report will miss it)"
+                ));
+                break;
+            }
+            calls_done += 1;
+        }
+        self.approval_cursor += approvals_done;
+        self.call_cursor += calls_done;
+        self.run_settled_at = Some(now_ms());
+    }
+
+    /// The row map the executor settles by: reserved at dispatch,
+    /// read at settle.
+    fn executor_row_map(&self) -> Rc<RefCell<std::collections::HashMap<String, usize>>> {
+        Rc::clone(&self.agent_loop.executor().rows)
+    }
+
     /// Mirrors executor outcomes onto the tool strip (same rows the
     /// model-turn path paints).
     fn sync_tool_strip(&mut self) {
-        for call in self.calls.borrow().iter() {
+        let calls: Vec<CallSummary> = self.calls.borrow().iter().cloned().collect();
+        for call in &calls {
             self.view.settle_tool(
                 &call.name,
                 if call.ok {
@@ -7893,6 +8149,20 @@ impl ChatSession {
                 call.took,
             );
         }
+        // The strip and the report settle together, because the strip
+        // is the report's own glance: the same facts drain to the
+        // journal once, and the same function paints both.
+        for call in &calls {
+            self.view
+                .settle_call_record(&eve_frontend::view::SettleRecord {
+                    row: call.row,
+                    name: call.name.clone(),
+                    ok: call.ok,
+                    reason: call.reason.clone(),
+                    took: call.took,
+                });
+        }
+        self.drain_run_facts();
     }
 
     /// Runs one slash line. Returns [`KeyResult::QUIT`] for the
@@ -8052,7 +8322,7 @@ impl ChatSession {
             CommandId::Loadout => self.cmd_loadout(invocation.args.first().map(String::as_str)),
             CommandId::Tools => self.cmd_tools(),
             CommandId::Status => self.cmd_status(),
-            CommandId::Report => self.cmd_report(),
+            CommandId::Report => self.cmd_report(&invocation.args),
             CommandId::Styles => self.cmd_styles(invocation.args.first().map(String::as_str)),
             // Leaving is a session-level answer, not a view answer:
             // the driver owns the terminal guard and restores it on
@@ -8477,6 +8747,27 @@ pub(crate) fn list_saved_sessions(current: &std::path::Path) -> Vec<SavedSession
 /// still not "live", so the root's newest segment decides. The
 /// opening default is the last resort, for a root that has not written
 /// yet or whose name is not a legal session id.
+/// The newest write under a session root's segments: the honest
+/// available signal for when the run settled. The journal carries no
+/// clock, so the last segment write stands in for the settle instant;
+/// a root with no segments has no signal and says so.
+fn newest_segment_write(root: &Path) -> Option<u64> {
+    let dir = root.join("segments");
+    let entries = std::fs::read_dir(&dir).ok()?;
+    let mut newest: Option<u64> = None;
+    for entry in entries.flatten() {
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duty| duty.as_millis() as u64)
+            .ok()?;
+        newest = Some(newest.map_or(modified, |best: u64| best.max(modified)));
+    }
+    newest
+}
+
 pub(crate) fn live_session_id(root: &Path) -> eve_core::SessionId {
     if let Some(id) = eve_core::segments::live_session_in_dir(&root.join("segments")) {
         return id;
@@ -8530,6 +8821,7 @@ impl ChatSession {
             &plan.session,
             &self.queue,
             &self.calls,
+            &self.call_rows,
             &self.shell_limits,
             &self.shell_output,
             &self.last_failure,
@@ -9195,17 +9487,201 @@ impl ChatSession {
         self.view.push_system(&self.posture_line());
     }
 
-    /// `/report`: print a static report of the settled run.
+    /// `/report`: deliver a static report of the settled run.
     ///
-    /// The transcript, the calls with their measured durations, and
-    /// the spend, as static text: what the fullscreen surface shows
-    /// while the run moves, for the operator who never opens it. The
-    /// renderer reads settled facts, never a clock, so the report
-    /// cannot disagree with the frame (`crate::report`).
-    fn cmd_report(&mut self) {
-        let outcome = if self.run_failed { "failed" } else { "done" };
-        let report = crate::report::render_run_report(&self.view, outcome);
-        self.view.push_system(&report);
+    /// The transcript, the calls with their measured durations, the
+    /// results, the approvals the gate decided, and the spend, as
+    /// static text: what the fullscreen surface shows while the run
+    /// moves, for the operator who never opens it. The renderer reads
+    /// settled facts, never a clock, so the report cannot disagree
+    /// with the frame (`crate::report`).
+    ///
+    /// **The report is not a transcript line.** A generated report in
+    /// the transcript is a report *about* the transcript: the next
+    /// report would carry the last one, and the transcript would grow
+    /// a copy of every report it ever showed. So the report leaves the
+    /// transcript — to the terminal, or to the file the operator
+    /// names. What the operator reads is the report; what the session
+    /// keeps is the run.
+    fn cmd_report(&mut self, args: &[String]) {
+        let out = match self.report_out_path(args) {
+            Ok(out) => out,
+            Err(error) => {
+                self.view.show_error(&error);
+                return;
+            }
+        };
+        let facts = self.report_facts();
+        let report = crate::report::render_run_report(&facts);
+        match self.deliver_report(&report, out.as_deref()) {
+            Ok(delivered) => self.view.push_system(&delivered),
+            Err(error) => self.view.show_error(&error),
+        }
+    }
+
+    /// Where `/report` writes: the file the operator named, or `None`
+    /// for the terminal.
+    ///
+    /// `--out <path>` is the only way to name a file. A bare path is
+    /// not accepted: `/report <path>` could be read as a session id, a
+    /// format, or a path, and a command whose argument means three
+    /// things is a command whose argument is wrong half the time.
+    fn report_out_path(&self, args: &[String]) -> Result<Option<String>, String> {
+        match args.first().map(String::as_str) {
+            None => Ok(None),
+            Some("--out") => match args.get(1) {
+                Some(path) if !path.is_empty() => Ok(Some(path.clone())),
+                _ => Err("report: --out needs a file path".to_string()),
+            },
+            Some(other) => Err(format!(
+                "report: unknown argument {other:?} (use --out <file>)"
+            )),
+        }
+    }
+
+    /// The settled facts of a finished run, read back from its journal.
+    ///
+    /// The same document [`Self::report_facts`] renders from the live
+    /// view, read from disk instead: the transcript rows, the per-call
+    /// outcomes with their measured durations, the approval verdicts,
+    /// the results, and the spend. Two producers, one renderer — so a
+    /// report read from disk and a report read from the screen are the
+    /// same document, and `eve report` on a finished session says what
+    /// `/report` said while it ran.
+    ///
+    /// The outcome is the journal's own reading: a run with an unknown
+    /// (cancelled) settle is `cancelled`, a run with a failed call is
+    /// `failed`, and the rest finished. The session is the live
+    /// session id — the same identity `eve usage` reads — and the
+    /// model is the one with the most billed turns. The settle instant
+    /// is the newest segment write: the journal carries no clock, so
+    /// the last write is the honest available signal for when the run
+    /// ended, and a journal with no segments says nothing settled
+    /// rather than dating itself.
+    pub(crate) fn report_facts_for_journal(root: &Path) -> Result<crate::report::RunFacts, String> {
+        let session = live_session_id(root);
+        let mut view = ChatView::new();
+        let stats = rebuild_view_from_journal(&mut view, root, &session)?;
+        let ledger = crate::summarize_usage(root)?;
+        let outcome = if stats.settled_cancelled > 0 {
+            crate::report::Outcome::Cancelled
+        } else if stats.settled_failed > 0 || stats.admitted_failed > 0 {
+            crate::report::Outcome::Failed
+        } else {
+            crate::report::Outcome::Done
+        };
+        let model = ledger
+            .by_model
+            .iter()
+            .max_by_key(|(_, (turns, _))| *turns)
+            .map(|(name, _)| name.clone())
+            .unwrap_or_default();
+        let settled_at = newest_segment_write(root);
+        let mut facts = crate::report::RunFacts::from_view(&view, outcome, settled_at.unwrap_or(0));
+        facts.settled_at = settled_at;
+        facts.session = session.as_str().to_string();
+        facts.model = model;
+        facts.spend.billed_turns = ledger.turns;
+        facts.spend.tokens_in = ledger.prompt;
+        facts.spend.tokens_out = ledger.completion;
+        facts.spend.cost_micro = ledger.cost_micro;
+        facts.spend.latency_ms = ledger.latency_ms;
+        facts.spend.unpriced_turns = ledger.unpriced;
+        Ok(facts)
+    }
+
+    /// The settled facts this session's report is rendered from.
+    fn report_facts(&self) -> crate::report::RunFacts {
+        let mut facts = crate::report::RunFacts::from_view(
+            &self.view,
+            self.report_outcome(),
+            self.run_settled_at.unwrap_or(now_ms()),
+        );
+        facts.spend.billed_turns = self.usage.turns;
+        facts.spend.latency_ms = self.usage.latency_ms;
+        facts.spend.unpriced_turns = self.usage.unpriced;
+        facts.session = self.session_label();
+        facts
+    }
+
+    /// How the run ended, as the report says it.
+    ///
+    /// A cancelled run is not a failed one and not a done one: the
+    /// operator stopped it, and a report that called that `done` would
+    /// claim the work completed when it did not. The banner is the
+    /// cancellation's own record, so it is read first.
+    fn report_outcome(&self) -> crate::report::Outcome {
+        if matches!(
+            self.view.banner(),
+            Some(eve_frontend::view::Banner::Cancelled(_))
+        ) {
+            return crate::report::Outcome::Cancelled;
+        }
+        if self.run_failed {
+            return crate::report::Outcome::Failed;
+        }
+        crate::report::Outcome::Done
+    }
+
+    /// The session's own name for the report's header: its id, and the
+    /// name the operator gave it when it has one.
+    fn session_label(&self) -> String {
+        let id = self.agent_loop.session_id().as_str().to_string();
+        let name = self
+            .view
+            .status()
+            .map(|status| status.state.session.clone());
+        match name {
+            Some(name) if !name.is_empty() && name != id => format!("{id} ({name})"),
+            _ => id,
+        }
+    }
+
+    /// Delivers the report: to the terminal, or to a file.
+    ///
+    /// **Pipes stay plain.** The line loop's piped bytes are a
+    /// contract (`docs/design/plain-cli-v0.md`), and pretty output is
+    /// not plain output. So a redirected stdout gets no report at all
+    /// unless the operator asked for a file by name: the report goes
+    /// to the terminal, or to `--out <file>`, and nowhere else.
+    ///
+    /// The fullscreen surface owns the terminal's screen, so a report
+    /// written there would smear across the frame. That surface
+    /// delivers to the session's own report file instead, and says
+    /// where it went.
+    fn deliver_report(&self, report: &str, out: Option<&str>) -> Result<String, String> {
+        use std::io::IsTerminal as _;
+        if let Some(path) = out {
+            let path = std::path::Path::new(path);
+            if path.exists() {
+                return Err(format!(
+                    "report: {} already exists, refusing to overwrite",
+                    path.display()
+                ));
+            }
+            std::fs::write(path, report)
+                .map_err(|error| format!("report: could not write {}: {error}", path.display()))?;
+            return Ok(format!("report: wrote {}", path.display()));
+        }
+        if self.surface == Surface::Fullscreen {
+            let path = self.root.join("run-report.txt");
+            std::fs::write(&path, report)
+                .map_err(|error| format!("report: could not write {}: {error}", path.display()))?;
+            return Ok(format!("report: wrote {}", path.display()));
+        }
+        if !std::io::stdout().is_terminal() {
+            return Err(
+                "report: a redirected stdout stays plain, so the report goes to a file: use --out <file>"
+                    .to_string(),
+            );
+        }
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(report.as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(|error| format!("report: could not write to the terminal: {error}"))?;
+        Ok("report: printed".to_string())
     }
 
     /// `/goal` tracks the session-owned goal ledger: bare `/goal`
@@ -10832,6 +11308,7 @@ impl ChatSession {
             &self.agent_loop.session_id().clone(),
             &self.queue,
             &self.calls,
+            &self.call_rows,
             &self.shell_limits,
             &self.shell_output,
             &self.last_failure,
@@ -11116,6 +11593,7 @@ impl ChatSession {
             &entry.id,
             &self.queue,
             &self.calls,
+            &self.call_rows,
             &self.shell_limits,
             &self.shell_output,
             &self.last_failure,
@@ -11381,12 +11859,18 @@ impl ChatSession {
 /// it as the tokens so far and the cost so far.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SessionUsage {
+    /// How many provider rounds were billed.
+    turns: u64,
     /// Prompt tokens billed so far.
     prompt: u64,
     /// Completion tokens billed so far.
     completion: u64,
     /// Cost billed so far, in micro-USD.
     cost_micro: u64,
+    /// Provider latency summed over the billed rounds, in ms.
+    latency_ms: u64,
+    /// How many billed rounds carried no price estimate.
+    unpriced: u64,
     /// The tokens the model was last given: the context's own size.
     ///
     /// A reading of the last round, not a sum: the context is what
@@ -11398,10 +11882,13 @@ struct SessionUsage {
 impl SessionUsage {
     /// Adds one billed round.
     fn add(&mut self, billed: &CallUsage) {
+        self.turns = self.turns.saturating_add(1);
         self.prompt = self.prompt.saturating_add(billed.prompt_tokens);
         self.completion = self.completion.saturating_add(billed.completion_tokens);
-        if let Some(micro) = billed.cost_usd_micro {
-            self.cost_micro = self.cost_micro.saturating_add(micro);
+        self.latency_ms = self.latency_ms.saturating_add(billed.latency_ms);
+        match billed.cost_usd_micro {
+            Some(micro) => self.cost_micro = self.cost_micro.saturating_add(micro),
+            None => self.unpriced = self.unpriced.saturating_add(1),
         }
         self.context_used = billed.prompt_tokens;
     }
@@ -11414,6 +11901,14 @@ struct RebuildStats {
     summaries: usize,
     settled_done: usize,
     settled_failed: usize,
+    /// Terminal outcomes that are neither success nor failure: the
+    /// loop settles a cancelled call as unknown with the reason
+    /// `cancelled`. A crash-orphaned call the reconciler settles is
+    /// outcome-unknown too, but with the reconciler's own reason —
+    /// and that one counts as failed, the way it always has: a process
+    /// that died is not an operator who stopped. The report reads a
+    /// true cancellation as `cancelled`, never as `done`.
+    settled_cancelled: usize,
     /// Admissions with no settle: the previous process died first.
     admitted_failed: usize,
     /// Highest `call-N` sequence seen, for post-resume id seeding.
@@ -11534,6 +12029,7 @@ fn rebuild_view_from_journal(
         summaries: 0,
         settled_done: 0,
         settled_failed: 0,
+        settled_cancelled: 0,
         admitted_failed: 0,
         max_call_seq: 0,
         call_ids: BTreeSet::new(),
@@ -11584,7 +12080,66 @@ fn rebuild_view_from_journal(
             }
             eve_core::EventKind::Custom => {
                 let text = String::from_utf8_lossy(&event.payload);
-                if let Some(note) = text
+                if let Some(body) = text
+                    .strip_prefix(eve_loop::RUN_FACT_SCHEMA)
+                    .and_then(|body| body.strip_prefix('\n'))
+                {
+                    // A run fact: a settled call's duration, or an
+                    // approval the gate decided. The transcript rows
+                    // are already rebuilt from the call frames; the
+                    // fact says how each call ended and what each
+                    // approval covered, so the report reads the same
+                    // document from the journal as from the screen.
+                    match eve_loop::RunFact::parse(body) {
+                        Some(eve_loop::RunFact::Call {
+                            call,
+                            arguments,
+                            status,
+                            took_ms,
+                            reason,
+                            ..
+                        }) => {
+                            if let Some(&row) = call_rows.get(call.as_str()) {
+                                let done = status == "done";
+                                view.settle_call_fact(
+                                    row,
+                                    &arguments,
+                                    if done {
+                                        ToolStatus::Done
+                                    } else {
+                                        ToolStatus::Failed
+                                    },
+                                    &reason,
+                                    Some(std::time::Duration::from_millis(took_ms)),
+                                );
+                            }
+                        }
+                        Some(eve_loop::RunFact::Approval {
+                            tool,
+                            scope,
+                            decision,
+                            detail,
+                        }) => {
+                            if matches!(
+                                decision.as_str(),
+                                "AllowedByPolicy" | "AllowedBySession" | "AllowedByAsk"
+                            ) {
+                                // A grant drew its system line live;
+                                // the replay draws the same line.
+                                view.push_approval(&tool, &scope, &decision, &detail);
+                            } else {
+                                // A denial drew no system line live —
+                                // its assistant line replays from the
+                                // journaled turn — so the replay
+                                // records the fact without drawing one.
+                                view.record_approval(&tool, &scope, &decision, &detail);
+                            }
+                        }
+                        None => {
+                            view.push_system("unrecognised run fact; the report may miss a row");
+                        }
+                    }
+                } else if let Some(note) = text
                     .strip_prefix(USER_NOTE_SCHEMA)
                     .and_then(|body| body.strip_prefix('\n'))
                 {
@@ -11649,9 +12204,20 @@ fn rebuild_view_from_journal(
                     if let Some(seq) = call_seq(&call) {
                         stats.max_call_seq = stats.max_call_seq.max(seq);
                     }
-                    let done = eve_core::segments::terminal_outcome(record.raw_bytes()).is_ok_and(
-                        |outcome| matches!(outcome, eve_core::segments::CallOutcome::Settled),
-                    );
+                    let outcome = eve_core::segments::terminal_outcome(record.raw_bytes()).ok();
+                    let done = matches!(outcome, Some(eve_core::segments::CallOutcome::Settled));
+                    // The reason tells a stop apart from a death: the
+                    // loop journals `cancelled` for the first and the
+                    // reconciler its own reason for the second, under
+                    // the same outcome code.
+                    let reason = event
+                        .payload
+                        .get(4..)
+                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                        .unwrap_or_default();
+                    let cancelled =
+                        matches!(outcome, Some(eve_core::segments::CallOutcome::Unknown))
+                            && reason == eve_loop::CANCEL_SETTLE_REASON;
                     let label = admitted
                         .get(&call)
                         .cloned()
@@ -11666,6 +12232,8 @@ fn rebuild_view_from_journal(
                     );
                     if done {
                         stats.settled_done += 1;
+                    } else if cancelled {
+                        stats.settled_cancelled += 1;
                     } else {
                         stats.settled_failed += 1;
                     }
@@ -11944,6 +12512,60 @@ pub(crate) fn recall_model(root: &std::path::Path) -> Option<(String, String)> {
     Some((provider, model))
 }
 
+/// How many per-project model memories are kept.
+///
+/// The memory is one file per project root, and the set of roots a
+/// machine sees is unbounded: every checkout, every `mktemp` scratch
+/// dir a test or a script runs the surface in, every directory the
+/// operator once started `eve` from. Nothing removed them, so they
+/// accumulated forever — 1,524 of them (6.3 MB of 45-byte files) had
+/// built up in one developer's `~/.config/eve`, one per run, the
+/// overwhelming majority named after long-gone `/tmp` scratch roots.
+/// A project the operator returns to is a recent project, so keeping
+/// the newest `MODEL_MEMORY_KEEP` is what the feature actually wants;
+/// a pruned project simply has no memory and startup offers its
+/// default, which the single-key confirm overrides.
+const MODEL_MEMORY_KEEP: usize = 64;
+
+/// Drops the oldest per-project model memories past the retention
+/// bound. Best effort and silent, like the write it follows: a
+/// directory that cannot be listed or a file that cannot be removed
+/// leaves the memory working and costs only the space it always cost.
+fn prune_model_memory(dir: &std::path::Path, keep: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut memories: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if !name.starts_with("last-model--") || !name.ends_with(".json") {
+                return None;
+            }
+            let path = entry.path();
+            if path == keep {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    if memories.len() < MODEL_MEMORY_KEEP {
+        return;
+    }
+    // Newest first; everything at or past the bound goes. `keep` is
+    // excluded above so the write that just landed can never be the
+    // file evicted for being the oldest-mtime one.
+    memories.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    for (_, path) in memories.iter().skip(MODEL_MEMORY_KEEP - 1) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Persists the project's model choice. Best effort like
 /// `write_catalog_meta`, but atomic (temp + rename): a torn write
 /// must read back as no memory, never as a half id. Never creates
@@ -11975,6 +12597,10 @@ pub(crate) fn remember_model(root: &std::path::Path, provider: &str, model: &str
     }
     if std::fs::rename(&tmp, &path).is_err() {
         let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        prune_model_memory(dir, &path);
     }
 }
 
@@ -13073,20 +13699,38 @@ mod tests {
         server.join().expect("server drains");
     }
 
-    /// `/report` prints the settled run as static text.
+    /// `/report` delivers the settled run as static text — never into
+    /// the transcript.
     ///
-    /// The transcript, the calls with their measured durations, and
-    /// the outcome, in one system block: what the fullscreen surface
-    /// shows while the run moves, for the operator who never opens it.
+    /// A generated report in the transcript is a report *about* the
+    /// transcript: the next report would carry the last one, and the
+    /// transcript would grow a copy of every report it ever showed.
+    /// So a bare `/report` off-terminal is refused (pipes stay plain),
+    /// and `/report --out <file>` writes the file: the transcript
+    /// carries the call, the approval verdict and the spend only as
+    /// the run's own lines, while the file carries the whole document —
+    /// the call row with its measured duration, the approval row with
+    /// the verdict, and the spend with the billed turn the scripted
+    /// fixture bills.
     #[test]
-    fn the_report_command_prints_the_settled_run() {
+    fn the_report_command_writes_the_settled_run_to_a_file() {
         let mut draw = |_: &ChatView| {};
         let dir = scratch();
-        let turns = vec![sse_tool_turn(
+        let out_path = std::env::temp_dir().join(format!(
+            "eve-report-fixture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duty| duty.as_nanos())
+                .unwrap_or(0)
+        ));
+        let turns = vec![sse_tool_turn_with_usage(
             "running the plan",
             "call-1",
             SHELL_TOOL,
             "{\"command\":\"sleep 0.2; printf ok\"}",
+            412,
+            88,
         )];
         let (base_url, _bodies, server) = script_server(turns);
         let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
@@ -13095,17 +13739,45 @@ mod tests {
         // The shell is destructive, so it asks first: the call only
         // runs once the operator answers.
         live.handle_key_with_pump(InputKey::Char('y'), &mut draw, &mut NullPump);
+        // Off-terminal with nowhere to put it, the report is refused
+        // rather than poured into a pipe — or into the transcript.
+        // The refusal is a banner, not a line: the transcript keeps
+        // no copy of a report it never carried.
         live.run_slash("/report", &mut draw);
-        let transcript = live
-            .view
-            .lines()
-            .iter()
-            .map(|line| line.text.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
         assert!(
-            transcript.contains("run report:") && transcript.contains("Took"),
-            "the report names the run and how long its call took: {transcript}"
+            live.view.banner().is_some_and(|banner| matches!(
+                banner,
+                Banner::Error(text) if text.contains("--out")
+            )),
+            "a bare /report off-terminal names the way out: {:?}",
+            live.view.banner()
+        );
+        // Named a file, the report is the whole document.
+        live.run_slash(&format!("/report --out {}", out_path.display()), &mut draw);
+        let report = std::fs::read_to_string(&out_path).expect("report file written");
+        std::fs::remove_file(&out_path).ok();
+        assert!(
+            report.contains("outcome: done"),
+            "the report names the outcome: {report}"
+        );
+        assert!(
+            report.contains("tool/shell") && report.contains("done") && report.contains("Took"),
+            "the call row names the tool, the outcome and the measured duration: {report}"
+        );
+        assert!(
+            report.contains("AllowedByAsk") && report.contains("approver allowed"),
+            "the approval row names the verdict: {report}"
+        );
+        assert!(
+            report.contains("billed turns: 1") && report.contains("tokens: in 412 out 88"),
+            "the spend names the billed turn: {report}"
+        );
+        assert!(
+            !system_lines(&live)
+                .iter()
+                .any(|line| line.contains("billed turns:")),
+            "the transcript carries no copy of the report: {:?}",
+            system_lines(&live)
         );
         server.join().expect("server drains");
     }
@@ -17123,7 +17795,7 @@ mod tests {
         session_only.sort();
         assert_eq!(
             both,
-            vec!["fanout", "help", "login", "mcp", "resume", "share", "usage"],
+            vec!["fanout", "help", "login", "mcp", "report", "resume", "share", "usage",],
             "exactly these resolve from a shell and inside a session"
         );
         assert_eq!(
@@ -17160,7 +17832,6 @@ mod tests {
                 "policy",
                 "quit",
                 "reload",
-                "report",
                 "restore",
                 "session",
                 "status",
@@ -18987,10 +19658,13 @@ mod tests {
 
     /// `/report` is a session command: it reads the settled view of
     /// the session the operator is looking at, and a session command
-    /// reached from a shell has no session — so the registry resolves
-    /// it on the session surface and refuses it on argv.
+    /// A report reads settled facts, and settled facts live in two
+    /// places: the running session's view and a finished run's journal
+    /// — so the registry resolves it on both surfaces. The session
+    /// form reads *this* run; the shell form reads any finished run's
+    /// journal, and never touches a pipe without `--out`.
     #[test]
-    fn report_is_in_the_session_surface_list() {
+    fn report_resolves_on_both_surfaces() {
         let registry = eve_cli::command_registry::CommandRegistry::builtins()
             .expect("builtin registry builds");
         let surface: Vec<&str> = registry
@@ -19003,8 +19677,8 @@ mod tests {
             "/report must be discoverable as a session command: {surface:?}"
         );
         assert!(
-            registry.resolve_argv(&["report".to_string()]).is_err(),
-            "/report from a shell is refused: it reads a live session"
+            registry.resolve_argv(&["report".to_string()]).is_ok(),
+            "eve report reads a finished run's journal from a shell"
         );
     }
 
@@ -22894,6 +23568,7 @@ mod tests {
         let output: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
         let mut executor = ChatExecutor {
             calls: Rc::clone(&calls),
+            rows: Rc::new(RefCell::new(std::collections::HashMap::new())),
             limits: Rc::new(RefCell::new(ShellLimits {
                 timeout: std::time::Duration::from_secs(1),
                 cap: 64,
@@ -23692,6 +24367,298 @@ mod tests {
                 .any(|tool| tool.name == "tool/shell" && tool.status == ToolStatus::Failed),
             "strip fails closed: {:?}",
             view.tools()
+        );
+    }
+
+    /// A finished run stays reportable after its session is gone:
+    /// the journal carries the transcript, the call frames, the call
+    /// outputs, the run facts and the billed turn, and the report
+    /// reads the same document from disk that `/report` read from
+    /// the screen. The call row carries its measured duration, the
+    /// approval row names the tool, the scope and the verdict, and
+    /// the spend names the billed turn.
+    ///
+    /// Written frame by frame with the real envelope encoding, not
+    /// through a live session: what is under test is the journal as
+    /// the report's second producer, and a live session would prove
+    /// the first producer again instead.
+    #[test]
+    fn a_finished_run_reports_from_its_journal() {
+        use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+        let dir = scratch();
+        let segdir = dir.join("segments");
+        std::fs::create_dir_all(&segdir).expect("segments dir");
+        let session_id = eve_core::SessionId::new("chat").expect("static session id");
+        let branch = eve_core::BranchId::new("b").expect("static branch");
+        let frame = |sequence: u64,
+                     parent: Option<u64>,
+                     kind: eve_core::EventKind,
+                     call: Option<&str>,
+                     plugin: Option<&str>,
+                     payload: Vec<u8>| {
+            eve_core::encode_envelope(&eve_core::EventEnvelope {
+                session: session_id.clone(),
+                branch: branch.clone(),
+                sequence: eve_core::Sequence::new(sequence).expect("valid seq"),
+                parent: parent.map(|p| eve_core::Sequence::new(p).expect("valid seq")),
+                kind,
+                call: call.map(|name| eve_core::CallId::new(name).expect("valid call")),
+                plugin: plugin.map(|name| eve_core::PluginId::new(name).expect("valid plugin")),
+                schema: eve_core::SchemaVersion::V0,
+                payload,
+            })
+            .into_bytes()
+        };
+        // The frames first, numbered later: sequence and parent are
+        // filled in order below, so the list reads in journal order.
+        let mut payloads: Vec<(eve_core::EventKind, Option<&str>, Vec<u8>)> = Vec::new();
+        // The user line, as the loop journals it.
+        let mut note = eve_loop::USER_NOTE_SCHEMA.as_bytes().to_vec();
+        note.extend_from_slice(b"\nrun the tests");
+        payloads.push((eve_core::EventKind::Custom, None, note));
+        // The call's admission: the tool's name, not its arguments.
+        payloads.push((
+            eve_core::EventKind::CallAdmitted,
+            Some("call-1"),
+            b"tool=bash/run".to_vec(),
+        ));
+        // The call's output, joined to the admission's row on replay.
+        payloads.push((
+            eve_core::EventKind::Message,
+            Some("call-1"),
+            b"ok\n".to_vec(),
+        ));
+        // The call's settle: discriminant 0 is success.
+        payloads.push((
+            eve_core::EventKind::CallSettled,
+            Some("call-1"),
+            vec![0, 0, 0, 0],
+        ));
+        // A second call to the same tool: the report carries one
+        // row per call, not one row per tool, so two calls to
+        // `bash/run` are two rows with their own durations.
+        payloads.push((
+            eve_core::EventKind::CallAdmitted,
+            Some("call-2"),
+            b"tool=bash/run".to_vec(),
+        ));
+        payloads.push((
+            eve_core::EventKind::Message,
+            Some("call-2"),
+            b"ok\n".to_vec(),
+        ));
+        payloads.push((
+            eve_core::EventKind::CallSettled,
+            Some("call-2"),
+            vec![0, 0, 0, 0],
+        ));
+        let second_fact = eve_loop::RunFact::Call {
+            call: "call-2".to_string(),
+            tool: "bash/run".to_string(),
+            subject: "sleep 2".to_string(),
+            arguments: "sleep 2".to_string(),
+            status: "done".to_string(),
+            took_ms: 2100,
+            reason: String::new(),
+        };
+        let mut tagged = eve_loop::RUN_FACT_SCHEMA.as_bytes().to_vec();
+        tagged.push(b'\n');
+        tagged.extend_from_slice(
+            second_fact
+                .encode()
+                .expect("second call fact encodes")
+                .as_bytes(),
+        );
+        payloads.push((eve_core::EventKind::Custom, Some("call-2"), tagged));
+        // The run facts: how long the call took, and what the gate
+        // decided. Facts, not clocks: the duration was measured
+        // around the work, and the verdict is the gate's own word.
+        let call_fact = eve_loop::RunFact::Call {
+            call: "call-1".to_string(),
+            tool: "bash/run".to_string(),
+            subject: "sleep 8".to_string(),
+            arguments: "sleep 8".to_string(),
+            status: "done".to_string(),
+            took_ms: 4200,
+            reason: String::new(),
+        };
+        let mut tagged = eve_loop::RUN_FACT_SCHEMA.as_bytes().to_vec();
+        tagged.push(b'\n');
+        tagged.extend_from_slice(call_fact.encode().expect("call fact encodes").as_bytes());
+        payloads.push((eve_core::EventKind::Custom, Some("call-1"), tagged));
+        let approval_fact = eve_loop::RunFact::Approval {
+            tool: "bash/run".to_string(),
+            scope: "sleep 8".to_string(),
+            decision: "AllowedByAsk".to_string(),
+            detail: "approver allowed".to_string(),
+        };
+        let mut tagged = eve_loop::RUN_FACT_SCHEMA.as_bytes().to_vec();
+        tagged.push(b'\n');
+        tagged.extend_from_slice(
+            approval_fact
+                .encode()
+                .expect("approval fact encodes")
+                .as_bytes(),
+        );
+        payloads.push((eve_core::EventKind::Custom, None, tagged));
+        // The billed turn, as the loop journals it.
+        let billed = eve_loop::CallUsage {
+            model: "mock-model".to_string(),
+            prompt_tokens: 412,
+            completion_tokens: 88,
+            total_tokens: 500,
+            cost_usd_micro: Some(12_000),
+            latency_ms: 4200,
+            attempts: 1,
+            pricing_version: 1,
+        };
+        payloads.push((
+            eve_core::EventKind::Usage,
+            None,
+            billed.encode().into_bytes(),
+        ));
+        {
+            let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
+                &segdir,
+                session_id.clone(),
+                eve_core::writer::WriteMode::Strict,
+                SegmentConfig {
+                    max_segment_bytes: 1 << 20,
+                },
+                eve_core::quota::QuotaConfig {
+                    budget_bytes: 1 << 26,
+                },
+            )
+            .expect("writer opens");
+            for (index, (kind, call, payload)) in payloads.into_iter().enumerate() {
+                let sequence = (index as u64) + 1;
+                let parent = if sequence == 1 {
+                    None
+                } else {
+                    Some(sequence - 1)
+                };
+                let plugin = matches!(kind, eve_core::EventKind::Custom).then_some("eve-loop");
+                let raw = frame(sequence, parent, kind, call, plugin, payload);
+                writer.append(&raw).expect("frame appends");
+            }
+            writer.commit().expect("frames commit");
+        }
+        let facts = ChatSession::report_facts_for_journal(&dir).expect("report reads the journal");
+        assert_eq!(
+            facts.outcome,
+            crate::report::Outcome::Done,
+            "a run whose calls settled is done"
+        );
+        assert_eq!(facts.model, "mock-model", "the billed model is named");
+        assert_eq!(facts.spend.billed_turns, 1, "the billed turn is counted");
+        assert_eq!(facts.spend.tokens_in, 412, "prompt tokens carried");
+        assert_eq!(facts.spend.tokens_out, 88, "completion tokens carried");
+        let report = crate::report::render_run_report(&facts);
+        assert!(
+            report.contains("bash/run  sleep 8  done  Took 4.2s"),
+            "the call row says how long it took: {report}"
+        );
+        assert!(
+            report.contains("bash/run  sleep 2  done  Took 2.1s"),
+            "a second call to the same tool is its own row: {report}"
+        );
+        assert!(
+            report.contains("bash/run  sleep 8  AllowedByAsk"),
+            "the approval row names the tool, the scope and the verdict: {report}"
+        );
+        assert!(
+            report.contains("billed turns: 1"),
+            "the spend names the billed turn: {report}"
+        );
+        assert!(
+            report.contains("you: run the tests"),
+            "the transcript is carried: {report}"
+        );
+    }
+
+    /// A run the operator stopped reports `cancelled`, never `done`.
+    ///
+    /// The loop settles a cancelled call as outcome-unknown with the
+    /// reason `cancelled`; a crash-orphaned call the reconciler
+    /// settles is unknown too, but with the reconciler's own reason,
+    /// and still counts as failed. The reason is what tells the two
+    /// apart, so the journal's reading of the run is the run's own.
+    #[test]
+    fn a_cancelled_run_reports_cancelled_from_its_journal() {
+        use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+        let dir = scratch();
+        let segdir = dir.join("segments");
+        std::fs::create_dir_all(&segdir).expect("segments dir");
+        let session_id = eve_core::SessionId::new("chat").expect("static session id");
+        let branch = eve_core::BranchId::new("b").expect("static branch");
+        let frame = |sequence: u64,
+                     parent: Option<u64>,
+                     kind: eve_core::EventKind,
+                     call: Option<&str>,
+                     payload: Vec<u8>| {
+            eve_core::encode_envelope(&eve_core::EventEnvelope {
+                session: session_id.clone(),
+                branch: branch.clone(),
+                sequence: eve_core::Sequence::new(sequence).expect("valid seq"),
+                parent: parent.map(|p| eve_core::Sequence::new(p).expect("valid seq")),
+                kind,
+                call: call.map(|name| eve_core::CallId::new(name).expect("valid call")),
+                plugin: matches!(kind, eve_core::EventKind::Custom)
+                    .then(|| eve_core::PluginId::new("eve-loop").expect("static plugin id")),
+                schema: eve_core::SchemaVersion::V0,
+                payload,
+            })
+            .into_bytes()
+        };
+        let mut payloads: Vec<(eve_core::EventKind, Option<&str>, Vec<u8>)> = Vec::new();
+        let mut note = eve_loop::USER_NOTE_SCHEMA.as_bytes().to_vec();
+        note.extend_from_slice(b"\nstop here");
+        payloads.push((eve_core::EventKind::Custom, None, note));
+        payloads.push((
+            eve_core::EventKind::CallAdmitted,
+            Some("call-1"),
+            b"tool=bash/run".to_vec(),
+        ));
+        // The cancellation's own settle: outcome-unknown, reason
+        // `cancelled` — the loop's word for an operator stop.
+        let mut settle = vec![0u8, 2, 0, 9];
+        settle.extend_from_slice(b"cancelled");
+        payloads.push((eve_core::EventKind::CallSettled, Some("call-1"), settle));
+        {
+            let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
+                &segdir,
+                session_id.clone(),
+                eve_core::writer::WriteMode::Strict,
+                SegmentConfig {
+                    max_segment_bytes: 1 << 20,
+                },
+                eve_core::quota::QuotaConfig {
+                    budget_bytes: 1 << 26,
+                },
+            )
+            .expect("writer opens");
+            for (index, (kind, call, payload)) in payloads.into_iter().enumerate() {
+                let sequence = (index as u64) + 1;
+                let parent = if sequence == 1 {
+                    None
+                } else {
+                    Some(sequence - 1)
+                };
+                let raw = frame(sequence, parent, kind, call, payload);
+                writer.append(&raw).expect("frame appends");
+            }
+            writer.commit().expect("frames commit");
+        }
+        let facts = ChatSession::report_facts_for_journal(&dir).expect("report reads the journal");
+        assert_eq!(
+            facts.outcome,
+            crate::report::Outcome::Cancelled,
+            "an operator stop is cancelled"
+        );
+        let report = crate::report::render_run_report(&facts);
+        assert!(
+            report.contains("outcome: cancelled") && !report.contains("outcome: done"),
+            "the report says cancelled, never done: {report}"
         );
     }
 
@@ -24950,6 +25917,11 @@ mod tests {
                 name: "fs/read".to_string(),
                 ok: false,
                 took: std::time::Duration::ZERO,
+                call: None,
+                subject: String::new(),
+                arguments: String::new(),
+                reason: String::new(),
+                row: None,
             }),
             None,
             Some("path escapes the plugin root"),
@@ -25480,6 +26452,34 @@ mod tests {
         let (rows, notice) = ChatSession::completion_rows_from_file(&malformed);
         assert_eq!(rows, eve_frontend::view::DEFAULT_COMPLETION_ROWS);
         assert!(notice.is_some(), "a malformed file says so");
+    }
+
+    /// The terminal surface reads without environment: missing means
+    /// fullscreen, `regular` selects the main screen, `fullscreen`
+    /// is explicit, and anything else keeps fullscreen and says so —
+    /// a surface the operator did not ask for is worse than the
+    /// default they know.
+    #[test]
+    fn the_terminal_surface_mode_is_a_setting() {
+        let dir = scratch();
+        let (regular, notice) = ChatSession::tui_mode_from_file(&dir.join("missing"));
+        assert!(!regular, "a missing file stays fullscreen");
+        assert!(notice.is_none(), "a missing file is not a complaint");
+        let set = dir.join("set");
+        std::fs::write(&set, "ui.tui_mode = regular\n").expect("writes");
+        let (regular, notice) = ChatSession::tui_mode_from_file(&set);
+        assert!(regular, "regular selects the main screen");
+        assert!(notice.is_none());
+        let explicit = dir.join("explicit");
+        std::fs::write(&explicit, "ui.tui_mode = fullscreen\n").expect("writes");
+        let (regular, notice) = ChatSession::tui_mode_from_file(&explicit);
+        assert!(!regular, "fullscreen is explicit");
+        assert!(notice.is_none());
+        let bad = dir.join("bad");
+        std::fs::write(&bad, "ui.tui_mode = widescreen\n").expect("writes");
+        let (regular, notice) = ChatSession::tui_mode_from_file(&bad);
+        assert!(!regular, "an unknown surface keeps fullscreen");
+        assert!(notice.is_some(), "an unknown surface says so");
     }
 
     /// The destructive gate asks once per session for shell under
@@ -28351,6 +29351,7 @@ mod tests {
             plugin: None,
             decision: ApprovalDecision::AllowedByAsk,
             detail: "granted".to_string(),
+            scope: String::new(),
         };
         let (success, text) = ChatSession::plan_result(
             "tool/shell",
@@ -28359,6 +29360,11 @@ mod tests {
                 name: "tool/edit".to_string(),
                 ok: true,
                 took: std::time::Duration::ZERO,
+                call: None,
+                subject: String::new(),
+                arguments: String::new(),
+                reason: String::new(),
+                row: None,
             }),
             Some(grant),
             None,
@@ -28386,6 +29392,11 @@ mod tests {
                 name: "tool/edit".to_string(),
                 ok: false,
                 took: std::time::Duration::ZERO,
+                call: None,
+                subject: String::new(),
+                arguments: String::new(),
+                reason: String::new(),
+                row: None,
             }),
             None,
             None,
@@ -28407,6 +29418,11 @@ mod tests {
                 name: "tool/shell".to_string(),
                 ok: true,
                 took: std::time::Duration::ZERO,
+                call: None,
+                subject: String::new(),
+                arguments: String::new(),
+                reason: String::new(),
+                row: None,
             }),
             None,
             None,
@@ -28429,6 +29445,7 @@ mod tests {
             plugin: None,
             decision: ApprovalDecision::AllowedByAsk,
             detail: "granted".to_string(),
+            scope: String::new(),
         };
         let (success, text) = ChatSession::plan_result(
             "tool/edit",
@@ -28437,6 +29454,11 @@ mod tests {
                 name: "tool/edit".to_string(),
                 ok: true,
                 took: std::time::Duration::ZERO,
+                call: None,
+                subject: String::new(),
+                arguments: String::new(),
+                reason: String::new(),
+                row: None,
             }),
             Some(grant),
             None,
@@ -28451,6 +29473,11 @@ mod tests {
                 name: "tool/shell".to_string(),
                 ok: true,
                 took: std::time::Duration::ZERO,
+                call: None,
+                subject: String::new(),
+                arguments: String::new(),
+                reason: String::new(),
+                row: None,
             }),
             None,
             None,
@@ -28463,6 +29490,7 @@ mod tests {
             plugin: None,
             decision: ApprovalDecision::DeniedByAsk,
             detail: "user said no".to_string(),
+            scope: String::new(),
         };
         let (success, text) = ChatSession::plan_result("tool/edit", b"", None, Some(deny), None);
         assert!(!success, "a denial is a failure: {text:?}");
@@ -29165,6 +30193,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&first);
         let _ = std::fs::remove_dir_all(&second);
+    }
+
+    /// The per-project memory files are bounded.
+    ///
+    /// Each project root gets a file and the set of roots is unbounded
+    /// — every checkout, every scratch dir — so without retention the
+    /// directory grows for the life of the machine. One developer's
+    /// `~/.config/eve` had 1,524 of them, 1,519 named after `/tmp`
+    /// scratch roots that no longer existed. The bound must be real
+    /// (older memories go) and must not be a lie about the newest one
+    /// (the project just written still recalls its model).
+    #[test]
+    fn startup_model_memory_is_bounded() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let home = startup_memory_home("bounded-home");
+        let dir = home.clone();
+        // One more than the bound, oldest first, so exactly one must go.
+        for index in 0..(MODEL_MEMORY_KEEP + 1) {
+            let root = startup_memory_root(&format!("bounded-{index}"));
+            remember_model(&root, "acme", &format!("model-{index}"));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        let count = std::fs::read_dir(&dir)
+            .expect("the catalog dir lists")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("last-model--"))
+            })
+            .count();
+        assert!(
+            count <= MODEL_MEMORY_KEEP,
+            "memory files stay bounded (found {count}, limit {MODEL_MEMORY_KEEP})"
+        );
+        // The newest project still remembers: pruning must never take
+        // the memory that was just written.
+        let newest = startup_memory_root("bounded-newest");
+        remember_model(&newest, "acme", "newest-model");
+        assert_eq!(
+            recall_model(&newest),
+            Some(("acme".to_string(), "newest-model".to_string())),
+            "the project just written recalls its model"
+        );
+        let _ = std::fs::remove_dir_all(&newest);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Corrupt, empty, or half-written memory reads as no memory —

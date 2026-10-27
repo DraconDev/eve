@@ -66,6 +66,35 @@ pub const CMD_NOTE_SCHEMA: &str = "eve/chat-cmd-v0";
 /// the turns the summary covers, so a reader knows *what* is being
 /// described and not only that something was.
 pub const ABANDONED_SCHEMA: &str = "eve/loop-abandoned-v0";
+/// Journal/wire schema tag for a **run fact**: one settled call, or
+/// one approval the gate decided.
+///
+/// The journal already carries the transcript, the call frames, the
+/// call outputs and the billed usage, but it carried neither the
+/// *duration* of a call nor the *verdict* of an approval. Those two
+/// facts are what a run report reads (`docs/design/run-report-v0.md`),
+/// and a fact that is not durable is a fact only while the process
+/// lives: a finished run has to stay reportable after the session
+/// that ran it is gone.
+///
+/// So the facts are journaled, one `Custom` frame each, under this
+/// schema. A run-fact frame adds to the record; it never replaces one:
+/// the call frames still say what ran and how it ended, and the
+/// run-fact frame says how long it took and what was asked about.
+pub const RUN_FACT_SCHEMA: &str = "eve/run-fact-v0";
+/// Version of the run-fact payload. Bumped when the fields change;
+/// a reader that does not recognise the version skips the frame.
+pub const RUN_FACT_SCHEMA_VERSION: u32 = 1;
+/// Largest run-fact payload the loop will write or parse.
+pub const MAX_RUN_FACT_BYTES: usize = 4096;
+/// The settle reason a cancelled call journals.
+///
+/// A terminal frame carries an outcome *and* a reason: the reconciler
+/// settles crash-orphaned calls as unknown too, with its own reason,
+/// so the reason is what tells a run the operator stopped apart from
+/// a run whose previous process died. Readers that need the
+/// distinction match on this, never on a retyped literal.
+pub const CANCEL_SETTLE_REASON: &str = "cancelled";
 /// Largest turn-marker payload the loop will write or parse.
 pub const MAX_TURN_MARKER_BYTES: usize = 128;
 /// Provenance stamped on turn markers. The journal requires plugin
@@ -224,6 +253,131 @@ impl CallUsage {
     }
 }
 
+/// One durable fact about a settled run.
+///
+/// Two kinds, because a run report reads two kinds of fact: what a
+/// call did (tool, what it acted on, how it ended, how long it took)
+/// and what the gate decided (tool, scope, verdict, why). Both are
+/// facts at settle time — a duration is measured around the work, and
+/// a verdict is the gate's answer — so both are journaled when they
+/// happen and never re-derived from a clock afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunFact {
+    /// A call that settled.
+    Call {
+        /// The call's durable id, the same id the call frames carry.
+        call: String,
+        /// The tool's name.
+        tool: String,
+        /// What the call acted on: the path, the command, the subject.
+        subject: String,
+        /// The call's arguments as the transcript row shows them.
+        arguments: String,
+        /// How the call ended: `done` or `failed`.
+        status: String,
+        /// How long the call took, in milliseconds.
+        took_ms: u64,
+        /// Why it failed, when it failed.
+        reason: String,
+    },
+    /// An approval the gate decided.
+    Approval {
+        /// The tool the approval was about.
+        tool: String,
+        /// The scope the approval covered.
+        scope: String,
+        /// The verdict, in the gate's own words (`AllowedByAsk`).
+        decision: String,
+        /// The detail the gate recorded with the verdict.
+        detail: String,
+    },
+}
+
+impl RunFact {
+    /// Encodes one run fact as a single JSON object line.
+    ///
+    /// The shape follows [`CallUsage::encode`]: one line, every
+    /// free-text field escaped, no framing ambiguity. A payload that
+    /// would exceed [`MAX_RUN_FACT_BYTES`] is refused rather than
+    /// written — a fact too large to journal is a fact the report
+    /// cannot carry, and silently truncating it would be a lie about
+    /// the run.
+    pub fn encode(&self) -> Result<String, String> {
+        let line = match self {
+            Self::Call {
+                call,
+                tool,
+                subject,
+                arguments,
+                status,
+                took_ms,
+                reason,
+            } => format!(
+                "{{\"v\":{v},\"kind\":\"call\",\"call\":\"{call}\",\"tool\":\"{tool}\",\"subject\":\"{subject}\",\"arguments\":\"{arguments}\",\"status\":\"{status}\",\"took_ms\":{took_ms},\"reason\":\"{reason}\"}}",
+                v = RUN_FACT_SCHEMA_VERSION,
+                call = esc(call),
+                tool = esc(tool),
+                subject = esc(subject),
+                arguments = esc(arguments),
+                status = esc(status),
+                took_ms = took_ms,
+                reason = esc(reason),
+            ),
+            Self::Approval {
+                tool,
+                scope,
+                decision,
+                detail,
+            } => format!(
+                "{{\"v\":{v},\"kind\":\"approval\",\"tool\":\"{tool}\",\"scope\":\"{scope}\",\"decision\":\"{decision}\",\"detail\":\"{detail}\"}}",
+                v = RUN_FACT_SCHEMA_VERSION,
+                tool = esc(tool),
+                scope = esc(scope),
+                decision = esc(decision),
+                detail = esc(detail),
+            ),
+        };
+        if line.len() > MAX_RUN_FACT_BYTES {
+            return Err(format!(
+                "the run fact is {} bytes, over the {MAX_RUN_FACT_BYTES}-byte cap",
+                line.len()
+            ));
+        }
+        Ok(line)
+    }
+
+    /// Parses exactly what [`RunFact::encode`] emits.
+    ///
+    /// A frame this reader does not recognise is `None`, never a
+    /// guess: a corrupt or newer run-fact frame is skipped by the
+    /// replay, and skipping it leaves the report without one row
+    /// rather than with a wrong one.
+    pub fn parse(payload: &str) -> Option<RunFact> {
+        let body = payload.trim();
+        if field_number(body, "\"v\":")? != u64::from(RUN_FACT_SCHEMA_VERSION) {
+            return None;
+        }
+        match field_string(body, "\"kind\":\"")?.as_str() {
+            "call" => Some(Self::Call {
+                call: field_string(body, "\"call\":\"")?,
+                tool: field_string(body, "\"tool\":\"")?,
+                subject: field_string(body, "\"subject\":\"")?,
+                arguments: field_string(body, "\"arguments\":\"")?,
+                status: field_string(body, "\"status\":\"")?,
+                took_ms: field_number(body, "\"took_ms\":")?,
+                reason: field_string(body, "\"reason\":\"")?,
+            }),
+            "approval" => Some(Self::Approval {
+                tool: field_string(body, "\"tool\":\"")?,
+                scope: field_string(body, "\"scope\":\"")?,
+                decision: field_string(body, "\"decision\":\"")?,
+                detail: field_string(body, "\"detail\":\"")?,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// JSON string escaping for the one free-text field (`model`).
 fn esc(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -309,6 +463,14 @@ pub enum ToolError {
 #[derive(Debug, Clone)]
 pub struct ExecutorCtx {
     cancel: Arc<AtomicBool>,
+    /// The call this execution belongs to.
+    ///
+    /// The loop knows the durable call id before it dispatches, and
+    /// the executor is the only place that measures how long the work
+    /// took. So the id travels with the handle: the executor can say
+    /// *which* call it ran and how long it took, which is what a run
+    /// report reads (`docs/design/run-report-v0.md`).
+    call: Option<CallId>,
 }
 
 impl ExecutorCtx {
@@ -317,7 +479,14 @@ impl ExecutorCtx {
     pub fn for_tests() -> Self {
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
+            call: None,
         }
+    }
+
+    /// The call this execution belongs to, when the loop dispatched it
+    /// as part of a durable call.
+    pub fn call(&self) -> Option<&CallId> {
+        self.call.as_ref()
     }
     /// Requests loop cancellation. Checked at the next checkpoint;
     /// in-flight admitted calls settle as outcome-unknown, never as
@@ -1057,6 +1226,13 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
     /// (`/new`), and the operator is entitled to be told which one
     /// their next line lands in: a swap that only the loop knew about
     /// would leave the surface claiming a journal it no longer writes.
+    /// The executor the loop dispatches through. The session uses
+    /// it to reserve transcript rows the executor settles by — the
+    /// same bargain the record keeps, with the row beside it.
+    pub fn executor(&self) -> &E {
+        &self.executor
+    }
+
     pub fn session_id(&self) -> &SessionId {
         &self.session
     }
@@ -1359,6 +1535,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         self.sync_parent();
         let ctx = ExecutorCtx {
             cancel: Arc::clone(&self.cancel),
+            call: Some(call_id.clone()),
         };
         let executed = self.executor.execute_with_live(&ctx, name, args, live);
         if self.cancelled() {
@@ -1429,7 +1606,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             .abandon_unknown(call)
             .map_err(DispatchHalt::Writer)?;
         self.writer
-            .settle_unknown(call, b"cancelled")
+            .settle_unknown(call, CANCEL_SETTLE_REASON.as_bytes())
             .map_err(DispatchHalt::Writer)?;
         self.sync_parent();
         self.provider.cancel();
@@ -1539,6 +1716,49 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         let payload = format!("{token}\n{outcome}\n{line}");
         self.append_custom(CMD_NOTE_SCHEMA, payload.into_bytes())
             .map(|_| ())
+    }
+
+    /// Journals one run fact: a settled call, or an approval verdict.
+    ///
+    /// The fact is written as a `Custom` frame under
+    /// [`RUN_FACT_SCHEMA`], so it adds to the record without touching
+    /// the frozen call-frame layout. A call fact carries the call's
+    /// durable id, so the replay can join it to the call frames that
+    /// already say what ran; an approval fact has no call id, because
+    /// an approval is about a tool, not about one invocation.
+    ///
+    /// A fact the journal refuses to take is an error the caller sees:
+    /// a run whose facts cannot be recorded cannot be reported, and
+    /// the report is part of what the run promised.
+    pub fn append_run_fact(&mut self, fact: &RunFact) -> Result<(), WriterError> {
+        let payload = fact
+            .encode()
+            .map_err(|_reason| WriterError::InvalidMetadata)?;
+        let call = match fact {
+            RunFact::Call { call, .. } => {
+                Some(CallId::new(call.as_str()).map_err(|_| WriterError::InvalidMetadata)?)
+            }
+            RunFact::Approval { .. } => None,
+        };
+        let mut tagged = RUN_FACT_SCHEMA.as_bytes().to_vec();
+        tagged.push(b'\n');
+        tagged.extend_from_slice(payload.as_bytes());
+        let sequence = self.peek_sequence()?;
+        let event = EventEnvelope {
+            session: self.session.clone(),
+            branch: self.branch.clone(),
+            sequence,
+            parent: self.parent,
+            kind: EventKind::Custom,
+            call,
+            plugin: Some(PluginId::new(LOOP_PLUGIN).expect("loop plugin id is valid")),
+            schema: SchemaVersion::V0,
+            payload: tagged,
+        };
+        let raw = encode_envelope(&event).into_bytes();
+        self.writer.append(&raw)?;
+        self.sync_parent();
+        Ok(())
     }
 
     /// The marker of the turn this session is on: the leaf.

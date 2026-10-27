@@ -271,7 +271,15 @@ fn run_surface(name: &str, dir: &Path, binary: &str, case: Case<'_>) -> Run {
     let dir = dir.canonicalize().expect("the scratch directory exists");
     let dir = dir.to_string_lossy().into_owned();
 
-    let mut environment = format!("EVE_HISTORY_FILE={dir}/history.txt");
+    // Point the credential store (and with it the catalog cache and
+    // the per-project last-model memory, which live in the same
+    // directory) at scratch. Without this the surface resolves them
+    // against the operator's real `~/.config/eve`, so every case here
+    // wrote a `last-model--<scratch>...json` file into the developer's
+    // home: 1,500 of them accumulated in this repo's checkout alone,
+    // one per run, and nothing ever prunes them.
+    let mut environment =
+        format!("EVE_HISTORY_FILE={dir}/history.txt EVE_CREDENTIALS_FILE={dir}/credentials.env");
     for (key, value) in case.env {
         environment.push_str(&format!(" {key}={value}"));
     }
