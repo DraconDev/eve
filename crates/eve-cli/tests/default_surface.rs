@@ -226,6 +226,44 @@ fn bare_eve_with_a_terminal_runs_the_plain_prompt_loop() {
     assert_eq!(code, Some(0), "and Ctrl-D leaves it, cleanly");
 }
 
+/// The line surface's card carries the session's own inventory.
+///
+/// The line surface has no strip and no palette, so the card is the
+/// only place the operator can see what the session is holding before
+/// the first question. The rows are the session's own reading, and a
+/// card that showed a stale or invented fact would be worse than no
+/// card at all — so the process boundary is where this is checked:
+/// the words on the screen are the words the session holds.
+#[test]
+fn the_line_card_prints_the_sessions_inventory() {
+    assert!(
+        have_script(),
+        "default-surface: `script(1)` is unavailable, so the terminal \
+         this gate asserts on was never allocated."
+    );
+    let dir = Scratch::new();
+    std::fs::write(dir.path().join("AGENTS.md"), "use tabs always\n").expect("write the doc");
+    let (code, seen) = run_on_a_terminal(&[], dir.path());
+    for row in ["context", "commands", "extensions", "trust", "policy"] {
+        assert!(
+            seen.contains(row),
+            "the card files the {row:?} row: {:?}",
+            seen.escape_debug()
+        );
+    }
+    assert!(
+        seen.contains("AGENTS.md"),
+        "and the context row names the loaded doc: {:?}",
+        seen.escape_debug()
+    );
+    assert!(
+        seen.contains("undecided"),
+        "and the trust standing is the gate's own word: {:?}",
+        seen.escape_debug()
+    );
+    assert_eq!(code, Some(0), "and Ctrl-D leaves it, cleanly");
+}
+
 /// The fullscreen surface completes what the operator types: the
 /// list appears under the caret with the command in it, and Tab takes
 /// the candidate the pick is on.

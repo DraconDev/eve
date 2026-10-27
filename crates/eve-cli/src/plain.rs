@@ -950,7 +950,10 @@ pub(crate) fn run_interactive(
                 // after the editor's mode actually engaged, so the
                 // plain fallback never claims it.
                 editor.paint = Palette::load();
-                let block = chat.start_block();
+                // The line surface's card: the shared facts plus this
+                // session's own inventory, because this surface has
+                // no strip and no palette to carry them.
+                let block = chat.line_start_block();
                 // The editor's raw mode has no output post-processing:
                 // a bare \n would staircase, so the board's line
                 // endings become \r\n for this write.

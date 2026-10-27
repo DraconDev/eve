@@ -127,6 +127,12 @@ const SHELL_COMMAND_EXCERPT: usize = 512;
 /// surface that omits this claims an isolation Eve does not have.
 const SANDBOX_DISCLAIMER: &str = "Eve is not a sandbox — run untrusted repos in a container";
 
+/// How many project-doc names the line surface's card names before
+/// it counts the rest: a card that listed every file would push the
+/// operator's own questions off the screen, and the count still says
+/// that more are loaded.
+const CARD_CONTEXT_NAMES: usize = 6;
+
 /// Project context files, in load order, plus the doc budgets: the
 /// canonical discovery set lives in `eve_config::discover` (Unit 8)
 /// so every consumer agrees on what feeds context. Aliased here so
@@ -5190,6 +5196,109 @@ impl ChatSession {
             self.surface.gestures().to_string(),
             SANDBOX_DISCLAIMER,
         )
+    }
+    /// The line surface's first paint: the shared card plus this
+    /// session's own inventory.
+    ///
+    /// The line surface has no strip and no palette, so the card is
+    /// the only place the operator can see what the session is
+    /// holding before the first question: which project docs feed
+    /// the model, how many commands answer, which contributed
+    /// commands are present, and the two standings — trust and
+    /// policy — that decide what the session may do at all.
+    ///
+    /// Every row is the session's own reading, never a hardcoded
+    /// list: the docs from the loaded project docs, the count from
+    /// the registry's session surface, the names from the
+    /// contributed-command index, and the standings from the fields
+    /// the gate itself reads. An empty inventory says "none" rather
+    /// than disappearing, because an operator who installed nothing
+    /// should still see that Eve looked.
+    ///
+    /// The fullscreen surface keeps the compact card: its strip
+    /// already shows the model, the policy and the trust, and its
+    /// palette already lists the commands. A card that repeated
+    /// them would be a bigger card saying the same thing twice.
+    pub(crate) fn line_start_block(&self) -> StartBlock {
+        let mut block = self.start_block();
+        // The order is the reading order: what the session is (the
+        // model, then what it holds), then how to talk to it (the
+        // keys), then the standing notice that closes the card. The
+        // shared card's own facts are pulled apart and put back in
+        // that order, so the two surfaces still say the same words in
+        // their own shape.
+        let mut model = None;
+        let mut keys = None;
+        let mut notice = None;
+        for fact in std::mem::take(&mut block.facts) {
+            if fact.label == eve_frontend::view::START_MODEL_LABEL {
+                model = Some(fact);
+            } else if fact.label == eve_frontend::view::START_KEYS_LABEL {
+                keys = Some(fact);
+            } else {
+                notice = Some(fact);
+            }
+        }
+        let mut facts = Vec::with_capacity(block.facts.len() + 5);
+        facts.extend(model);
+        facts.extend(self.inventory_facts());
+        facts.extend(keys);
+        facts.extend(notice);
+        block.facts = facts;
+        block
+    }
+
+    /// The inventory rows the line surface's card files under their
+    /// own labels, in the order they are shown.
+    fn inventory_facts(&self) -> Vec<eve_frontend::view::StartFact> {
+        use eve_frontend::view::{
+            StartFact, START_COMMANDS_LABEL, START_CONTEXT_LABEL, START_EXTENSIONS_LABEL,
+            START_POLICY_LABEL, START_TRUST_LABEL,
+        };
+        let context = if self.project_docs.is_empty() {
+            "none".to_string()
+        } else {
+            let names: Vec<&str> = self.project_docs.iter().map(|doc| doc.name).collect();
+            let shown = names.len().min(CARD_CONTEXT_NAMES);
+            let mut value = names[..shown].join(", ");
+            if names.len() > shown {
+                value.push_str(&format!(" and {} more", names.len() - shown));
+            }
+            value
+        };
+        let commands = self.commands.session_specs().len();
+        let extensions: Vec<String> = self
+            .contrib
+            .palette_commands()
+            .iter()
+            .map(|command| command.name.clone())
+            .collect();
+        let extensions = if extensions.is_empty() {
+            "none".to_string()
+        } else {
+            extensions.join(", ")
+        };
+        let trust = match self.trust {
+            Some(eve_config::trust::Trust::Always) => "trusted",
+            Some(eve_config::trust::Trust::Never) => "untrusted",
+            None => "undecided",
+        };
+        let policy = match self.policy_rule {
+            PolicyRule::Allow if self.destructive_ask => "allow+destructive-ask",
+            PolicyRule::Allow => "allow",
+            PolicyRule::Ask => "ask",
+            PolicyRule::Deny => "deny",
+        };
+        vec![
+            StartFact::new(START_CONTEXT_LABEL, context),
+            StartFact::new(
+                START_COMMANDS_LABEL,
+                format!("{commands} · /help lists them"),
+            ),
+            StartFact::new(START_EXTENSIONS_LABEL, extensions),
+            StartFact::new(START_TRUST_LABEL, trust),
+            StartFact::new(START_POLICY_LABEL, policy),
+        ]
     }
     /// Capture the first-paint card so a later reload cannot re-derive
     /// it. `None` until the first `start_block` call; the result is
@@ -22028,11 +22137,16 @@ mod tests {
                 "the retired {retired:?} announce is gone: {lines:?}"
             );
         }
-        // No inventory section survives on the first paint: they live
-        // on `/status` and `/help` now, which is where an operator who
-        // wants them will look. The pinned set is the objective's
-        // exact inventory (`[Context]/[Skills]/[Commands]/[Extensions]`)
-        // plus `[Status]`, the retired announce row.
+        // No inventory *section* survives on the first paint: the
+        // wall of `[Context]/[Skills]/[Commands]/[Extensions]` rows
+        // is gone, and so is the retired announce row. The line
+        // surface's card files the same facts as labelled rows
+        // instead — a card row is a fact with a name beside it, not
+        // a tagged line in the transcript — and the fullscreen
+        // surface's card stays the compact three. The pinned set is
+        // the objective's exact inventory (`[Context]/[Skills]/
+        // [Commands]/[Extensions]`) plus `[Status]`, the retired
+        // announce row.
         for section in [
             "[Context]",
             "[Skills]",
@@ -22045,6 +22159,86 @@ mod tests {
                 "no {section} row on the first paint: {lines:?}"
             );
         }
+    }
+
+    /// The line surface's card names the session's own inventory.
+    ///
+    /// The line surface has no strip and no palette, so the card is
+    /// the only place the operator sees what the session is holding.
+    /// Every row must be true: the context names the docs that are
+    /// loaded, the count matches the registry's own session surface,
+    /// and the two standings are the words the gate itself uses — a
+    /// card that said "trusted" where the gate says "undecided" would
+    /// be the worst kind of lie, because it is about authority.
+    #[test]
+    fn the_line_card_names_the_sessions_own_inventory() {
+        let dir = scratch();
+        let project = scratch();
+        std::fs::write(project.join("AGENTS.md"), b"use tabs always\n").unwrap();
+        let mut chat = session(&dir, None);
+        chat.project_dir = project.clone();
+        chat.reload_project_docs();
+        let card = chat.line_start_block();
+        let labels: Vec<&str> = card.facts.iter().map(|fact| fact.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "model",
+                "context",
+                "commands",
+                "extensions",
+                "trust",
+                "policy",
+                "keys",
+                "note"
+            ],
+            "the card's reading order: {card:?}"
+        );
+        let value = |label: &str| {
+            card.facts
+                .iter()
+                .find(|fact| fact.label == label)
+                .map(|fact| fact.value.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            value("context").contains("AGENTS.md"),
+            "the context row names the loaded doc: {card:?}"
+        );
+        let commands = chat.commands.session_specs().len();
+        assert!(
+            value("commands").starts_with(&commands.to_string()),
+            "the commands row counts the registry's own session surface: {card:?}"
+        );
+        assert_eq!(
+            value("extensions"),
+            "none",
+            "an empty contrib index says so: {card:?}"
+        );
+        assert_eq!(
+            value("trust"),
+            "undecided",
+            "the trust standing is the gate's own word: {card:?}"
+        );
+        assert_eq!(
+            value("policy"),
+            "allow+destructive-ask",
+            "the policy standing is the gate's own word: {card:?}"
+        );
+        // The fullscreen card stays the compact one: its strip
+        // already shows the model, the policy and the trust, and its
+        // palette already lists the commands.
+        let shared = chat.start_block();
+        let shared_labels: Vec<&str> = shared
+            .facts
+            .iter()
+            .map(|fact| fact.label.as_str())
+            .collect();
+        assert_eq!(
+            shared_labels,
+            vec!["model", "keys", "note"],
+            "the shared card is unchanged: {shared:?}"
+        );
     }
 
     /// The input hint line names only answers the line session

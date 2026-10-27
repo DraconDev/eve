@@ -42,7 +42,19 @@ is in-tree at `crates/eve-tui` and a shipped binary uses it again.
   auto-shown suggestion
   menu under the prompt as a slash command is typed, theme-styled
   settled replies (assistant role), slash-command answers as `▌`
-  system boards, and errors in the error role. The suggestion menu is a
+  system boards, and errors in the error role. The card on this
+  surface is the big one: it files the session's own inventory as
+  labelled rows — `context` (the project docs that feed the model),
+  `commands` (how many commands answer), `extensions` (the
+  contributed commands present), `trust` and `policy` (the two
+  standings that decide what the session may do) — between the model
+  row and the keys row, because this surface has no strip and no
+  palette to carry them anywhere else. Every row is the session's
+  own reading, never a hardcoded list, and an empty inventory says
+  `none` rather than disappearing. The fullscreen surface keeps the
+  compact card: its strip shows the model, the policy and the trust,
+  and its palette lists the commands, so a bigger card there would
+  say the same thing twice. The suggestion menu is a
   **titled, bordered block**: a top border carrying the name and the
   count (`commands · 28 of 39`), the candidates inside it, and a
   closing rule — a bare list of names reads on screen as part of

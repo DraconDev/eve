@@ -744,6 +744,30 @@ pub const START_MODEL_LABEL: &str = "model";
 pub const START_KEYS_LABEL: &str = "keys";
 pub const START_NOTICE_LABEL: &str = "note";
 
+/// The labels the line surface's card files its inventory under.
+///
+/// The line surface has no strip and no palette, so the card is the
+/// only place the operator can see what the session is holding:
+/// which project docs feed the model, how many commands answer, which
+/// contributed commands are present, and the two standings that
+/// decide what the session may do. The fullscreen surface shows the
+/// same facts elsewhere, so its card stays the compact one.
+pub const START_CONTEXT_LABEL: &str = "context";
+pub const START_COMMANDS_LABEL: &str = "commands";
+pub const START_EXTENSIONS_LABEL: &str = "extensions";
+pub const START_TRUST_LABEL: &str = "trust";
+pub const START_POLICY_LABEL: &str = "policy";
+
+impl StartFact {
+    /// One labelled fact, from the label and the words.
+    pub fn new(label: &str, value: impl Into<String>) -> Self {
+        Self {
+            label: label.to_string(),
+            value: value.into(),
+        }
+    }
+}
+
 /// The start card, built from the parts a session knows.
 ///
 /// The wording lives here, in the crate the session, the surfaces and
