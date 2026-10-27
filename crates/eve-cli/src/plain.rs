@@ -509,13 +509,21 @@ impl Editor {
         write!(diagnostics, "\r\u{1b}[K{prompt}{shown}")
             .map_err(|e| format!("write prompt: {e}"))?;
         self.clear_list(diagnostics)?;
-        for row in &rows {
-            // The block is drawn in the system role, the way the
-            // fullscreen surface's list is: the candidates are not the
-            // operator's words, and the frame is what marks them as a
-            // menu now — the bar that used to do that is the frame's
-            // own edge.
-            let styled = self.paint.system.wrap(row);
+        for (index, row) in rows.iter().enumerate() {
+            // The block is drawn in the card's chrome roles, the way
+            // the start card is: the title leads, the frame recedes,
+            // and the candidates read at full value white. The
+            // system's italic gray is unreadable on most dark
+            // grounds, and a menu is picked by reading — so the
+            // candidates are not the operator's words, but they are
+            // painted to be read, not to recede.
+            let styled = if index == 0 {
+                self.paint.card_title.wrap(row)
+            } else if row.starts_with('│') || row.starts_with('└') {
+                self.paint.card_border.wrap(row)
+            } else {
+                self.paint.card_value.wrap(row)
+            };
             write!(diagnostics, "\r\n\u{1b}[K{styled}")
                 .map_err(|e| format!("write candidates: {e}"))?;
         }

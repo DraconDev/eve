@@ -1,0 +1,5 @@
+# The card's roles, as the program emits them:
+# bold title    : 1;93 1;94 
+# accent label  : 90 93 
+# bright value  : 1;37 
+# the frame     : 90 93 

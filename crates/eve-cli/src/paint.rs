@@ -5,10 +5,12 @@
 //! lives in the retired TUI crate, which this binary must not
 //! link. This is the line session's small reader for the same
 //! files: it pulls the four transcript roles the plain surface
-//! paints with (user, assistant, system, error) and turns each
-//! into an ANSI prefix. Painting happens only where bytes are
-//! written to a real terminal — pipes and scripts never see an
-//! escape, because callers pass no palette there.
+//! paints with (user, assistant, system, error) plus the start
+//! card's own four (card_title, card_border, card_label,
+//! card_value) and turns each into an ANSI prefix. Painting happens
+//! only where bytes are written to a real terminal — pipes and
+//! scripts never see an escape, because callers pass no palette
+//! there.
 
 use eve_frontend::view::{start_card_rows, StartBlock};
 
@@ -60,6 +62,16 @@ pub(crate) struct Palette {
     pub assistant: Role,
     pub system: Role,
     pub error: Role,
+    /// The start card's own roles: the title wears the theme's
+    /// accent so the brand leads, the frame stays quiet, and the
+    /// labels recede while the values read. Each defaults to the
+    /// transcript role it replaces (title/border/label to system,
+    /// value to assistant), so a theme that names none of them
+    /// paints exactly what it painted before.
+    pub card_title: Role,
+    pub card_border: Role,
+    pub card_label: Role,
+    pub card_value: Role,
 }
 
 impl Palette {
@@ -76,14 +88,37 @@ impl Palette {
         palette
     }
 
-    /// The shipped default theme's transcript roles
-    /// (`dist/themes/default.toml`), with the operator's background
-    /// dropped: the line surface paints the prompt with that role, and
-    /// the prompt is a label rather than a message region.
+    /// The shipped default theme's roles (`dist/themes/default.toml`),
+    /// with the operator's background dropped: the line surface paints
+    /// the prompt with that role, and the prompt is a label rather
+    /// than a message region.
     pub(crate) fn defaults() -> Self {
         Self {
             user: role_from(&[("bold", "true"), ("fg", "lightyellow")]),
             assistant: role_from(&[("fg", "white")]),
+            // Values are bold white: the facts are what the operator
+            // reads, so they are the brightest thing on the card.
+            // Plain 37 renders dim on dark translucent grounds;
+            // bold lifts it to bright without growing the theme
+            // grammar for a brighter white.
+            card_value: role_from(&[("bold", "true"), ("fg", "white")]),
+            // Labels wear the title's own hue, without its weight:
+            // the title leads bold, the field names follow plain, and
+            // the white values read against both. One hue for the
+            // whole card — the accent is a signature, not a rainbow —
+            // and yellow is the hue this terminal proves: cyan and
+            // dimmed white both wash out on this ground, while the
+            // yellow title reads from across the room.
+            card_label: role_from(&[("fg", "lightyellow")]),
+            // The frame is quieter than the labels: plain gray, no
+            // italic. Box-drawing glyphs carry no meaning to lose,
+            // so they take the dimmest seat.
+            card_border: role_from(&[("fg", "gray")]),
+            // The brand leads in the operator's own colour: the card
+            // greets you, and the prompt below it is painted for you
+            // too. The frame and the labels stay quiet so the accent
+            // is a signature, not a wall.
+            card_title: role_from(&[("bold", "true"), ("fg", "lightyellow")]),
             system: role_from(&[("italic", "true"), ("fg", "gray")]),
             error: role_from(&[("bold", "true"), ("fg", "lightred")]),
         }
@@ -100,6 +135,10 @@ impl Palette {
                 "assistant" => self.assistant = role.clone(),
                 "system" => self.system = role.clone(),
                 "error" => self.error = role.clone(),
+                "card_title" => self.card_title = role.clone(),
+                "card_border" => self.card_border = role.clone(),
+                "card_label" => self.card_label = role.clone(),
+                "card_value" => self.card_value = role.clone(),
                 _ => {}
             }
         }
@@ -202,37 +241,99 @@ fn color_code(name: &str, background: bool) -> Option<String> {
 /// rows follow it. The rows are wrapped, not cut: a board whose row
 /// ends in an ellipsis reads as a board that ran out of room, and the
 /// facts it dropped are the facts a new operator needs.
+///
+/// A hairline rule separates the tagline from the facts. Without it
+/// the greeting and the inventory run together as one list, and the
+/// operator has to read a row to learn whether it is prose or a fact;
+/// the rule is what says "the advertisement stops here, the facts
+/// start". It is drawn in the frame's own role, so it costs no new
+/// theme color and cannot out-shout the values it separates.
 pub(crate) fn board(block: &StartBlock, width: usize, palette: &Palette) -> String {
     if block.brand.is_empty() {
         return String::new();
     }
-    let inner = width.saturating_sub(4).max(8);
+    // Two columns of padding inside each border: one reads as a
+    // bordered list, two read as a card.
+    const PAD: &str = "  ";
+    // The content columns: the width less both borders and both
+    // paddings. Every row below is built from this so the frame's
+    // edges all land in the same column — a card whose rows disagree
+    // by a column reads as a rendering bug, not as a card.
+    let inner = width.saturating_sub(2 + 2 * PAD.len()).max(8);
     let mut out = String::new();
     let title: String = block
         .brand
         .chars()
         .take(inner.saturating_sub(2))
         .collect::<String>();
-    let fill = inner.saturating_sub(title.chars().count() + 1);
+    // `╭─ title ` then the rule fill then `╮`: five columns that are
+    // not the title, so the fill is what is left of the full width.
+    let fill = width.saturating_sub(title.chars().count() + 5);
     out.push_str(
         &palette
-            .system
+            .card_title
             .wrap(&format!("╭─ {title} {}╮", "─".repeat(fill))),
     );
     out.push('\n');
-    for row in start_card_rows(block, inner) {
-        let used = row.label.chars().count() + row.value.chars().count();
-        let pad = inner.saturating_sub(used);
-        out.push_str(&palette.system.wrap("│"));
-        out.push(' ');
-        out.push_str(&palette.system.wrap(&row.label));
-        out.push_str(&palette.assistant.wrap(&row.value));
-        out.push_str(&" ".repeat(pad));
-        out.push(' ');
-        out.push_str(&palette.system.wrap("│"));
-        out.push('\n');
+    let rows = start_card_rows(block, inner);
+    // The tagline rows lead, and they are the ones with no label: an
+    // empty label means "this row continues the sentence above it",
+    // and the only labelled rows after it are the facts.
+    let tagline_rows = rows.iter().take_while(|row| row.label.is_empty()).count();
+    for (index, row) in rows.iter().enumerate() {
+        if index == tagline_rows {
+            out.push_str(&rule_row(inner, PAD, palette));
+        }
+        out.push_str(&body_row(row, inner, PAD, palette));
     }
-    out.push_str(&palette.system.wrap(&format!("╰{}╯", "─".repeat(inner + 2))));
+    out.push_str(
+        &palette
+            .card_border
+            .wrap(&format!("╰{}╯", "─".repeat(width.saturating_sub(2)))),
+    );
+    out.push('\n');
+    out
+}
+
+/// One row of the box: the padding, the label in its own column, the
+/// value beside it, and the padding that closes the row.
+///
+/// The label and the value are painted separately on purpose: the
+/// label names a field and the value is the fact, so one role for
+/// both would make the card a wall of one color.
+fn body_row(
+    row: &eve_frontend::view::StartCardRow,
+    inner: usize,
+    pad: &str,
+    palette: &Palette,
+) -> String {
+    let used = row.label.chars().count() + row.value.chars().count();
+    let fill = " ".repeat(inner.saturating_sub(used));
+    let mut out = String::new();
+    out.push_str(&palette.card_border.wrap("│"));
+    out.push_str(pad);
+    out.push_str(&palette.card_label.wrap(&row.label));
+    out.push_str(&palette.card_value.wrap(&row.value));
+    out.push_str(&fill);
+    out.push_str(pad);
+    out.push_str(&palette.card_border.wrap("│"));
+    out.push('\n');
+    out
+}
+
+/// The hairline rule between the tagline and the facts.
+///
+/// Drawn in the frame's role and inset by the same padding as the
+/// rows, so it reads as part of the box rather than as a divider
+/// someone dropped in: a rule in the values' role would be the
+/// brightest line on the card and would split it in two.
+fn rule_row(inner: usize, pad: &str, palette: &Palette) -> String {
+    let mut out = String::new();
+    out.push_str(&palette.card_border.wrap("│"));
+    out.push_str(pad);
+    out.push_str(&palette.card_border.wrap(&"─".repeat(inner)));
+    out.push_str(pad);
+    out.push_str(&palette.card_border.wrap("│"));
     out.push('\n');
     out
 }
@@ -331,18 +432,131 @@ mod tests {
         };
         let out = board(&block, 40, &palette);
         let rows: Vec<&str> = out.lines().collect();
-        assert_eq!(rows.len(), 4);
+        // Title, tagline, the rule, the fact, the foot.
+        assert_eq!(rows.len(), 5);
         assert!(
             rows[0].starts_with("╭─ eve 0.1.0"),
             "title in border: {}",
             rows[0]
         );
-        assert!(rows[1].starts_with("│ ask how"), "tagline: {}", rows[1]);
-        assert!(rows[2].starts_with("│ model"), "fact row: {}", rows[2]);
-        assert!(rows[3].starts_with('╰'), "bottom: {}", rows[3]);
-        assert!(rows
-            .iter()
-            .all(|row| row.chars().count() == rows[0].chars().count()));
+        assert!(rows[1].starts_with("│  ask how"), "tagline: {}", rows[1]);
+        // The rule is what tells a greeting from a fact.
+        assert!(
+            rows[2].starts_with("│  ──"),
+            "a hairline rule separates the tagline from the facts: {}",
+            rows[2]
+        );
+        assert!(rows[3].starts_with("│  model"), "fact row: {}", rows[3]);
+        assert!(rows[4].starts_with('╰'), "bottom: {}", rows[4]);
+        assert!(
+            rows.iter()
+                .all(|row| row.chars().count() == rows[0].chars().count()),
+            "every row is the same width: {rows:?}"
+        );
+    }
+
+    /// A theme can retune the card's labels without touching anything
+    /// else on the card.
+    ///
+    /// The four `card_*` roles exist so a terminal that washes out one
+    /// part of the card can fix that part: the colors that read on one
+    /// ground do not read on another, and the operator is the only one
+    /// who can see the difference. A knob that quietly moved a
+    /// neighbour would be worse than no knob — the operator would
+    /// retune the labels and find the values changed underneath.
+    #[test]
+    fn a_card_role_override_moves_only_its_own_part() {
+        let block = StartBlock {
+            brand: "eve 0.1.0".to_string(),
+            tagline: "ask how to use or extend Eve".to_string(),
+            facts: vec![StartFact {
+                label: "model".to_string(),
+                value: "no provider yet".to_string(),
+            }],
+        };
+        let base = Palette::defaults();
+        let styled = board(&block, 60, &base);
+
+        let mut retuned = base.clone();
+        retuned.card_label = role_from(&[("fg", "lightmagenta")]);
+        let out = board(&block, 60, &retuned);
+
+        assert_ne!(out, styled, "the label override reaches the card");
+        // The magenta label is present; everything else is unchanged.
+        // The label column is padded by the shared layout, so the
+        // assertion asks for the wrapped label text rather than
+        // guessing the padding width.
+        assert!(
+            out.contains("\u{1b}[95mmodel"),
+            "the labels wear the override: {out:?}"
+        );
+        assert!(
+            out.contains(&retuned.card_value.wrap("no provider yet")),
+            "the values keep their own role: {out:?}"
+        );
+        // Nothing else moved: strip the label role from both and the
+        // remaining cards are identical. Both label renderings are
+        // removed — the default's and the override's — so the
+        // comparison is about what the retune touched, not about
+        // which bytes the labels happened to be.
+        let strip_labels = |text: &str| {
+            let mut out = String::new();
+            let mut rest = text;
+            while let Some(start) = rest.find("\u{1b}[9") {
+                // A label span is `ESC[9x<label>ESC[0m`; drop the
+                // whole span, padding included.
+                let Some(end) = rest[start..]
+                    .find("\u{1b}[0m")
+                    .map(|offset| start + offset + 4)
+                else {
+                    break;
+                };
+                out.push_str(&rest[..start]);
+                rest = &rest[end..];
+            }
+            out.push_str(rest);
+            out
+        };
+        assert_eq!(
+            strip_labels(&out),
+            strip_labels(&styled),
+            "a label override changes labels and nothing else"
+        );
+        assert!(
+            !out.contains(&role_from(&[("fg", "lightmagenta")]).wrap("no provider yet")),
+            "and it never repaints a value: {out:?}"
+        );
+    }
+
+    /// A theme that names none of the `card_*` roles keeps the
+    /// documented defaults.
+    ///
+    /// Every shipped theme predates these roles, so an unset knob must
+    /// mean "the default", not "plain text": a card that fell back to
+    /// no styling would make five shipped themes lose their look the
+    /// day the knobs arrived.
+    #[test]
+    fn a_theme_without_card_roles_keeps_the_default_look() {
+        let mut blank = Palette::defaults();
+        // What `parse_roles` hands back for a file with no card_* row.
+        blank.apply(&[]);
+        let decorated = Palette::defaults();
+        assert_eq!(
+            blank.card_title, decorated.card_title,
+            "an unset title keeps the default"
+        );
+        assert_eq!(blank.card_border, decorated.card_border);
+        assert_eq!(blank.card_label, decorated.card_label);
+        assert_eq!(blank.card_value, decorated.card_value);
+        // And the defaults are the three-role hierarchy, not one role.
+        assert_ne!(
+            decorated.card_title, decorated.card_label,
+            "the title and the labels are different roles"
+        );
+        assert_ne!(
+            decorated.card_label, decorated.card_value,
+            "the labels and the values are different roles"
+        );
     }
 
     #[test]

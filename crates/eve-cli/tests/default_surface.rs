@@ -440,6 +440,15 @@ fn a_piped_bare_eve_runs_prompts_and_quits_cleanly() {
         !output.stdout.contains(&0x1b) && !output.stderr.contains(&0x1b),
         "no escape byte reaches a pipe or a log"
     );
+    // The start card is the first thing a terminal paint would style,
+    // so it is the most likely place for a role to leak into a pipe.
+    // Asserting on the bytes rather than on the rule: a card that
+    // printed plain here would be a card nobody styled, and a card
+    // that printed styled would corrupt every log it lands in.
+    assert!(
+        !stdout.contains('╭'),
+        "terminal-only chrome never reaches a pipe: {stdout:?}"
+    );
 }
 
 /// A piped `eve` with EOF on stdin quits quietly: no prompt
