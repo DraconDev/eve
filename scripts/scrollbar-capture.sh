@@ -62,10 +62,12 @@ fi
 chmod 600 "$ROOT/credentials.env"
 
 mkdir -p "$OUT"
+# The fullscreen surface by name: a bare `eve` is the plain prompt
+# loop, so the surface this script captures is asked for.
 tmux new-session -d -s "$SESSION" -x 80 -y 24 -c "$ROOT/home/project" \
     -e HOME="$ROOT/home" \
     -e EVE_CREDENTIALS_FILE="$ROOT/credentials.env" \
-    "$EVE"
+    "$EVE" tui
 
 # The first paint, not the clock: the echo fallback has no live row.
 waited=0

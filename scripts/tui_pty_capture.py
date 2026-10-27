@@ -121,7 +121,9 @@ def drive(root: str, port: int, script: list[tuple[bytes, str, float]]) -> bytes
             EVE_PROVIDER_OPENAI_BASE_URL=f"http://127.0.0.1:{port}/v1",
         )
         os.chdir(f"{root}/project")
-        os.execve(EVE, ["eve"], env)
+        # The fullscreen surface by name: a bare `eve` is the plain
+        # prompt loop, and this capture is of the fullscreen one.
+        os.execve(EVE, ["eve", "tui"], env)
 
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
     out = bytearray()

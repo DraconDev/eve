@@ -228,7 +228,7 @@ start_surface() {
         -e EVE_CREDENTIALS_FILE="$ROOT/credentials.env" \
         -e EVE_PROVIDER_OPENAI_API_KEY=key \
         -e EVE_PROVIDER_OPENAI_BASE_URL="http://127.0.0.1:$PORT/v1" \
-        "$EVE"
+        "$EVE" tui
     wait_for_paint "Ask anything"
 }
 
