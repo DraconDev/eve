@@ -27,10 +27,11 @@ plugin activation bridge are specified in
 `docs/design/pi-command-platform-v0.md` and covered by the
 `eve-cli` seams rather than a parallel runtime. The fullscreen terminal surface
 is back by an explicit product decision per
-`docs/design/tui-revival-v0.md`: a bare `eve` on a terminal opens it,
-with a completion list under the caret whose candidates are ranked by
+`docs/design/tui-revival-v0.md`: `eve tui` opens it, with a completion
+list under the caret whose candidates are ranked by
 fit and say what they are. The plain line loop keeps the bytes it has
-always owned (a pipe, a redirect, a script, `eve chat` by name), and
+always owned (a pipe, a redirect, a script, `eve chat` by name, and a
+bare `eve` on a terminal), and
 the pre-retirement driver stays reference source under `archive/tui/`.
 `eve exec` remains reachable by name. The local
 web workbench's `eve web` surface was retired on 2026-Q? per

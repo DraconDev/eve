@@ -4,11 +4,12 @@
 > the plain line-oriented CLI, with a headless/event-log seam. The
 > local web workbench was retired on 2026-Q? per
 > `docs/design/web-retirement.md`, and the fullscreen terminal
-> surface was retired per `docs/design/plain-cli-v0.md`: a bare `eve`
-> runs the plain prompt loop in `crates/eve-cli`, and the renderer
-> source is preserved in-tree at `crates/eve-tui` with no shipped
-> binary using it. The supported web/RPC and headless projections
-> remain the current transport-neutral frontend seam.
+> surface came back per `docs/design/tui-revival-v0.md` as `eve tui`
+> by name: a bare `eve` runs the plain prompt loop in
+> `crates/eve-cli`, and the renderer source lives in-tree at
+> `crates/eve-tui` behind that name. The supported web/RPC and
+> headless projections remain the current transport-neutral frontend
+> seam.
 > Remaining TUI and workbench references in this historical architecture
 > document are superseded unless explicitly labelled as future or
 > research context.
@@ -17,8 +18,8 @@ Status: research and design complete; Designer checkpoint complete — verdict *
 
 ## Goal shape
 
-Eve is a Rust coding-agent harness: a terminal surface (the default a
-bare `eve` opens) and headless/automation modes that orchestrate
+Eve is a Rust coding-agent harness: a plain terminal CLI (the default a
+bare `eve` runs) and headless/automation modes that orchestrate
 LLM-driven agent sessions with tools. The local web workbench was
 retired on 2026-Q? per `docs/design/web-retirement.md`. Current
 priority is the terminal/headless contract, a tiny trusted core, and
@@ -117,7 +118,7 @@ The following **lossless v0 policy supersedes the snapshot-based history-retirem
 ## Open items (explicitly unresolved)
 
 1. JSON-RPC plugin protocol schema details — shaped by the reviewed contracts (Codex client handshake, DeepSeek loader entries, pi ExtensionAPI); finalized after the Designer checkpoint.
-2. The terminal renderer is no longer an open item: the fullscreen surface is back per `docs/design/tui-revival-v0.md`, its source lives in-tree at `crates/eve-tui`, and a shipped binary uses it again. The web/RPC and headless projections remain the transport-neutral frontend seam, and the terminal surface consumes that same contract rather than defining a second one.
+2. The terminal renderer is no longer an open item: the fullscreen surface is back per `docs/design/tui-revival-v0.md`, its source lives in-tree at `crates/eve-tui`, and a shipped binary uses it again as `eve tui` by name — the bare `eve` default stays the plain prompt loop. The web/RPC and headless projections remain the transport-neutral frontend seam, and the terminal surface consumes that same contract rather than defining a second one.
 3. WASM phase-2 scope: WIT components vs Extism-style manifest plugins — decide at M3 entry with SDK evidence.
 4. Registry/catalog: remote installation stays disabled; a future catalog may describe local materialization only, and any own registry remains deferred.
 5. Subagent/parallel-agent design: plugin over a session-orchestration contract (pi-subagents demonstrates viability, pinned `07bd09e`); the v0 contract is implemented in [`subagents-v0.md`](subagents-v0.md).

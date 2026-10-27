@@ -2,7 +2,7 @@
 
 > **Current implementation note:** the TUI milestones below are retained
 > as historical planning records. The supported product surfaces are the
-> terminal surface (what a bare `eve` opens) and headless/CLI
+> terminal surface (`eve tui` by name) and headless/CLI
 > consumers (the local web workbench `eve web` was retired on 2026-Q?
 > per `docs/design/web-retirement.md`), with a headless/event-log
 > seam; use
@@ -20,7 +20,7 @@ Deliverable: minimal workspace, no features, all contracts exercised by tests.
 - `eve-plugin-api` (subprocess JSON-RPC v0): handshake + version negotiation, tool discovery schema (Eve's own, MCP-mapped only in the adapter), invocation with cancellation, error taxonomy; **v0 bakes in max frame size, per-call output byte caps, slow-consumer policy, unknown-field/unknown-method tolerance, and a cancellation-escalation ladder (cancel → grace T per class → SIGKILL process group → outcome-unknown)**.
 - **Terminal surface milestone (historical, shipped):** the former ratatui
   interface was retired once and is a supported surface again — it is what
-  a bare `eve` opens. Its durable frontend contract is represented by the
+  `eve tui` opens. Its durable frontend contract is represented by the
   terminal/web/headless projection and replay tests.
 - `eve-cli`: binary wiring; `--headless` mode is the same core with a null frontend.
 

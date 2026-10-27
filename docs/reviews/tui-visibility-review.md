@@ -9,7 +9,7 @@
 The fullscreen surface is the answer to the first half: the plain
 line loop is a pipe contract, and a line loop cannot draw a frame, a
 status strip, or a list under the caret. The surface shipped
-(`docs/design/tui-revival-v0.md`) and a bare `eve` on a terminal opens
+(`docs/design/tui-revival-v0.md`) and `eve tui` opens
 it. So the question this review answers is the second half: **is the
 surface any better at showing what is going on?**
 

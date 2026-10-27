@@ -5,7 +5,7 @@ questions, receive a settled result. That contract still holds for the bytes
 it owns - a pipe, a redirect, a script, `eve chat` by name.
 
 The fullscreen surface is back, by an explicit product decision
-(`docs/design/tui-revival-v0.md`): a bare `eve` on a terminal opens it.
+(`docs/design/tui-revival-v0.md`): `eve tui` opens it.
 This directory stays reference source. The driver that runs today is
 `crates/eve-cli/src/tui.rs`, written against the current session API; the
 files under `cli/src/` are the pre-retirement snapshot, kept for what they

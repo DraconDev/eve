@@ -1,14 +1,18 @@
-//! What bare `eve` does: the fullscreen surface on a terminal, the
-//! plain prompt loop without one.
+//! What bare `eve` does: the plain prompt loop, on a terminal and
+//! without one.
 //!
-//! The flip is one line in `resolve_argv`, and that is exactly why it
-//! needs a fixture at the process boundary. Every other way of checking
-//! it — a unit test on the registry, reading the dispatch — proves the
-//! branch was taken, not that a person running `eve` gets a prompt
-//! loop. Two facts only a real process can show: with a terminal, bare
-//! `eve` prints the prompt and quits cleanly on Ctrl-D; without one,
-//! piped stdin is read as prompts and EOF quits cleanly — never an
-//! escape sequence either way.
+//! The default is one line in `resolve_argv`, and that is exactly why
+//! it needs a fixture at the process boundary. Every other way of
+//! checking it — a unit test on the registry, reading the dispatch —
+//! proves the branch was taken, not that a person running `eve` gets a
+//! prompt loop. Two facts only a real process can show: with a
+//! terminal, bare `eve` prints the prompt and quits cleanly on Ctrl-D;
+//! without one, piped stdin is read as prompts and EOF quits cleanly —
+//! never an escape sequence either way.
+//!
+//! The fullscreen surface is `eve tui` by name, and the gates below
+//! drive it that way, so the surface keeps its own coverage while the
+//! default stays the plain one.
 //!
 //! The pty comes from `script(1)`, which allocates one and runs the
 //! command on it. This crate builds with `unsafe_code = "forbid"`, so an
@@ -190,7 +194,7 @@ fn wait_bounded(child: &mut Child) -> Option<i32> {
 /// that only checked the exit status would pass for a process that
 /// refused to start.
 #[test]
-fn bare_eve_with_a_terminal_opens_the_fullscreen_surface() {
+fn bare_eve_with_a_terminal_runs_the_plain_prompt_loop() {
     assert!(
         have_script(),
         "default-surface: `script(1)` is unavailable, so the terminal \
@@ -201,21 +205,17 @@ fn bare_eve_with_a_terminal_opens_the_fullscreen_surface() {
     let dir = Scratch::new();
     let (code, seen) = run_on_a_terminal(&[], dir.path());
 
-    // A bare `eve` on a terminal is the fullscreen surface: the
-    // alternate screen is entered, and the frame it draws is the
-    // operator's whole window.
+    // A bare `eve` on a terminal is the plain prompt loop: the
+    // alternate screen is never entered, so the operator's scrollback
+    // stays theirs.
     assert!(
-        seen.contains("\u{1b}[?1049h"),
-        "the alternate screen is entered: {:?}",
+        seen.contains("eve>"),
+        "the prompt is printed: {:?}",
         seen.escape_debug()
     );
     assert!(
-        // The composer's box: the frame is drawn, not a line of
-        // prompt text. The corner is looked for rather than the
-        // hint's words, because the hint is painted in several
-        // styles and the styles land between the letters.
-        seen.contains('\u{250c}'),
-        "and the composer is drawn: {:?}",
+        !seen.contains("\u{1b}[?1049h"),
+        "and the alternate screen is never entered: {:?}",
         seen.escape_debug()
     );
     assert!(
@@ -246,8 +246,10 @@ fn the_fullscreen_surface_completes_what_is_typed() {
     // Type `/mo`, take the completion with Tab, clear the line, and
     // leave. Ctrl-D leaves on an empty line, the way the line editor
     // has always read end-of-file, so the draft is cleared first.
+    // The surface is `eve tui` by name — the default is the plain
+    // loop — so the fullscreen one is asked for here.
     let (code, seen) =
-        run_on_a_terminal_expecting(&[], dir.path(), "eve 0.1.0", b"/mo\t\x03\x04", &[]);
+        run_on_a_terminal_expecting(&["tui"], dir.path(), "eve 0.1.0", b"/mo\t\x03\x04", &[]);
     assert!(
         seen.contains("completions"),
         "the list is drawn: {:?}",
@@ -263,7 +265,7 @@ fn the_fullscreen_surface_completes_what_is_typed() {
 
 /// A failed dispatch is a failed run on either surface.
 ///
-/// The fullscreen surface is the default one now, and a rule only the
+/// The fullscreen surface is `eve tui` by name, and a rule only the
 /// pipe kept would be a rule that quietly weakened for the path people
 /// use. A command that does not exist is a failed turn: the same line
 /// on the line surface exits non-zero, and so does this one.
@@ -275,8 +277,13 @@ fn a_failed_dispatch_fails_the_run_on_the_fullscreen_surface() {
          this gate asserts on was never allocated."
     );
     let dir = Scratch::new();
-    let (code, seen) =
-        run_on_a_terminal_expecting(&[], dir.path(), "eve 0.1.0", b"/no-such-command\r\x04", &[]);
+    let (code, seen) = run_on_a_terminal_expecting(
+        &["tui"],
+        dir.path(),
+        "eve 0.1.0",
+        b"/no-such-command\r\x04",
+        &[],
+    );
     assert_ne!(
         code,
         Some(0),
@@ -305,9 +312,12 @@ fn a_ctrl_c_does_not_take_the_session_down() {
          this gate asserts on was never allocated."
     );
     let dir = Scratch::new();
-    // Type something, press Ctrl-C, then leave with Ctrl-D.
+    // Type something, press Ctrl-C, then leave with Ctrl-D. The
+    // fullscreen surface is `eve tui` by name now, so it is asked
+    // for here; the plain default's own Ctrl-D exit is pinned by
+    // `bare_eve_with_a_terminal_runs_the_plain_prompt_loop`.
     let (code, seen) =
-        run_on_a_terminal_expecting(&[], dir.path(), "eve 0.1.0", b"hello\x03\x04", &[]);
+        run_on_a_terminal_expecting(&["tui"], dir.path(), "eve 0.1.0", b"hello\x03\x04", &[]);
     // The exit code is the claim: a process killed by a signal has no
     // exit code at all, and a session that survived the Ctrl-C went
     // on to leave on the Ctrl-D that followed it.

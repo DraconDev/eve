@@ -10,15 +10,14 @@ lives in-tree at `crates/eve-tui` and a shipped binary uses it again.
 `archive/tui/` holds the pre-retirement driver and session-integration
 snapshot.
 
-Bare `eve` on a terminal opens the fullscreen surface: the alternate
+Bare `eve` runs the plain line-oriented prompt loop, on a terminal or
+not: each submitted line prints one settled result; necessary questions
+and actionable errors go to stderr, and the line loop never emits an
+escape sequence, token animation, or live transcript. `eve tui
+[session-root]` opens the fullscreen surface by name — the alternate
 screen, the transcript, the status strip, and a completion list under
-the caret that ranks its candidates by fit and says what each one is.
-`eve chat [session-root]` — and any `eve` that is not on a terminal —
-runs the plain line-oriented prompt loop, and `eve exec` runs one-shot
-turns in a pipe. Each submitted line prints one settled result;
-necessary questions and actionable errors go to stderr, and the line
-loop never emits an escape sequence, token animation, or live
-transcript.
+the caret that ranks its candidates by fit and says what each one is
+— and `eve exec` runs one-shot turns in a pipe.
 
 This repository contains the shipped workspace and the approved
 research/design documents. The implementation follows the gated

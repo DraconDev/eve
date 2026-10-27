@@ -556,9 +556,9 @@ impl CommandRegistry {
     /// A bare `eve` resolves to the line-oriented prompt loop, on
     /// the reasoning that a prompt loop works with or without a
     /// terminal: piped stdin is read as prompts, EOF quits cleanly,
-    /// and no escape sequences are ever emitted. The retired `eve
-    /// tui` surface used to sit here before the plain-CLI migration
-    /// removed it.
+    /// and no escape sequences are ever emitted. The fullscreen
+    /// surface is `eve tui` by name — a default that took over the
+    /// operator's terminal would take their scrollback with it.
     pub fn resolve_argv(&self, args: &[String]) -> Result<CommandInvocation, CommandError> {
         let Some(first) = args.first() else {
             return Ok(CommandInvocation {

@@ -99,15 +99,14 @@ fn usage() -> ! {
     eprintln!("       eve cmd --dir <session-root> --session <id> <command>");
     eprintln!("       eve worktree <add|list|merge|remove> [--project <dir>] [--name <name>]");
     eprintln!("       eve queue status [session-root] [--name <queue>] [--json]");
-    eprintln!("With no subcommand, eve opens the fullscreen terminal surface (and the plain");
-    eprintln!("prompt loop when it is not on a terminal); `eve chat` is the plain loop by name");
-    eprintln!("and `eve exec` runs one-shot turns in a pipe. `eve web` is retired; the browser");
+    eprintln!("With no subcommand, eve runs the plain prompt loop; `eve chat` is that same");
+    eprintln!("loop by name, `eve tui` is the fullscreen terminal surface, and `eve exec`");
+    eprintln!("runs one-shot turns in a pipe. `eve web` is retired; the browser");
     eprintln!("workbench is gone, so the command prints that notice and exits 2.");
     std::process::exit(2);
 }
 
 fn main() {
-    use std::io::IsTerminal;
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let registry = CommandRegistry::builtins().unwrap_or_else(|error| {
         eprintln!("command registry failed: {error}");
@@ -144,20 +143,19 @@ fn main() {
             }
             let root = dir.unwrap_or_else(|| ".eve-chat".to_string());
             let root = Path::new(&root);
-            // A bare `eve` on a terminal opens the fullscreen surface.
-            // The plain line loop stays the contract for the bytes it
-            // has always owned - a pipe, a redirect, a script - and an
-            // explicit `eve chat` still asks for it by name.
+            // A bare `eve` is the plain prompt loop on every surface:
+            // a terminal, a pipe, a redirect, a script. The loop
+            // works with or without a terminal — piped stdin is read
+            // as prompts, EOF quits cleanly, and no escape sequence
+            // is ever emitted — so the default never needs to know
+            // which one it landed on.
             //
-            // stdout is part of the test because the frames go there:
-            // a redirected stdout would receive them as escape
-            // sequences, and a redirected stream never gets one.
-            let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-            if argv.is_empty() && terminal {
-                run_tui(root);
-            } else {
-                run_plain(root);
-            }
+            // The fullscreen surface is `eve tui` by name. A default
+            // that hijacked the terminal would take the operator's
+            // scrollback with it, and the plain loop's own bytes are
+            // the ones a script, a pipe and a redirect have always
+            // owned.
+            run_plain(root);
         }
         CommandId::Tui => {
             // `eve tui [session-root]`: the fullscreen terminal
@@ -2200,10 +2198,11 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
 /// whole screen, the completion list under the caret, and the chords
 /// their hands already know.
 ///
-/// `eve tui [session-root]` opens it by name, and a bare `eve` on a
-/// terminal opens it too. A pipe, a redirect, or a script keeps the
-/// plain line contract exactly — that path never touches a terminal
-/// crate, and this one never sees a byte of a pipe.
+/// `eve tui [session-root]` opens it by name. A bare `eve` is the
+/// plain prompt loop on every surface, so the fullscreen one is
+/// something the operator asks for. A pipe, a redirect, or a script
+/// keeps the plain line contract exactly — that path never touches a
+/// terminal crate, and this one never sees a byte of a pipe.
 ///
 /// The session, its journal and its provider live behind
 /// `ChatSession`; the frame is drawn from the same view model the

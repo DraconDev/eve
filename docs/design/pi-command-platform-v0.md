@@ -10,8 +10,8 @@ terminal portions survive; the web-specific sections are historical.
 This document is the contract for Eve's command-first local harness.
 Eve supported a plain CLI, a localhost web workbench, and the terminal
 surface. The workbench is retired (see `docs/design/web-retirement.md`);
-the CLI and terminal surfaces survive. A bare `eve` opens
-the terminal one. The shared runtime is the existing typed command
+the CLI and terminal surfaces survive. `eve tui` opens
+the terminal one; a bare `eve` is the plain CLI. The shared runtime is the existing typed command
 registry, `ChatSession`,
 durable `AgentLoop`, journal/replay path, approval policy, ABI-v0 plugin
 catalog, supervisor, and executor. It does not introduce a second agent

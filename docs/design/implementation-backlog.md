@@ -2,7 +2,7 @@
 
 > **Current implementation note:** rows that mention the terminal surface
 > are historical planning records. That surface is supported and is what
-> a bare `eve` opens; current frontend acceptance is
+> `eve tui` opens; current frontend acceptance is
 > terminal/headless projection and durable replay. (Rows that name a
 > web/RPC surface below are historical: the workbench was retired on
 > 2026-Q? per `docs/design/web-retirement.md`; the headless/terminal

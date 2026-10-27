@@ -2,10 +2,10 @@
 
 This decision superseded fullscreen-terminal recommendations in the
 earlier TUI and web-retirement designs, and it has since been amended
-by `docs/design/tui-revival-v0.md`: a bare `eve` on a terminal opens
-the fullscreen surface again, and this contract now covers the bytes
-the line loop has always owned - a pipe, a redirect, a script, and
-`eve chat` by name.
+by `docs/design/tui-revival-v0.md`: the fullscreen surface came back
+as `eve tui` by name, and this contract covers the bytes the line
+loop has always owned - a pipe, a redirect, a script, `eve chat` by
+name, and a bare `eve` on a terminal as well.
 
 What did not change is the contract itself. The line loop is still
 one bounded line in, one settled result out, no escape sequences ever,
@@ -18,7 +18,7 @@ is in-tree at `crates/eve-tui` and a shipped binary uses it again.
 ## Supported interaction
 
 - `eve chat [session-root]` runs a plain line-oriented prompt loop, and so
-  does a bare `eve` that is not on a terminal. No alternate screen, token
+  does a bare `eve`, on a terminal or not. No alternate screen, token
   animation, or live transcript. EOF and `/quit`
   leave cleanly. Each ordinary line submits one prompt; successive lines
   share the same durable session. When stdin and stderr are both terminals,

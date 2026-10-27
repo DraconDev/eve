@@ -23,9 +23,8 @@
 > (`every_region_gets_its_row_when_the_view_has_all_of_them`), and
 > rendering through `TestBackend` including streaming
 > (`streaming_extends_the_last_row_and_never_rewrites_earlier_ones`).
-> Reached through `eve tui` — and through **bare `eve`**, which
-> resolves to this surface (`the_registry_resolves_a_bare_invocation_to_
-> the_terminal_surface`). It refuses a non-TTY stdout by name rather than
+> Reached through `eve tui` — the name the surface answers to. It
+> refuses a non-TTY stdout by name rather than
 > writing escape sequences into a pipe, and the refusal names `eve exec`
 > (the headless surface that works without a terminal; the retired
 > `eve web` workbench was named there before
@@ -33,8 +32,8 @@
 > that does work without a terminal is one word away
 > (`a_piped_bare_eve_refuses_and_points_at_eve_exec`,
 > `tui_without_a_tty_refuses_and_writes_no_escape_sequences`). With a
-> terminal, bare `eve` opens this surface and Ctrl-D leaves it
-> (`bare_eve_with_a_terminal_opens_the_terminal_surface`).
+> terminal, `eve tui` opens this surface and Ctrl-D leaves it
+> (`the_fullscreen_surface_completes_what_is_typed`).
 >
 > **Shipped:** the command palette, as a modal overlay centred on the
 > transcript. It is keys and rendering only — every behavioural decision

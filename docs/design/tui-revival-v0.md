@@ -7,6 +7,21 @@ terminal now opens the fullscreen surface: the alternate screen, the
 transcript, the status strip, the command palette, the help and diff
 overlays, and a completion list under the caret.
 
+> **Amended (the default is the plain loop again).** The fullscreen
+> surface is now opened by name — `eve tui` — and a bare `eve` runs
+> the plain prompt loop on every surface, terminal or not. The
+> surface itself did not change: the alternate screen, the composer,
+> the strip, the palette and the completion list are all still there,
+> and `eve tui` still opens them. What changed is the default, and
+> the reason is the operator's scrollback: a default that took over
+> the terminal took the scrollback with it, and the plain loop's
+> bytes are the ones a script, a pipe and a redirect have always
+> owned. The fullscreen surface also gained a regular mode
+> (`ui.tui_mode = regular`) that leaves the alternate screen and
+> lets the terminal's own scrollback hold the transcript, for the
+> operator who wants the rich surface without the screen takeover.
+> The rest of this document stands as the design of the surface.
+
 This supersedes `docs/design/plain-cli-v0.md`'s clause that "terminal
 input is a line editor at most, never a fullscreen keystroke/mouse
 adapter". The renderer was never the problem — `crates/eve-tui` was
@@ -14,8 +29,9 @@ built, kept in-tree, tested by the workspace gates, and used by no
 binary. What was missing was a driver, and the driver is small.
 
 The plain line loop is not gone. It is the contract for the bytes it
-has always owned: a pipe, a redirect, a script, `eve chat` by name.
-It writes no escape sequence ever, and the boundary gate says so.
+has always owned: a pipe, a redirect, a script, `eve chat` by name,
+and now a bare `eve` on a terminal as well. It writes no escape
+sequence ever, and the boundary gate says so.
 
 ## Why now
 
@@ -498,8 +514,10 @@ on a machine they do not own.
 - The popup's state machine is asserted by
   `crates/eve-frontend/tests/completion_popup.rs`: the pick, the
   wrap, the clear on a changed draft, and the replacement of a token.
-- The wiring is asserted at the process boundary: a bare `eve` on a
-  real terminal enters the alternate screen and draws the composer
+- The wiring is asserted at the process boundary: `eve tui` on a
+  real terminal enters the alternate screen and draws the composer,
+  and a bare `eve` on a real terminal prints the plain prompt and
+  never enters the alternate screen
   (`crates/eve-cli/tests/default_surface.rs`).
 - The completer's ranking and descriptions are asserted by the
   unit fixtures in `crates/eve-cli/src/complete.rs`.
