@@ -1,0 +1,45 @@
+# The regular surface's scrollback after eight echo exchanges
+# and a clean quit: the exit print holds the transcript as
+# tagged lines above the shell prompt. Only a surface drawn on
+# the main screen can leave this behind.
+you: scrollback check number 1                                                 ↑
+eve: echo: scrollback check number 1 (run eve login for live chat)             ║
+you: scrollback check number 2                                                 ║
+eve: echo: scrollback check number 2 (run eve login for live chat)             █
+you: scrollback check number 3                                                 █
+eve: echo: scrollback check number 3 (run eve login for live chat)             █
+you: scrollback check number 4                                                 █
+eve: echo: scrollback check number 4 (run eve login for live chat)             █
+you: scrollback check number 5                                                 █
+eve: echo: scrollback check number 5 (run eve login for live chat)             █
+you: scrollback check number 6                                                 █
+eve: echo: scrollback check number 6 (run eve login for live chat)             ║
+you: scrollback check number 7                                                 ║
+eve: echo: scrollback check number 7 (run eve login for live chat)             ║
+you: scrollback check number 8                                                 ║
+eve: echo: scrollback check number 8 (run eve login for live chat)             ║
+                                                                               ║
+                                                                               ║
+                                                                               ↓
+┌──────────────────────────────────────────────────────────────────────────────┐
+│Ask anything…  ·  / for commands  ·  Enter to send                            │
+└──────────────────────────────────────────────────────────────────────────────┘
+~/project · (main)
+you: scrollback check number 1+destructive-ask · echo/local
+eve: echo: scrollback check number 1 (run `eve login` for live chat)
+you: scrollback check number 2
+eve: echo: scrollback check number 2 (run `eve login` for live chat)
+you: scrollback check number 3
+eve: echo: scrollback check number 3 (run `eve login` for live chat)
+you: scrollback check number 4
+eve: echo: scrollback check number 4 (run `eve login` for live chat)
+you: scrollback check number 5
+eve: echo: scrollback check number 5 (run `eve login` for live chat)
+you: scrollback check number 6
+eve: echo: scrollback check number 6 (run `eve login` for live chat)
+you: scrollback check number 7
+eve: echo: scrollback check number 7 (run `eve login` for live chat)
+you: scrollback check number 8
+eve: echo: scrollback check number 8 (run `eve login` for live chat)
+EXITED-0
+
