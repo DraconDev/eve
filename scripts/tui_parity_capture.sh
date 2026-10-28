@@ -39,13 +39,26 @@ SESSION="eve-parity-$$"
 #
 # EVE_TMUX_SOCKET overrides the socket name.
 TMUX_SOCKET="${EVE_TMUX_SOCKET:-eve-parity-$$}"
-tmux() { /run/current-system/sw/bin/tmux -L "$TMUX_SOCKET" "$@"; }
+# Resolve tmux once, preferring an explicit override and then PATH.
+#
+# These scripts used to hardcode /run/current-system/sw/bin/tmux, which
+# exists only on NixOS: on an ubuntu or macOS host with tmux properly
+# installed, every capture script printed "tmux is not installed" and
+# exited 2 while the binary sat at /usr/bin/tmux. The parity captures
+# are the evidence a TUI change is reviewed against, so this made the
+# documented capture workflow unrunnable off one machine.
+TMUX_BIN="${EVE_TMUX_BIN:-}"
+if [ -z "$TMUX_BIN" ]; then
+    TMUX_BIN="$(command -v tmux 2>/dev/null || true)"
+fi
+
+tmux() { "$TMUX_BIN" -L "$TMUX_SOCKET" "$@"; }
 # Make the isolated socket observable in the log, so a capture can never be
 # mistaken for one taken against the live server.
 echo "tui-parity-capture: private tmux socket -L $TMUX_SOCKET" >&2
 
-if [ ! -x /run/current-system/sw/bin/tmux ]; then
-    echo "tmux is not installed: the live frames cannot be captured" >&2
+if [ -z "$TMUX_BIN" ] || [ ! -x "$TMUX_BIN" ]; then
+    echo "tmux is not installed (set EVE_TMUX_BIN or put it on PATH): the live frames cannot be captured" >&2
     exit 2
 fi
 if ! command -v python3 >/dev/null 2>&1; then

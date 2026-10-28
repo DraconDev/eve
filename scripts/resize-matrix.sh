@@ -14,7 +14,7 @@
 set -euo pipefail
 
 eve_bin="${1:-target/debug/eve}"
-if [ ! -x /run/current-system/sw/bin/tmux ]; then
+if [ -z "$TMUX_BIN" ] || [ ! -x "$TMUX_BIN" ]; then
   # Not a pass: the script exists to prove a real terminal survives the
   # resize gauntlet, and walking zero sizes proves nothing. Skipping it
   # silently was a gate that could only ever report success.
@@ -55,7 +55,20 @@ workdir="$(mktemp -d)"
 # whose status bar changes the pane height the matrix is asserting about.
 # EVE_TMUX_SOCKET overrides the socket name.
 tmux_socket="${EVE_TMUX_SOCKET:-eve-resize-$$}"
-tmux() { /run/current-system/sw/bin/tmux -L "$tmux_socket" "$@"; }
+# Resolve tmux once, preferring an explicit override and then PATH.
+#
+# These scripts used to hardcode /run/current-system/sw/bin/tmux, which
+# exists only on NixOS: on an ubuntu or macOS host with tmux properly
+# installed, every capture script printed "tmux is not installed" and
+# exited 2 while the binary sat at /usr/bin/tmux. The parity captures
+# are the evidence a TUI change is reviewed against, so this made the
+# documented capture workflow unrunnable off one machine.
+TMUX_BIN="${EVE_TMUX_BIN:-}"
+if [ -z "$TMUX_BIN" ]; then
+    TMUX_BIN="$(command -v tmux 2>/dev/null || true)"
+fi
+
+tmux() { "$TMUX_BIN" -L "$tmux_socket" "$@"; }
 # kill-server normally unlinks the socket, but a server that died on its own
 # (this script deliberately resizes it down to 1x1) can leave the file behind;
 # without the explicit rm every run leaked one into $XDG_RUNTIME_DIR. The path

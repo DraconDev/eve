@@ -18,7 +18,20 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 EVE="$HERE/target/debug/eve"
 SESSION="eve-scroll-$$"
 TMUX_SOCKET="${EVE_TMUX_SOCKET:-eve-scroll-$$}"
-tmux() { /run/current-system/sw/bin/tmux -L "$TMUX_SOCKET" "$@"; }
+# Resolve tmux once, preferring an explicit override and then PATH.
+#
+# These scripts used to hardcode /run/current-system/sw/bin/tmux, which
+# exists only on NixOS: on an ubuntu or macOS host with tmux properly
+# installed, every capture script printed "tmux is not installed" and
+# exited 2 while the binary sat at /usr/bin/tmux. The parity captures
+# are the evidence a TUI change is reviewed against, so this made the
+# documented capture workflow unrunnable off one machine.
+TMUX_BIN="${EVE_TMUX_BIN:-}"
+if [ -z "$TMUX_BIN" ]; then
+    TMUX_BIN="$(command -v tmux 2>/dev/null || true)"
+fi
+
+tmux() { "$TMUX_BIN" -L "$TMUX_SOCKET" "$@"; }
 # The socket must be ours alone: sharing it with another session
 # would put a stranger's panes next to the capture, and a stranger's
 # teardown next to ours. Fail closed before creating anything.
@@ -40,7 +53,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ ! -x /run/current-system/sw/bin/tmux ]; then
+if [ -z "$TMUX_BIN" ] || [ ! -x "$TMUX_BIN" ]; then
     echo "tmux is not installed: the live frame cannot be captured" >&2
     exit 2
 fi
