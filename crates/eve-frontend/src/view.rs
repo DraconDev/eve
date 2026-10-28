@@ -808,6 +808,12 @@ pub struct StartCardRow {
 /// The gap between a label and its value.
 const LABEL_GAP: usize = 2;
 
+/// The least room a fact's VALUE keeps when the label column is
+/// measured. A card too narrow to hold both still draws a box: the
+/// label gives way, because the value is the fact and the label names
+/// it.
+const MIN_VALUE_WIDTH: usize = 4;
+
 /// The card's rows, laid out in the label column.
 ///
 /// `width` is the columns the rows may use: the frame's width less
@@ -827,19 +833,40 @@ pub fn start_card_rows(block: &StartBlock, width: usize) -> Vec<StartCardRow> {
             value,
         });
     }
-    let column = block
+    // The label column is bounded by the card's own width. Unbounded,
+    // it is derived from the longest label alone, so on a narrow card
+    // the column alone exceeded the inner width and every fact row
+    // came out wider than the frame — ratatui then clipped the right
+    // border instead of drawing a box. The column keeps room for at
+    // least one value column and truncates the label to fit.
+    let widest_label = block
         .facts
         .iter()
-        .map(|fact| fact.label.chars().count())
+        .map(|fact| display_width(&fact.label))
         .max()
-        .unwrap_or(0)
-        + LABEL_GAP;
+        .unwrap_or(0);
+    let column = (widest_label + LABEL_GAP)
+        .min(width.saturating_sub(MIN_VALUE_WIDTH))
+        .max(0);
     for fact in &block.facts {
         let value_width = width.saturating_sub(column).max(1);
         for (index, value) in wrap_text(&fact.value, value_width).into_iter().enumerate() {
             let label = if index == 0 {
-                let pad = column.saturating_sub(fact.label.chars().count());
-                format!("{}{}", fact.label, " ".repeat(pad))
+                // Clipped to the column by DISPLAY COLUMNS, so a label
+                // wider than the space it was given cannot widen the
+                // row — and a wide glyph costs two.
+                let mut clipped = String::new();
+                let mut used = 0;
+                for ch in fact.label.chars() {
+                    let width = display_width(&ch.to_string());
+                    if used + width > column {
+                        break;
+                    }
+                    used += width;
+                    clipped.push(ch);
+                }
+                let pad = column.saturating_sub(used);
+                format!("{clipped}{}", " ".repeat(pad))
             } else {
                 " ".repeat(column)
             };

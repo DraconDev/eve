@@ -37,3 +37,32 @@ fn a_word_longer_than_a_narrow_value_column_breaks_across_rows() {
         );
     }
 }
+
+/// A fact row never exceeds the width it was laid out for.
+///
+/// The label column came from the longest label alone, unclamped, so
+/// below about twelve columns the column by itself was wider than the
+/// card: every fact row came out wider than the frame, and the
+/// renderer clipped the right border and the value tail instead of
+/// drawing a box. The card is drawn at whatever size the window has,
+/// so a narrow resize is a real state.
+#[test]
+fn a_fact_row_never_exceeds_the_layout_width() {
+    let block = start_block(
+        "eve 0.1.0",
+        "ask how to use or extend Eve".to_string(),
+        "type to prompt".to_string(),
+        "Eve is not a sandbox",
+    );
+    for width in [80usize, 40, 20, 13, 10, 8, 5] {
+        let rows = start_card_rows(&block, width);
+        for row in &rows {
+            let measured = eve_frontend::view::display_width(&row.label)
+                + eve_frontend::view::display_width(&row.value);
+            assert!(
+                measured <= width,
+                "a row fits the {width}-column card, got {measured}: {row:?}"
+            );
+        }
+    }
+}
