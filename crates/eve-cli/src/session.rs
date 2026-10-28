@@ -20655,6 +20655,78 @@ mod tests {
         );
     }
 
+    /// A Gemini safety refusal journals the usage on its verdict line.
+    /// This exercises the real provider stream, turn path, and durable
+    /// journal together: the error path must retain the line's usage
+    /// even though it discards the parser's chunk vector. The refusal
+    /// remains a content verdict and must not mark the live provider dead.
+    #[test]
+    fn a_gemini_safety_refusal_journals_usage_without_provider_failure() {
+        let home = scratch();
+        let _store = ScopedEnv::scratch_store(&home);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base_url = format!("http://{}/", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .expect("timeout");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(count) => raw.extend_from_slice(&buf[..count]),
+                    }
+                }
+                let body = concat!(
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"blocked\"}],\"role\":\"model\"},\"finishReason\":\"SAFETY\"}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":2,\"totalTokenCount\":13}}\n\n",
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = scratch();
+        let mut chat = session(
+            &dir,
+            Some(mock_live_shaped(
+                "gemini-test-model",
+                &base_url,
+                eve_provider::ApiShape::Gemini,
+            )),
+        );
+        type_line(&mut chat, "a question Gemini will block");
+        server.join().expect("server exits");
+
+        let usage = crate::summarize_usage(&dir).expect("usage ledger replays");
+        assert_eq!(usage.prompt, 11, "Gemini prompt usage is journaled");
+        assert_eq!(usage.completion, 2, "Gemini completion usage is journaled");
+        assert_eq!(usage.total, 13, "Gemini total usage is journaled");
+        assert_eq!(
+            journaled_usage_count(&dir),
+            1,
+            "one refusal usage is journaled"
+        );
+        assert!(
+            chat.live_failure.is_none(),
+            "a content refusal does not mark the live pair dead"
+        );
+        let banner = banner_text(&chat);
+        assert!(
+            banner.contains("blocked this answer"),
+            "the refusal remains a content verdict: {banner}"
+        );
+        assert!(
+            !banner.contains("turn failed"),
+            "the refusal is not reported as a provider failure: {banner}"
+        );
+    }
+
     /// An Anthropic refusal journals prompt/cache usage emitted before
     /// the refusal event, plus the refusal event's running completion
     /// total. This exercises the provider stream, turn accumulator, and
