@@ -96,7 +96,7 @@ fn parse_stat(body: &str) -> Option<(u32, u64, u64, u64)> {
         // The kernel reports a negative rss for a zombie; that is a
         // real observation of "no resident memory", not a parse
         // failure, so it stays a genuine 0.
-        Ok(pages) if pages == 0 => 0,
+        Ok(0) => 0,
         Ok(_) => return None,
         Err(_) => return None,
     };
