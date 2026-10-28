@@ -203,10 +203,19 @@ pub fn descriptor(server: &str, tool: &McpTool) -> ToolDescriptor {
             // server that writes a long blurb would otherwise cost
             // the session every other tool. A blurb is a display
             // string: cutting it at the cap keeps the tool.
-            tool.description
-                .chars()
-                .take(MAX_DESCRIPTION_BYTES)
-                .collect()
+            //
+            // The cap is BYTES (`descriptor_is_valid` checks `.len()`),
+            // so taking `chars().take(cap)` was the opposite of the
+            // intent: 400 CJK characters (1200 bytes) became 1024
+            // CHARS = 3072 bytes, the descriptor failed validation, and
+            // the tool was dropped — the exact outcome this branch
+            // exists to prevent. Cut on a char boundary inside the
+            // byte budget instead.
+            let mut cut = MAX_DESCRIPTION_BYTES;
+            while cut > 0 && !tool.description.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            tool.description[..cut].to_string()
         } else {
             tool.description.clone()
         },
@@ -711,6 +720,42 @@ pub fn refuse_line(id_json: &str, method: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long non-ASCII description stays a valid descriptor.
+    ///
+    /// The cap is BYTES — `descriptor_is_valid` checks `.len()` — but
+    /// the truncation took `chars().take(cap)`. For a CJK blurb that
+    /// is the wrong direction: 400 characters is 1200 bytes, and the
+    /// "truncation" produced 1024 chars = 3072 bytes, so the
+    /// descriptor failed validation and the tool was dropped. The
+    /// branch exists precisely to keep the tool ("cutting it at the
+    /// cap keeps the tool"), and it did the opposite.
+    #[test]
+    fn a_long_wide_description_still_validates() {
+        // 400 CJK characters: well over the byte cap, well under it in
+        // characters.
+        let description = "\u{4E2D}".repeat(400);
+        assert!(description.len() > MAX_DESCRIPTION_BYTES);
+        assert!(description.chars().count() < MAX_DESCRIPTION_BYTES);
+        let tool = McpTool {
+            name: "wide".to_string(),
+            description,
+            schema: crate::JVal::Null,
+        };
+        let built = descriptor("srv", &tool);
+        assert!(
+            built.description.len() <= MAX_DESCRIPTION_BYTES,
+            "the description is cut to the BYTE cap: {} bytes",
+            built.description.len()
+        );
+        assert!(
+            eve_plugin_api::approval::descriptor_is_valid(&built),
+            "the truncated descriptor still validates, so the tool is kept: {:?}",
+            built.description.len()
+        );
+        // Cut on a char boundary: every character survives intact.
+        assert!(built.description.chars().all(|c| c == '\u{4E2D}'));
+    }
 
     #[test]
     fn refuse_answers_ping_and_denies_authority_methods() {
