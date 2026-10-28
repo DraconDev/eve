@@ -36,11 +36,20 @@ pub fn default_path() -> Result<PathBuf, TrustError> {
 }
 
 fn decode_hex_key(word: &str) -> Option<[u8; 32]> {
-    if word.len() != 64 {
+    // `word.len()` is BYTES and the slice below indexes bytes, so a
+    // 64-byte key made of 4-byte characters reached the slice and
+    // panicked on the first char boundary it crossed: a hand-edited
+    // file is user input, and user input must fail the parse, never
+    // abort the process. The ASCII gate is the real precondition —
+    // hex digits are ASCII, so anything else is not a key — and the
+    // length check then means what it says.
+    if !word.is_ascii() || word.len() != 64 {
         return None;
     }
     let mut key = [0u8; 32];
     for (i, slot) in key.iter_mut().enumerate() {
+        // `word` is ASCII and 64 bytes at this point, so both indexes
+        // are char boundaries and this cannot panic.
         let byte = u8::from_str_radix(&word[2 * i..2 * i + 2], 16).ok()?;
         *slot = byte;
     }
@@ -208,6 +217,29 @@ mod tests {
         assert!(
             matches!(error, TrustError::Malformed { line: 1, .. }),
             "names line 1: {error}"
+        );
+    }
+
+    /// A multi-byte character in the key column fails the parse.
+    ///
+    /// The store is hand-editable, so every byte in it is user input.
+    /// The old decoder checked `len() == 64` — BYTES — and then sliced
+    /// by byte index, so 16 four-byte characters (64 bytes, 16 chars)
+    /// passed the gate and panicked on the first char boundary it
+    /// crossed. A malformed key must be `Malformed` with a line
+    /// number, the same as any other bad line: a panic is not a
+    /// diagnostic, and it took the whole CLI down with it.
+    #[test]
+    fn a_multi_byte_key_fails_the_parse_instead_of_panicking() {
+        let path = scratch_path("multibyte");
+        // Exactly 64 bytes, so a length-only gate accepts it.
+        let word = "\u{1F600}".repeat(16);
+        assert_eq!(word.len(), 64, "the fixture must defeat a byte-length gate");
+        std::fs::write(&path, format!("{word}\n")).expect("fixture");
+        let error = ShareTrust::load(&path).expect_err("a multi-byte key refuses");
+        assert!(
+            matches!(error, TrustError::Malformed { line: 1, .. }),
+            "names line 1 rather than panicking: {error}"
         );
     }
 
