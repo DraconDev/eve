@@ -387,6 +387,12 @@ pub struct RolesOverlay {
     pub palette_destructive: Option<StyleSpec>,
     pub palette_foreign: Option<StyleSpec>,
     pub banner: Option<StyleSpec>,
+    /// Card roles: the line surface's, carried here only so a theme
+    /// file that names them parses. This surface draws no card.
+    pub card_title: Option<StyleSpec>,
+    pub card_border: Option<StyleSpec>,
+    pub card_label: Option<StyleSpec>,
+    pub card_value: Option<StyleSpec>,
 }
 
 impl RolesOverlay {
@@ -411,6 +417,10 @@ impl RolesOverlay {
             ("palette_destructive", &self.palette_destructive),
             ("palette_foreign", &self.palette_foreign),
             ("banner", &self.banner),
+            ("card_title", &self.card_title),
+            ("card_border", &self.card_border),
+            ("card_label", &self.card_label),
+            ("card_value", &self.card_value),
         ]
         .into_iter()
     }
@@ -521,6 +531,31 @@ const ROLES: &[(&str, &str)] = &[
     ("palette_destructive", "style applied to a destructive row"),
     ("palette_foreign", "style applied to a foreign-provider row"),
     ("banner", "style applied to banner rows"),
+    // The plain line surface's card roles. This surface draws no
+    // card, so it neither paints nor defaults them — but the theme
+    // FILES are shared, and the grammar is one grammar. Rejecting
+    // these names here made a single `card_*` line fail the whole
+    // overlay, so `dist/themes/default.toml` stopped loading and an
+    // operator who retuned a card role silently lost every other
+    // role on the fullscreen surface. Accepting a role a surface does
+    // not draw is not the same as pretending to paint it; the
+    // loader still refuses a genuine typo by name.
+    (
+        "card_title",
+        "style applied to the line surface's card title",
+    ),
+    (
+        "card_border",
+        "style applied to the line surface's card frame",
+    ),
+    (
+        "card_label",
+        "style applied to the line surface's card labels",
+    ),
+    (
+        "card_value",
+        "style applied to the line surface's card values",
+    ),
 ];
 
 /// Parse a full styles file body. The grammar is one line per role:
@@ -624,6 +659,10 @@ fn overlay_assign(overlay: &mut RolesOverlay, name: &str, spec: StyleSpec) {
         "palette_destructive" => overlay.palette_destructive = Some(spec),
         "palette_foreign" => overlay.palette_foreign = Some(spec),
         "banner" => overlay.banner = Some(spec),
+        "card_title" => overlay.card_title = Some(spec),
+        "card_border" => overlay.card_border = Some(spec),
+        "card_label" => overlay.card_label = Some(spec),
+        "card_value" => overlay.card_value = Some(spec),
         _ => {}
     }
 }
