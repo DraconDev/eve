@@ -480,6 +480,45 @@ mod tests {
         }
     }
 
+    /// The switch a `/styles <name>` performs, end to end.
+    ///
+    /// Each piece here was already tested; what was missing is any
+    /// caller. `cmd_styles` answered every argument with "theme switch
+    /// is recorded for renderable surfaces" and never touched these
+    /// functions, so the theme picker in the view was a silent no-op
+    /// that claimed success. This drives the same four calls the
+    /// command now makes — seed, resolve, write, re-detect — and
+    /// asserts the active file names the theme the operator asked for,
+    /// which is what "switched" has to mean.
+    #[test]
+    fn a_named_switch_writes_an_active_file_that_names_that_theme() {
+        let scratch = eve_test_support::scratch::scratch("named-switch");
+        let dir = scratch.join("themes");
+        let styles = scratch.join("styles.toml");
+        seed_themes_dir(&dir).expect("seeds the shipped themes");
+        for name in ["mono", "github-dark", "solarized"] {
+            let theme_file = theme_path(&dir, name).expect("the shipped theme resolves");
+            write_active_theme(&styles, &theme_file, name).expect("the switch writes");
+            let text = std::fs::read_to_string(&styles).expect("the active file is readable");
+            assert_eq!(
+                detect_theme_name(&text),
+                name,
+                "the active file names the theme the operator switched to"
+            );
+        }
+        // A name that is not a theme is refused by the same traversal
+        // guard the command relies on, so `/styles ../etc/passwd`
+        // cannot copy an arbitrary file into styles.toml.
+        assert!(
+            theme_path(&dir, "../etc/passwd").is_none(),
+            "traversal refused"
+        );
+        assert!(
+            theme_path(&dir, "nope").is_none(),
+            "an unknown name refused"
+        );
+    }
+
     /// `fg = "reset"` survives the round trip through the file the
     /// loader actually writes. `write_active_theme` copies the
     /// built-in body into `styles.toml`, `/styles <name>` reloads

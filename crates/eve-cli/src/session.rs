@@ -8541,27 +8541,107 @@ impl ChatSession {
             .push_system(&format!("tools ({}): {}", tools.len(), tools.join(", ")));
     }
 
-    /// `/styles [show|reload|reset|list|<name>]` — the line session
-    /// has no renderable surface, so a theme switch has no visible
-    /// effect. The slash command stays in the registry because other
-    /// surfaces (the workbench, the archived terminal driver) still
-    /// read it; here it acknowledges with a one-line note rather than
-    /// queuing a `driver_command` that no longer has a consumer.
+    /// `/styles [show|reload|reset|list|<name>]` — switch the active
+    /// theme, or describe the current one.
+    ///
+    /// This used to answer every argument with "theme switch is
+    /// recorded for renderable surfaces" and do nothing at all: the
+    /// five functions that implement a switch (`theme_path`,
+    /// `write_active_theme`, `seed_themes_dir`, `build_theme_palette`,
+    /// `detect_theme_name`) had zero production callers, so the
+    /// theme picker in the view was a silent no-op that claimed
+    /// success. The line surface re-reads `styles.toml` as it paints
+    /// (`Palette::load` per paint), so writing the active file IS the
+    /// switch here — no driver needed.
     fn cmd_styles(&mut self, arg: Option<&str>) {
-        let detail = match arg {
-            None => "no theme picker in the line session; it paints from the active styles.toml (re-read as it paints) · theme files in ~/.config/eve/themes/",
-            Some("show" | "reload" | "reset" | "list") => {
-                "the line session paints from the active styles.toml and re-reads it as it paints; theme files remain in ~/.config/eve/themes/"
-            }
-            Some(name) => {
-                if name.is_empty() {
-                    "theme name is empty"
-                } else {
-                    "theme switch is recorded for renderable surfaces; the line session re-reads styles.toml as it paints"
+        let Some(name) = arg.map(str::trim).filter(|n| !n.is_empty()) else {
+            let active = eve_cli::themes::styles_path()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .map(|text| eve_cli::themes::detect_theme_name(&text));
+            let dir = eve_cli::themes::themes_dir()
+                .map(|d| d.display().to_string())
+                .unwrap_or_else(|| "~/.config/eve/themes".to_string());
+            let detail = match active.as_deref() {
+                Some(name) if name != "(custom)" => {
+                    format!("active theme {name} · theme files in {dir}")
                 }
-            }
+                _ => {
+                    format!("no styles.toml yet · theme files in {dir} · `/styles <name>` switches")
+                }
+            };
+            self.view.push_system(&format!("/styles: {detail}"));
+            return;
         };
-        self.view.push_system(&format!("/styles: {detail}"));
+        match name {
+            "show" => {
+                self.cmd_styles(None);
+                return;
+            }
+            "list" => {
+                let names = eve_cli::themes::themes_dir()
+                    .and_then(|dir| eve_cli::themes::list_themes(&dir).ok())
+                    .unwrap_or_default();
+                let detail = if names.is_empty() {
+                    "no theme files found".to_string()
+                } else {
+                    names.join(", ")
+                };
+                self.view.push_system(&format!("/styles: {detail}"));
+                return;
+            }
+            "reload" => {
+                // The palette is read per paint, so a reload is the
+                // next paint; say so rather than claim work.
+                self.view.push_system(
+                    "/styles: the line session re-reads styles.toml as it paints; the next line uses the file as it is now",
+                );
+                return;
+            }
+            _ => {}
+        }
+        // A real theme name: seed the directory so a fresh install can
+        // find the shipped files, then copy that theme into
+        // styles.toml. `theme_path` refuses traversal, so a name like
+        // `../x` is rejected here rather than escaping the directory.
+        let Some(dir) = eve_cli::themes::themes_dir() else {
+            self.view.push_system(
+                "/styles: no themes directory (HOME and EVE_CREDENTIALS_FILE are both unset)",
+            );
+            return;
+        };
+        if let Err(error) = eve_cli::themes::seed_themes_dir(&dir) {
+            self.view.push_system(&format!(
+                "/styles: could not seed {}: {error}",
+                dir.display()
+            ));
+            return;
+        }
+        let Some(theme_file) = eve_cli::themes::theme_path(&dir, name) else {
+            let names = eve_cli::themes::list_themes(&dir).unwrap_or_default();
+            self.view.push_system(&format!(
+                "/styles: no theme named {name} · available: {}",
+                if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                }
+            ));
+            return;
+        };
+        let Some(styles) = eve_cli::themes::styles_path() else {
+            self.view
+                .push_system("/styles: no styles.toml path (HOME unset)");
+            return;
+        };
+        match eve_cli::themes::write_active_theme(&styles, &theme_file, name) {
+            Ok(_) => self.view.push_system(&format!(
+                "/styles: switched to {name} — the next line paints from it"
+            )),
+            Err(error) => self.view.push_system(&format!(
+                "/styles: could not write {}: {error}",
+                styles.display()
+            )),
+        }
     }
 
     /// `/reload` — re-project the palette rows from the registry
