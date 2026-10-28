@@ -910,3 +910,62 @@ fn a_child_that_answers_is_not_disturbed_by_the_yield() {
         "a call that answered keeps its child"
     );
 }
+
+/// Dropping a supervisor reaps the children it kills.
+///
+/// `Drop` used to `kill()` then `try_wait()` once. `try_wait`
+/// immediately after `SIGKILL` normally returns `Ok(None)` — the child
+/// has not been reparented yet — so the child was reaped by nobody and
+/// became a zombie charged to this process. Any owner that panics,
+/// returns early, or `?`s while holding a `Supervisor` drops it, so
+/// that is the common path, not the rare one.
+#[cfg(target_os = "linux")]
+#[test]
+fn dropping_a_supervisor_reaps_the_children_it_kills() {
+    let bin = fixture();
+    let record = std::env::temp_dir().join(format!(
+        "eve-supervise-drop-reap-{}.pid",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&record);
+    let mut supervised = supervisor();
+    supervised
+        .spawn(
+            pid("p-drop"),
+            &bin,
+            &args1("fork-park", &record.to_string_lossy()),
+        )
+        .expect("spawns");
+    let recorded = std::fs::read_to_string(&record).expect("the fixture recorded a pid");
+    let child = recorded.trim().to_string();
+    assert!(!child.is_empty(), "a pid was recorded");
+    assert!(alive(&child), "the child runs before the drop");
+
+    drop(supervised);
+
+    // Bounded spin, no sleep: after Drop returns the child must be
+    // gone from /proc or at least no longer a zombie. A zombie here is
+    // the exact defect — the entry persists with state 'Z' for ever
+    // because nobody will ever reap it.
+    let start = std::time::Instant::now();
+    loop {
+        match std::fs::read_to_string(format!("/proc/{child}/stat")) {
+            Err(_) => return,
+            Ok(stat) => {
+                let is_zombie = stat
+                    .rsplit(')')
+                    .next()
+                    .is_some_and(|tail| tail.trim_start().starts_with('Z'));
+                assert!(
+                    !is_zombie || start.elapsed() > Duration::from_secs(2),
+                    "Drop must reap the child it killed, not leave a zombie: {stat}"
+                );
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "child {child} still has a /proc entry after Drop returned"
+        );
+        std::thread::yield_now();
+    }
+}

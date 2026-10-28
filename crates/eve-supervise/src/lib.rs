@@ -940,8 +940,14 @@ impl Drop for Supervisor {
     fn drop(&mut self) {
         while let Some((_, running)) = self.children.pop_first() {
             let mut proc_ = lock(&running.proc_);
-            let _ = proc_.kill();
-            let _ = proc_.try_wait();
+            // Kill the GROUP and then BLOCK for the reap. `try_wait`
+            // immediately after `SIGKILL` normally returns `Ok(None)`
+            // — the child has not been reparented yet — so the old
+            // code left one zombie per supervised plugin for the life
+            // of the host process. Any owner that panics, returns
+            // early, or `?`s while holding a Supervisor drops it here,
+            // so this is the common path, not the rare one.
+            RunningChild::kill_and_reap_locked(&mut proc_);
         }
     }
 }
@@ -1012,8 +1018,12 @@ fn start_child(
                 }
             })?;
     } else {
-        let _ = child.kill();
-        let _ = child.wait();
+        // Same cleanup as every other failure in this function: kill
+        // the process GROUP and reap. `child.kill()` alone left a
+        // plugin that had already forked running with the user's uid
+        // and inherited fds, while `spawn` returned a clean
+        // `SpawnFailed` — the one failure arm that leaked descendants.
+        RunningChild::kill_and_reap_locked(&mut child);
         return Err(SuperviseError::SpawnFailed {
             plugin: plugin.clone(),
             program: program.display().to_string(),
