@@ -396,10 +396,17 @@ pub struct RolesOverlay {
 }
 
 impl RolesOverlay {
-    /// One `(name, spec)` pair per role, in contract order. A role
-    /// the file did not name is `None`: an inherited colour is a
-    /// colour the theme did not choose, and a theme that names every
-    /// role is the only way to be sure of what it chose.
+    /// One `(name, spec)` pair per role THIS SURFACE PAINTS, in
+    /// contract order. A role the file did not name is `None`: an
+    /// inherited colour is a colour the theme did not choose, and a
+    /// theme that names every role is the only way to be sure of what
+    /// it chose.
+    ///
+    /// The `card_*` fields are deliberately absent: they exist so a
+    /// shared theme file still parses, not because this renderer
+    /// draws them. Listing them here would make "names every role the
+    /// renderer knows" demand a colour for a row no frame contains —
+    /// the opposite of the check's point.
     pub fn iter(&self) -> impl Iterator<Item = (&'static str, &Option<StyleSpec>)> {
         [
             ("assistant", &self.assistant),
@@ -417,10 +424,6 @@ impl RolesOverlay {
             ("palette_destructive", &self.palette_destructive),
             ("palette_foreign", &self.palette_foreign),
             ("banner", &self.banner),
-            ("card_title", &self.card_title),
-            ("card_border", &self.card_border),
-            ("card_label", &self.card_label),
-            ("card_value", &self.card_value),
         ]
         .into_iter()
     }
@@ -950,16 +953,21 @@ mod tests {
         assert_eq!(merged.error, defaults.error);
     }
 
-    /// The shipped monochrome theme, read from the workspace rather
-    /// than restated here, so the check pins the file that ships.
-    fn shipped_mono_theme() -> String {
+    /// A shipped theme file, read from the workspace rather than
+    /// restated here, so the check pins the file that ships.
+    fn shipped_theme(name: &str) -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
             .join("dist")
             .join("themes")
-            .join("mono.toml");
-        std::fs::read_to_string(&path).expect("the shipped mono theme is readable")
+            .join(format!("{name}.toml"));
+        std::fs::read_to_string(&path).expect("the shipped theme is readable")
+    }
+
+    /// The shipped monochrome theme.
+    fn shipped_mono_theme() -> String {
+        shipped_theme("mono")
     }
 
     /// The monochrome theme leaves no colour anywhere, and it does that
@@ -1027,6 +1035,52 @@ mod tests {
                 "github-dark does not name {name}, so it would inherit the default table's colour"
             );
         }
+    }
+
+    /// Every theme Eve SHIPS parses with no errors.
+    ///
+    /// The theme files are shared: the plain line surface reads them
+    /// to paint its card, and this renderer reads them for the
+    /// transcript. The card added four `card_*` roles to
+    /// `dist/themes/default.toml`, this grammar had no such names,
+    /// and the loader discards the whole overlay on any error — so
+    /// the shipped default theme stopped loading here and every role
+    /// silently fell back to the compiled-in table. The golden
+    /// fixture pinned only `mono` and `github-dark`, which is exactly
+    /// how `default` slipped through. This pins every theme the
+    /// install ships, which is the property that matters: a theme
+    /// Eve ships must load.
+    #[test]
+    fn every_shipped_theme_parses() {
+        for (name, body) in [
+            ("mono", shipped_mono_theme()),
+            ("github-dark", shipped_github_dark_theme()),
+            ("default", shipped_theme("default")),
+            ("solarized", shipped_theme("solarized")),
+            ("high-contrast", shipped_theme("high-contrast")),
+        ] {
+            let (_, errors) = parse_overlay_with_errors(&body);
+            assert!(
+                errors.is_empty(),
+                "the shipped {name} theme must load: {errors:?}"
+            );
+        }
+    }
+
+    /// The grammar still refuses a name nobody knows.
+    ///
+    /// Accepting roles one surface does not paint must not turn the
+    /// overlay into "anything goes": a misspelled role has to be
+    /// reported by name, because a theme that silently ignores a typo
+    /// paints something the operator did not choose.
+    #[test]
+    fn an_unknown_role_is_still_reported_by_name() {
+        let (_, errors) = parse_overlay_with_errors("card_lable = { fg = \"red\" }\n");
+        assert_eq!(errors.len(), 1, "one unknown role is one error: {errors:?}");
+        assert!(
+            errors[0].contains("card_lable"),
+            "the error names the offending role: {errors:?}"
+        );
     }
 
     /// The GitHub-inspired theme's own pairs: dark text on the bright

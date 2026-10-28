@@ -595,45 +595,4 @@ mod tests {
         fg: Option<String>,
         bg: Option<String>,
     }
-
-    /// Every shipped theme parses in the FULLSCREEN surface's grammar.
-    ///
-    /// The theme files are shared by both surfaces, and each one reads
-    /// them with its own parser. The line surface's card added four
-    /// `card_*` roles to `dist/themes/default.toml`; `eve-tui` had no
-    /// such names, and its loader discards the WHOLE overlay when any
-    /// line errors — so the shipped default theme stopped loading in
-    /// `eve tui` and every role silently fell back to the compiled-in
-    /// table. The golden test that would have caught it pinned only
-    /// `mono` and `github-dark`. This pins all five, which is the
-    /// property that actually matters: a theme Eve ships must load on
-    /// both surfaces.
-    #[test]
-    fn every_shipped_theme_parses_in_the_fullscreen_grammar() {
-        for theme in super::BUILTIN_THEMES {
-            let (_, errors) = eve_tui::styles::parse_overlay_with_errors(theme.body);
-            assert!(
-                errors.is_empty(),
-                "the shipped {} theme must load in eve tui: {errors:?}",
-                theme.name
-            );
-        }
-    }
-
-    /// The grammar still refuses a name nobody paints.
-    ///
-    /// Accepting the card roles must not turn the overlay into
-    /// "anything goes": a misspelled role has to be reported by name,
-    /// because a theme that silently ignores a typo is a theme that
-    /// paints something the operator did not choose.
-    #[test]
-    fn the_fullscreen_grammar_still_rejects_an_unknown_role() {
-        let (_, errors) =
-            eve_tui::styles::parse_overlay_with_errors("card_lable = { fg = \"red\" }\n");
-        assert_eq!(errors.len(), 1, "one unknown role is one error: {errors:?}");
-        assert!(
-            errors[0].contains("card_lable"),
-            "the error names the offending role: {errors:?}"
-        );
-    }
 }
