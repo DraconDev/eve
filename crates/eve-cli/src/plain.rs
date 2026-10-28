@@ -819,15 +819,70 @@ impl Editor {
                 self.cursor = self.buffer.len();
                 self.redraw(diagnostics, context)
             }
-            Some(b'3') => {
-                // Delete key: ESC [ 3 ~
-                let _ = next_byte(input)?;
+            None => Ok(()),
+            Some(lead) => {
+                // A CSI sequence whose byte after `ESC [` is not one of
+                // the plain letters above. Two shapes matter:
+                //
+                //   `ESC [ <n> ~`          — Home, Insert, End, PgUp,
+                //                            PgDn, F5..F8
+                //   `ESC [ <n> ; <m> <f>`  — a modified letter key
+                //
+                // Both end at a byte in 0x40..=0x7E, and everything
+                // before it is a parameter. The old code consumed only
+                // `lead` and returned, so the REST of the sequence was
+                // typed as text: `ESC [ 1 ~` (xterm Home) inserted a
+                // literal `~` into the prompt, and Ctrl-Right
+                // (`ESC [ 1 ; 5 C`) inserted `;5C`.
+                //
+                // `lead` was already consumed by the match above, so it
+                // is the sequence's first parameter byte, not the final
+                // one — passing it on as `first` keeps the numbered
+                // forms (`ESC [ 3 ~` is Delete) working.
+                let mut params = String::new();
+                let mut current = Some(lead);
+                loop {
+                    let Some(byte) = current else {
+                        // EOF mid-sequence: the terminal went away
+                        // rather than sending a key.
+                        return Ok(());
+                    };
+                    if (0x40..=0x7e).contains(&byte) {
+                        if byte != b'~' {
+                            // A final letter: `ESC [ 1 ; 5 C` and the
+                            // like. Nothing here is bound to a modified
+                            // key, and guessing at one is worse than
+                            // doing nothing.
+                            return Ok(());
+                        }
+                        self.apply_csi(&params);
+                        return self.redraw(diagnostics, context);
+                    }
+                    params.push(byte as char);
+                    current = next_byte(input)?;
+                }
+            }
+        }
+    }
+
+    /// Apply a `~`-terminated CSI sequence's parameters to the line.
+    ///
+    /// The numbered forms are the only ones with meaning here. A key
+    /// without a binding does nothing, which is the contract for an
+    /// unrecognised key: a key the surface does not name is a key that
+    /// does nothing, never a character nobody asked for.
+    fn apply_csi(&mut self, params: &str) {
+        match params {
+            // Home (xterm and rxvt spellings), End, and Delete.
+            "1" | "7" => self.cursor = 0,
+            "4" | "8" => self.cursor = self.buffer.len(),
+            "3" => {
                 if self.cursor < self.buffer.len() {
                     self.remove_at_cursor();
                 }
-                self.redraw(diagnostics, context)
             }
-            _ => Ok(()),
+            // Insert, PgUp, PgDn, F5..F8: no binding in this editor.
+            _ => {}
         }
     }
 }
@@ -1527,6 +1582,55 @@ mod tests {
             )
             .expect("edited line reads");
         assert_eq!(line, EditedLine::Line("draft".into()));
+    }
+
+    /// An unbound escape sequence types nothing into the line.
+    ///
+    /// `escape` handled `A B C D H F` and a bare `3`; every other
+    /// second byte fell into a catch-all that consumed one byte and
+    /// returned, so the REST of the sequence was read as typing.
+    /// `ESC [ 1 ~` — the xterm spelling of Home, which many terminals
+    /// send instead of `ESC [ H` — inserted a literal `~` into the
+    /// prompt, and Ctrl-Right (`ESC [ 1 ; 5 C`) inserted `;5C`. Both
+    /// are keys the operator pressed, so both must do nothing rather
+    /// than write characters nobody typed.
+    #[test]
+    fn an_unbound_escape_sequence_types_nothing() {
+        // Home (numbered form) moves the caret; the X lands in front.
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"abc\x1b[1~X\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+            )
+            .expect("edited line reads");
+        assert_eq!(
+            line,
+            EditedLine::Line("Xabc".into()),
+            "ESC [ 1 ~ is Home: no `~` inserted, caret moved to the start"
+        );
+
+        // Every key with no binding must leave the buffer alone: a
+        // leaked `~`, `;5C` or `2` would show up here.
+        for sequence in [
+            &b"abc\x1b[2~X\r"[..],   // Insert
+            &b"abc\x1b[5~X\r"[..],   // PgUp
+            &b"abc\x1b[6~X\r"[..],   // PgDn
+            &b"abc\x1b[1;5CX\r"[..], // Ctrl-Right
+            &b"abc\x1b[3~X\r"[..],   // Delete at the end: no-op
+        ] {
+            let mut editor = Editor::new(History::load(None));
+            let line = editor
+                .read_line(&mut Cursor::new(sequence), &mut Vec::new(), &editor_ctx())
+                .expect("edited line reads");
+            assert_eq!(
+                line,
+                EditedLine::Line("abcX".into()),
+                "nothing from {:?} may reach the line",
+                String::from_utf8_lossy(sequence)
+            );
+        }
     }
 
     #[test]
