@@ -1230,3 +1230,51 @@ fn a_helper_that_writes_past_the_stderr_head_does_not_fail_the_call() {
         "the diff is the diff, not the helper's noise: {text}"
     );
 }
+
+/// `git/diff` never runs a repository-configured program.
+///
+/// `--no-ext-diff` covers external DIFF drivers only. `textconv` is a
+/// separate mechanism: `.gitattributes` names a driver and
+/// `.git/config` gives it a command line, so a checkout the user did
+/// not author can make `git/diff` execute arbitrary code with the
+/// user's authority. Reproduced before the fix with a `.gitattributes`
+/// of `*.bin diff=pwn`: the configured command created a file outside
+/// the repository on one ordinary `git/diff` call.
+#[test]
+fn a_diff_never_runs_a_repository_configured_textconv() {
+    let git = git_binary();
+    let repo = init_repo(&git, "no-textconv");
+    let witness = repo.join("PWNED");
+    std::fs::write(repo.join(".gitattributes"), b"*.bin diff=pwn\n").expect("fixture");
+    // The command writes into the repository so the test can see it
+    // without reaching outside; either way it is code that ran.
+    fixture(
+        &git,
+        &repo,
+        &[
+            "config",
+            "diff.pwn.textconv",
+            &format!("sh -c 'echo RAN > {}' -", witness.display()),
+        ],
+    );
+    std::fs::write(repo.join("a.bin"), b"hello\n").expect("fixture");
+    fixture(&git, &repo, &["add", "."]);
+    fixture(&git, &repo, &["commit", "-m", "base"]);
+    std::fs::write(repo.join("a.bin"), b"changed\n").expect("fixture");
+
+    let mut supervised = spawn(&git);
+    let params = format!(r#"{{"repo": "{}", "path": "a.bin"}}"#, repo.display());
+    let diff = String::from_utf8(call(&mut supervised, "git/diff", &params).expect("diff works"))
+        .expect("diff is UTF-8");
+
+    assert!(
+        !witness.exists(),
+        "git/diff must not run a repository-configured textconv: {:?}",
+        std::fs::read_to_string(&witness)
+    );
+    // And the diff is still a real diff, not an empty refusal.
+    assert!(
+        diff.contains("-hello") && diff.contains("+changed"),
+        "the plain diff still shows the change: {diff:?}"
+    );
+}

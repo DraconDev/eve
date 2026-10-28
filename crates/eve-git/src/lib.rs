@@ -688,7 +688,16 @@ fn op_diff(git: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
             ))
         }
     };
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
+    // `--no-ext-diff` is not enough: it disables external DIFF drivers,
+    // while `diff.<name>.textconv` is a separate mechanism that runs a
+    // program to convert a blob to text. Both are configured from the
+    // REPOSITORY under inspection — `.gitattributes` names a driver and
+    // `.git/config` gives it a command — so a hostile checkout made
+    // `git/diff` execute arbitrary code with the user's authority.
+    // Reproduced: a `.gitattributes` of `*.bin diff=pwn` plus a
+    // `diff.pwn.textconv` shell one-liner created a file outside the
+    // repository on a plain `git/diff` call.
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
     if staged == 1 {
         args.push("--cached");
     }
