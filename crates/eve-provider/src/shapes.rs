@@ -562,6 +562,36 @@ impl ApiShape {
                                         .and_then(|n| n.as_str())
                                         .unwrap_or("")
                                         .to_string();
+                                    // Continuation is per PART INDEX
+                                    // within this line, not per name.
+                                    // Keying on the name alone collapsed
+                                    // two DISTINCT parallel calls to the
+                                    // same tool: a real Gemini turn with
+                                    // two `lookup` parts emitted the
+                                    // second as a continuation with empty
+                                    // id/name, so the assembler
+                                    // concatenated `{"a":1}{"b":2}` —
+                                    // invalid JSON, and the turn failed
+                                    // "arguments are not valid JSON".
+                                    // Gemini sends each call in its own
+                                    // part with complete arguments, so
+                                    // parts of one line are independent
+                                    // calls; only a REPEATED part index
+                                    // across lines is a continuation.
+                                    //
+                                    // `gemini_last_tool_name` advances
+                                    // only when a NEW call is allocated,
+                                    // so it names the call still open at
+                                    // the previous line's end. A part in
+                                    // THIS line continuing that open call
+                                    // is the cross-line fragment case;
+                                    // every other part here is a
+                                    // distinct call with its own args.
+                                    let is_continuation = state
+                                        .gemini_last_tool_name
+                                        .as_deref()
+                                        .is_some_and(|last| last == name.as_str())
+                                        && local_tool_count == 0;
                                     let mut arguments = String::new();
                                     if let Some(args) = call.get("args") {
                                         write_json_value(&mut arguments, args);
@@ -585,8 +615,7 @@ impl ApiShape {
                                     // `input_json_delta` shape:
                                     // empty `id` and `name`, the
                                     // full `arguments` payload.
-                                    if state.gemini_last_tool_name.as_deref() == Some(name.as_str())
-                                    {
+                                    if is_continuation {
                                         let tool_index = state.gemini_tool_index - 1;
                                         chunks.push(Chunk::ToolCallDelta {
                                             index: tool_index,

@@ -1932,3 +1932,53 @@ fn split_json_across_data_lines_is_refused_not_concatenated() {
         "fragmented data lines are a loud protocol error, got {outcome:?}"
     );
 }
+
+/// Two parallel calls to the SAME tool stay two calls.
+///
+/// Continuation detection keyed on the function NAME alone, so a
+/// second `functionCall` named `lookup` in the same line was treated as
+/// a fragment of the first: it emitted an empty id and name under the
+/// SAME index, and `run_turn`'s assembler concatenated
+/// `{"a":1}{"b":2}` — invalid JSON, so the whole turn failed with
+/// "arguments are not valid JSON". Gemini sends each call in its own
+/// part with complete arguments, so a real parallel-tool turn was
+/// silently destroyed.
+#[test]
+fn two_parallel_calls_to_the_same_tool_stay_distinct() {
+    let shape = ApiShape::Gemini;
+    let mut state = SseStreamState::default();
+    let line = br#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{"a":1}}},{"functionCall":{"name":"lookup","args":{"b":2}}}],"role":"model"}}]}"#;
+    let chunks = shape
+        .line_chunks(&mut state, line)
+        .expect("the line parses");
+    let calls: Vec<(u32, String, String, String)> = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            Chunk::ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments,
+            } => Some((*index, id.clone(), name.clone(), arguments.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls.len(),
+        2,
+        "one delta per distinct call, not a continuation: {calls:?}"
+    );
+    assert_ne!(calls[0].0, calls[1].0, "distinct tool indices: {calls:?}");
+    for (index, id, name, args) in &calls {
+        assert!(!id.is_empty(), "call {index} carries an id: {calls:?}");
+        assert_eq!(name, "lookup", "call {index} carries its name");
+        // Each call carries exactly ONE json object. The bug produced
+        // `{"a":1}{"b":2}` when the assembler concatenated them, which
+        // is not a single object — that is what failed the turn.
+        assert_eq!(
+            args.matches('{').count(),
+            1,
+            "call {index} is one object, not a concatenation: {args:?}"
+        );
+    }
+}
