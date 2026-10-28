@@ -34,3 +34,36 @@ fn multi_plugin_slow_observer_meets_declared_thresholds() {
     assert!(report.observer_converged, "lagging observer resyncs");
     assert!(report.passed(), "multi-plugin run meets every threshold");
 }
+
+/// A soak that ran nothing is a FAIL, not a PASS.
+///
+/// The binary's loop is `while Instant::now() < deadline`, so a
+/// requested duration of 0 — a truncated script, a typo'd variable, a
+/// clock jump — never enters it, and the unconditional tail printed
+/// `SOAK PASS iters=0` and exited 0. `docs/release/soak-8h-pass.md`
+/// treats a green tail as the gate evidence, so that "evidence" could
+/// describe a run that evaluated no threshold at all.
+#[test]
+fn a_zero_iteration_run_is_a_failure() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_soak"))
+        .arg("0")
+        .output()
+        .expect("the soak binary runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.status.success(),
+        "a run with no iteration must exit non-zero: {text}"
+    );
+    assert!(
+        !text.contains("SOAK PASS"),
+        "and must not print a pass: {text}"
+    );
+    assert!(
+        text.contains("no scenario ran"),
+        "it names the reason: {text}"
+    );
+}

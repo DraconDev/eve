@@ -47,5 +47,20 @@ fn main() {
             std::process::exit(1);
         }
     }
+    // A run that executed no scenario is not a pass.
+    //
+    // `while Instant::now() < deadline` never enters the loop when the
+    // requested duration is 0 (or a clock jump outran a short one), and
+    // the unconditional PASS below then exited 0 with every threshold
+    // verdict skipped. `docs/release/soak-8h-pass.md` treats a green
+    // tail as the gate evidence, so a truncated or typo'd invocation
+    // could produce "evidence" for a soak that never ran.
+    if iters == 0 {
+        println!(
+            "[{}] SOAK FAIL iters=0 — no scenario ran, so no threshold was evaluated",
+            stamp()
+        );
+        std::process::exit(1);
+    }
     println!("[{}] SOAK PASS iters={iters} accepted={accepted}", stamp());
 }
