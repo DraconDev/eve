@@ -145,3 +145,34 @@ fn report_out_never_overwrites() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A missing root is named as a missing root.
+///
+/// The journal read surfaced `writer filesystem: No such file or
+/// directory (os error 2)`, which names an internal component: the
+/// operator could not tell a mistyped path from a broken store, and a
+/// typo is by far the likelier cause. The message now names the path.
+#[test]
+fn report_on_a_missing_root_names_the_root() {
+    let (dir, creds) = scratch();
+    let missing = dir.join("not-a-session");
+    let out = eve(
+        &dir,
+        &creds,
+        &["report", missing.to_str().unwrap(), "--out", "r.txt"],
+    );
+    assert!(!out.status.success(), "a missing root is an error");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no session root at") && stderr.contains("not-a-session"),
+        "the message names the missing root rather than an internal component: {stderr}"
+    );
+    assert!(
+        !stderr.contains("writer filesystem"),
+        "the internal component name is not what the operator sees: {stderr}"
+    );
+    assert!(
+        !dir.join("r.txt").exists(),
+        "no report file is written for a root that does not exist"
+    );
+}

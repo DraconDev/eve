@@ -57,9 +57,13 @@ pub struct CallFact {
     /// The tool's name.
     pub tool: String,
     /// What the call acted on: the path, the command, the subject.
+    ///
+    /// This is the call's arguments as the transcript row shows them.
+    /// There used to be a second `arguments` field carrying the same
+    /// string, never read by any renderer and set from the same source
+    /// — a duplicate of `subject` with a doc comment describing a
+    /// rendering that did not exist.
     pub subject: String,
-    /// The call's arguments as the transcript row shows them.
-    pub arguments: String,
     /// How the call ended: `done` or `failed`.
     pub status: String,
     /// Why it failed, when it failed.
@@ -131,7 +135,6 @@ impl RunFacts {
             .map(|call| CallFact {
                 tool: call.name.clone(),
                 subject: call.arguments.clone(),
-                arguments: call.arguments.clone(),
                 status: call.status.token().to_string(),
                 reason: call.reason.clone(),
                 took: call.took,

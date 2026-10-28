@@ -59,6 +59,14 @@ const SHELL_TOOL: &str = "tool/shell";
 /// same gate: the Ask prompt shows the unified diff, the grant
 /// journals it as the call output.
 const EDIT_TOOL: &str = "tool/edit";
+
+/// The durable record of the last failed restore, in the session root.
+///
+/// The suffix matters: `eve_core::quota::classify_name` refuses the
+/// whole root on a name it does not know, so a marker under a foreign
+/// name would make the session unopenable after the very failure it
+/// records. `.recovery` is a category the ledger accounts for.
+const RESTORE_FAILURE_MARKER: &str = "restore-failure.recovery";
 /// Files bigger than this refuse `tool/edit` (v0 reads whole).
 const EDIT_FILE_MAX: usize = 1 << 20;
 
@@ -4354,6 +4362,30 @@ impl ChatSession {
                 "session state unreadable ({error}); using defaults (journal intact)"
             )),
         }
+        // Surface a recorded restore failure. `record_restore_failure`
+        // writes a durable marker under the root "so a later session
+        // open can surface what happened", but nothing ever read it:
+        // the marker accumulated and the promise was empty. Reading it
+        // here makes the durable record do its job, and the marker is
+        // removed only once it has been shown, so a crash before the
+        // notice cannot lose it.
+        let marker = session.root.join(RESTORE_FAILURE_MARKER);
+        match std::fs::read_to_string(&marker) {
+            Ok(summary) => {
+                let summary = summary.trim().to_string();
+                if !summary.is_empty() {
+                    session
+                        .view
+                        .push_system(&format!("previous restore: {summary}"));
+                }
+                let _ = std::fs::remove_file(&marker);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => session.view.push_system(&format!(
+                "restore-failure marker unreadable ({}): {error}",
+                marker.display()
+            )),
+        }
         session.apply_project_trust();
         // EVE-83: the trust standing gates contributed commands, so
         // enforce it before the first paint (the constructor built the
@@ -4803,10 +4835,31 @@ impl ChatSession {
     /// operator-facing but ephemeral; this marker is durable, lives
     /// under the session root, and is overwritten on every new
     /// failure so the latest entry wins.
-    fn record_restore_failure(&self, summary: &str) {
-        let path = self.root.join(".eve-cli").join("restore-failure");
-        let _ = std::fs::create_dir_all(self.root.join(".eve-cli"));
-        let _ = std::fs::write(path, summary.as_bytes());
+    fn record_restore_failure(&mut self, summary: &str) {
+        // The marker lives in the SESSION ROOT under a name the
+        // journal's own classifier already knows (`*.recovery`).
+        //
+        // It used to live at `.eve-cli/restore-failure`, which is a
+        // FOREIGN name to that classifier — and `QuotaLedger::refresh`
+        // refuses the whole root on a foreign file. So recording a
+        // restore failure made the session permanently unopenable:
+        // every later `eve chat` on that root failed with "corrupt
+        // journal: foreign file in session root", turning a recoverable
+        // failure into a stuck directory. A `*.recovery` file is a
+        // category the ledger accounts for, so it can be read back and
+        // swept like the recovery it is.
+        let path = self.root.join(RESTORE_FAILURE_MARKER);
+        // Both failures are reported rather than swallowed. The marker
+        // exists to record a failure; a `let _ =` here meant that when
+        // the recording itself failed — an unwritable root, a full
+        // disk, the exact situations a restore failure accompanies —
+        // the operator was told nothing at all.
+        if let Err(error) = std::fs::write(&path, summary.as_bytes()) {
+            self.view.push_system(&format!(
+                "could not record the restore failure ({}): {error}",
+                path.display()
+            ));
+        }
     }
 
     /// Notice line for a state-save failure. A post-rename directory
@@ -15116,6 +15169,36 @@ mod tests {
 
     /// The start card's fact values, for the fixtures that read the
     /// first paint.
+    /// A recorded restore failure is surfaced on the next open.
+    ///
+    /// `record_restore_failure` writes a durable marker "so a later
+    /// session open can surface what happened" — and nothing ever read
+    /// it, so the marker accumulated under the root and the promise
+    /// was empty. The operator's only evidence of a rolled-back
+    /// restore was the ephemeral view error in the session that
+    /// failed, which is gone the moment that session ends.
+    #[test]
+    fn a_recorded_restore_failure_is_surfaced_on_the_next_open() {
+        let root = scratch();
+        let mut first = ChatSession::open(&root, None).expect("session opens");
+        first.record_restore_failure("restore failed: fixture; rollback restored bytes");
+        drop(first);
+        let marker = root.join(RESTORE_FAILURE_MARKER);
+        assert!(marker.exists(), "the marker is durable on disk");
+
+        let second = ChatSession::open(&root, None).expect("session reopens");
+        let lines = system_lines(&second);
+        assert!(
+            lines.iter().any(|line| line.contains("previous restore")
+                && line.contains("rollback restored bytes")),
+            "the next open surfaces the recorded failure: {lines:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "the marker is consumed once it has been shown, so it cannot              linger forever and cannot be lost to a crash before the notice"
+        );
+    }
+
     fn start_facts(session: &ChatSession) -> Vec<String> {
         session
             .start_block()

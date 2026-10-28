@@ -3280,6 +3280,18 @@ fn run_usage(root: &Path) {
 /// overwrite.
 fn run_report(root: &Path, out: Option<&str>) {
     use std::io::IsTerminal;
+    // Name the root when it is not there. The journal error that
+    // otherwise surfaces is `writer filesystem: No such file or
+    // directory (os error 2)`, which names an internal component and
+    // tells the operator nothing: they cannot tell a mistyped path
+    // from a broken store, and the likely cause is a typo.
+    if !root.exists() {
+        eprintln!(
+            "report: no session root at {} — check the path, or run `eve chat` there first",
+            root.display()
+        );
+        std::process::exit(1);
+    }
     let facts = session::ChatSession::report_facts_for_journal(root).unwrap_or_else(|error| {
         eprintln!("report: {error}");
         std::process::exit(1);
