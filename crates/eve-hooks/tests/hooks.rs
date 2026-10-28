@@ -343,6 +343,48 @@ fn permission_order_and_short_circuit() {
     supervisor.shutdown_all();
 }
 
+/// An advisory hook that answers `deny` still allows the call, and
+/// is recorded.
+///
+/// The documented semantics for the advisory class are "ANY hook
+/// failure is ignored except for the error log" — so the call
+/// proceeds. But the implementation folded `Deny` into the same match
+/// arm as `Allow` and pushed only the note, so an advisory hook
+/// saying deny left no error-log entry and no journal fact at all:
+/// a hook answering "do not run this" vanished without a trace, which
+/// is the one thing the contract says survives. The record matters
+/// because it is the only signal that the hook is misfiled under the
+/// wrong class or that its policy disagrees with the run.
+#[test]
+fn an_advisory_deny_allows_the_call_but_is_recorded() {
+    let dir = scratch("advisory-deny");
+    let _ = dir;
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(&mut supervisor, "h-adv-deny", &["--pre=deny:adv-says-no"]);
+    let mut registry = Registry::new();
+    stage_hook(&mut registry, "h-adv-deny", "adv-deny", HookClass::Advisory);
+    let mut chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[("adv-deny".to_string(), HookClass::Advisory)],
+        config(),
+    )
+    .expect("chain builds");
+    match chain.pre_tool("fs_read", b"{}") {
+        eve_hooks::PreDecision::Allow { .. } => {}
+        other => panic!("an advisory hook cannot veto, got: {other:?}"),
+    }
+    assert!(
+        chain.errors().iter().any(|e| e.hook == "adv-deny"
+            && e.point == HookPoint::PreTool
+            && e.kind == ErrorKind::Denied),
+        "the advisory deny is recorded even though it cannot veto: {:?}",
+        chain.errors()
+    );
+    drop(chain);
+    supervisor.shutdown_all();
+}
+
 #[test]
 fn permission_deny_through_loop_never_runs_tool() {
     let _dir = scratch("deny-loop");

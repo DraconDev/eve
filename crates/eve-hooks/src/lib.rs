@@ -443,7 +443,22 @@ impl<'a> HookChain<'a> {
                 Err(_) => continue,
             };
             match wire::parse_pre_reply(&bytes) {
-                Ok(PreVerdict::Allow { note }) | Ok(PreVerdict::Deny { note, .. }) => {
+                Ok(PreVerdict::Allow { note }) => {
+                    if let Some(note) = note {
+                        notes.push(self.note(index, note));
+                    }
+                }
+                Ok(PreVerdict::Deny { note, .. }) => {
+                    // An advisory hook cannot veto — the documented
+                    // semantics are "ignored except for the error
+                    // log" — but folding its deny into the allow arm
+                    // silently dropped the one thing that survives:
+                    // the record. An advisory hook saying deny is a
+                    // fact the operator needs (the hook is misfiled
+                    // under the wrong class, or the policy behind it
+                    // disagrees with the run), and it was vanishing
+                    // with no journal entry and no error line.
+                    self.denied(index, HookPoint::PreTool);
                     if let Some(note) = note {
                         notes.push(self.note(index, note));
                     }
