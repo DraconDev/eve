@@ -83,7 +83,23 @@ fn parse_stat(body: &str) -> Option<(u32, u64, u64, u64)> {
     let utime = fields[11].parse::<u64>().ok()?;
     let stime = fields[12].parse::<u64>().ok()?;
     let threads = fields[17].parse::<u64>().ok()?;
-    let rss_pages = fields[21].parse::<i64>().ok().unwrap_or(0).max(0) as u64;
+    // A parse failure is NOT a measurement of zero.
+    //
+    // `unwrap_or(0)` turned a garbled or negative rss field into
+    // `Some(0)`, so the snapshot reported a real 0 bytes for a live
+    // tree and recorded nothing in `missing` — exactly the
+    // "small vs not measured" confusion this crate exists to prevent.
+    // A field this function cannot read makes the caller record the
+    // metric as missing instead.
+    let rss_pages = match fields[21].parse::<i64>() {
+        Ok(pages) if pages > 0 => pages as u64,
+        // The kernel reports a negative rss for a zombie; that is a
+        // real observation of "no resident memory", not a parse
+        // failure, so it stays a genuine 0.
+        Ok(pages) if pages == 0 => 0,
+        Ok(_) => return None,
+        Err(_) => return None,
+    };
     Some((ppid, threads, utime.saturating_add(stime), rss_pages))
 }
 
@@ -102,9 +118,14 @@ fn count_fds(proc_dir: &Path, pid: u32) -> Option<u64> {
     let entries = std::fs::read_dir(proc_dir.join(pid.to_string()).join("fd")).ok()?;
     let mut count = 0u64;
     for entry in entries {
-        if entry.is_ok() {
-            count += 1;
+        // An unreadable entry means this count is INCOMPLETE. Reporting
+        // the partial number as exact published a plausible-but-wrong fd
+        // figure with `missing` clean; `None` makes the caller record the
+        // metric as missing, which is the honest answer.
+        if entry.is_err() {
+            return None;
         }
+        count += 1;
     }
     Some(count)
 }

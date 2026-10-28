@@ -23,7 +23,14 @@ pub fn render_tree(snapshot: &TreeSnapshot) -> String {
             opt(process.cpu_ticks),
         ));
     }
-    out.push_str(&format!("  total_rss_bytes={}\n", snapshot.total_rss_bytes));
+    // `rss_bytes()` answers None when the metric is in `missing`, and
+    // that distinction is the whole point: printing the raw total
+    // published `total_rss_bytes=0` for a snapshot that had just
+    // declared rss unmeasured, which reads as "uses no memory".
+    match snapshot.rss_bytes() {
+        Some(bytes) => out.push_str(&format!("  total_rss_bytes={bytes}\n")),
+        None => out.push_str("  total_rss_bytes=missing\n"),
+    }
     render_missing(&mut out, &snapshot.missing);
     out
 }
@@ -84,5 +91,50 @@ fn render_missing(out: &mut String, missing: &[&'static str]) {
         out.push_str("  missing: none\n");
     } else {
         out.push_str(&format!("  missing: {}\n", missing.join(", ")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::TreeSnapshot;
+
+    /// A missing rss total is not printed as a measured zero.
+    ///
+    /// `render_tree` formatted `snapshot.total_rss_bytes` directly, so a
+    /// snapshot that had just recorded rss in `missing` still published
+    /// `total_rss_bytes=0` — which reads as "this tree uses no memory",
+    /// the exact small-versus-not-measured confusion `rss_bytes()`
+    /// exists to prevent.
+    #[test]
+    fn a_missing_rss_total_is_named_not_zeroed() {
+        let snapshot = TreeSnapshot {
+            root_pid: 1,
+            processes: Vec::new(),
+            missing: vec!["rss_bytes"],
+            total_rss_bytes: 0,
+        };
+        let rendered = render_tree(&snapshot);
+        assert!(
+            !rendered.contains("total_rss_bytes=0"),
+            "a declared-missing total is never printed as 0: {rendered}"
+        );
+        assert!(
+            rendered.contains("total_rss_bytes=missing"),
+            "it is named as missing instead: {rendered}"
+        );
+
+        // And a real measurement still prints its number.
+        let measured = TreeSnapshot {
+            root_pid: 1,
+            processes: Vec::new(),
+            missing: Vec::new(),
+            total_rss_bytes: 4096,
+        };
+        let rendered = render_tree(&measured);
+        assert!(
+            rendered.contains("total_rss_bytes=4096"),
+            "a measured total prints: {rendered}"
+        );
     }
 }
