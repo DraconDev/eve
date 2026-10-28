@@ -18980,7 +18980,6 @@ mod tests {
         }
     }
 
-
     /// keeps reporting the id that wrote them.
     #[test]
     fn new_leaves_the_previous_session_journal_on_disk() {

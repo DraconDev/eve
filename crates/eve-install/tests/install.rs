@@ -1322,3 +1322,70 @@ fn a_stale_staged_tarball_copy_is_swept() {
         report.discarded_staging
     );
 }
+
+/// An unreadable `enabled` file must not unfence every other plugin.
+///
+/// `enable` is a read-modify-write: read the set, insert one name,
+/// write the whole file back. The read used to come from a helper
+/// that swallowed any non-`NotFound` error and returned an EMPTY set,
+/// so a transient EACCES or EIO on `<store>/enabled` rewrote
+/// "alpha\nbeta\n" as "beta\n" — silently disabling alpha. The
+/// read-modify-write path now propagates the read error and leaves the
+/// store untouched.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_enabled_file_never_unfences_other_plugins() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("enabled-lossy");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    for name in ["alpha", "beta"] {
+        let source = make_source(&root, name, "0.1.0", &[("bin/tool", "tool v1\n")], None);
+        assert_eq!(
+            installer.install_local(name, &source, &opts(false)),
+            Ok(InstallOutcome::Installed {
+                version: "0.1.0".to_string()
+            })
+        );
+        installer.enable(name).expect("enables");
+    }
+    let enabled_path = plugins.join("enabled");
+    assert_eq!(
+        std::fs::read_to_string(&enabled_path).expect("enabled readable"),
+        "alpha\nbeta\n",
+        "both are enabled before the fault"
+    );
+
+    // Make the file unreadable to this process. `chmod 0` is a read
+    // failure for a non-root uid; when running as root the mode is
+    // advisory, so skip rather than assert something untrue.
+    std::fs::set_permissions(&enabled_path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let readable = std::fs::read_to_string(&enabled_path).is_ok();
+    if readable {
+        std::fs::set_permissions(&enabled_path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod back");
+        eprintln!("skipping: this uid can read a 0o000 file (running as root)");
+        return;
+    }
+
+    let outcome = installer.enable("alpha");
+    // Restore permissions FIRST so the failure path can be inspected.
+    std::fs::set_permissions(&enabled_path, std::fs::Permissions::from_mode(0o644))
+        .expect("chmod back");
+
+    assert!(
+        outcome.is_err(),
+        "an unreadable enabled set is an error, not a silent empty set: {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&enabled_path).expect("enabled readable again"),
+        "alpha\nbeta\n",
+        "the store is untouched, so no plugin was unfenced"
+    );
+    assert!(
+        installer.status("alpha").expect("status").enabled,
+        "alpha is still enabled"
+    );
+}

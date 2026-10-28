@@ -888,14 +888,16 @@ impl std::error::Error for ReadEnabledError {
     }
 }
 
-/// Shared fallback for the four call sites: on a `ReadEnabledError`,
-/// log a one-line warning and return the empty set so `list` /
-/// `status` / runtime-load stay infallible (the public types do not
-/// carry an error path for an unreadable enabled file; the diagnostic
-/// is the warning). The set is the right answer for `status`-shaped
-/// questions that only ask "is *this* plugin enabled?" because the
-/// manifest is still the source of truth for that — the enabled
-/// file only narrows the answer.
+/// Fallback for the READ-ONLY call sites only (`list`, `status`,
+/// `enabled_runtime`): on a `ReadEnabledError`, log a one-line warning
+/// and return the empty set so those stay infallible. The set is the
+/// right answer for `status`-shaped questions that only ask "is *this*
+/// plugin enabled?" because the manifest is still the source of truth.
+///
+/// It must NEVER feed a write. Every read-modify-write path uses the
+/// fallible `Installer::enabled_set` instead: writing back a
+/// fallback-suppressed empty set would erase every other plugin's
+/// enablement, turning an unreadable file into a store-wide unfence.
 fn read_enabled_set_or_warn(dir: &Path) -> BTreeSet<String> {
     read_enabled_set(dir).unwrap_or_else(|error| {
         eprintln!("warning: {error}");
@@ -1306,8 +1308,18 @@ impl Installer {
         parse_installed_manifest(&self.dir, name).ok()
     }
 
-    fn enabled_set(&self) -> BTreeSet<String> {
-        read_enabled_set_or_warn(&self.dir)
+    /// The enabled set for a READ-MODIFY-WRITE path.
+    ///
+    /// This used to be `read_enabled_set_or_warn`, which returns an
+    /// EMPTY set on any error that is not `NotFound` — and every
+    /// caller then inserts one name and writes the whole file back.
+    /// A transient EACCES or EIO on `<store>/enabled` therefore
+    /// rewrote "p1,p2,p3" as "p3", silently unfencing every other
+    /// plugin: the worst possible outcome for the one path that must
+    /// never be lossy. A read this function cannot perform is an
+    /// error, and the caller aborts with the store untouched.
+    fn enabled_set(&self) -> Result<BTreeSet<String>, InstallError> {
+        read_enabled_set(&self.dir).map_err(|e| InstallError::Io(format!("read enabled: {e}")))
     }
 
     fn write_enabled(&self, set: &BTreeSet<String>) -> Result<(), InstallError> {
@@ -2316,7 +2328,7 @@ impl Installer {
                 });
             }
         }
-        let mut set = self.enabled_set();
+        let mut set = self.enabled_set()?;
         if !set.insert(name.to_string()) {
             return Ok(EnableOutcome::Already);
         }
@@ -2334,7 +2346,7 @@ impl Installer {
                 name: name.to_string(),
             });
         }
-        let mut set = self.enabled_set();
+        let mut set = self.enabled_set()?;
         if !set.remove(name) {
             return Ok(DisableOutcome::Already);
         }
@@ -2362,7 +2374,7 @@ impl Installer {
             // never sweeps `.pins` either, so a stray pin
             // installed by hand has the same lifetime. Drop it
             // here so `remove` is the single, complete teardown.
-            let mut set = self.enabled_set();
+            let mut set = self.enabled_set()?;
             if set.remove(name) {
                 self.write_enabled(&set)?;
             }
@@ -2376,7 +2388,7 @@ impl Installer {
             }
             return Ok(RemoveOutcome::Absent);
         }
-        let mut set = self.enabled_set();
+        let mut set = self.enabled_set()?;
         if set.remove(name) {
             self.write_enabled(&set)?;
         }
