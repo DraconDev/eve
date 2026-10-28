@@ -52,10 +52,14 @@ jobs:
           persist-credentials: false
       - name: Provision declared toolchains
         shell: bash
+        # No `timeout` here: this step runs BEFORE `coreutils` is
+        # installed, so on a stock macos runner the binary is absent
+        # (`gtimeout` arrives two steps later). rustup bounds itself, and
+        # the step's own `timeout-minutes` is the deadline.
         run: |
           set -euo pipefail
-          timeout --kill-after=5s 180s rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
-          timeout --kill-after=5s 180s rustup toolchain install 1.95 --profile minimal
+          rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
+          rustup toolchain install 1.95 --profile minimal
       - name: Provision GNU tools (the packaging scripts need GNU sha256sum, stat and tar)
         timeout-minutes: 5
         shell: bash
@@ -64,10 +68,17 @@ jobs:
           # macOS ships BSD `stat` and BSD `tar` and has no
           # `sha256sum`; Homebrew installs the GNU ones under a `g`
           # prefix, and `dist/gnu-tools.sh` resolves those names.
+          #
+          # `coreutils` provides these as `gtimeout`/`gstat`/`gsha256sum`,
+          # NOT under the GNU names: Homebrew only adds the `gnubin`
+          # directory to PATH when the user opts in, and a CI runner has
+          # not. The step below therefore uses `gtimeout`, which is what
+          # this command actually installs. `docs/development.md` states
+          # the same rule for operators.
           brew install coreutils gnu-tar
       - name: Beta smoke (macOS runner)
         shell: bash
-        run: timeout --kill-after=5s 590s bash dist/runners/macos.sh "${{ runner.temp }}/eve71-runner"
+        run: gtimeout --kill-after=5s 590s bash dist/runners/macos.sh "${{ runner.temp }}/eve71-runner"
   windows:
     runs-on: windows-2025
     # deadline-check: no-step-bounds — the steps below are pwsh, so this job
