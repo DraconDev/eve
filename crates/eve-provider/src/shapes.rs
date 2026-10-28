@@ -384,6 +384,23 @@ impl ApiShape {
                 let value = json::parse(text.as_bytes())
                     .map_err(|e| ProviderError::Protocol(format!("bad SSE JSON: {e}")))?;
                 let mut chunks = Vec::new();
+                // A refused answer is still billed, and the `?` that
+                // reports the refusal discards `chunks` — so the usage
+                // has to travel out with the error rather than as a
+                // chunk. Read it here, before the finish mapping.
+                let line_usage = value.get("usage").and_then(|usage| {
+                    if matches!(usage, JVal::Null) {
+                        return None;
+                    }
+                    usage
+                        .get("output_tokens")
+                        .and_then(|n| n.as_u64())
+                        .map(|n| Usage {
+                            prompt_tokens: 0,
+                            completion_tokens: n,
+                            total_tokens: 0,
+                        })
+                });
                 if state.last_event == "message_start" {
                     // `message_start` carries the input-side usage
                     // (input_tokens plus cache_creation_input_tokens
@@ -505,7 +522,9 @@ impl ApiShape {
                                 // (`refusal`, `pause_turn`) become
                                 // `Refused`, not `Protocol`; only an
                                 // undocumented reason is wire error.
-                                other => return Err(anthropic_finish_reason_error(other)),
+                                other => {
+                                    return Err(anthropic_finish_reason_error(other, line_usage))
+                                }
                             }));
                         }
                     }
@@ -556,6 +575,29 @@ impl ApiShape {
                 let value = json::parse(text.as_bytes())
                     .map_err(|e| ProviderError::Protocol(format!("bad SSE JSON: {e}")))?;
                 let mut chunks = Vec::new();
+                // Read the usage BEFORE the finishReason mapping
+                // can `?`-return: a refused answer is still billed,
+                // and an `Err` discards the chunk vector, so the
+                // usage has to travel out with the error.
+                let line_usage = value.get("usageMetadata").and_then(|usage| {
+                    if matches!(usage, JVal::Null) {
+                        return None;
+                    }
+                    Some(Usage {
+                        prompt_tokens: usage
+                            .get("promptTokenCount")
+                            .and_then(|n| n.as_u64())
+                            .unwrap_or(0),
+                        completion_tokens: usage
+                            .get("candidatesTokenCount")
+                            .and_then(|n| n.as_u64())
+                            .unwrap_or(0),
+                        total_tokens: usage
+                            .get("totalTokenCount")
+                            .and_then(|n| n.as_u64())
+                            .unwrap_or(0),
+                    })
+                });
                 if let Some(candidate) = value.get("candidates").and_then(|c| c.nth(0)) {
                     if let Some(content) = candidate.get("content") {
                         if let Some(parts) = content.get("parts") {
@@ -692,28 +734,13 @@ impl ApiShape {
                                 // `IMAGE_SAFETY`) become `Refused`,
                                 // not `Protocol`; only an undocumented
                                 // reason is wire error.
-                                other => return Err(gemini_finish_reason_error(other)),
+                                other => return Err(gemini_finish_reason_error(other, line_usage)),
                             }));
                         }
                     }
                 }
-                if let Some(usage) = value.get("usageMetadata") {
-                    if !matches!(usage, JVal::Null) {
-                        chunks.push(Chunk::Usage(Usage {
-                            prompt_tokens: usage
-                                .get("promptTokenCount")
-                                .and_then(|n| n.as_u64())
-                                .unwrap_or(0),
-                            completion_tokens: usage
-                                .get("candidatesTokenCount")
-                                .and_then(|n| n.as_u64())
-                                .unwrap_or(0),
-                            total_tokens: usage
-                                .get("totalTokenCount")
-                                .and_then(|n| n.as_u64())
-                                .unwrap_or(0),
-                        }));
-                    }
+                if let Some(usage) = line_usage {
+                    chunks.push(Chunk::Usage(usage));
                 }
                 Ok(chunks)
             }
@@ -1335,6 +1362,27 @@ fn openai_chunks(line: &[u8]) -> Result<Vec<Chunk>, ProviderError> {
                 let reason = reason
                     .as_str()
                     .ok_or_else(|| ProviderError::Protocol("bad finish_reason".to_string()))?;
+                // `content_filter` is billed too, and this `?`
+                // discards `chunks`, so read the usage first.
+                let line_usage = value.get("usage").and_then(|usage| {
+                    if matches!(usage, JVal::Null) {
+                        return None;
+                    }
+                    Some(Usage {
+                        prompt_tokens: usage
+                            .get("prompt_tokens")
+                            .and_then(|n| n.as_u64())
+                            .unwrap_or(0),
+                        completion_tokens: usage
+                            .get("completion_tokens")
+                            .and_then(|n| n.as_u64())
+                            .unwrap_or(0),
+                        total_tokens: usage
+                            .get("total_tokens")
+                            .and_then(|n| n.as_u64())
+                            .unwrap_or(0),
+                    })
+                });
                 chunks.push(Chunk::Finish(match reason {
                     "stop" => FinishReason::Stop,
                     "length" => FinishReason::Length,
@@ -1343,7 +1391,7 @@ fn openai_chunks(line: &[u8]) -> Result<Vec<Chunk>, ProviderError> {
                     // (`content_filter`) becomes `Refused`, not
                     // `Protocol`; only an undocumented
                     // reason is wire error.
-                    other => return Err(openai_finish_reason_error(other)),
+                    other => return Err(openai_finish_reason_error(other, line_usage)),
                 }));
             }
         }
@@ -1441,9 +1489,17 @@ fn sanitize(head: &str) -> String {
 /// blocked/filtered/refusal tokens; `other` is the raw reason
 /// string. The returned `Display` text is the
 /// operator-facing message.
-fn finish_reason_error(refused: &[&str], other: &str) -> ProviderError {
+fn finish_reason_error(refused: &[&str], other: &str, usage: Option<Usage>) -> ProviderError {
     if refused.contains(&other) {
-        ProviderError::Refused(sanitize(other))
+        // Carry the usage. A refusal is billed, and the `?` that
+        // reports this error discards the chunk vector that held the
+        // `Chunk::Usage` read from the same line — so without the field
+        // the tokens were lost and cost reporting under-counted every
+        // blocked answer.
+        ProviderError::Refused {
+            reason: sanitize(other),
+            usage,
+        }
     } else {
         ProviderError::Protocol(format!(
             "unknown reason {sanitized}",
@@ -1455,15 +1511,15 @@ fn finish_reason_error(refused: &[&str], other: &str) -> ProviderError {
 /// Anthropic documents `refusal` and `pause_turn` beyond the
 /// three mapped reasons; both are safety/content verdicts, not
 /// wire corruption, and land in `Refused`.
-fn anthropic_finish_reason_error(reason: &str) -> ProviderError {
-    finish_reason_error(&["refusal", "pause_turn"], reason)
+fn anthropic_finish_reason_error(reason: &str, usage: Option<Usage>) -> ProviderError {
+    finish_reason_error(&["refusal", "pause_turn"], reason, usage)
 }
 
 /// Gemini documents `SAFETY`, `RECITATION`,
 /// `MALFORMED_FUNCTION_CALL`, `TOO_MANY_TOOL_CALLS`, and
 /// `IMAGE_SAFETY` beyond the two mapped reasons; all are
 /// blocked/refused outcomes, not wire corruption.
-fn gemini_finish_reason_error(reason: &str) -> ProviderError {
+fn gemini_finish_reason_error(reason: &str, usage: Option<Usage>) -> ProviderError {
     finish_reason_error(
         &[
             "SAFETY",
@@ -1473,11 +1529,12 @@ fn gemini_finish_reason_error(reason: &str) -> ProviderError {
             "IMAGE_SAFETY",
         ],
         reason,
+        usage,
     )
 }
 
 /// OpenAI documents `content_filter` beyond the three mapped
 /// reasons; it is a blocked answer, not wire corruption.
-fn openai_finish_reason_error(reason: &str) -> ProviderError {
-    finish_reason_error(&["content_filter"], reason)
+fn openai_finish_reason_error(reason: &str, usage: Option<Usage>) -> ProviderError {
+    finish_reason_error(&["content_filter"], reason, usage)
 }

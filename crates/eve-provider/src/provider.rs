@@ -253,7 +253,21 @@ pub enum ProviderError {
     /// was garbled"; still never retried (retrying the same
     /// blocked request cannot succeed — the operator has to
     /// change it).
-    Refused(String),
+    ///
+    /// Carries `usage` because a refusal is still BILLED: the same
+    /// response line that reports `SAFETY` or `refusal` also reports
+    /// the prompt and completion tokens, and an `Err` from the chunk
+    /// parser discards the chunks it had built. Without the field the
+    /// usage was dropped on the floor and cost reporting under-counted
+    /// every blocked answer. `usage` is `None` when the provider sent
+    /// none, so "no usage" stays distinguishable from "zero tokens".
+    Refused {
+        /// The provider's own reason token (`SAFETY`, `refusal`, …),
+        /// sanitized.
+        reason: String,
+        /// Tokens the provider billed for this refused answer.
+        usage: Option<Usage>,
+    },
     /// Cancel flag observed mid-stream. The caller decides whether
     /// to retry; the adapter never retries on its own.
     Cancelled,
@@ -268,7 +282,7 @@ impl fmt::Display for ProviderError {
                 write!(f, "provider status {code}: {head}")
             }
             ProviderError::Protocol(detail) => write!(f, "provider protocol: {detail}"),
-            ProviderError::Refused(reason) => {
+            ProviderError::Refused { reason, .. } => {
                 write!(f, "provider refused or filtered the answer: {reason}")
             }
             ProviderError::Cancelled => write!(f, "provider cancelled"),

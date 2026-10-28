@@ -214,7 +214,9 @@ fn retryable(error: &ProviderError) -> bool {
         // deterministic — repeating the same request gets the
         // same verdict — but it is a content outcome, not wire
         // corruption; the caller surfaces it differently.
-        ProviderError::Protocol(_) | ProviderError::Cancelled | ProviderError::Refused(_) => false,
+        ProviderError::Protocol(_) | ProviderError::Cancelled | ProviderError::Refused { .. } => {
+            false
+        }
     }
 }
 
@@ -1456,7 +1458,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error,
-            ProviderError::Refused("content_filter".to_string()),
+            ProviderError::Refused {
+                reason: "content_filter".to_string(),
+                usage: None,
+            },
             "content_filter is a content verdict, not wire corruption"
         );
         assert_eq!(seen, 1, "the partial fragment still streams out");

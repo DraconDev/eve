@@ -1761,6 +1761,24 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         Ok(())
     }
 
+    /// Journals the usage of a round that produced no answer.
+    ///
+    /// A refused or blocked answer is still BILLED: the provider
+    /// charges for the prompt it read and whatever it generated before
+    /// the filter fired. The normal path journals usage as a
+    /// `ProviderEvent::Usage` inside a running turn, and a refused turn
+    /// never reaches it — the error aborts the round — so without this
+    /// entry those tokens are invisible and cost reporting under-counts
+    /// every refusal.
+    ///
+    /// This is usage, not a provider failure: it writes one
+    /// `EventKind::Usage` frame and nothing else, so the run's health,
+    /// its turn accounting, and its outcome are unchanged.
+    pub fn append_refused_usage(&mut self, record: &CallUsage) -> Result<(), WriterError> {
+        let payload = record.encode().into_bytes();
+        self.append_frame(EventKind::Usage, None, payload)
+    }
+
     /// The marker of the turn this session is on: the leaf.
     ///
     /// `None` before the first turn is written, and after a fork until

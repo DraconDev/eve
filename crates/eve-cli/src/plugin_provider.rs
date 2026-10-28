@@ -114,7 +114,12 @@ fn plugin_error(name: &str, error: eve_provider_host::DriverError) -> ProviderEr
         // request, and asking again gets the same answer. It is not a
         // transport fault, so it is not retried.
         DriverError::Plugin { code, message } if code == REQUEST_REFUSED_CODE => {
-            ProviderError::Refused(format!("{name}: {message}"))
+            ProviderError::Refused {
+                reason: format!("{name}: {message}"),
+                // A plugin refusal carries no provider usage: the
+                // plugin is the provider here and reports none.
+                usage: None,
+            }
         }
         DriverError::Plugin { code, message } => {
             ProviderError::Protocol(format!("{name}: provider plugin error {code}: {message}"))
@@ -330,7 +335,7 @@ mod tests {
             },
         );
         assert!(
-            matches!(error, ProviderError::Refused(_)),
+            matches!(error, ProviderError::Refused { .. }),
             "a refusal is its own verdict: {error:?}"
         );
     }

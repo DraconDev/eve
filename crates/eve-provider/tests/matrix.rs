@@ -1742,7 +1742,10 @@ fn documented_blocked_finish_reasons_are_refused_not_protocol() {
         .expect_err("a blocked stop_reason is an error");
         assert_eq!(
             error,
-            ProviderError::Refused(reason.to_string()),
+            ProviderError::Refused {
+                reason: reason.to_string(),
+                usage: None,
+            },
             "anthropic {reason} is Refused, not Protocol"
         );
     }
@@ -1762,7 +1765,10 @@ fn documented_blocked_finish_reasons_are_refused_not_protocol() {
             .expect_err("a blocked finishReason is an error");
         assert_eq!(
             error,
-            ProviderError::Refused(reason.to_string()),
+            ProviderError::Refused {
+                reason: reason.to_string(),
+                usage: None,
+            },
             "gemini {reason} is Refused, not Protocol"
         );
     }
@@ -1773,7 +1779,10 @@ fn documented_blocked_finish_reasons_are_refused_not_protocol() {
         .expect_err("a filtered finish_reason is an error");
     assert_eq!(
         error,
-        ProviderError::Refused("content_filter".to_string()),
+        ProviderError::Refused {
+            reason: "content_filter".to_string(),
+            usage: None,
+        },
         "openai content_filter is Refused, not Protocol"
     );
 }
@@ -1831,7 +1840,10 @@ fn undocumented_finish_reasons_stay_protocol() {
 /// the operator can act on it.
 #[test]
 fn refused_displays_as_a_content_verdict_not_wire_corruption() {
-    let refused = ProviderError::Refused("SAFETY".to_string());
+    let refused = ProviderError::Refused {
+        reason: "SAFETY".to_string(),
+        usage: None,
+    };
     let shown = refused.to_string();
     assert!(
         shown.contains("refused or filtered"),
@@ -2059,4 +2071,71 @@ fn gemini_keeps_the_tool_calls_finish_a_stop_line_follows() {
         "the tool-call verdict survives the STOP line, so the assembler is not left with \
          pending deltas: {chunks:?}"
     );
+}
+
+/// A refused answer carries out the usage the provider billed for it.
+///
+/// `SAFETY` (and Anthropic's `refusal`) map to a refusal, which is an
+/// `Err` — and an `Err` from the chunk parser discards the `Vec` it was
+/// building, so the `usageMetadata`/`usage` block that ran after the
+/// `?` never delivered its `Chunk::Usage` anywhere. A blocked answer is
+/// still billed, and without the usage on the error those tokens were
+/// invisible, so cost reporting under-counted every refusal.
+#[test]
+fn a_refused_answer_carries_the_usage_it_was_billed() {
+    // Gemini: the usage arrives on the SAME line as the SAFETY verdict.
+    let gemini_sse = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"blocked\"}],\"role\":\"model\"},\"finishReason\":\"SAFETY\"}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":2,\"totalTokenCount\":13}}\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(gemini_sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "gemini", "");
+    let (_, outcome) = collect(&adapter, &request());
+    match outcome {
+        Err(ProviderError::Refused { reason, usage }) => {
+            assert_eq!(reason, "SAFETY", "the provider's own token survives");
+            let usage = usage.expect("the refusal carries its billed usage");
+            assert_eq!(usage.prompt_tokens, 11, "prompt tokens survive the refusal");
+            assert_eq!(
+                usage.completion_tokens, 2,
+                "completion tokens survive the refusal"
+            );
+            assert_eq!(usage.total_tokens, 13, "the total survives too");
+        }
+        other => panic!("expected a refusal carrying usage, got {other:?}"),
+    }
+}
+
+/// A refusal with no usage stays distinguishable from a zero-token one.
+///
+/// `None` means the provider reported nothing; `Some(0)` would claim it
+/// billed nothing. Collapsing the two would journal a fabricated zero
+/// for every provider that sends no usage on a refusal.
+#[test]
+fn a_refusal_without_usage_reports_none_not_zero() {
+    // Anthropic `refusal` with no usage block at all.
+    let anthropic_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":5}}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(anthropic_sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "anthropic", "");
+    let (_, outcome) = collect(&adapter, &request());
+    match outcome {
+        Err(ProviderError::Refused { reason, usage }) => {
+            assert_eq!(reason, "refusal");
+            assert!(
+                usage.is_none(),
+                "no reported usage is None, never a fabricated zero: {usage:?}"
+            );
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
 }

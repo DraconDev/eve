@@ -5208,6 +5208,41 @@ impl ChatSession {
     ///
     /// `Cancelled` never reaches here — the caller handles it as the
     /// operator's own request, not a provider fact.
+    /// Journals the tokens a refused answer was billed for.
+    ///
+    /// A refusal aborts the round before the normal usage path, so the
+    /// provider's charge for a blocked answer would otherwise never
+    /// reach the journal and cost reporting would under-count it. This
+    /// writes usage and nothing else: no provider-failure record, no
+    /// liveness change.
+    fn journal_refused_usage(&mut self, usage: &eve_provider::Usage) {
+        let (model, provider_name) = match self.live.as_ref() {
+            Some(live) => (live.model.clone(), live.name.clone()),
+            None => (String::new(), String::new()),
+        };
+        let (cost_usd_micro, pricing_version) = round_cost_micro(&provider_name, &model, usage);
+        let record = eve_loop::CallUsage {
+            model,
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            total_tokens: usage.total_tokens,
+            cost_usd_micro,
+            // No wall time or attempts are attributable to a round that
+            // was refused before it completed; zero is the honest value
+            // rather than a guess.
+            latency_ms: 0,
+            attempts: 1,
+            pricing_version,
+        };
+        if let Err(error) = self.agent_loop.append_refused_usage(&record) {
+            // The answer was already refused; failing to record its cost
+            // is worth one line, not a second failure path.
+            self.view.push_system(&format!(
+                "could not journal the refused answer's usage: {error}"
+            ));
+        }
+    }
+
     fn note_provider_failure(&mut self, error: &eve_provider::ProviderError) {
         let liveness = ProviderLiveness::of(error);
         if let Some(live) = self.live.as_ref() {
@@ -6841,7 +6876,7 @@ impl ChatSession {
                         self.persist_ui_state();
                         return false;
                     }
-                    Err(eve_provider::ProviderError::Refused(reason)) => {
+                    Err(eve_provider::ProviderError::Refused { reason, usage }) => {
                         // A blocked or filtered answer is a content
                         // verdict, not a provider failure: the
                         // transport, the credentials, and the wire all
@@ -6857,6 +6892,21 @@ impl ChatSession {
                             "{} blocked this answer: {} — reword it, or /model switches",
                             provider.name, reason
                         ));
+                        // A refusal is still BILLED. The usage travelled
+                        // out on the error because the `?` that reported
+                        // the refusal discarded the chunks that carried
+                        // it, so without journaling here the tokens the
+                        // provider charged for a blocked answer vanished
+                        // and cost reporting under-counted every refusal.
+                        //
+                        // Journaling the usage is NOT journaling a
+                        // provider failure: no failure record is
+                        // written, the live pair keeps its health, and
+                        // the turn still reports as blocked. Only the
+                        // tokens are recorded, because they were spent.
+                        if let Some(usage) = usage {
+                            self.journal_refused_usage(&usage);
+                        }
                         self.update_status("provider", "blocked");
                         self.clear_activity();
                         self.persist_ui_state();
@@ -20530,6 +20580,79 @@ mod tests {
             ProviderEvent::TextChunk(bytes) => assert_eq!(bytes, b"second turn"),
             other => panic!("the next turn reads its own events, got {other:?}"),
         }
+    }
+
+    /// A refused turn journals the tokens the provider billed for it.
+    ///
+    /// Driven through the REAL turn path: a mock provider answers with
+    /// an OpenAI `content_filter` finish and a usage block on the same
+    /// line. The refusal is an `Err`, which discards the chunk vector —
+    /// so the usage can only reach the journal if it travels on the
+    /// error and `journal_refused_usage` writes it. Asserting the FRAME
+    /// (not the helper) is what makes this catch the wiring: a helper
+    /// that writes correctly but is never called leaves the count at 0.
+    #[test]
+    fn a_refused_turn_journals_its_billed_usage() {
+        let home = scratch();
+        let _store = ScopedEnv::scratch_store(&home);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base_url = format!("http://{}/", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .expect("timeout");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(count) => raw.extend_from_slice(&buf[..count]),
+                    }
+                }
+                let _ =
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+                // A refusal AND its usage on the same line.
+                let _ = stream.write_all(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"content_filter\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2,\"total_tokens\":13}}\n\n",
+                );
+                let _ = stream.write_all(b"data: [DONE]\n\n");
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = scratch();
+        let mut chat = session(&dir, Some(mock_live_on("mock-model", &base_url)));
+        assert_eq!(
+            journaled_usage_count(&dir),
+            0,
+            "a fresh session has journaled no usage"
+        );
+        type_line(&mut chat, "a question that will be filtered");
+        let _ = server.join();
+
+        assert_eq!(
+            journaled_usage_count(&dir),
+            1,
+            "the refused round's billed usage reaches the journal"
+        );
+        // The refusal is still a content verdict, not a provider
+        // failure: it renders in the banner (an error, like a blocked
+        // turn always did), and it never claims the provider failed.
+        let banner = chat
+            .view
+            .banner()
+            .map(|b| format!("{b:?}"))
+            .unwrap_or_default();
+        assert!(
+            banner.contains("blocked this answer"),
+            "the operator is told it was blocked: {banner}"
+        );
+        assert!(
+            !banner.contains("turn failed"),
+            "and not that the provider failed: {banner}"
+        );
     }
 
     /// A pipe is a prompt stream, not a key stream. The masked key
