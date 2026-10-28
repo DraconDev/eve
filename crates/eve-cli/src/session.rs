@@ -18950,14 +18950,16 @@ mod tests {
         /// shipped suite did exactly that — so every test that reaches
         /// this code points the store at a scratch home instead.
         ///
-        /// Takes `STYLE_STORE_LOCK` rather than `ENV_SERIAL`: the
-        /// existing serial is not reentrant and many tests hold it
-        /// already, so reusing it would deadlock. This lock covers the
-        /// one variable these tests share.
+        /// Takes the SAME `ENV_SERIAL` the rest of the suite uses to
+        /// scope this variable. A separate lock would be worse than
+        /// none: the process environment is global, so a test holding
+        /// a different lock while this one rewrote the variable would
+        /// still race — and it did, failing
+        /// `a_dead_provider_is_not_claimed_as_live` in the full suite
+        /// while passing alone. The caller must NOT already hold
+        /// `ENV_SERIAL`: the mutex is not reentrant.
         fn scratch_store(home: &Path) -> Self {
-            let serial = STYLE_STORE_LOCK
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let serial = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
             let key = eve_config::credentials::CREDENTIALS_FILE_ENV;
             let previous = std::env::var(key).ok();
             std::env::set_var(key, home.join("credentials.env"));
@@ -18978,9 +18980,6 @@ mod tests {
         }
     }
 
-    /// Serializes tests that scope the credential store, and with it
-    /// the themes directory beside it.
-    static STYLE_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// keeps reporting the id that wrote them.
     #[test]
@@ -20507,11 +20506,11 @@ mod tests {
     /// store: the bug this covers *is* a write to that store.
     #[test]
     fn a_piped_login_line_never_swallows_the_next_line() {
-        let _env = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
-        let creds = home.join("credentials.env");
-        let previous = std::env::var_os(eve_config::credentials::CREDENTIALS_FILE_ENV);
-        std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &creds);
+        // The shared helper RESTORES the variable on drop; this test
+        // set it by hand and restored it by hand at the end, which
+        // skipped the restore entirely if an assertion panicked.
+        let _store = ScopedEnv::scratch_store(&home);
         let root = scratch();
         let mut chat = session(&root, None);
         let mut output = Vec::new();
@@ -20526,11 +20525,6 @@ mod tests {
         )
         .expect("plain loop settles");
         let result = String::from_utf8(output).unwrap();
-        if let Some(value) = previous {
-            std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, value);
-        } else {
-            std::env::remove_var(eve_config::credentials::CREDENTIALS_FILE_ENV);
-        }
         assert!(
             result.contains("the next prompt"),
             "the line after /login is still a turn: {result}"
@@ -20541,7 +20535,7 @@ mod tests {
             "only the prompt line reaches the provider: {result}"
         );
         assert!(
-            !creds.exists(),
+            !home.join("credentials.env").exists(),
             "a piped line never stores a credential: {result}"
         );
     }
@@ -22641,13 +22635,14 @@ mod tests {
     /// server — the transport failure is the point.
     #[test]
     fn a_dead_provider_is_not_claimed_as_live() {
-        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let home = scratch();
-        std::env::set_var(
-            eve_config::credentials::CREDENTIALS_FILE_ENV,
-            home.join("credentials.env"),
-        );
+        // Scoped through the shared helper so the variable is
+        // RESTORED. It used to be set and never restored, so after
+        // this test the whole suite's credential store pointed at a
+        // scratch directory that gets swept — a leak that made later
+        // tests depend on the order they ran in.
+        let _store = ScopedEnv::scratch_store(&home);
         std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1","m2"]}"#)
             .expect("catalog writes");
         let mut live = session(&dir, Some(mock_live("m1")));
