@@ -173,6 +173,7 @@ fn main() {
             // crossing `--` keeps prompts starting with `--` intact.
             let rest: Vec<String> = args.collect();
             let mut root = ".eve-chat".to_string();
+            let mut root_taken = false;
             let mut level = session::SandboxLevel::Off;
             let mut words: Vec<String> = Vec::new();
             let mut index = 0;
@@ -192,9 +193,18 @@ fn main() {
                     flags_done = true;
                 } else if !flags_done && arg.starts_with("--") {
                     usage();
-                } else if words.is_empty() && index == 0 && !arg.starts_with('-') {
+                } else if !root_taken && words.is_empty() && !arg.starts_with('-') {
+                    // The root is the first POSITIONAL, wherever the
+                    // flags sit: the documented grammar is
+                    // `eve exec [session-root] [--sandbox LEVEL] [--]
+                    // <prompt...>`, so `--sandbox off myroot -- hi`
+                    // must take `myroot` as the root. Testing
+                    // `index == 0` instead meant any flag before it
+                    // disqualified it, and the root was silently
+                    // swallowed into the prompt.
                     if rest.len() > 1 {
                         root = arg.clone();
+                        root_taken = true;
                     } else {
                         words.push(arg.clone());
                     }

@@ -74,6 +74,43 @@ fn exec_roots_are_unique_per_test() {
     assert!(first.is_dir() && second.is_dir(), "roots exist");
 }
 
+/// The session root is the first POSITIONAL, wherever the flags sit.
+///
+/// The documented grammar is `eve exec [session-root] [--sandbox
+/// LEVEL] [--] <prompt...>`, so putting `--sandbox` first must not
+/// change which word is the root. The parser tested `index == 0`
+/// instead, so any flag ahead of the root disqualified it and the
+/// root was silently swallowed into the prompt: `--sandbox off myroot
+/// -- hi` created `.eve-chat/` and prompted with "myroot hi", which
+/// is a wrong directory AND a wrong prompt, with no diagnostic.
+#[test]
+fn the_session_root_is_the_first_positional_wherever_the_flags_sit() {
+    for args in [
+        vec!["myroot", "--sandbox", "off", "--", "hi"],
+        vec!["--sandbox", "off", "myroot", "--", "hi"],
+    ] {
+        let (dir, creds) = eve();
+        let output = run(&dir, &creds, &args);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(
+            dir.join("myroot").is_dir(),
+            "the root named in the prompt is the session root for {args:?}:              created {:?}",
+            std::fs::read_dir(&dir)
+                .expect("root lists")
+                .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !dir.join(".eve-chat").exists(),
+            "the default root is not used when one was named: {args:?}"
+        );
+        assert!(
+            stdout.contains("hi") && !stdout.contains("myroot hi"),
+            "the root is not part of the prompt: {stdout:?}"
+        );
+    }
+}
+
 #[test]
 fn exec_turn_prints_reply_and_exits_zero() {
     let (dir, creds) = eve();
