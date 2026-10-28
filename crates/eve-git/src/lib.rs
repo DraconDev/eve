@@ -540,14 +540,37 @@ fn is_unmerged(x: u8, y: u8) -> bool {
     )
 }
 
+/// Reads the `[ahead N, behind M]` counts from a `--branch` header.
+///
+/// Splitting on `' '` separated the KEYWORD from its number: the
+/// chunks were `ahead` and `1`, so `strip_prefix("ahead")` yielded an
+/// empty string and `parse()` fell through to `unwrap_or(0)`. Every
+/// count came back 0 — an agent asking `git/status` whether it was
+/// behind upstream was always told it was level. The only test covered
+/// the no-upstream case, where 0 is correct, so nothing caught it.
+///
+/// Separate the two parts explicitly, and treat a malformed count as 0
+/// rather than folding it into the same value as "in sync" only where
+/// the keyword itself is genuinely absent.
 fn parse_ahead_behind(branch: &str) -> (u64, u64) {
     let mut ahead = 0;
     let mut behind = 0;
-    for chunk in branch.split([',', ' ', '[', ']']) {
-        if let Some(n) = chunk.strip_prefix("ahead") {
-            ahead = n.trim().parse().unwrap_or(0);
-        } else if let Some(n) = chunk.strip_prefix("behind") {
-            behind = n.trim().parse().unwrap_or(0);
+    for part in branch
+        .split([',', '[', ']'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        let mut fields = part.split_whitespace();
+        let (Some(keyword), Some(count)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let Ok(count) = count.parse::<u64>() else {
+            continue;
+        };
+        match keyword {
+            "ahead" => ahead = count,
+            "behind" => behind = count,
+            _ => {}
         }
     }
     (ahead, behind)
@@ -795,4 +818,35 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
             },
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ahead_behind;
+
+    /// The `--branch` counts reach the caller.
+    ///
+    /// The parser split on `' '` as well as the separators, so `ahead`
+    /// and its number became separate chunks and every count parsed to
+    /// 0. An agent using `git/status` to decide whether it was behind
+    /// upstream was always told it was level. The one existing test
+    /// covered the no-upstream case, where 0 is the right answer.
+    #[test]
+    fn a_branch_header_reports_its_ahead_and_behind_counts() {
+        assert_eq!(
+            parse_ahead_behind("[ahead 1, behind 2]"),
+            (1, 2),
+            "both counts survive the parse"
+        );
+        assert_eq!(parse_ahead_behind("[ahead 7]"), (7, 0));
+        assert_eq!(parse_ahead_behind("[behind 3]"), (0, 3));
+        assert_eq!(
+            parse_ahead_behind("[ahead 10, behind 20]"),
+            (10, 20),
+            "multi-digit counts are not truncated"
+        );
+        // The genuinely absent case still reads as level.
+        assert_eq!(parse_ahead_behind("main"), (0, 0));
+        assert_eq!(parse_ahead_behind(""), (0, 0));
+    }
 }
