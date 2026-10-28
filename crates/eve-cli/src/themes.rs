@@ -176,7 +176,10 @@ pub fn build_theme_palette(
 ) -> Vec<eve_frontend::view::PaletteCommand> {
     use eve_frontend::view::PaletteCommand;
     const DESCRIPTIONS: &[(&str, &str)] = &[
-        ("default", "dark semantic roles, the daily look"),
+        (
+            "default",
+            "GitHub-inspired dark semantic, high-contrast default",
+        ),
         ("solarized", "warm, muted colors for dim rooms"),
         ("github-dark", "GitHub-inspired dark, high contrast"),
         ("high-contrast", "bold, bright, accessibility-first"),
@@ -398,7 +401,7 @@ mod tests {
             .find(|entry| entry.name == "default")
             .expect("default in palette");
         assert_eq!(
-            other.summary, "dark semantic roles, the daily look",
+            other.summary, "GitHub-inspired dark semantic, high-contrast default",
             "a shipped theme says what it is"
         );
     }

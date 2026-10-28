@@ -250,46 +250,72 @@ impl Roles {
             fg: Some(color),
             ..StyleSpec::blank()
         };
-        // The operator's own message is a block, not a tag: it is
-        // painted on a background, so a long message is a region the
-        // operator can pick out of the transcript by its shape rather
-        // than by reading the tag on its first row. The weight stays
-        // as well, because a weight is what survives a monochrome
-        // terminal, where a background does not.
+        // The operator's message is a blue-accented block on an inset
+        // dark field; the remaining colors carry GitHub's semantic roles.
         let user = StyleSpec {
             bold: Some(true),
-            bg: Some(NamedColor::DarkGray),
-            ..StyleSpec::blank()
-        };
-        let reverse = StyleSpec {
-            reverse: Some(true),
+            fg: Some(NamedColor::LightBlue),
+            bg: Some(NamedColor::Black),
             ..StyleSpec::blank()
         };
         Self {
-            assistant: StyleSpec::blank(),
+            assistant: fg(NamedColor::White),
             user,
-            system: fg(NamedColor::DarkGray),
-            error: fg(NamedColor::LightRed),
-            cancelled: fg(NamedColor::Yellow),
-            tool_running: fg(NamedColor::Cyan),
-            tool_done: fg(NamedColor::Green),
-            tool_failed: fg(NamedColor::Red),
-            call: fg(NamedColor::Cyan),
-            approval_prompt: reverse,
-            status_strip: fg(NamedColor::DarkGray),
+            system: StyleSpec {
+                italic: Some(true),
+                fg: Some(NamedColor::Gray),
+                ..StyleSpec::blank()
+            },
+            error: StyleSpec {
+                bold: Some(true),
+                fg: Some(NamedColor::LightRed),
+                ..StyleSpec::blank()
+            },
+            cancelled: StyleSpec {
+                bold: Some(true),
+                italic: Some(true),
+                fg: Some(NamedColor::Yellow),
+                ..StyleSpec::blank()
+            },
+            tool_running: StyleSpec {
+                bold: Some(true),
+                fg: Some(NamedColor::LightBlue),
+                ..StyleSpec::blank()
+            },
+            tool_done: fg(NamedColor::LightGreen),
+            tool_failed: StyleSpec {
+                bold: Some(true),
+                fg: Some(NamedColor::LightRed),
+                ..StyleSpec::blank()
+            },
+            call: fg(NamedColor::LightBlue),
+            approval_prompt: StyleSpec {
+                reverse: Some(false),
+                bold: Some(true),
+                fg: Some(NamedColor::Black),
+                bg: Some(NamedColor::LightYellow),
+                ..StyleSpec::blank()
+            },
+            status_strip: fg(NamedColor::Gray),
             palette_current: StyleSpec {
-                reverse: Some(true),
+                reverse: Some(false),
+                bold: Some(true),
+                fg: Some(NamedColor::Black),
+                bg: Some(NamedColor::LightBlue),
                 ..StyleSpec::blank()
             },
             palette_destructive: StyleSpec {
-                fg: Some(NamedColor::Red),
-                reverse: Some(true),
+                reverse: Some(false),
+                bold: Some(true),
+                fg: Some(NamedColor::Black),
+                bg: Some(NamedColor::LightRed),
                 ..StyleSpec::blank()
             },
             palette_foreign: fg(NamedColor::Gray),
             banner: StyleSpec {
+                bold: Some(true),
                 fg: Some(NamedColor::White),
-                bg: Some(NamedColor::DarkGray),
+                bg: Some(NamedColor::Black),
                 ..StyleSpec::blank()
             },
         }
@@ -806,6 +832,68 @@ mod tests {
         }
     }
 
+    #[test]
+    fn defaults_use_github_dark_semantic_pairs() {
+        let defaults = Roles::defaults();
+        let pairs: &[(&str, NamedColor, Option<NamedColor>)] = &[
+            ("user", NamedColor::LightBlue, Some(NamedColor::Black)),
+            ("assistant", NamedColor::White, None),
+            ("system", NamedColor::Gray, None),
+            ("call", NamedColor::LightBlue, None),
+            ("error", NamedColor::LightRed, None),
+            ("cancelled", NamedColor::Yellow, None),
+            ("tool_running", NamedColor::LightBlue, None),
+            ("tool_done", NamedColor::LightGreen, None),
+            ("tool_failed", NamedColor::LightRed, None),
+            (
+                "approval_prompt",
+                NamedColor::Black,
+                Some(NamedColor::LightYellow),
+            ),
+            ("status_strip", NamedColor::Gray, None),
+            (
+                "palette_current",
+                NamedColor::Black,
+                Some(NamedColor::LightBlue),
+            ),
+            (
+                "palette_destructive",
+                NamedColor::Black,
+                Some(NamedColor::LightRed),
+            ),
+            ("palette_foreign", NamedColor::Gray, None),
+            ("banner", NamedColor::White, Some(NamedColor::Black)),
+        ];
+        for (role, fg, bg) in pairs {
+            let spec = defaults
+                .iter()
+                .find(|(name, _)| name == role)
+                .map(|(_, spec)| spec)
+                .unwrap_or_else(|| panic!("default role {role} is missing"));
+            assert_eq!(spec.fg, Some(*fg), "{role} foreground");
+            assert_eq!(spec.bg, *bg, "{role} background");
+        }
+        assert_eq!(defaults.approval_prompt.reverse, Some(false));
+        assert_eq!(defaults.palette_current.reverse, Some(false));
+        assert_eq!(defaults.palette_destructive.reverse, Some(false));
+        assert_eq!(defaults.user.bold, Some(true));
+        assert_eq!(defaults.tool_done.fg, Some(NamedColor::LightGreen));
+    }
+
+    #[test]
+    fn shipped_default_theme_matches_renderer_defaults() {
+        let (overlay, errors) = parse_overlay_with_errors(&shipped_theme("default"));
+        assert!(errors.is_empty(), "default theme parses: {errors:?}");
+        for (name, spec) in overlay.iter() {
+            assert!(spec.is_some(), "default theme does not name {name}");
+        }
+        assert_eq!(
+            Roles::defaults().merged_with_overlay(overlay),
+            Roles::defaults(),
+            "the file-loaded default and the no-config fallback stay uniform"
+        );
+    }
+
     /// `reset` is the grammar's only spelling for "no color at
     /// all", and a monochrome theme cannot be written without it.
     /// Pinned here so a future refactor that drops the variant —
@@ -850,7 +938,7 @@ mod tests {
         // was set.
         assert_eq!(
             defaults.tool_done.fg,
-            Some(NamedColor::Green),
+            Some(NamedColor::LightGreen),
             "the default table colors tool_done, so it can witness the override"
         );
         let (overlay, errors) = parse_overlay_with_errors(

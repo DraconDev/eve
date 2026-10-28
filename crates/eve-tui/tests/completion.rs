@@ -12,7 +12,7 @@ use eve_tui::styles::Roles;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::Color;
 use ratatui::Terminal;
 
 const WIDTH: u16 = 80;
@@ -87,13 +87,15 @@ fn the_picked_row_is_the_highlighted_one() {
     let mut view = view_with(candidates(3));
     view.move_completion_selection(1);
     let buffer = draw(&view);
-    // The picked row is drawn in reverse: the highlight is what tells
-    // the operator which row Tab will take.
+    // The picked row uses black text on the default blue semantic field,
+    // which tells the operator which row Tab will take.
     let highlighted = (0..buffer.area.height)
         .filter(|y| {
             (0..buffer.area.width).any(|x| {
-                let cell = &buffer[(x, *y)];
-                cell.modifier.contains(Modifier::REVERSED) && cell.symbol() != " "
+                let style = buffer[(x, *y)].style();
+                style.fg == Some(Color::Black)
+                    && style.bg == Some(Color::LightBlue)
+                    && buffer[(x, *y)].symbol() != " "
             })
         })
         .count();
@@ -108,11 +110,12 @@ fn the_picked_row_is_the_highlighted_one() {
         .iter()
         .position(|line| line.contains("/command-1"))
         .expect("the picked candidate is on screen");
-    let reversed = (0..buffer.area.width).any(|x| {
+    let selected = (0..buffer.area.width).any(|x| {
         let cell = &buffer[(x, picked as u16)];
-        cell.modifier.contains(Modifier::REVERSED) && cell.symbol() != " "
+        let style = cell.style();
+        style.fg == Some(Color::Black) && style.bg == Some(Color::LightBlue) && cell.symbol() != " "
     });
-    assert!(reversed, "and it is the picked row: {rows:?}");
+    assert!(selected, "and it is the picked row: {rows:?}");
 }
 
 #[test]

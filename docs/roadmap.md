@@ -97,9 +97,9 @@ sandboxed. The next phases are:
    grey: the one field that repeats, the operator's own message, sits
    on GitHub's inset canvas — a step below the page — where a grey
    slab would have put the frame's dullest colour on the row the
-   operator reads most. It is a theme file like any other, so
-   `/styles github-dark` switches to it and every role it names is
-   the one the operator sees.
+   operator reads most. The default now uses this dark semantic palette
+   too; `/styles github-dark` remains an explicit named switch, and
+   every role it names is the one the operator sees.
    And the transcript stopped quoting the provider's envelope: the
    echo fallback answers with the operator's own request, not with
    the `<project-docs>` markup and the project's `AGENTS.md` that

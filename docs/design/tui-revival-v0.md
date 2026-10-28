@@ -427,11 +427,12 @@ with that theme: the operator's row is a reversed band to the margin,
 the assistant's row is plain, and no cell in the frame carries a
 colour.
 
-The background belongs to the theme, not to the renderer. The role table
-carries it (`user = { bold = true, fg = "lightyellow", bg = "darkgray" }`),
-an operator turns it off with `user = { bg = "reset" }`, and the row
-painter pads a row to the margin only for a role that paints a region —
-a background that is not the terminal's own default, or a reversal.
+The background belongs to the theme, not to the renderer. The default
+role table carries GitHub's blue accent on a black inset field
+(`user = { bold = true, fg = "lightblue", bg = "black" }`); an operator
+can turn it off with `user = { bg = "reset" }`. The row painter pads a
+row to the margin only for a role that paints a region — a background
+that is not the terminal's own default, or a reversal.
 
 The line surface has no transcript region to fill: the operator's role
 paints the prompt there, and a prompt is a label rather than a message.
@@ -440,17 +441,16 @@ and the colour, and the plain surface's look does not move
 (`docs/design/plain-cli-v0.md`).
 
 The themes ship as files under `dist/themes/`: `default`, `solarized`,
-`high-contrast`, `mono`, and `github-dark` — a dark semantic theme in
-the spirit of GitHub's own dark high-contrast palette, where the
-canvas is the terminal's own ground and the roles that mean something
-carry the palette's accents (the operator's own words and a call in
-flight wear the accent blue, one that finished the success green, one
-that failed the danger red). A theme is Eve's own file:
-another product's published colours may be the reference, but what
-ships is the nearest of the terminal's sixteen named colours, and
-every role the renderer knows is named in the file, so no role
-inherits a colour the theme did not choose. `/styles <name>` switches
-to one; the active file is `~/.config/eve/styles.toml`.
+`high-contrast`, `mono`, and `github-dark`. The default is now the
+GitHub-inspired dark semantic look: the canvas is the terminal's own
+ground and semantic roles carry blue for interaction, green for success,
+yellow for attention, red for danger, grey for context, and white for
+content. The explicit `github-dark` theme remains available by name. A
+theme is Eve's own file: another product's published colours may be the
+reference, but what ships is the nearest of the terminal's sixteen named
+colours, and every role the renderer knows is named in the file, so no
+role inherits a colour the theme did not choose. `/styles <name>`
+switches to one; the active file is `~/.config/eve/styles.toml`.
 
 ### The approval question
 

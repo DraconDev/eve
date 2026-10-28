@@ -1,14 +1,8 @@
-# Eve default theme — dark semantic with clear role hierarchy.
-# Designed for dark terminals: every role is a bright foreground with
-# no background, so the terminal's own dark ground carries the contrast;
-# bold and italic carry the weight. The approval prompt is the only
-# thing that uses reverse, because it must grab attention above
-# anything else on screen.
-#
-# The operator's own message is the one exception: it is painted on a
-# background, because it is a block and not a tag. A long message is a
-# region the operator picks out of the transcript by its shape, and
-# the tag on its first row says nothing about the rows under it.
+# Eve default theme — GitHub-inspired dark, semantic, high contrast.
+# It uses blue for interaction, green for success, yellow for attention,
+# red for danger, grey for context, and white for content. The canvas is
+# the terminal's own dark ground; raised and selected fields use explicit
+# color pairs so their meaning survives a quick glance.
 #
 # Grammar: one `role = { key = value, ... }` per line.
 # Keys: bold, italic, dim, underline, reverse (true/false), fg, bg.
@@ -21,43 +15,44 @@
 # monochrome theme can say `fg = "reset"` where a theme would
 # otherwise just leave the key out and inherit this file's colors.
 
-# Transcript — user lines pop, assistant is clean white, system is
-# clearly secondary. The bold on user is what tells you "this is
-# yours" at a glance; the italic on system tells you "this is
-# machine noise, not a reply". The user line's background is what
-# makes a long message a block: without it, two long messages sit
-# next to each other and are told apart by a colour alone.
-user = { bold = true, fg = "lightyellow", bg = "darkgray" }
+# Transcript — the operator's words wear GitHub's blue accent, the
+# assistant's are plain white, and the system's are muted grey. The
+# black inset field keeps a long operator message visibly grouped.
+user = { bold = true, fg = "lightblue", bg = "black" }
 assistant = { fg = "white" }
 system = { italic = true, fg = "gray" }
 
 # Feedback banners
 error = { bold = true, fg = "lightred" }
-cancelled = { italic = true, fg = "yellow" }
+cancelled = { bold = true, italic = true, fg = "yellow" }
 
 # Tool status row — running/done/failed each get their own color
 # so a glance at the tool row tells you the state without reading.
-tool_running = { bold = true, fg = "lightcyan" }
+tool_running = { bold = true, fg = "lightblue" }
 tool_done = { fg = "lightgreen" }
 # Pure red is dim on a dark ground, so the failed row carries lightred:
 # a glance at the tool row still tells you the state without reading.
 tool_failed = { bold = true, fg = "lightred" }
 
-# Approval prompt — the one place reverse earns its keep.
-approval_prompt = { reverse = true, bold = true }
+# Tool calls share the blue interaction accent.
+call = { fg = "lightblue" }
+
+# Approval prompt — black text on bright attention yellow.
+approval_prompt = { reverse = false, bold = true, fg = "black", bg = "lightyellow" }
 
 # Status strip — one row, always present, deliberately quiet.
-status_strip = { dim = true }
+status_strip = { fg = "gray" }
 
-# Command palette
-palette_current = { reverse = true, bold = true }
-palette_destructive = { bold = true, fg = "red" }
+# Command palette — selected and destructive rows use dark text on
+# their semantic fields, rather than swapped terminal colors.
+palette_current = { reverse = false, bold = true, fg = "black", bg = "lightblue" }
+palette_destructive = { reverse = false, bold = true, fg = "black", bg = "lightred" }
 # Dark gray is near-invisible on a dark ground; foreign rows stay quiet
 # with plain gray instead of disappearing entirely.
 palette_foreign = { fg = "gray" }
 
-# Generic banner base
-banner = { fg = "white" }
+# Generic banner base — bright content on a raised dark field.
+banner = { bold = true, fg = "white", bg = "black" }
 
 # Start card — the boxed first paint of the plain line surface.
 #
@@ -72,7 +67,7 @@ banner = { fg = "white" }
 # what the card painted before the roles existed. Naming them here,
 # in the shipped default, is how the default card gets its hierarchy
 # without every other theme inheriting it.
-card_title = { bold = true, fg = "lightyellow" }
+card_title = { bold = true, fg = "lightblue" }
 card_border = { fg = "gray" }
-card_label = { fg = "lightyellow" }
+card_label = { fg = "lightblue" }
 card_value = { bold = true, fg = "white" }

@@ -1,6 +1,6 @@
 # 80x24
-row 00 | Rs-Dg-BD[you: ] Rs-Dg-B[go on                                                                      ]
-row 01 | Rs-Rs-D[eve: ] Rs-Rs--[the plugin exited                                                          ]
+row 00 | Lb-Bk-BD[you: ] Lb-Bk-B[go on                                                                      ]
+row 01 | Wh-Rs-D[eve: ] Wh-Rs--[the plugin exited] Rs-Rs--[                                                          ]
 row 02 | Rs-Rs--[                                                                                ]
 row 03 | Rs-Rs--[                                                                                ]
 row 04 | Rs-Rs--[                                                                                ]
@@ -19,7 +19,7 @@ row 16 | Rs-Rs--[                                                               
 row 17 | Rs-Rs--[                                                                                ]
 row 18 | Rs-Rs--[                                                                                ]
 row 19 | Rs-Rs--[                                                                                ]
-row 20 | Lr-Dg--[error: shell exited 2] Rs-Rs--[                                                           ]
+row 20 | Lr-Bk-B[error: shell exited 2] Rs-Rs--[                                                           ]
 row 21 | Rs-Rs--[┌──────────────────────────────────────────────────────────────────────────────┐]
 row 22 | Rs-Rs--[│] Rs-Rs-DR[A] Rs-Rs-D[sk anything…  ·  / for commands  ·  Enter to send] Rs-Rs--[                            │]
 row 23 | Rs-Rs--[└──────────────────────────────────────────────────────────────────────────────┘]

@@ -1,5 +1,5 @@
 # 80x24
-row 00 | Rs-Dg-BD[you: ] Rs-Dg-B[what can I do here?                                                        ]
+row 00 | Lb-Bk-BD[you: ] Lb-Bk-B[what can I do here?                                                        ]
 row 01 | Rs-Rs--[                                                                                ]
 row 02 | Rs-Rs--[                                                                                ]
 row 03 | Rs-Rs--[                                                                                ]
@@ -8,7 +8,7 @@ row 05 | Rs-Rs--[                                                               
 row 06 | Rs-Rs--[                                                                                ]
 row 07 | Rs-Rs--[          ┌ commands — ↑/↓ select · Enter run · Esc cancel ──────────┐          ]
 row 08 | Rs-Rs--[          │] Rs-Rs-D[› filter commands] Rs-Rs--[                                         │          ]
-row 09 | Rs-Rs--[          │] Rs-Rs-R[/diff  [navigation session trust=builtin\] — show drift] Rs-Rs--[    │          ]
+row 09 | Rs-Rs--[          │] Bk-Lb-B[/diff  [navigation session trust=builtin\] — show drift] Rs-Rs--[    │          ]
 row 10 | Rs-Rs--[          │] Gy-Rs--[/undo  [navigation session trust=builtin destructive\]] Rs-Rs--[     │          ]
 row 11 | Rs-Rs--[          │] Gy-Rs--[/trust path  [navigation project trust=builtin\] — trus…] Rs-Rs--[   │          ]
 row 12 | Rs-Rs--[          └──────────────────────────────────────────────────────────┘          ]

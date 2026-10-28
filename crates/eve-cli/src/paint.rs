@@ -133,7 +133,7 @@ impl Palette {
     /// carrying colours no theme asked for.
     pub(crate) fn defaults() -> Self {
         let mut palette = Self {
-            user: role_from(&[("bold", "true"), ("fg", "lightyellow")]),
+            user: role_from(&[("bold", "true"), ("fg", "lightblue")]),
             assistant: role_from(&[("fg", "white")]),
             system: role_from(&[("italic", "true"), ("fg", "gray")]),
             error: role_from(&[("bold", "true"), ("fg", "lightred")]),
@@ -433,6 +433,23 @@ mod tests {
         assert_eq!(palette.user.wrap("x"), "\u{1b}[1;93mx\u{1b}[0m");
         assert_eq!(palette.error.wrap("x"), "\u{1b}[1;91;41mx\u{1b}[0m");
         assert_eq!(palette.system.wrap("x"), "\u{1b}[3;90mx\u{1b}[0m");
+    }
+
+    #[test]
+    fn the_fresh_default_uses_github_dark_semantic_colors() {
+        let palette = Palette::defaults();
+        assert_eq!(palette.user.wrap("you"), "\u{1b}[1;94myou\u{1b}[0m");
+        assert_eq!(palette.assistant.wrap("eve"), "\u{1b}[37meve\u{1b}[0m");
+        assert_eq!(palette.system.wrap("notice"), "\u{1b}[3;90mnotice\u{1b}[0m");
+        assert_eq!(
+            palette.card_title.wrap("eve 0.1.0"),
+            "\u{1b}[1;94meve 0.1.0\u{1b}[0m"
+        );
+        assert_eq!(palette.card_label.wrap("model"), "\u{1b}[94mmodel\u{1b}[0m");
+        assert_eq!(
+            palette.card_value.wrap("local"),
+            "\u{1b}[1;37mlocal\u{1b}[0m"
+        );
     }
 
     #[test]

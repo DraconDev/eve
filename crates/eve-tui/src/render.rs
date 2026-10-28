@@ -2705,7 +2705,7 @@ mod tests {
         // reaches the margin, so the region is the shape of the whole
         // row and not the length of the message.
         let filled = (0..buffer.area.width)
-            .filter(|x| buffer[(*x, user)].style().bg == Some(Color::DarkGray))
+            .filter(|x| buffer[(*x, user)].style().bg == Some(Color::Black))
             .count();
         assert_eq!(
             filled,
@@ -4593,10 +4593,17 @@ mod tests {
             "a command the query excludes is not on screen: {text}"
         );
 
-        // The selection starts on the first match and is highlighted.
+        // The selection starts on the first match and uses the dark-text
+        // on blue-field semantic pair from the default GitHub-inspired theme.
         let first = row_with(&buffer, "/diff");
+        let uses_pair = |buffer: &Buffer, row, bg| {
+            (0..buffer.area.width).any(|x| {
+                let style = buffer[(x, row)].style();
+                style.fg == Some(Color::Black) && style.bg == Some(bg)
+            })
+        };
         assert!(
-            row_has(&buffer, first, Modifier::REVERSED),
+            uses_pair(&buffer, first, Color::LightBlue),
             "the first match is highlighted:\n{text}"
         );
 
@@ -4605,13 +4612,13 @@ mod tests {
         let buffer = draw_view(&view, 80, 24);
         let second = row_with(&buffer, "/undo");
         assert!(
-            row_has(&buffer, second, Modifier::REVERSED),
-            "the selection moved to the second match:\n{}",
+            uses_pair(&buffer, second, Color::LightRed),
+            "the selected destructive match uses the danger field:\n{}",
             text_of(&buffer)
         );
         assert!(
-            !row_has(&buffer, first, Modifier::REVERSED),
-            "and it is no longer on the first"
+            !uses_pair(&buffer, first, Color::LightBlue),
+            "and the blue selection is no longer on the first"
         );
         // The destructive mark travels with the row, so the operator can
         // see what the highlighted keypress would take.
