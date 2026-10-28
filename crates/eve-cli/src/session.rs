@@ -20655,6 +20655,80 @@ mod tests {
         );
     }
 
+    /// An Anthropic refusal journals prompt/cache usage emitted before
+    /// the refusal event, plus the refusal event's running completion
+    /// total. This exercises the provider stream, turn accumulator, and
+    /// durable usage journal as one path; the prompt total is 5 input +
+    /// 3 cache-creation + 2 cache-read tokens, while completion remains
+    /// the running total of 2 rather than being counted again as 1 + 2.
+    #[test]
+    fn an_anthropic_refusal_journals_message_start_prompt_usage() {
+        let home = scratch();
+        let _store = ScopedEnv::scratch_store(&home);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base_url = format!("http://{}/", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .expect("timeout");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(count) => raw.extend_from_slice(&buf[..count]),
+                    }
+                }
+                let body = concat!(
+                    "event: message_start\n",
+                    r#"data: {"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":5,"cache_creation_input_tokens":3,"cache_read_input_tokens":2}}}"#,
+                    "\n\n",
+                    "event: message_delta\n",
+                    r#"data: {"type":"message_delta","delta":{},"usage":{"output_tokens":1}}"#,
+                    "\n\n",
+                    "event: message_delta\n",
+                    r#"data: {"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":2}}"#,
+                    "\n\n",
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = scratch();
+        let mut chat = session(
+            &dir,
+            Some(mock_live_shaped(
+                "claude-test-model",
+                &base_url,
+                eve_provider::ApiShape::Anthropic,
+            )),
+        );
+        type_line(&mut chat, "a question Anthropic will refuse");
+        server.join().expect("server exits");
+
+        assert_eq!(journaled_usage_count(&dir), 1, "one refusal is journaled");
+        let usage = crate::summarize_usage(&dir).expect("usage ledger replays");
+        assert_eq!(
+            usage.prompt, 10,
+            "message_start input and cache tokens are retained"
+        );
+        assert_eq!(
+            usage.completion, 2,
+            "the refusal event's running output total is not double-counted"
+        );
+        assert_eq!(usage.total, 0, "Anthropic does not report a total");
+        assert!(
+            banner_text(&chat).contains("blocked this answer"),
+            "the content refusal remains visible"
+        );
+    }
+
     /// A pipe is a prompt stream, not a key stream. The masked key
     /// prompt is a terminal affordance, so a piped `/login` line is
     /// an ordinary session turn and the line after it is that line's

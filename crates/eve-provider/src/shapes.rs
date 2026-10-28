@@ -185,6 +185,12 @@ pub struct SseStreamState {
     /// a different name allocates a fresh tool index. `None`
     /// before the first functionCall part of the turn.
     gemini_last_tool_name: Option<String>,
+    /// Cumulative Anthropic usage reported so far. Prompt/cache tokens
+    /// arrive on `message_start`; completion tokens arrive as a running
+    /// total on `message_delta`. Keeping the snapshot here lets a refusal
+    /// carry all usage already seen, even though the event parser returns
+    /// an error before its accumulated chunks reach the turn assembler.
+    anthropic_usage: Option<Usage>,
     /// Last `output_tokens` reported by an Anthropic `message_delta`.
     ///
     /// Anthropic sends a RUNNING total on every delta, while
@@ -384,23 +390,9 @@ impl ApiShape {
                 let value = json::parse(text.as_bytes())
                     .map_err(|e| ProviderError::Protocol(format!("bad SSE JSON: {e}")))?;
                 let mut chunks = Vec::new();
-                // A refused answer is still billed, and the `?` that
-                // reports the refusal discards `chunks` — so the usage
-                // has to travel out with the error rather than as a
-                // chunk. Read it here, before the finish mapping.
-                let line_usage = value.get("usage").and_then(|usage| {
-                    if matches!(usage, JVal::Null) {
-                        return None;
-                    }
-                    usage
-                        .get("output_tokens")
-                        .and_then(|n| n.as_u64())
-                        .map(|n| Usage {
-                            prompt_tokens: 0,
-                            completion_tokens: n,
-                            total_tokens: 0,
-                        })
-                });
+                // A refusal is an error, so the `?` that reports it
+                // discards this line's chunks. Keep cumulative usage in
+                // the stream state and attach that snapshot to the error.
                 if state.last_event == "message_start" {
                     // `message_start` carries the input-side usage
                     // (input_tokens plus cache_creation_input_tokens
@@ -429,11 +421,13 @@ impl ApiShape {
                                 .unwrap_or(0)
                                 .saturating_add(cache_creation)
                                 .saturating_add(cache_read);
-                            chunks.push(Chunk::Usage(Usage {
+                            let report = Usage {
                                 prompt_tokens: prompt,
                                 completion_tokens: 0,
                                 total_tokens: 0,
-                            }));
+                            };
+                            state.anthropic_usage = Some(report);
+                            chunks.push(Chunk::Usage(report));
                         }
                     }
                 } else if state.last_event == "content_block_start" {
@@ -509,6 +503,40 @@ impl ApiShape {
                         }
                     }
                 } else if let Some(delta) = value.get("delta") {
+                    // Usage arrives on `message_delta` with only
+                    // `output_tokens` (the running completion count
+                    // up to this point in the stream); the input
+                    // side is read from `message_start` above, never
+                    // here. Update the cumulative snapshot before
+                    // checking the finish reason: a refusal below is
+                    // an error, so the newly parsed chunk would not
+                    // otherwise reach the turn assembler.
+                    if let Some(usage) = value.get("usage") {
+                        if !matches!(usage, JVal::Null) {
+                            // `output_tokens` is a RUNNING total. Report
+                            // only what is new since the last delta:
+                            // `run_turn` adds every `Chunk::Usage`, so
+                            // echoing the total re-counted the same
+                            // tokens once per delta.
+                            let running = usage
+                                .get("output_tokens")
+                                .and_then(|n| n.as_u64())
+                                .unwrap_or(0);
+                            let increment = running.saturating_sub(state.anthropic_output_seen);
+                            state.anthropic_output_seen = state.anthropic_output_seen.max(running);
+                            let cumulative =
+                                state.anthropic_usage.get_or_insert_with(Usage::default);
+                            cumulative.completion_tokens =
+                                cumulative.completion_tokens.max(running);
+                            if increment > 0 {
+                                chunks.push(Chunk::Usage(Usage {
+                                    prompt_tokens: 0,
+                                    completion_tokens: increment,
+                                    total_tokens: 0,
+                                }));
+                            }
+                        }
+                    }
                     if let Some(reason) = delta.get("stop_reason") {
                         if !matches!(reason, JVal::Null) {
                             let reason = reason.as_str().ok_or_else(|| {
@@ -523,41 +551,12 @@ impl ApiShape {
                                 // `Refused`, not `Protocol`; only an
                                 // undocumented reason is wire error.
                                 other => {
-                                    return Err(anthropic_finish_reason_error(other, line_usage))
+                                    return Err(anthropic_finish_reason_error(
+                                        other,
+                                        state.anthropic_usage,
+                                    ))
                                 }
                             }));
-                        }
-                    }
-                    // Usage arrives on `message_delta` with only
-                    // `output_tokens` (the running completion count
-                    // up to this point in the stream); the input
-                    // side is read from `message_start` above, never
-                    // here, so the prompt total stays stable across
-                    // the stream and the `output_tokens` running
-                    // count surfaces as `completion_tokens` without
-                    // `input_tokens` being double-counted. Anthropic
-                    // reports no total; `total_tokens` stays 0
-                    // (never recomputed — see the Usage contract).
-                    if let Some(usage) = value.get("usage") {
-                        if !matches!(usage, JVal::Null) {
-                            // `output_tokens` is a RUNNING total. Report
-                            // only what is new since the last delta:
-                            // `run_turn` adds every `Chunk::Usage`, so
-                            // echoing the total re-counted the same
-                            // tokens once per delta.
-                            let running = usage
-                                .get("output_tokens")
-                                .and_then(|n| n.as_u64())
-                                .unwrap_or(0);
-                            let increment = running.saturating_sub(state.anthropic_output_seen);
-                            state.anthropic_output_seen = state.anthropic_output_seen.max(running);
-                            if increment > 0 {
-                                chunks.push(Chunk::Usage(Usage {
-                                    prompt_tokens: 0,
-                                    completion_tokens: increment,
-                                    total_tokens: 0,
-                                }));
-                            }
                         }
                     }
                 }

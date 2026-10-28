@@ -2108,6 +2108,56 @@ fn a_refused_answer_carries_the_usage_it_was_billed() {
     }
 }
 
+/// Anthropic's refusal error carries usage accumulated across events.
+///
+/// Prompt/cache tokens arrive in `message_start`, and `output_tokens`
+/// is a running total on `message_delta`. The refusal error must retain
+/// both even though its own event cannot emit the accumulated chunks.
+#[test]
+fn an_anthropic_refusal_carries_cumulative_usage() {
+    let anthropic_sse = concat!(
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":5,"cache_creation_input_tokens":3,"cache_read_input_tokens":2}}}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{},"usage":{"output_tokens":1}}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":2}}"#,
+        "\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(anthropic_sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "anthropic", "");
+    let (chunks, outcome) = collect(&adapter, &request());
+    assert_eq!(
+        total_usage(&chunks),
+        Usage {
+            prompt_tokens: 10,
+            completion_tokens: 1,
+            total_tokens: 0,
+        },
+        "the stream reports prompt/cache and the first completion increment"
+    );
+    match outcome {
+        Err(ProviderError::Refused { reason, usage }) => {
+            assert_eq!(reason, "refusal");
+            assert_eq!(
+                usage,
+                Some(Usage {
+                    prompt_tokens: 10,
+                    completion_tokens: 2,
+                    total_tokens: 0,
+                }),
+                "the refusal carries cumulative prompt/cache and running completion usage"
+            );
+        }
+        other => panic!("expected a refusal carrying cumulative usage, got {other:?}"),
+    }
+}
+
 /// A refusal with no usage stays distinguishable from a zero-token one.
 ///
 /// `None` means the provider reported nothing; `Some(0)` would claim it
@@ -2118,7 +2168,7 @@ fn a_refusal_without_usage_reports_none_not_zero() {
     // Anthropic `refusal` with no usage block at all.
     let anthropic_sse = concat!(
         "event: message_start\n",
-        "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":5}}}\n\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}\n\n",
         "event: message_delta\n",
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n",
     );

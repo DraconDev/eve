@@ -398,6 +398,61 @@ pub fn stream_turn_with_history(
     run_turn(source, &request, cancel, on_event)
 }
 
+fn accumulate_usage(total: &mut eve_provider::Usage, report: eve_provider::Usage) {
+    total.prompt_tokens = total.prompt_tokens.saturating_add(report.prompt_tokens);
+    total.completion_tokens = total
+        .completion_tokens
+        .saturating_add(report.completion_tokens);
+    total.total_tokens = total.total_tokens.saturating_add(report.total_tokens);
+}
+
+/// Merge the usage snapshot attached to a refusal with the usage chunks
+/// emitted earlier in that same attempt. Provider errors carry the
+/// counters reported with the refusal event (Anthropic's output count is
+/// a running total), so fieldwise max preserves both sources without
+/// counting a repeated cumulative value twice.
+fn max_usage(left: eve_provider::Usage, right: eve_provider::Usage) -> eve_provider::Usage {
+    eve_provider::Usage {
+        prompt_tokens: left.prompt_tokens.max(right.prompt_tokens),
+        completion_tokens: left.completion_tokens.max(right.completion_tokens),
+        total_tokens: left.total_tokens.max(right.total_tokens),
+    }
+}
+
+/// A refusal ends the stream with an error, but usage chunks from earlier
+/// events have already been accumulated. Preserve that billed usage while
+/// keeping `None` when neither the stream nor the refusal reported usage.
+fn preserve_refused_usage(
+    error: ProviderError,
+    earlier_attempts: eve_provider::Usage,
+    earlier_attempts_reported: bool,
+    attempt_usage: eve_provider::Usage,
+    attempt_usage_reported: bool,
+) -> ProviderError {
+    match error {
+        ProviderError::Refused { reason, usage } => {
+            let attempt_usage = match (usage, attempt_usage_reported) {
+                (Some(event_usage), true) => Some(max_usage(event_usage, attempt_usage)),
+                (Some(event_usage), false) => Some(event_usage),
+                (None, true) => Some(attempt_usage),
+                (None, false) => None,
+            };
+            let usage = match (attempt_usage, earlier_attempts_reported) {
+                (Some(current), true) => {
+                    let mut total = earlier_attempts;
+                    accumulate_usage(&mut total, current);
+                    Some(total)
+                }
+                (Some(current), false) => Some(current),
+                (None, true) => Some(earlier_attempts),
+                (None, false) => None,
+            };
+            ProviderError::Refused { reason, usage }
+        }
+        other => other,
+    }
+}
+
 /// Shared attempt loop: streams one request, assembles complete
 /// tool plans, and retries transport-level failures with
 /// bounded backoff. First-attempt text and assembly state are
@@ -412,8 +467,11 @@ fn run_turn(
     let started = std::time::Instant::now();
     let mut attempt: u32 = 0;
     let mut usage = eve_provider::Usage::default();
+    let mut usage_reported = false;
     loop {
         attempt += 1;
+        let mut attempt_usage = eve_provider::Usage::default();
+        let mut attempt_usage_reported = false;
         let mut text = String::new();
         let mut chunks = 0;
         let mut partial_calls: BTreeMap<u32, PartialToolCall> = BTreeMap::new();
@@ -438,11 +496,8 @@ fn run_turn(
                     on_event(TurnEvent::Fragment(&fragment));
                 }
                 Chunk::Usage(report) => {
-                    usage.prompt_tokens = usage.prompt_tokens.saturating_add(report.prompt_tokens);
-                    usage.completion_tokens = usage
-                        .completion_tokens
-                        .saturating_add(report.completion_tokens);
-                    usage.total_tokens = usage.total_tokens.saturating_add(report.total_tokens);
+                    attempt_usage_reported = true;
+                    accumulate_usage(&mut attempt_usage, report);
                 }
                 Chunk::ToolCallDelta {
                     index,
@@ -496,6 +551,7 @@ fn run_turn(
         });
         match result {
             Ok(finish_reason) => {
+                accumulate_usage(&mut usage, attempt_usage);
                 let tool_calls = finish_tool_calls(partial_calls, finish_reason, assembly_error)?;
                 return Ok(TurnOutcome {
                     text,
@@ -507,12 +563,22 @@ fn run_turn(
                 });
             }
             Err(error) if attempt < MAX_ATTEMPTS && retryable(&error) => {
+                accumulate_usage(&mut usage, attempt_usage);
+                usage_reported |= attempt_usage_reported;
                 std::thread::sleep(std::time::Duration::from_millis(
                     BACKOFF_MS[(attempt - 1) as usize],
                 ));
                 on_event(TurnEvent::Retry);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(preserve_refused_usage(
+                    error,
+                    usage,
+                    usage_reported,
+                    attempt_usage,
+                    attempt_usage_reported,
+                ));
+            }
         }
     }
 }
@@ -1470,6 +1536,45 @@ mod tests {
             hits.load(Ordering::SeqCst),
             1,
             "a filtered answer fails fast, exactly as the Protocol reading did"
+        );
+    }
+
+    #[test]
+    fn a_refusal_preserves_usage_chunks_emitted_before_the_error() {
+        struct RefusesAfterUsage;
+
+        impl TurnSource for RefusesAfterUsage {
+            fn stream(
+                &mut self,
+                _request: &ChatRequest,
+                _cancel: &CancelFlag,
+                on_event: &mut dyn FnMut(ProviderEvent),
+            ) -> Result<FinishReason, ProviderError> {
+                on_event(ProviderEvent::Chunk(Chunk::Usage(eve_provider::Usage {
+                    prompt_tokens: 17,
+                    completion_tokens: 3,
+                    total_tokens: 0,
+                })));
+                Err(ProviderError::Refused {
+                    reason: "refusal".to_string(),
+                    usage: None,
+                })
+            }
+        }
+
+        let error = stream_turn(&mut RefusesAfterUsage, "mock", "hi", 1 << 20, &mut |_| {})
+            .expect_err("a refusal remains an error");
+        assert_eq!(
+            error,
+            ProviderError::Refused {
+                reason: "refusal".to_string(),
+                usage: Some(eve_provider::Usage {
+                    prompt_tokens: 17,
+                    completion_tokens: 3,
+                    total_tokens: 0,
+                }),
+            },
+            "usage delivered before the refusal error remains attached to it"
         );
     }
 }

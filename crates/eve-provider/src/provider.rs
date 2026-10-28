@@ -254,13 +254,13 @@ pub enum ProviderError {
     /// blocked request cannot succeed — the operator has to
     /// change it).
     ///
-    /// Carries `usage` because a refusal is still BILLED: the same
-    /// response line that reports `SAFETY` or `refusal` also reports
-    /// the prompt and completion tokens, and an `Err` from the chunk
-    /// parser discards the chunks it had built. Without the field the
-    /// usage was dropped on the floor and cost reporting under-counted
-    /// every blocked answer. `usage` is `None` when the provider sent
-    /// none, so "no usage" stays distinguishable from "zero tokens".
+    /// Carries `usage` because a refusal is still BILLED. Some
+    /// providers report usage on the refusal event; Anthropic reports
+    /// prompt/cache usage on `message_start` and completion usage on
+    /// `message_delta`. The adapter preserves that cumulative usage,
+    /// and the turn assembler merges usage chunks received before the
+    /// error (which would otherwise be discarded). `None` means the
+    /// provider reported no usage, distinct from reported zero tokens.
     Refused {
         /// The provider's own reason token (`SAFETY`, `refusal`, …),
         /// sanitized.
