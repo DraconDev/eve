@@ -47,11 +47,23 @@ fn inner_width(width: u16) -> usize {
 
 /// The top border, with the brand set into it.
 fn title_row(brand: &str, inner: usize) -> Line<'static> {
-    let brand: String = brand.chars().take(inner.saturating_sub(2)).collect();
-    let fill = inner.saturating_sub(brand.chars().count() + 1);
+    // Measured in display columns: a wide glyph occupies two cells, so
+    // a char count would over-fill the row and push the right border
+    // past the frame.
+    let mut clipped = String::new();
+    let mut brand_width = 0;
+    for ch in brand.chars() {
+        let width = crate::layout::display_width(&ch.to_string());
+        if brand_width + width > inner.saturating_sub(2) {
+            break;
+        }
+        brand_width += width;
+        clipped.push(ch);
+    }
+    let fill = inner.saturating_sub(brand_width + 1);
     Line::from(vec![
         Span::styled("┌ ", Style::default()),
-        Span::styled(brand, Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(clipped, Style::default().add_modifier(Modifier::BOLD)),
         Span::styled(format!(" {}─", "─".repeat(fill)), Style::default()),
         Span::styled("┐", Style::default()),
     ])
@@ -60,7 +72,11 @@ fn title_row(brand: &str, inner: usize) -> Line<'static> {
 /// One row of the box: the label in its own column, the value beside
 /// it, and the padding that closes the row.
 fn body_row(label: &str, value: &str, inner: usize) -> Line<'static> {
-    let used = label.chars().count() + value.chars().count();
+    // Columns, not chars, for the same reason the line surface's card
+    // uses them: `start_card_rows` wraps each value to a column
+    // budget, so charging a wide glyph one pad column as well makes the
+    // row wider than the frame it is clipped into.
+    let used = crate::layout::display_width(label) + crate::layout::display_width(value);
     let pad = inner.saturating_sub(used);
     Line::from(vec![
         Span::styled("│ ", Style::default()),
@@ -80,4 +96,50 @@ fn foot_row(inner: usize) -> Line<'static> {
         format!("└{}┘", "─".repeat(inner + 2 * PADDING)),
         Style::default(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eve_frontend::view::StartFact;
+
+    /// A wide glyph does not widen a card row.
+    ///
+    /// `start_card_rows` wraps each value to a COLUMN budget, so a CJK
+    /// character already spends two of those columns. Padding the row
+    /// by `chars().count()` charged it one pad column as well, so the
+    /// row came out wider than the frame and ratatui clipped the right
+    /// border and the value tail instead of drawing a box.
+    #[test]
+    fn a_wide_glyph_does_not_widen_a_card_row() {
+        let block = StartBlock {
+            brand: "eve 0.1.0".to_string(),
+            tagline: "ask how to use".to_string(),
+            facts: vec![StartFact {
+                label: "model".to_string(),
+                value: "\u{4E2D}".repeat(20),
+            }],
+        };
+        for width in [80u16, 40, 24] {
+            let rows = card_rows(&block, width);
+            let widths: Vec<usize> = rows
+                .iter()
+                .map(|row| {
+                    row.spans
+                        .iter()
+                        .map(|span| crate::layout::display_width(&span.content))
+                        .sum()
+                })
+                .collect();
+            let first = widths[0];
+            assert!(
+                first <= usize::from(width),
+                "the card fits its {width}-column frame: {first} in {widths:?}"
+            );
+            assert!(
+                widths.iter().all(|w| *w == first),
+                "every row measures the same in columns at {width}: {widths:?}"
+            );
+        }
+    }
 }
