@@ -297,17 +297,21 @@ pub(crate) fn board(block: &StartBlock, width: usize, palette: &Palette) -> Stri
     // it narrower re-wrapped the `keys` row onto a third line at 80
     // columns, which changed the card's text and not just its paint —
     // caught by audit, and the kind of drift a restyle must not cause.
-    let inner = width.saturating_sub(4).max(8);
+    //
+    // The second padding column is taken from the frame's slack, not
+    // added to the width: `outer` is capped at the terminal width, and
+    // `inner` is then derived FROM `outer` so the two can never
+    // disagree. A card one column too wide is the same defect as a
+    // card one row too tall — the terminal hard-wraps it and it stops
+    // being a card.
+    let outer = width.max(12);
+    let inner = outer.saturating_sub(2 + 2 * PAD.len()).max(8);
     let mut out = String::new();
     let title: String = block
         .brand
         .chars()
         .take(inner.saturating_sub(2))
         .collect::<String>();
-    // The whole row's width: both borders, both paddings, the content.
-    // Every row is built to exactly this many columns, because a card
-    // whose rows disagree by a column reads as a rendering bug.
-    let outer = inner + 2 * PAD.len() + 2;
     // `╭─ ` (3) + title + ` ` + fill + `╮` (1): the title row has five
     // columns that are not the fill.
     let fill = outer.saturating_sub(title.chars().count() + 5);
