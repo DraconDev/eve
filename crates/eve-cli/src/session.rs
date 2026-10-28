@@ -4030,6 +4030,20 @@ impl ChatSession {
         // journal the loop writer guards against foreign files.
         let project_dir = std::env::current_dir().unwrap_or_else(|_| root.to_path_buf());
         let (destructive_ask, flag_notice) = Self::read_destructive_flag();
+        // Seed the shipped themes before anything reads the themes
+        // directory. `/styles <name>` used to be the only caller, which
+        // ran AFTER the completion rows and the palette were built, so
+        // a fresh install's very first `/styles list` answered "no
+        // theme files found" and the list exposed only the one name it
+        // had just switched to. Seeding at startup makes the directory
+        // exist before both read it, and stays idempotent: files that
+        // already exist are never overwritten, so the operator keeps
+        // their edits.
+        let themes_notice = eve_cli::themes::themes_dir().and_then(|dir| {
+            eve_cli::themes::seed_themes_dir(&dir)
+                .err()
+                .map(|error| format!("could not seed {}: {error}", dir.display()))
+        });
         let (completion_rows, completion_rows_notice) = Self::read_completion_rows();
         let (_tui_regular, tui_mode_notice) = Self::read_tui_mode();
         let (local_plugins, local_plugin_notice) = Self::read_local_plugin_config();
@@ -4218,6 +4232,9 @@ impl ChatSession {
             session.view.push_system(&notice);
         }
         if let Some(notice) = completion_rows_notice {
+            session.view.push_system(&notice);
+        }
+        if let Some(notice) = themes_notice {
             session.view.push_system(&notice);
         }
         if let Some(notice) = tui_mode_notice {
@@ -18119,6 +18136,12 @@ mod tests {
 
     #[test]
     fn styles_answers_every_spelling_with_a_line_session_note() {
+        // `/styles solarized` in this list writes: it seeds the themes
+        // directory and rewrites styles.toml. Against the ambient
+        // environment that is the operator's own theme file, so the
+        // store is scoped to a scratch home first.
+        let home = scratch();
+        let _store = ScopedEnv::scratch_store(&home);
         let dir = scratch();
         let mut chat = session(&dir, None);
         // The line session has no renderable surface, so every
@@ -18140,6 +18163,50 @@ mod tests {
                     .any(|line| line.contains("/styles:")),
                 "{spelling} answers in the transcript: {:?}",
                 system_lines(&chat)
+            );
+        }
+    }
+
+    /// A fresh session's completion list already knows the shipped
+    /// themes.
+    ///
+    /// This is the auditor's finding, and it is entirely about ORDER.
+    /// `seed_themes_dir` was called from `/styles <name>` — after the
+    /// completion context and the palette had already read the themes
+    /// directory. On a fresh install that directory did not exist, so
+    /// `/styles list` answered "no theme files found" and the list
+    /// offered the one name the user had just typed. Seeding moved to
+    /// session startup, before anything reads the directory; this test
+    /// opens a session over an empty home and asserts the completion
+    /// rows, so a revert to seed-on-switch fails here rather than in a
+    /// user's first session.
+    #[test]
+    fn a_fresh_session_offers_the_shipped_themes_in_completion() {
+        let home = scratch();
+        let _store = ScopedEnv::scratch_store(&home);
+        let dir = scratch();
+        // No themes directory exists yet: this is a fresh install.
+        assert!(
+            eve_cli::themes::themes_dir().is_some_and(|d| !d.exists()),
+            "the scratch home starts with no themes directory"
+        );
+        let chat = session(&dir, None);
+        let themed: Vec<String> = chat
+            .completion_context()
+            .styles
+            .iter()
+            .map(|candidate| candidate.text.clone())
+            .collect();
+        for builtin in [
+            "default",
+            "github-dark",
+            "high-contrast",
+            "mono",
+            "solarized",
+        ] {
+            assert!(
+                themed.iter().any(|name| name == builtin),
+                "a fresh session completes {builtin}: {themed:?}"
             );
         }
     }
@@ -18856,13 +18923,49 @@ mod tests {
     struct ScopedEnv {
         key: &'static str,
         previous: Option<String>,
+        // Held for the guard's whole life when the guard serializes:
+        // the process environment is global, so two tests scoping the
+        // same var concurrently would each restore the other's value.
+        _serial: Option<std::sync::MutexGuard<'static, ()>>,
     }
 
     impl ScopedEnv {
         fn set(key: &'static str, value: &Path) -> Self {
             let previous = std::env::var(key).ok();
             std::env::set_var(key, value);
-            Self { key, previous }
+            Self {
+                key,
+                previous,
+                _serial: None,
+            }
+        }
+
+        /// Scope the credential store, which also scopes the themes
+        /// directory that sits beside it.
+        ///
+        /// `themes_dir()` derives from `credentials::default_path()`,
+        /// and `/styles <name>` WRITES: it seeds the themes directory
+        /// and rewrites `styles.toml`. A test that runs it against the
+        /// ambient environment rewrites the operator's own theme — the
+        /// shipped suite did exactly that — so every test that reaches
+        /// this code points the store at a scratch home instead.
+        ///
+        /// Takes `STYLE_STORE_LOCK` rather than `ENV_SERIAL`: the
+        /// existing serial is not reentrant and many tests hold it
+        /// already, so reusing it would deadlock. This lock covers the
+        /// one variable these tests share.
+        fn scratch_store(home: &Path) -> Self {
+            let serial = STYLE_STORE_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let key = eve_config::credentials::CREDENTIALS_FILE_ENV;
+            let previous = std::env::var(key).ok();
+            std::env::set_var(key, home.join("credentials.env"));
+            Self {
+                key,
+                previous,
+                _serial: Some(serial),
+            }
         }
     }
 
@@ -18874,6 +18977,10 @@ mod tests {
             }
         }
     }
+
+    /// Serializes tests that scope the credential store, and with it
+    /// the themes directory beside it.
+    static STYLE_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// keeps reporting the id that wrote them.
     #[test]
@@ -20240,6 +20347,11 @@ mod tests {
 
     #[test]
     fn styles_answers_a_theme_name_with_the_line_session_note() {
+        // A theme name WRITES. Scope the store so the shipped suite
+        // never rewrites the operator's styles.toml (it did: one
+        // default-HOME run left `# theme: solarized` in it).
+        let home = scratch();
+        let _store = ScopedEnv::scratch_store(&home);
         let dir = scratch();
         let mut chat = session(&dir, None);
         let mut noop = |_: &ChatView| {};
