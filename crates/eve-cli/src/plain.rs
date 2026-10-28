@@ -512,17 +512,27 @@ impl Editor {
         for (index, row) in rows.iter().enumerate() {
             // The block is drawn in the card's chrome roles, the way
             // the start card is: the title leads, the frame recedes,
-            // and the candidates read at full value white. The
-            // system's italic gray is unreadable on most dark
-            // grounds, and a menu is picked by reading — so the
-            // candidates are not the operator's words, but they are
-            // painted to be read, not to recede.
-            let styled = if index == 0 {
+            // and the candidates read at full value. The system's
+            // italic gray is unreadable on most dark grounds, and a
+            // menu is picked by reading — so the candidates are not
+            // the operator's words, but they are painted to be read,
+            // not to recede.
+            //
+            // The frame is identified by *position*, not by prefix:
+            // candidate rows also begin with `│`, so a prefix test
+            // paints them in the frame's role and `card_value` never
+            // reaches a candidate. Index 0 is the top rule (a title
+            // plus the border glyphs); the last row is the bottom
+            // rule; everything between is content, and its leading
+            // and trailing `│` are repainted as frame.
+            let is_top = index == 0;
+            let is_bottom = index + 1 == rows.len();
+            let styled = if is_top {
                 self.paint.card_title.wrap(row)
-            } else if row.starts_with('│') || row.starts_with('└') {
+            } else if is_bottom {
                 self.paint.card_border.wrap(row)
             } else {
-                self.paint.card_value.wrap(row)
+                frame_content(row, &self.paint)
             };
             write!(diagnostics, "\r\n\u{1b}[K{styled}")
                 .map_err(|e| format!("write candidates: {e}"))?;
@@ -819,6 +829,37 @@ impl Editor {
             }
             _ => Ok(()),
         }
+    }
+}
+
+/// Paint one menu content row: the candidate text in the value role,
+/// and the frame's own two glyphs in the border role.
+///
+/// The row is `│ candidates… │`, and the interesting part is the
+/// middle. Painting the whole row in one role is what made the menu
+/// a dim box with a bright title: a candidate is read, so it wears
+/// the value role, and only the two `│` that hold the box together
+/// wear the frame's.
+///
+/// A row with no leading `│` (the menu's `… +N more` footer, when it
+/// has one) is content all the way through, so it takes the value
+/// role whole.
+fn frame_content(row: &str, palette: &Palette) -> String {
+    let Some(rest) = row.strip_prefix('│') else {
+        return palette.card_value.wrap(row);
+    };
+    match rest.strip_suffix('│') {
+        Some(middle) => format!(
+            "{}{}{}",
+            palette.card_border.wrap("│"),
+            palette.card_value.wrap(middle),
+            palette.card_border.wrap("│")
+        ),
+        None => format!(
+            "{}{}",
+            palette.card_border.wrap("│"),
+            palette.card_value.wrap(rest)
+        ),
     }
 }
 

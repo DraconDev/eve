@@ -58,3 +58,21 @@ palette_foreign = { fg = "gray" }
 
 # Generic banner base
 banner = { fg = "white" }
+
+# Start card — the boxed first paint of the plain line surface.
+#
+# The four roles are the card's hierarchy: the brand leads in the
+# operator's own accent, the frame recedes so it never competes with
+# the words, the field names sit in the accent without the brand's
+# weight, and the values are the brightest thing on screen because
+# they are the facts the card exists to deliver.
+#
+# A theme that names none of these inherits `system` for the title,
+# border and labels and `assistant` for the values — which is exactly
+# what the card painted before the roles existed. Naming them here,
+# in the shipped default, is how the default card gets its hierarchy
+# without every other theme inheriting it.
+card_title = { bold = true, fg = "lightyellow" }
+card_border = { fg = "gray" }
+card_label = { fg = "lightyellow" }
+card_value = { bold = true, fg = "white" }

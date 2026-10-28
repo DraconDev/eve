@@ -1,35 +1,35 @@
-╭─ eve 0.1.0 ──────────────────────────────────────────────────────────────────╮
-│  ask how to use or extend Eve — it explains its own features                 │
-│  ──────────────────────────────────────────────────────────────────────────  │
-│  model       no provider yet — run `eve login <provider>` for a real AI      │
-│  context     AGENTS.md                                                       │
-│  commands    35 · /help lists them                                           │
-│  extensions  none                                                            │
-│  trust       undecided                                                       │
-│  policy      allow+destructive-ask                                           │
-│  keys        type to prompt · / commands · Tab completes · ↑ history · Esc   │
-│              interrupts a turn · /quit or Ctrl+D to leave · `y`/`n`          │
-│              approves                                                        │
-│  note        Eve is not a sandbox — run untrusted repos in a container       │
-╰──────────────────────────────────────────────────────────────────────────────╯
+╭─ eve 0.1.0 ───────────────────────────────────────────────────────────────────
+─╮
+│  ask how to use or extend Eve — it explains its own features
+ │
+│  ────────────────────────────────────────────────────────────────────────────
+ │
+│  model       no provider yet — run `eve login <provider>` for a real AI
+ │
+│  context     AGENTS.md
+ │
+│  commands    35 · /help lists them
+ │
+│  extensions  none
+ │
+│  trust       undecided
+ │
+│  policy      allow+destructive-ask
+ │
+│  keys        type to prompt · / commands · Tab completes · ↑ history · Esc
+ │
+│              interrupts a turn · /quit or Ctrl+D to leave · `y`/`n` approves
+ │
+│  note        Eve is not a sandbox — run untrusted repos in a container
+ │
+╰───────────────────────────────────────────────────────────────────────────────
+─╯
 eve>
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-# The card's roles, as the program emits them:
-# bold title    : 1;93 1;94 
-# accent label  : 90 93 
+# The card's roles, as the program emits them (card region only):
+# bold title    : 1;93 
+# accent label  : 93 
 # bright value  : 1;37 
-# the frame     : 90 93 
+# frame         : 90 

@@ -50,6 +50,20 @@ pub fn styles_path() -> Option<PathBuf> {
     themes_dir().and_then(|dir| dir.parent().map(|parent| parent.join("styles.toml")))
 }
 
+/// A built-in theme's file body, by name.
+///
+/// The plain surface needs the *shipped default* rather than the
+/// operator's active file: its compiled-in fallback paints the
+/// default theme, and the default theme is where the card's own roles
+/// are declared. Reading it here keeps that declaration in one place
+/// (`dist/themes/default.toml`) instead of restating it in Rust.
+pub fn builtin_body(name: &str) -> Option<&'static str> {
+    BUILTIN_THEMES
+        .iter()
+        .find(|theme| theme.name == name)
+        .map(|theme| theme.body)
+}
+
 /// Where named themes live. Sibling of `styles.toml` so a user who
 /// edits one file never accidentally rewrites another.
 pub fn themes_dir() -> Option<PathBuf> {

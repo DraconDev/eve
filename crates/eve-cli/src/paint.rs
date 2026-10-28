@@ -62,12 +62,17 @@ pub(crate) struct Palette {
     pub assistant: Role,
     pub system: Role,
     pub error: Role,
-    /// The start card's own roles: the title wears the theme's
-    /// accent so the brand leads, the frame stays quiet, and the
-    /// labels recede while the values read. Each defaults to the
-    /// transcript role it replaces (title/border/label to system,
-    /// value to assistant), so a theme that names none of them
-    /// paints exactly what it painted before.
+    /// The start card's own roles, derived from the transcript roles
+    /// so a theme that names none of them keeps its look.
+    ///
+    /// The derivation is the contract, not the four colours: every
+    /// shipped theme predates these roles, and `mono` promises no
+    /// colour at all. A hardcoded default would repaint five shipped
+    /// themes the day the knobs arrived — the card would become the
+    /// one place a monochrome theme had hue. So each card role starts
+    /// as the transcript role it replaces (title/border/label from
+    /// `system`, value from `assistant`) and a theme that wants more
+    /// hierarchy names the role itself.
     pub card_title: Role,
     pub card_border: Role,
     pub card_label: Role,
@@ -75,14 +80,43 @@ pub(crate) struct Palette {
 }
 
 impl Palette {
-    /// Load the active theme: the shipped default's four roles,
+    /// Fill the card's roles from the transcript roles they stand in
+    /// for, and leave any the theme already named alone.
+    ///
+    /// Called after the theme is applied, because only then is it
+    /// known which card roles the theme named: an unset `card_label`
+    /// must follow the theme's `system` (including `mono`'s
+    /// `fg = "reset"`), not the compiled-in fallback.
+    fn derive_card_roles(&mut self, named: &std::collections::BTreeSet<String>) {
+        if !named.contains("card_title") {
+            self.card_title = self.system.clone();
+        }
+        if !named.contains("card_border") {
+            self.card_border = self.system.clone();
+        }
+        if !named.contains("card_label") {
+            self.card_label = self.system.clone();
+        }
+        if !named.contains("card_value") {
+            self.card_value = self.assistant.clone();
+        }
+    }
+    /// Load the active theme: the shipped default's roles,
     /// overlaid with whatever `styles.toml` redefines. A missing
     /// or unreadable file paints with the default alone.
     pub(crate) fn load() -> Self {
         let mut palette = Self::defaults();
         if let Some(path) = eve_cli::themes::styles_path() {
             if let Ok(text) = std::fs::read_to_string(path) {
-                palette.apply(&parse_roles(&text));
+                let roles = parse_roles(&text);
+                let named: std::collections::BTreeSet<String> =
+                    roles.iter().map(|(name, _)| name.clone()).collect();
+                palette.apply(&roles);
+                // Only after the theme lands can the card's unset roles
+                // follow it: `mono` has `system = fg reset`, and a card
+                // role derived before that would hold the default's
+                // colour in a theme that promises none.
+                palette.derive_card_roles(&named);
             }
         }
         palette
@@ -92,36 +126,37 @@ impl Palette {
     /// with the operator's background dropped: the line surface paints
     /// the prompt with that role, and the prompt is a label rather
     /// than a message region.
+    ///
+    /// The card's four roles are deliberately left empty here: they
+    /// are derived from `system`/`assistant` by [`Self::derive_card_roles`],
+    /// so the default card inherits the default theme instead of
+    /// carrying colours no theme asked for.
     pub(crate) fn defaults() -> Self {
-        Self {
+        let mut palette = Self {
             user: role_from(&[("bold", "true"), ("fg", "lightyellow")]),
             assistant: role_from(&[("fg", "white")]),
-            // Values are bold white: the facts are what the operator
-            // reads, so they are the brightest thing on the card.
-            // Plain 37 renders dim on dark translucent grounds;
-            // bold lifts it to bright without growing the theme
-            // grammar for a brighter white.
-            card_value: role_from(&[("bold", "true"), ("fg", "white")]),
-            // Labels wear the title's own hue, without its weight:
-            // the title leads bold, the field names follow plain, and
-            // the white values read against both. One hue for the
-            // whole card — the accent is a signature, not a rainbow —
-            // and yellow is the hue this terminal proves: cyan and
-            // dimmed white both wash out on this ground, while the
-            // yellow title reads from across the room.
-            card_label: role_from(&[("fg", "lightyellow")]),
-            // The frame is quieter than the labels: plain gray, no
-            // italic. Box-drawing glyphs carry no meaning to lose,
-            // so they take the dimmest seat.
-            card_border: role_from(&[("fg", "gray")]),
-            // The brand leads in the operator's own colour: the card
-            // greets you, and the prompt below it is painted for you
-            // too. The frame and the labels stay quiet so the accent
-            // is a signature, not a wall.
-            card_title: role_from(&[("bold", "true"), ("fg", "lightyellow")]),
             system: role_from(&[("italic", "true"), ("fg", "gray")]),
             error: role_from(&[("bold", "true"), ("fg", "lightred")]),
+            card_title: Role::default(),
+            card_border: Role::default(),
+            card_label: Role::default(),
+            card_value: Role::default(),
+        };
+        // The default theme declares the card's roles in
+        // `dist/themes/default.toml`, so the compiled-in fallback
+        // reads them from there rather than restating the colours
+        // here — one place to change what the default card looks
+        // like.
+        if let Some(body) = eve_cli::themes::builtin_body("default") {
+            let roles = parse_roles(body);
+            let named: std::collections::BTreeSet<String> =
+                roles.iter().map(|(name, _)| name.clone()).collect();
+            palette.apply(&roles);
+            palette.derive_card_roles(&named);
+        } else {
+            palette.derive_card_roles(&std::collections::BTreeSet::new());
         }
+        palette
     }
 
     fn apply(&mut self, roles: &[(String, Role)]) {
@@ -255,20 +290,27 @@ pub(crate) fn board(block: &StartBlock, width: usize, palette: &Palette) -> Stri
     // Two columns of padding inside each border: one reads as a
     // bordered list, two read as a card.
     const PAD: &str = "  ";
-    // The content columns: the width less both borders and both
-    // paddings. Every row below is built from this so the frame's
-    // edges all land in the same column — a card whose rows disagree
-    // by a column reads as a rendering bug, not as a card.
-    let inner = width.saturating_sub(2 + 2 * PAD.len()).max(8);
+    // The columns the text may use. Deliberately the SAME budget the
+    // card has always wrapped to (the width less both borders and one
+    // padding column) rather than a fresh one: the extra padding is a
+    // margin on the frame, not a narrower column for the facts. Making
+    // it narrower re-wrapped the `keys` row onto a third line at 80
+    // columns, which changed the card's text and not just its paint —
+    // caught by audit, and the kind of drift a restyle must not cause.
+    let inner = width.saturating_sub(4).max(8);
     let mut out = String::new();
     let title: String = block
         .brand
         .chars()
         .take(inner.saturating_sub(2))
         .collect::<String>();
-    // `╭─ title ` then the rule fill then `╮`: five columns that are
-    // not the title, so the fill is what is left of the full width.
-    let fill = width.saturating_sub(title.chars().count() + 5);
+    // The whole row's width: both borders, both paddings, the content.
+    // Every row is built to exactly this many columns, because a card
+    // whose rows disagree by a column reads as a rendering bug.
+    let outer = inner + 2 * PAD.len() + 2;
+    // `╭─ ` (3) + title + ` ` + fill + `╮` (1): the title row has five
+    // columns that are not the fill.
+    let fill = outer.saturating_sub(title.chars().count() + 5);
     out.push_str(
         &palette
             .card_title
@@ -289,7 +331,7 @@ pub(crate) fn board(block: &StartBlock, width: usize, palette: &Palette) -> Stri
     out.push_str(
         &palette
             .card_border
-            .wrap(&format!("╰{}╯", "─".repeat(width.saturating_sub(2)))),
+            .wrap(&format!("╰{}╯", "─".repeat(outer - 2))),
     );
     out.push('\n');
     out
@@ -499,29 +541,36 @@ mod tests {
         // removed — the default's and the override's — so the
         // comparison is about what the retune touched, not about
         // which bytes the labels happened to be.
-        let strip_labels = |text: &str| {
-            let mut out = String::new();
-            let mut rest = text;
-            while let Some(start) = rest.find("\u{1b}[9") {
-                // A label span is `ESC[9x<label>ESC[0m`; drop the
-                // whole span, padding included.
-                let Some(end) = rest[start..]
-                    .find("\u{1b}[0m")
-                    .map(|offset| start + offset + 4)
-                else {
-                    break;
-                };
-                out.push_str(&rest[..start]);
-                rest = &rest[end..];
-            }
-            out.push_str(rest);
-            out
+        // Prove the rest of the card is untouched WITHOUT deleting the
+        // border: the border is `ESC[90m│ESC[0m`, and a comparison that
+        // strips every `ESC[9` span deletes the very thing it claims to
+        // rule out. Instead, substitute only the two known label spans
+        // (default and override) with a marker, and require the whole
+        // card — border, rule, title, values — to be byte-identical.
+        // Two spans carry the label role: the padded label cell, and
+        // the empty cell a tagline row has where a label would be. Both
+        // are the role's, so both are substituted.
+        let normalize = |text: &str, label: &Role| {
+            text.replace(&label.wrap("model  "), "<LABEL>")
+                .replace(&label.wrap(""), "<EMPTY-LABEL>")
         };
+        let base_norm = normalize(&styled, &base.card_label);
+        let out_norm = normalize(&out, &retuned.card_label);
         assert_eq!(
-            strip_labels(&out),
-            strip_labels(&styled),
-            "a label override changes labels and nothing else"
+            base_norm, out_norm,
+            "only the label span differs; border, rule, title and values are byte-identical"
         );
+        // The border and the rule are still there, in the frame's role,
+        // on both sides — the assertion above would pass if both cards
+        // had lost their frame.
+        let frame = &base.card_border;
+        for (name, text) in [("default", &base_norm), ("overridden", &out_norm)] {
+            assert!(
+                text.contains(&frame.wrap("│")),
+                "{name}: the frame's side glyphs survive"
+            );
+            assert!(text.contains("───"), "{name}: the hairline rule survives");
+        }
         assert!(
             !out.contains(&role_from(&[("fg", "lightmagenta")]).wrap("no provider yet")),
             "and it never repaints a value: {out:?}"
@@ -536,27 +585,82 @@ mod tests {
     /// no styling would make five shipped themes lose their look the
     /// day the knobs arrived.
     #[test]
-    fn a_theme_without_card_roles_keeps_the_default_look() {
-        let mut blank = Palette::defaults();
-        // What `parse_roles` hands back for a file with no card_* row.
-        blank.apply(&[]);
-        let decorated = Palette::defaults();
-        assert_eq!(
-            blank.card_title, decorated.card_title,
-            "an unset title keeps the default"
-        );
-        assert_eq!(blank.card_border, decorated.card_border);
-        assert_eq!(blank.card_label, decorated.card_label);
-        assert_eq!(blank.card_value, decorated.card_value);
-        // And the defaults are the three-role hierarchy, not one role.
-        assert_ne!(
-            decorated.card_title, decorated.card_label,
-            "the title and the labels are different roles"
-        );
-        assert_ne!(
-            decorated.card_label, decorated.card_value,
-            "the labels and the values are different roles"
-        );
+    /// A theme that names no `card_*` role keeps that theme's own look.
+    ///
+    /// This is the whole promise of deriving instead of hardcoding:
+    /// `mono` says "no colour at all", and `high-contrast` says
+    /// "every role is visible". A card with compiled-in colours would
+    /// repaint both — `mono` would gain a gold title, which is the one
+    /// thing its file forbids. So each shipped theme is loaded and the
+    /// card is required to be made of *that theme's* roles, which is
+    /// checkable without knowing any of the colours.
+    #[test]
+    fn a_theme_without_card_roles_keeps_that_themes_look() {
+        for theme in [
+            "mono",
+            "high-contrast",
+            "solarized",
+            "github-dark",
+            "default",
+        ] {
+            let body = eve_cli::themes::builtin_body(theme).expect("a shipped theme");
+            let roles = parse_roles(body);
+            let named: std::collections::BTreeSet<String> =
+                roles.iter().map(|(name, _)| name.clone()).collect();
+            let mut palette = Palette::defaults();
+            palette.apply(&roles);
+            palette.derive_card_roles(&named);
+
+            // The derivation, stated as the property: an unnamed card
+            // role is the transcript role it stands in for.
+            for (card, transcript) in [
+                ("card_title", "system"),
+                ("card_border", "system"),
+                ("card_label", "system"),
+                ("card_value", "assistant"),
+            ] {
+                if named.contains(card) {
+                    continue;
+                }
+                let card_role = match card {
+                    "card_title" => &palette.card_title,
+                    "card_border" => &palette.card_border,
+                    "card_label" => &palette.card_label,
+                    _ => &palette.card_value,
+                };
+                let transcript_role = if transcript == "system" {
+                    &palette.system
+                } else {
+                    &palette.assistant
+                };
+                assert_eq!(
+                    card_role, transcript_role,
+                    "{theme}: an unnamed {card} must be the theme's {transcript}"
+                );
+            }
+        }
+
+        // And the one theme that forbids colour stays colourless: its
+        // card roles may only carry attributes, never a colour code.
+        let body = eve_cli::themes::builtin_body("mono").expect("mono ships");
+        let roles = parse_roles(body);
+        let named: std::collections::BTreeSet<String> =
+            roles.iter().map(|(name, _)| name.clone()).collect();
+        let mut mono = Palette::defaults();
+        mono.apply(&roles);
+        mono.derive_card_roles(&named);
+        for (name, role) in [
+            ("title", &mono.card_title),
+            ("border", &mono.card_border),
+            ("label", &mono.card_label),
+            ("value", &mono.card_value),
+        ] {
+            let codes = role.codes.join(";");
+            assert!(
+                !codes.contains("3") || codes.contains("39"),
+                "mono's card {name} keeps the reset foreground, not a colour: {codes:?}"
+            );
+        }
     }
 
     #[test]

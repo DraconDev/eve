@@ -96,6 +96,12 @@ tmux send-keys -t "$SESSION" -l "/mo"
 wait_for "┌ commands ·"
 sleep 0.3
 tmux capture-pane -t "$SESSION" -p > "$OUT/line-restyle-menu.txt"
+
+# The menu's roles, from a pty stream rather than the pane dump: tmux
+# re-renders the grid with its own SGR, so a pane capture cannot say
+# which role the program used. Same disposable HOME as everything else.
+printf '/mo\r/quit\r' | HOME="$ROOT/home" EVE_CREDENTIALS_FILE="$ROOT/credentials.env" \
+    timeout 20 script -qec "$EVE" /dev/null > "$ROOT/menu-raw.txt" 2>/dev/null || true
 tmux send-keys -t "$SESSION" C-c
 
 # One settled reply through the echo fallback.
@@ -112,19 +118,81 @@ tmux capture-pane -t "$SESSION" -p > "$OUT/line-restyle-reply.txt"
 # time a pane dump has them. A pty from `script(1)` captures the
 # stream as written, which is the only place an ANSI role exists.
 #
-# One more process, same disposable HOME. `/quit` on stdin ends it:
-# the loop is waiting for a prompt, so a bare Ctrl-D on a `/dev/null`
-# stdin is not a quit, and the capture would wait forever for one.
-printf '/quit\r' | timeout 20 script -qec "$EVE" /dev/null > "$ROOT/card-raw.txt" 2>/dev/null || true
+# One more process, and it carries the SAME disposable environment
+# the tmux session got. Without that it runs under the operator's
+# real HOME: it appends `/quit` to their real history file and reads
+# their real styles.toml, so the roles it reports are the operator's
+# theme rather than the shipped default this artifact claims to show.
+# That was a real leak, caught by audit — the environment is the
+# whole point of a capture script.
+#
+# `/quit` on stdin also ends it: the loop is waiting for a prompt, so
+# a bare Ctrl-D on a `/dev/null` stdin is not a quit, and the capture
+# would wait forever for one.
+printf '/quit\r' | HOME="$ROOT/home" EVE_CREDENTIALS_FILE="$ROOT/credentials.env" \
+    timeout 20 script -qec "$EVE" /dev/null > "$ROOT/card-raw.txt" 2>/dev/null || true
 
-# The roles as escape codes. A card painted in one role has one of
-# these; a card with hierarchy has all three.
+# The roles, read from the card region of the stream only.
+#
+# Scoped to the card's own rows, not the whole session: the transcript
+# roles and the prompt also emit codes, and a check that swept the
+# whole stream could "find" a label colour in the prompt and call the
+# card hierarchical. The card is the block between the top border and
+# the bottom border, so that is what is read.
+card_region() {
+    # `sed` scores of the card's own top and bottom borders, then the
+    # range between them: the first `╭` in the stream opens the card and
+    # the first `╰` that follows it closes it. A `grep -B` would pull in
+    # earlier unrelated rows and, worse, match nothing at all when the
+    # bottom glyph is chosen badly — a region that silently matches
+    # nothing makes every role check below vacuous.
+    sed -n '/╭─ eve/,/╰─/p' "$ROOT/card-raw.txt"
+}
+card_region > "$ROOT/card-region.txt"
+
+# The roles as escape codes, per card part.
+#
+# Read per row kind, not by sweeping the whole block: `9x` matches the
+# frame's own `90` as readily as a label's `93`, so a whole-block sweep
+# makes "the labels have their own colour" true of any card with a grey
+# frame. The frame's codes come from the rule row, which is nothing but
+# frame; a fact row's remaining code is its label.
+sgr() {
+    grep -ao "$(printf '\033')\[[0-9;]*m" |
+        sed 's/.*\[//;s/m//' |
+        grep -v '^0$' |
+        sort -u |
+        tr '\n' ' '
+}
+# The rule row: a side border, then nothing but box-drawing. It is the
+# only interior row with no letters, so filter for that rather than for
+# a glyph run — the title and the foot both contain runs too.
+strip_sgr() { sed 's/\x1b\[[0-9;]*m//g'; }
+rule_row=$(grep -a '│' "$ROOT/card-region.txt" | grep -a '─' | while IFS= read -r row; do
+    visible=$(printf '%s' "$row" | strip_sgr)
+    case "$visible" in
+        *[A-Za-z]*) : ;;
+        *) printf '%s\n' "$row"; break ;;
+    esac
+done)
+fact_row=$(grep -a -m1 'model  ' "$ROOT/card-region.txt")
+title_row=$(grep -a -m1 '╭─ eve' "$ROOT/card-region.txt")
+frame_codes=$(printf '%s' "$rule_row" | sgr)
+title_codes=$(printf '%s' "$title_row" | sgr)
+value_codes=$(grep -ao "$(printf '\033')\[1;3[0-9]m" "$ROOT/card-region.txt" | sed 's/.*\[//;s/m//' | sort -u | tr '\n' ' ')
+label_codes=""
+for code in $(printf '%s' "$fact_row" | sgr); do
+    case " $frame_codes $value_codes " in
+        *" $code "*) : ;;
+        *) label_codes="$label_codes$code " ;;
+    esac
+done
 {
-    echo "# The card's roles, as the program emits them:"
-    echo "# bold title    : $(grep -ao "$(printf '\033')\[1;9[0-9]m" "$ROOT/card-raw.txt" | sed 's/.*\[//;s/m//' | sort -u | tr '\n' ' ')"
-    echo "# accent label  : $(grep -ao "$(printf '\033')\[9[0-9]m" "$ROOT/card-raw.txt" | sed 's/.*\[//;s/m//' | sort -u | tr '\n' ' ')"
-    echo "# bright value  : $(grep -ao "$(printf '\033')\[1;3[0-9]m" "$ROOT/card-raw.txt" | sed 's/.*\[//;s/m//' | sort -u | tr '\n' ' ')"
-    echo "# the frame     : $(grep -ao "$(printf '\033')\[9[0-9]m" "$ROOT/card-raw.txt" | sed 's/.*\[//;s/m//' | sort -u | tr '\n' ' ')"
+    echo "# The card's roles, as the program emits them (card region only):"
+    echo "# bold title    : $title_codes"
+    echo "# accent label  : $label_codes"
+    echo "# bright value  : $value_codes"
+    echo "# frame         : $frame_codes"
 } > "$OUT/line-restyle-roles.txt"
 cat "$OUT/line-restyle-roles.txt" >> "$OUT/line-restyle-card.txt"
 
@@ -144,19 +212,55 @@ grep -q "^│  model  " "$OUT/line-restyle-card.txt" ||
 grep -q "notice\|note" "$OUT/line-restyle-card.txt" ||
     fail "the card lost its standing notice"
 
-# Three distinct roles on the card.
-grep -q "bold title    : 1;9" "$OUT/line-restyle-roles.txt" ||
-    fail "the card's title is not painted in its own bold role"
-grep -q "accent label  : 9" "$OUT/line-restyle-roles.txt" ||
-    fail "the card's labels are not painted in their own role"
-grep -q "bright value  : 1;3" "$OUT/line-restyle-roles.txt" ||
-    fail "the card's values are not painted in their own bright role"
+# The four roles must be mutually distinct, and the label role must
+# not be the frame's own code.
+#
+# The earlier version of this gate searched the whole stream for any
+# `9x` code, so a card whose labels were grey passed on the frame's
+# own `90`. Distinctness is the actual requirement: a card with
+# hierarchy has four different code sets, and a card painted in fewer
+# roles fails here rather than looking merely subtle.
+role_codes() {
+    sed -n "s/^# $1 *: //p" "$OUT/line-restyle-roles.txt"
+}
+title_codes=$(role_codes "bold title")
+label_codes=$(role_codes "accent label")
+value_codes=$(role_codes "bright value")
+frame_codes=$(role_codes "frame")
 
-# The menu and the reply are both there, and neither is the old
-# italic-gray system role: that role is what made them unreadable.
+[ -n "$title_codes" ] || fail "the card's title emitted no bold accent role"
+[ -n "$label_codes" ] || fail "the card's labels emitted no role"
+[ -n "$value_codes" ] || fail "the card's values emitted no bright role"
+[ "$label_codes" != "$frame_codes" ] ||
+    fail "the card's labels and frame share one code ($label_codes): no hierarchy"
+[ "$title_codes" != "$label_codes" ] ||
+    fail "the card's title and labels share one code ($title_codes): no hierarchy"
+[ "$value_codes" != "$label_codes" ] ||
+    fail "the card's values and labels share one code ($value_codes): no hierarchy"
+
+# The menu and the reply are both there. The menu's candidates must
+# carry the value role, not the frame's: a menu whose content is the
+# same grey as its border is a dim box, which is the defect this
+# restyle exists to fix.
 grep -q "┌ commands ·" "$OUT/line-restyle-menu.txt" ||
     fail "the suggestion menu did not paint"
 grep -q "echo: hello there" "$OUT/line-restyle-reply.txt" ||
     fail "the settled reply did not paint"
+# A candidate row paints its middle in the value role, which is a
+# different code than the border glyphs wrapping it.
+# A candidate row must carry BOTH codes: the frame's, on its two
+# glyphs, and the value's, on the text between them. Requiring both on
+# one row is the check that the row is a frame *containing* readable
+# content — the defect was a whole row in the frame's code alone.
+candidate_row=$(grep -a '/model' "$ROOT/menu-raw.txt" | head -1)
+candidate_codes=$(printf '%s' "$candidate_row" | sgr)
+case "$candidate_codes" in
+    *"$frame_codes"*) : ;;
+    *) fail "the menu's candidate row lost its frame (codes: $candidate_codes)" ;;
+esac
+case "$candidate_codes" in
+    *"$value_codes"*) : ;;
+    *) fail "the menu's candidates are not painted in the value role (codes: $candidate_codes)" ;;
+esac
 
-echo "line-capture: card (title, rule, aligned labels, three roles), menu, and reply all captured" >&2
+echo "line-capture: card (title, rule, aligned labels, distinct roles), menu, and reply all captured" >&2
