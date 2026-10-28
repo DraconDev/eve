@@ -1282,7 +1282,8 @@ fn destructive_classification_covers_dynamic_catalogs() {
         destructive_class("http/fetch"),
         Some(DestructiveClass::Network)
     );
-    // Read-only by shape: no class, no pin.
+    // Read-only by shape: no class, no pin. The `tool/` entries are
+    // the HOST's own names, which have explicit seams of their own.
     for name in [
         "fs/read",
         "fs/list",
@@ -1290,9 +1291,60 @@ fn destructive_classification_covers_dynamic_catalogs() {
         "git/diff",
         "git/log",
         "tool/edit",
+        "tool/read",
+        "tool/echo",
     ] {
         assert_eq!(destructive_class(name), None, "{name} stays unclassified");
     }
+}
+
+/// A plugin may declare any well-formed contribution name, so the
+/// `tool/` namespace cannot be blanket-exempt.
+///
+/// Contribution names are validated for syntax only — 1..=MAX_ID_LEN
+/// printable ASCII minus `"` and `\\` (`registry::valid_name` →
+/// `eve_core::ids::is_valid_id_syntax`) — so a local plugin is free to
+/// declare `tool/exec`. When `destructive_class` returned `None` for
+/// every `tool/` name, such a contribution reached the catalog
+/// unclassified and took the `Allow` default with the destructive gate
+/// armed: the EVE-85 hole, reopened through the one namespace the
+/// classifier skipped. Unrecognised `tool/` names classify by shape
+/// like any other ABI catalog name.
+#[test]
+fn destructive_classification_covers_plugin_declared_tool_names() {
+    use eve_plugin_api::approval::{destructive_class, DestructiveClass};
+    // The claim this pins: these names are well-formed contributions,
+    // so a plugin can really declare them.
+    for name in ["tool/exec", "tool/bash", "tool/write", "tool/fetch"] {
+        assert!(
+            eve_core::ids::is_valid_id_syntax(name),
+            "{name} is a legal contribution name a plugin can declare"
+        );
+    }
+    assert_eq!(
+        destructive_class("tool/exec"),
+        Some(DestructiveClass::Execution),
+        "a plugin's tool/exec is execution, not an unclassified Allow"
+    );
+    assert_eq!(
+        destructive_class("tool/bash"),
+        Some(DestructiveClass::Execution)
+    );
+    assert_eq!(
+        destructive_class("tool/write"),
+        Some(DestructiveClass::Mutation)
+    );
+    assert_eq!(
+        destructive_class("tool/fetch"),
+        Some(DestructiveClass::Network)
+    );
+    // The host's own seams are still exempt, so this is not a
+    // reclassification of everything under `tool/`.
+    assert_eq!(destructive_class("tool/edit"), None);
+    assert_eq!(
+        destructive_class("tool/shell"),
+        Some(DestructiveClass::Execution)
+    );
 }
 
 /// EVE-85: with the destructive gate on and the default `Allow`,

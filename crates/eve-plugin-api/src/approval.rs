@@ -323,7 +323,11 @@ pub enum DestructiveClass {
 /// - `tool/shell` is execution (the host shell has no namespace);
 /// - every `skill/<skill>/<tool>` is execution — a skill tool runs
 ///   a bundled script whatever its local name says;
-/// - methods `run`/`exec` are execution, `write`/`edit`/`delete`/
+/// - any other `tool/<name>` is classified by its method, like every
+///   other namespace: the host's own `tool/edit`, `tool/read` and
+///   `tool/echo` are the only names exempted, because they have
+///   explicit seams of their own;
+/// - methods `run`/`exec`/`bash`/`shell`/`sh` are execution, `write`/`edit`/`delete`/
 ///   `remove`/`rename`/`mkdir`/`create`/`apply`/`commit`/`push`
 ///   are mutation, and `fetch`/`post`/`put`/`request`/`upload`
 ///   are network.
@@ -336,11 +340,20 @@ pub fn destructive_class(tool: &str) -> Option<DestructiveClass> {
     if tool == "tool/shell" {
         return Some(DestructiveClass::Execution);
     }
-    // Other host `tool/` names keep their existing explicit seams
-    // (`tool/edit` is user-invoked with a preview, and model calls
-    // to it are forced through the prompt host-side); the verb
-    // rules below are for ABI catalog names.
-    if tool.starts_with("tool/") {
+    // The HOST's own `tool/` names keep their explicit seams:
+    // `tool/edit` is user-invoked with a preview and model calls to
+    // it are forced through the prompt host-side, and `tool/read` /
+    // `tool/echo` are read-only by construction. This is an explicit
+    // list of host names, NOT a blanket `tool/` skip: a local plugin
+    // may declare any well-formed contribution name (names are
+    // validated for syntax only, see `registry::valid_name`), and a
+    // blanket skip meant a plugin's `tool/exec` reached the catalog
+    // unclassified and took the `Allow` default while the destructive
+    // gate was armed. An unrecognised `tool/` name is an ABI catalog
+    // name and falls through to the shape rules below, exactly like
+    // every other namespace — which is what "dynamic catalogs are
+    // covered without a host list to drift" promises.
+    if matches!(tool, "tool/edit" | "tool/read" | "tool/echo") {
         return None;
     }
     let namespace = tool.split('/').next().unwrap_or_default();
@@ -349,7 +362,7 @@ pub fn destructive_class(tool: &str) -> Option<DestructiveClass> {
     }
     let method = tool.rsplit('/').next().unwrap_or_default();
     match method {
-        "run" | "exec" => Some(DestructiveClass::Execution),
+        "run" | "exec" | "bash" | "shell" | "sh" => Some(DestructiveClass::Execution),
         "write" | "edit" | "delete" | "remove" | "rename" | "mkdir" | "create" | "apply"
         | "commit" | "push" => Some(DestructiveClass::Mutation),
         "fetch" | "post" | "put" | "request" | "upload" => Some(DestructiveClass::Network),
