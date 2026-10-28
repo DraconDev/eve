@@ -183,9 +183,26 @@ Three independent caps, three different owners:
 
 - Wire frame: 1,048,576 bytes including LF (codec; oversize frames
   are rejected before parsing and poison the connection).
-- Per-call success payload: 65536 decoded bytes (plugin must
-  refuse with -32002 rather than truncate; host re-checks with
-  `CallOutputBudget` and kills on breach).
+- Per-call success payload: 65536 decoded bytes. Two sides, and the
+  distinction matters when you run the conformance suite:
+
+  1. **Your plugin** must REFUSE with -32002 `call_output_limit`
+     rather than truncate. `CallOutputBudget::charge` in
+     `eve-plugin-api` is the shipped implementation; §4 above and the
+     taxonomy table both state this, and it is what a handler that
+     respects the budget does.
+  2. **The host** must not trust that. It re-checks with its own
+     `CallOutputBudget` and KILLS the child on breach, because a
+     plugin that answers with oversize bytes is exactly the case a
+     refusal cannot cover.
+
+  The conformance runner exercises (2): its `output-limit` case
+  expects `SuperviseError::CallOutputLimit`, so a fixture that
+  correctly refuses with -32002 reports `FAIL output-limit … observed
+  plugin error -32002 call_output_limit`. Both behaviours are
+  correct; the case is testing the host's defence, so point it at a
+  fixture that deliberately answers oversize rather than at your
+  well-behaved plugin.
 - Stderr: last-N-bytes ring (4096 in the conformance runner);
   diagnostics only, never call output. The gate derives this value
   from `RunnerConfig::default()`.
