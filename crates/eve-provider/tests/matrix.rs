@@ -1982,3 +1982,46 @@ fn two_parallel_calls_to_the_same_tool_stay_distinct() {
         );
     }
 }
+
+/// Anthropic completion tokens are counted once, not once per delta.
+///
+/// Anthropic reports `output_tokens` as a RUNNING total on every
+/// `message_delta`, and `run_turn` accumulates each `Chunk::Usage` with
+/// `saturating_add`. Echoing the running total therefore counted the
+/// same completion tokens again on every delta, so the journaled
+/// `completion_tokens` — and the cost derived from it — grew with the
+/// number of deltas rather than with the length of the answer.
+#[test]
+fn anthropic_completion_tokens_are_counted_once_across_deltas() {
+    let shape = ApiShape::Anthropic;
+    let mut state = SseStreamState::default();
+    let mut total = 0u64;
+    // A three-delta stream: the running total climbs 5, 12, 20.
+    for running in [5u64, 12, 20] {
+        // `is_terminal_line` is what records the `event:` field into
+        // `last_event`; `line_chunks` reads it. Using both mirrors the
+        // real stream reader rather than assuming `line_chunks` parses
+        // event lines itself.
+        let cancel = eve_provider::CancelFlag::new();
+        shape
+            .is_terminal_line(&mut state, b"event: message_delta", &cancel)
+            .expect("event line");
+        let line = format!(
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":null}},\"usage\":{{\"output_tokens\":{running}}}}}"
+        );
+        let chunks = shape
+            .line_chunks(&mut state, line.as_bytes())
+            .expect("the delta parses");
+        for chunk in &chunks {
+            if let Chunk::Usage(usage) = chunk {
+                total += usage.completion_tokens;
+            }
+        }
+    }
+    assert_eq!(
+        total,
+        20,
+        "the final running total is counted once, not summed per delta (5+12+20={})",
+        5 + 12 + 20
+    );
+}

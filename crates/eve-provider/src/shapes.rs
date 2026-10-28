@@ -185,6 +185,17 @@ pub struct SseStreamState {
     /// a different name allocates a fresh tool index. `None`
     /// before the first functionCall part of the turn.
     gemini_last_tool_name: Option<String>,
+    /// Last `output_tokens` reported by an Anthropic `message_delta`.
+    ///
+    /// Anthropic sends a RUNNING total on every delta, while
+    /// `run_turn` accumulates each `Chunk::Usage` with
+    /// `saturating_add`. Emitting the running total made a multi-delta
+    /// stream count the same completion tokens once per delta, so the
+    /// journaled `completion_tokens` and `cost_estimate_usd_micro`
+    /// inflated with stream length rather than with output. Emitting the
+    /// INCREMENT keeps the accumulator correct for both a single delta
+    /// and a stream of them.
+    anthropic_output_seen: u64,
 }
 
 impl ApiShape {
@@ -510,14 +521,24 @@ impl ApiShape {
                     // (never recomputed — see the Usage contract).
                     if let Some(usage) = value.get("usage") {
                         if !matches!(usage, JVal::Null) {
-                            chunks.push(Chunk::Usage(Usage {
-                                prompt_tokens: 0,
-                                completion_tokens: usage
-                                    .get("output_tokens")
-                                    .and_then(|n| n.as_u64())
-                                    .unwrap_or(0),
-                                total_tokens: 0,
-                            }));
+                            // `output_tokens` is a RUNNING total. Report
+                            // only what is new since the last delta:
+                            // `run_turn` adds every `Chunk::Usage`, so
+                            // echoing the total re-counted the same
+                            // tokens once per delta.
+                            let running = usage
+                                .get("output_tokens")
+                                .and_then(|n| n.as_u64())
+                                .unwrap_or(0);
+                            let increment = running.saturating_sub(state.anthropic_output_seen);
+                            state.anthropic_output_seen = state.anthropic_output_seen.max(running);
+                            if increment > 0 {
+                                chunks.push(Chunk::Usage(Usage {
+                                    prompt_tokens: 0,
+                                    completion_tokens: increment,
+                                    total_tokens: 0,
+                                }));
+                            }
                         }
                     }
                 }
