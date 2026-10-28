@@ -45,9 +45,17 @@ impl eve_loop::Provider for QueueProvider {
     }
 
     fn cancel(&mut self) {
-        let mut queue = self.queue.borrow_mut();
-        queue.clear();
-        queue.push_back(ProviderEvent::RunEnd);
+        // Drop in-flight work, and NOTHING else.
+        //
+        // This used to also push a terminal `RunEnd`. `settle_cancelled`
+        // calls it whenever a turn is cancelled, and `begin_turn` clears
+        // only the loop's own latch — so the pushed `RunEnd` survived
+        // into the next turn, whose first poll read it and ended
+        // immediately. The loop then journaled an empty "completed"
+        // turn: a session stopped once refused to do real work again.
+        // An empty queue already yields `RunEnd` on poll, so the push
+        // was redundant as well as harmful.
+        self.queue.borrow_mut().clear();
     }
 }
 
@@ -20493,6 +20501,35 @@ mod tests {
             session.view.palette_is_open(),
             "the provider picker is the way out"
         );
+    }
+
+    /// A cancelled provider does not poison the next turn.
+    ///
+    /// `settle_cancelled` calls `provider.cancel()`, which for
+    /// `QueueProvider` CLEARS the shared queue and pushes a terminal
+    /// `RunEnd`. `begin_turn` calls `reset_cancel()`, but that only
+    /// clears the loop's own atomic latch — the provider keeps the
+    /// pushed `RunEnd`, so the next turn's very first poll reads it and
+    /// the loop journals an empty "completed" turn.
+    #[test]
+    fn a_cancelled_provider_does_not_poison_the_next_turn() {
+        use eve_loop::{AgentLoop, Provider, ProviderEvent};
+        let queue: Rc<RefCell<VecDeque<ProviderEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
+        let mut provider = QueueProvider {
+            queue: Rc::clone(&queue),
+        };
+        // A cancel with work pending.
+        queue.borrow_mut().push_back(ProviderEvent::TurnEnd);
+        provider.cancel();
+        // The next turn's events arrive...
+        queue
+            .borrow_mut()
+            .push_back(ProviderEvent::TextChunk(b"second turn".to_vec()));
+        // ...and the first poll must read THEM, not the latched RunEnd.
+        match provider.poll(0) {
+            ProviderEvent::TextChunk(bytes) => assert_eq!(bytes, b"second turn"),
+            other => panic!("the next turn reads its own events, got {other:?}"),
+        }
     }
 
     /// A pipe is a prompt stream, not a key stream. The masked key
