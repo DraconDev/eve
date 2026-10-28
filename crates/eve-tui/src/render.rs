@@ -145,15 +145,19 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
     // long model name from pushing the descriptions off the edge.
     const NAME_COLUMN: usize = 24;
     const HINT_COLUMN: usize = 12;
+    // Measured in display COLUMNS: a wide glyph occupies two cells, so
+    // counting chars under-pads the row and shoves every later column
+    // right by one cell per wide character — the opposite of the "one
+    // place, readable down the list" contract above.
     let name_width = candidates
         .iter()
-        .map(|candidate| candidate.text.chars().count())
+        .map(|candidate| crate::layout::display_width(&candidate.text))
         .max()
         .unwrap_or(0)
         .min(NAME_COLUMN);
     let hint_width = candidates
         .iter()
-        .map(|candidate| candidate.argument_hint.chars().count())
+        .map(|candidate| crate::layout::display_width(&candidate.argument_hint))
         .max()
         .unwrap_or(0)
         .min(HINT_COLUMN);
@@ -167,7 +171,7 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
         };
         let dim = Style::default().add_modifier(Modifier::DIM);
         let mut spans = vec![Span::styled(candidate.text.clone(), text_style)];
-        let pad = name_width.saturating_sub(candidate.text.chars().count());
+        let pad = name_width.saturating_sub(crate::layout::display_width(&candidate.text));
         spans.push(Span::styled(format!("{}  ", " ".repeat(pad)), text_style));
         // The hint is the command's own column: what it takes is a
         // fact about the command, and the description is a sentence
@@ -176,7 +180,7 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
         if hint_width > 0 {
             let hint = candidate.argument_hint.as_str();
             spans.push(Span::styled(hint.to_string(), dim));
-            let hint_pad = hint_width.saturating_sub(hint.chars().count());
+            let hint_pad = hint_width.saturating_sub(crate::layout::display_width(hint));
             spans.push(Span::styled(format!("{}  ", " ".repeat(hint_pad)), dim));
         }
         // The source tag names where the candidate came from, and only
@@ -2058,6 +2062,54 @@ mod tests {
                 "a zone covers at least its first row: {zone:?}"
             );
         }
+    }
+
+    /// A wide glyph in a candidate keeps the later columns aligned.
+    ///
+    /// The list's whole point is that the columns start in one place
+    /// so it can be read down instead of across. Counting chars
+    /// under-pads every wide glyph by one cell, so a CJK model id
+    /// pushed the hint and the detail right — the list drifted row by
+    /// row, which is exactly what the column layout exists to prevent.
+    #[test]
+    fn a_wide_glyph_in_a_candidate_keeps_the_columns_aligned() {
+        let mut view = view_with_a_turn();
+        view.set_completion_candidates(vec![
+            eve_frontend::view::CompletionCandidate {
+                text: "\u{6A21}\u{578B}/\u{6A21}\u{578B}".to_string(),
+                detail: "wide".to_string(),
+                argument_hint: "<x>".to_string(),
+                source: String::new(),
+            },
+            eve_frontend::view::CompletionCandidate {
+                text: "model".to_string(),
+                detail: "narrow".to_string(),
+                argument_hint: "<y>".to_string(),
+                source: String::new(),
+            },
+        ]);
+        let area = ratatui::layout::Rect::new(0, 0, 60, 10);
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend).expect("test terminal opens");
+        terminal
+            .draw(|frame| draw_completion(frame, &view, area, &Roles::defaults()))
+            .expect("frame draws");
+        let buffer = terminal.backend().buffer().clone();
+        // The hint and detail columns start at the same x on both
+        // rows: the wide name is padded by the columns it actually
+        // occupies, not by how many chars it happens to be.
+        // Row 0 is the block's top border; the candidates start
+        // under it.
+        let hint_col = |row: u16| -> Option<u16> {
+            (0..60).find(|x| buffer[(*x, row)].symbol().starts_with('<'))
+        };
+        let first = hint_col(1);
+        let second = hint_col(2);
+        assert!(first.is_some(), "the first row renders its hint");
+        assert_eq!(
+            first, second,
+            "the hint column starts at the same x on every row: {first:?} vs {second:?}"
+        );
     }
 
     /// The scrollbar shows while history reaches past the window.

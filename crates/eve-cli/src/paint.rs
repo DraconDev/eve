@@ -306,14 +306,23 @@ pub(crate) fn board(block: &StartBlock, width: usize, palette: &Palette) -> Stri
     // it and it stops being a card.
     let inner = outer.saturating_sub(2 + 2 * PAD.len()).max(8);
     let mut out = String::new();
-    let title: String = block
-        .brand
-        .chars()
-        .take(inner.saturating_sub(2))
-        .collect::<String>();
+    // The brand is truncated by DISPLAY COLUMNS for the same reason
+    // the body rows are padded by them: a wide glyph in the title
+    // would otherwise shift the fill and widen the top border.
+    let mut title = String::new();
+    let mut title_columns = 0;
+    for ch in block.brand.chars() {
+        if title_columns + eve_frontend::view::display_width(&ch.to_string())
+            > inner.saturating_sub(2)
+        {
+            break;
+        }
+        title_columns += eve_frontend::view::display_width(&ch.to_string());
+        title.push(ch);
+    }
     // `╭─ ` (3) + title + ` ` + fill + `╮` (1): the title row has five
     // columns that are not the fill.
-    let fill = outer.saturating_sub(title.chars().count() + 5);
+    let fill = outer.saturating_sub(title_columns + 5);
     out.push_str(
         &palette
             .card_title
@@ -353,7 +362,14 @@ fn body_row(
     pad: &str,
     palette: &Palette,
 ) -> String {
-    let used = row.label.chars().count() + row.value.chars().count();
+    // Measured in DISPLAY COLUMNS, not chars. `start_card_rows` wraps
+    // every value to a column budget (`wrap_text`/`display_width`), so
+    // a wide glyph already costs two of those columns; charging it one
+    // fill column as well (as `chars().count()` does) makes the row
+    // wider than the frame it is drawn in, and a terminal hard-wraps
+    // the card — the one thing this renderer's own comment forbids.
+    let used = eve_frontend::view::display_width(&row.label)
+        + eve_frontend::view::display_width(&row.value);
     let fill = " ".repeat(inner.saturating_sub(used));
     let mut out = String::new();
     out.push_str(&palette.card_border.wrap("│"));
@@ -495,9 +511,55 @@ mod tests {
         assert!(rows[3].starts_with("│ model"), "fact row: {}", rows[3]);
         assert!(rows[4].starts_with('╰'), "bottom: {}", rows[4]);
         assert!(
-            rows.iter()
-                .all(|row| row.chars().count() == rows[0].chars().count()),
-            "every row is the same width: {rows:?}"
+            rows.iter().all(|row| eve_frontend::view::display_width(row)
+                == eve_frontend::view::display_width(rows[0])),
+            "every row is the same width in COLUMNS (chars is what hid the \
+             wide-glyph defect): {rows:?}"
+        );
+    }
+
+    /// A wide glyph does not widen the card.
+    ///
+    /// The values are wrapped to a COLUMN budget upstream
+    /// (`wrap_text`/`display_width`), so a CJK character already costs
+    /// two of those columns. Padding the row by `chars().count()` then
+    /// charged it a fill column as well, and the row came out wider
+    /// than the frame: a 64-column value of U+4E2D inside `inner` 76
+    /// rendered 114 columns against an 80-column card, which a
+    /// terminal hard-wraps. The width assertion above could not catch
+    /// it because it also counted chars.
+    #[test]
+    fn a_wide_glyph_does_not_widen_the_card() {
+        let palette = Palette::default();
+        let block = StartBlock {
+            brand: "eve 0.1.0".to_string(),
+            tagline: "ask how to use or extend Eve".to_string(),
+            facts: vec![
+                StartFact {
+                    label: "model".to_string(),
+                    value: "\u{4E2D}".repeat(20),
+                },
+                StartFact {
+                    label: "context".to_string(),
+                    value: "AGENTS.md".to_string(),
+                },
+            ],
+        };
+        let out = board(&block, 80, &palette);
+        let rows: Vec<&str> = out.lines().collect();
+        let widths: Vec<usize> = rows
+            .iter()
+            .map(|row| eve_frontend::view::display_width(row))
+            .collect();
+        let first = widths[0];
+        assert!(
+            first <= 80,
+            "the card fits the terminal it is drawn in: {first} > 80 in {rows:?}"
+        );
+        assert!(
+            widths.iter().all(|w| *w == first),
+            "every row measures the same in columns, wide glyphs included: \
+             {widths:?} in {rows:?}"
         );
     }
 
