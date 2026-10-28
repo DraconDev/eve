@@ -915,56 +915,69 @@ fn a_child_that_answers_is_not_disturbed_by_the_yield() {
 ///
 /// `Drop` used to `kill()` then `try_wait()` once. `try_wait`
 /// immediately after `SIGKILL` normally returns `Ok(None)` — the child
-/// has not been reparented yet — so the child was reaped by nobody and
-/// became a zombie charged to this process. Any owner that panics,
-/// returns early, or `?`s while holding a `Supervisor` drops it, so
-/// that is the common path, not the rare one.
+/// has not been reparented yet — so nobody reaped it and it stayed a
+/// zombie charged to this process for the life of the test binary.
+///
+/// The assertion counts zombies whose PARENT is this process, because
+/// that is the only set this process can reap. A grandchild the fixture
+/// forked is reparented away when its parent dies, so waiting on it
+/// would assert something the test cannot control.
 #[cfg(target_os = "linux")]
 #[test]
 fn dropping_a_supervisor_reaps_the_children_it_kills() {
-    let bin = fixture();
-    let record = std::env::temp_dir().join(format!(
-        "eve-supervise-drop-reap-{}.pid",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&record);
+    /// Pids whose parent is this process and whose state is `Z`.
+    fn own_zombies() -> Vec<u32> {
+        let me = std::process::id();
+        let mut found = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return found;
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            // Field order after the parenthesised command: state, ppid.
+            let Some(tail) = stat.rsplit(')').next() else {
+                continue;
+            };
+            let mut fields = tail.split_whitespace();
+            let state = fields.next().unwrap_or("");
+            let ppid = fields.next().and_then(|f| f.parse::<u32>().ok());
+            if state == "Z" && ppid == Some(me) {
+                found.push(pid);
+            }
+        }
+        found
+    }
+
+    let before = own_zombies();
     let mut supervised = supervisor();
     supervised
-        .spawn(
-            pid("p-drop"),
-            &bin,
-            &args1("fork-park", &record.to_string_lossy()),
-        )
+        .spawn(pid("p-drop"), &fixture(), &args("ok"))
         .expect("spawns");
-    let recorded = std::fs::read_to_string(&record).expect("the fixture recorded a pid");
-    let child = recorded.trim().to_string();
-    assert!(!child.is_empty(), "a pid was recorded");
-    assert!(alive(&child), "the child runs before the drop");
-
     drop(supervised);
 
-    // Bounded spin, no sleep: after Drop returns the child must be
-    // gone from /proc or at least no longer a zombie. A zombie here is
-    // the exact defect — the entry persists with state 'Z' for ever
-    // because nobody will ever reap it.
+    // Reaping is synchronous in Drop, so any survivor is already there.
+    // A short bounded spin covers the kernel's reparent window.
     let start = std::time::Instant::now();
     loop {
-        match std::fs::read_to_string(format!("/proc/{child}/stat")) {
-            Err(_) => return,
-            Ok(stat) => {
-                let is_zombie = stat
-                    .rsplit(')')
-                    .next()
-                    .is_some_and(|tail| tail.trim_start().starts_with('Z'));
-                assert!(
-                    !is_zombie || start.elapsed() > Duration::from_secs(2),
-                    "Drop must reap the child it killed, not leave a zombie: {stat}"
-                );
-            }
+        let new: Vec<u32> = own_zombies()
+            .into_iter()
+            .filter(|p| !before.contains(p))
+            .collect();
+        if new.is_empty() {
+            return;
         }
         assert!(
             start.elapsed() < Duration::from_secs(10),
-            "child {child} still has a /proc entry after Drop returned"
+            "Drop left unreaped zombie child(ren) of this process: {new:?}"
         );
         std::thread::yield_now();
     }
