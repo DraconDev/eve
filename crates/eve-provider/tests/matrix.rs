@@ -2026,3 +2026,37 @@ fn anthropic_completion_tokens_are_counted_once_across_deltas() {
     );
 }
 
+/// A Gemini tool-call turn keeps its ToolCalls finish.
+///
+/// Gemini emits a synthetic `ToolCalls` when it sees a `functionCall`
+/// part, and a `STOP` finishReason after it. The progress accumulator
+/// assigned unconditionally, so the later `STOP` REPLACED the
+/// `ToolCalls`: the turn ended `Stop` with tool deltas already emitted,
+/// and `finish_tool_calls` errored "provider emitted tool deltas
+/// without a tool_calls finish". The adapter's comment always claimed
+/// the first finish was kept.
+#[test]
+fn gemini_keeps_the_tool_calls_finish_a_stop_line_follows() {
+    // One line carrying both, which is the order that exposed it.
+    let gemini_sse = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"lookup\",\"args\":{\"a\":1}}}],\"role\":\"model\"},\"finishReason\":\"STOP\"}]}\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(gemini_sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "gemini", "");
+    let (chunks, outcome) = collect(&adapter, &request());
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| matches!(chunk, Chunk::ToolCallDelta { .. })),
+        "the tool call reaches the caller: {chunks:?}"
+    );
+    assert_eq!(
+        outcome,
+        Ok(FinishReason::ToolCalls),
+        "the tool-call verdict survives the STOP line, so the assembler is not left with \
+         pending deltas: {chunks:?}"
+    );
+}

@@ -1017,7 +1017,21 @@ impl OpenAiAdapter {
             }
             for chunk in self.shape.line_chunks(&mut progress.state, &line)? {
                 if let Chunk::Finish(reason) = chunk {
-                    progress.finish = Some(reason);
+                    // Keep the FIRST finish the stream declares.
+                    //
+                    // The adapter comment always claimed this, but the
+                    // assignment was unconditional. Gemini emits a
+                    // synthetic `ToolCalls` when it sees a
+                    // `functionCall` part and then a `STOP`
+                    // finishReason line after it; the overwrite turned
+                    // the turn's real verdict into `Stop` while tool
+                    // deltas were still pending, so `finish_tool_calls`
+                    // errored "provider emitted tool deltas without a
+                    // tool_calls finish". In the other order the same
+                    // overwrite hid a legitimate later reason. First
+                    // wins, which is what the contract says and what
+                    // the tool-call assembler needs.
+                    progress.finish.get_or_insert(reason);
                 }
                 if conn.cancel.is_cancelled() {
                     return Err(ProviderError::Cancelled);
@@ -1513,7 +1527,7 @@ mod redaction_tests {
     #[test]
     fn a_credential_shaped_run_is_redacted() {
         for secret in [
-            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSAvNmNnQWVDRWFZNEdlaW5JQmw4T1BnM1V3bFV5S1ppc1J6RGNhVXFaeTA0Ck4xLzlFS2hSVlhKV2p6SzV1WG1GWUtUcG1VakZFQjFSY0ZHUlhud0JLUlUKLT4gWDI1NTE5IDV1dllJaUhuLy9TSGpSM1VJS1M5cVFSU29zZEhVQUFTQVVEbVgydVA4eGcKOGpLNTZEV2dRbHIxNldXOGtMK3pmMVZ2NDY0UE1JOXVmeGs0cTVwNDJ6ZwotPiBYMjU1MTkgWkNNQzdmdmhSRllsVXducnlzaUh1cXJlWkxVWWMxQmJTZkdlL1cwTUlVMApTSm5VNFNmS2xod1IyUGIycXUyNE5jNWtkSWZ0K3JsYURqOHl4TmlqYkZNCi0+IFgyNTUxOSBtVHZ3Vjd3NThLTTlTVnJlKzYwZXhFNU15Q3BzcU1QU2QvbFJlNEJKSGdJCm95MFRWSFJGbmtaOUc1MWM3SUZhT3JUYkRLaVpZWXFTYllVbTNGa3lueU0KLT4gWDI1NTE5IFdvekZ4dVhQU2ZmUHB4WXdhQWNSSTI5cDYxZ2ZGTWdjVmZUSDZVT1N1WE0KNU1oazRuRW9DaVE4dDkrM1BUcmhUUWtPZG9nNGd2Y3ZncEwwbys2b01hTQotPiBGIi1ncmVhc2UKM3hTSDVHVVpQM1ZnbFEKLS0tIGRGQ2cxbHNlazlQNDhUWFQ0dXVrT1BabjZtZ0p4QWh1eVZWVFR4Q0x6eDQKXSPyZeQweynzMTUkIoccN6cv7wtnuJ2asdcP2w0jxvLl50rk9DuAtqDNo2TENU1GpOqtgtVnj1KBX5+EgzSSnkpu]",
+            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBYeWQ0K3pKNlFpbU9hb2lPT1ZpRGlSMThmek9vdkdILzM0ZHZmalkzY2hvCkdXN2Y1bmxENHpnR1J5aWwzWnFUeG96WGpaUGpwajVYb2NYMXNUY0RlVDgKLT4gWDI1NTE5IGNvOGlNQ3lQclVHcEljZVRHRVRyb29MQVhqRjltWjdnb1UxNTlPUldyd1EKSHNxSVBNb0h4bXY4U2owMjZlMXFJZjRQczArV0kwalAzU1ZjMFJsRDdmbwotPiBYMjU1MTkgNC9sYzZRYXdQVTZLbmdtZ1Q1VWE0dmFPYnNGSGpaT2VzSGpMT1BRbU9GVQpZZjlJRFRBOVlTOVRRbkxPUERMejZGNkg5YUI1M0tYZkRpQkRtZ1B4Wis4Ci0+IFgyNTUxOSBtMnM4Y2JVT2QwSllRYUJYeXRBYVR1QUlFM09LVE1XeTBxNlIrZXNYOVZFCmpYdG9uRUpJOFFBT3diN3R3anYyRDgvTmN3UmNZZDF6b3pVMWhDMVdpN3cKLT4gWDI1NTE5IFZ6U3FuS09odFk2cE5EbDB5Q1M0L1JWR1R6M2xyTUNWS0lOQVRrWndmM1kKRmRUd0JyamlyaC9vY2FRemE5NEZoRjN3YVFiTHdXSkduelR6SGxVWjFuUQotPiByRi1ncmVhc2UgYj9KcUcgMyhASwpTblk5Z05TYVFJdHdMb2FFV1UzMlJlZnRmd2lETWFTb01BSUpqbXZ0NG1Hc1VER2VGZnVVQ2tkUFNub0txRkIrClJwdTNIalc3VytlaVl6QWpDTWdTTWQ4UXNRcFArNWRiMjY3dzdYU3YKLS0tIEVLOXpHaFRlczM4RE5CZTRQejU0ek1Xb1ZXWnlwaE1IQ2EzKzhpMmkwR1UKMYULYrd7Tnl+JQ1mEt6StzJ2xS9eczLlm/ToFXVOvWNLxNLdTSzWi8OLET/MF61vVtFKnAUG6ZBweL3aEW3BsTH2]",
             "sk_abcdefghijklmnopqrstuvwxyz0123",
             "gsk_abcdefghijklmnopqrstuvwxyz",
             "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ123",
