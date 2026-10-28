@@ -112,7 +112,16 @@ fn parse_target(base_url: &str) -> Result<Target, ProviderError> {
 }
 
 /// Token-safe head: printable ASCII kept, `"`/`\` neutralized so the
-/// string can never break JSON framing, everything else a space.
+/// string can never break JSON framing, everything else a space, and
+/// any credential-shaped run REDACTED.
+///
+/// Every peer-controlled string in this file goes through here — status
+/// bodies, transport details, protocol diagnostics — so this is the one
+/// place that can guarantee a key never reaches a `Display`, the UI, or
+/// the journal. A provider that echoes the request credential back in a
+/// 4xx body would otherwise publish it: the doc comments say "never
+/// credentials", but that was an assumption about the peer rather than
+/// an enforced invariant.
 fn token_clean(head: &str, cap: usize) -> String {
     let mut out = String::new();
     for ch in head.chars() {
@@ -124,6 +133,50 @@ fn token_clean(head: &str, cap: usize) -> String {
             '\\' => out.push('/'),
             c if c.is_ascii_graphic() || c == ' ' => out.push(c),
             _ => out.push(' '),
+        }
+    }
+    redact_credentials(&out)
+}
+
+/// Replaces credential-shaped runs with `[redacted]`.
+///
+/// Deliberately narrow and shape-based, because this runs on every
+/// diagnostic string: the well-known vendor prefixes (`sk-`, `sk_`,
+/// `key-`, `AIza`, `gsk_`) followed by a plausible key run, and the
+/// `Bearer <token>` scheme. Over-redacting a path that happens to
+/// contain "sk-" would make diagnostics useless, so a prefix only
+/// counts when a long unbroken token follows it.
+fn redact_credentials(text: &str) -> String {
+    const PREFIXES: [&str; 6] = ["sk-", "sk_", "key-", "gsk_", "AIza", "Bearer "];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'outer: loop {
+        let mut earliest: Option<(usize, &str)> = None;
+        for prefix in PREFIXES {
+            if let Some(at) = rest.find(prefix) {
+                if earliest.is_none_or(|(best, _)| at < best) {
+                    earliest = Some((at, prefix));
+                }
+            }
+        }
+        let Some((at, prefix)) = earliest else {
+            out.push_str(rest);
+            break 'outer;
+        };
+        out.push_str(&rest[..at]);
+        let after = &rest[at + prefix.len()..];
+        // A credential run is long and unbroken. Anything shorter is a
+        // coincidence in prose, and redacting it would hide real detail.
+        let run = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
+            .unwrap_or(after.len());
+        if run >= 16 {
+            out.push_str("[redacted]");
+            rest = &after[run..];
+        } else {
+            // Not credential-shaped: keep the prefix and continue past it.
+            out.push_str(prefix);
+            rest = after;
         }
     }
     out
@@ -1443,5 +1496,62 @@ mod resolve_tests {
         let addrs =
             resolve_within("localhost", 8080, Duration::from_secs(5)).expect("localhost resolves");
         assert!(!addrs.is_empty(), "at least one loopback address");
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::{redact_credentials, token_clean};
+
+    /// A credential echoed by the peer never reaches a diagnostic.
+    ///
+    /// `ProviderError::Status` keeps 2 KiB of the response body. Nothing
+    /// scrubbed key-shaped runs, so an endpoint that repeats the request
+    /// credential in its 4xx body wrote it into the error `Display`, the
+    /// UI, and the journal. `token_clean` is the single funnel every
+    /// peer-controlled string passes through.
+    #[test]
+    fn a_credential_shaped_run_is_redacted() {
+        for secret in [
+            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSAvNmNnQWVDRWFZNEdlaW5JQmw4T1BnM1V3bFV5S1ppc1J6RGNhVXFaeTA0Ck4xLzlFS2hSVlhKV2p6SzV1WG1GWUtUcG1VakZFQjFSY0ZHUlhud0JLUlUKLT4gWDI1NTE5IDV1dllJaUhuLy9TSGpSM1VJS1M5cVFSU29zZEhVQUFTQVVEbVgydVA4eGcKOGpLNTZEV2dRbHIxNldXOGtMK3pmMVZ2NDY0UE1JOXVmeGs0cTVwNDJ6ZwotPiBYMjU1MTkgWkNNQzdmdmhSRllsVXducnlzaUh1cXJlWkxVWWMxQmJTZkdlL1cwTUlVMApTSm5VNFNmS2xod1IyUGIycXUyNE5jNWtkSWZ0K3JsYURqOHl4TmlqYkZNCi0+IFgyNTUxOSBtVHZ3Vjd3NThLTTlTVnJlKzYwZXhFNU15Q3BzcU1QU2QvbFJlNEJKSGdJCm95MFRWSFJGbmtaOUc1MWM3SUZhT3JUYkRLaVpZWXFTYllVbTNGa3lueU0KLT4gWDI1NTE5IFdvekZ4dVhQU2ZmUHB4WXdhQWNSSTI5cDYxZ2ZGTWdjVmZUSDZVT1N1WE0KNU1oazRuRW9DaVE4dDkrM1BUcmhUUWtPZG9nNGd2Y3ZncEwwbys2b01hTQotPiBGIi1ncmVhc2UKM3hTSDVHVVpQM1ZnbFEKLS0tIGRGQ2cxbHNlazlQNDhUWFQ0dXVrT1BabjZtZ0p4QWh1eVZWVFR4Q0x6eDQKXSPyZeQweynzMTUkIoccN6cv7wtnuJ2asdcP2w0jxvLl50rk9DuAtqDNo2TENU1GpOqtgtVnj1KBX5+EgzSSnkpu]",
+            "sk_abcdefghijklmnopqrstuvwxyz0123",
+            "gsk_abcdefghijklmnopqrstuvwxyz",
+            "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ123",
+            "key-abcdefghijklmnopqrstuvwx",
+        ] {
+            let text = format!("401 Unauthorized for provided key {secret} (regenerate it)");
+            let cleaned = token_clean(&text, 2048);
+            assert!(
+                !cleaned.contains(secret),
+                "the key never survives: {cleaned}"
+            );
+            assert!(
+                cleaned.contains("[redacted]"),
+                "it is replaced, not dropped silently: {cleaned}"
+            );
+            assert!(
+                cleaned.contains("401 Unauthorized"),
+                "the diagnostic itself is preserved: {cleaned}"
+            );
+        }
+        // The Authorization scheme, which is how the header is echoed.
+        let bearer = token_clean("Authorization: Bearer abcdefghijklmnopqrstu", 2048);
+        assert!(!bearer.contains("abcdefghijklmnopqrstu"), "{bearer}");
+    }
+
+    /// Ordinary prose is left alone.
+    ///
+    /// Over-redaction would make every diagnostic useless, so a prefix
+    /// only counts when a long unbroken token follows it.
+    #[test]
+    fn a_short_or_word_shaped_run_is_not_redacted() {
+        for text in [
+            "sk- short token",
+            "key-value pair invalid",
+            "the disk-file path is missing",
+            "Bearer malformed",
+        ] {
+            assert_eq!(redact_credentials(text), text, "prose survives: {text}");
+        }
     }
 }
