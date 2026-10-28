@@ -845,9 +845,7 @@ pub fn start_card_rows(block: &StartBlock, width: usize) -> Vec<StartCardRow> {
         .map(|fact| display_width(&fact.label))
         .max()
         .unwrap_or(0);
-    let column = (widest_label + LABEL_GAP)
-        .min(width.saturating_sub(MIN_VALUE_WIDTH))
-        .max(0);
+    let column = (widest_label + LABEL_GAP).min(width.saturating_sub(MIN_VALUE_WIDTH));
     for fact in &block.facts {
         let value_width = width.saturating_sub(column).max(1);
         for (index, value) in wrap_text(&fact.value, value_width).into_iter().enumerate() {

@@ -915,11 +915,7 @@ impl Editor {
             // Home (xterm and rxvt spellings), End, and Delete.
             "1" | "7" => self.cursor = 0,
             "4" | "8" => self.cursor = self.buffer.len(),
-            "3" => {
-                if self.cursor < self.buffer.len() {
-                    self.remove_at_cursor();
-                }
-            }
+            "3" if self.cursor < self.buffer.len() => self.remove_at_cursor(),
             // Insert, PgUp, PgDn, F5..F8: no binding in this editor.
             _ => {}
         }
