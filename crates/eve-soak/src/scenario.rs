@@ -418,7 +418,6 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
         }
     }
     let storage_total = writer.quota_total();
-    let within_budget = storage_total <= scenario.quota_budget;
 
     // State preservation: reopen, replay dense and byte-exact.
     let acknowledged = replay_payloads(&mut writer);
@@ -451,7 +450,34 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
         .all(|seen| *seen <= after_reopen.len() as u64);
 
     // Storage evidence via the EVE-49 harness.
-    let storage = snapshot_storage(&root, scenario.quota_budget, 0)
+    //
+    // This is the INDEPENDENT measurement: it walks the tree and adds
+    // up what is actually on disk, where `writer.quota_total()` only
+    // reports the ledger's own bookkeeping against the same budget it
+    // enforces. Gating on the ledger alone is self-referential — the
+    // ledger charging itself correctly proves nothing about the bytes
+    // on disk, so segments could overrun Q while the row still passed.
+    // The scan is gated alongside the ledger now, and a refused scan is
+    // a failure rather than a display string: silence is not health.
+    let scan = snapshot_storage(&root, scenario.quota_budget, 0);
+    let on_disk_within_budget = match &scan {
+        Ok(s) => {
+            let used = s.bytes.segments
+                + s.bytes.recovery
+                + s.bytes.locks
+                + s.bytes.snapshots
+                + s.bytes.temp
+                + s.bytes.caches
+                + s.bytes.inbox;
+            used + s.reserved_bytes <= scenario.quota_budget
+        }
+        Err(_) => false,
+    };
+    // The ledger's own answer AND the independent scan. Both must hold:
+    // either one alone leaves a hole — the ledger is self-referential,
+    // the scan can refuse.
+    let within_budget = storage_total <= scenario.quota_budget && on_disk_within_budget;
+    let storage = scan
         .map(|s| {
             format!(
                 "segments={} recovery={} locks={} snapshots={} temp={} caches={} inbox={} reserved={}",
