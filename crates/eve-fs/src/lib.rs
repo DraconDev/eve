@@ -450,12 +450,21 @@ impl ScopedRoot {
         for _ in 0..MAX_TEMP_ATTEMPTS {
             let sequence = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let temp = format!(".eve-fs-{pid}-{sequence}.tmp");
-            // The replacement keeps the mode of the file it
-            // replaces: a script that was executable stays
+            // The replacement keeps the PERMISSION bits of the file
+            // it replaces: a script that was executable stays
             // executable, and a file that was owner-only stays
-            // owner-only. A file that is being created gets 0600,
-            // which is what this branch already did.
-            let mode = target_mode_at(&parent, &name).unwrap_or(Mode::RUSR | Mode::WUSR);
+            // owner-only. A file being created gets 0600, which is
+            // what this branch already did.
+            //
+            // Masked to 0o777. The full mode carried setuid/setgid
+            // through an edit, so rewriting a 04755 file left the new
+            // CONTENT setuid-root-executable — the edit changed what
+            // the file runs while keeping the privilege it runs with.
+            // The same applies to sticky and any future bit; this
+            // branch owns permissions, not privilege elevation.
+            let mode = target_mode_at(&parent, &name)
+                .map(inheritable_mode)
+                .unwrap_or(Mode::RUSR | Mode::WUSR);
             let fd = match openat(
                 &parent,
                 &temp,
@@ -579,6 +588,9 @@ fn op_list(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
             if name != "." && name != ".." {
                 names.push(name.to_string());
             }
+            // The cap is INCLUSIVE — a tree of exactly MAX entries
+            // lists — which is what `> MAX` after the push expresses:
+            // MAX pushes succeed and the (MAX+1)th is refused.
             if names.len() > MAX_LIST_ENTRIES {
                 return Err(too_large(format!("over {MAX_LIST_ENTRIES} entries")));
             }
@@ -887,6 +899,18 @@ mod tests {
 /// The mode of the file being replaced, or `None` when there is
 /// none yet.
 #[cfg(target_os = "linux")]
+/// The mode a replacement inherits from the file it replaces.
+///
+/// Permission bits only. A replacement is written to a temp file and
+/// renamed over the target, and a rename preserves the temp file's
+/// mode — the kernel strips setuid only when a non-owner writes a file
+/// in place. Carrying the full mode therefore made an ordinary edit of
+/// a 04755 file produce setuid content: the edit changed what the file
+/// runs while keeping the privilege it runs with.
+fn inheritable_mode(mode: rustix::fs::Mode) -> rustix::fs::Mode {
+    rustix::fs::Mode::from_bits_truncate(mode.bits() & 0o777)
+}
+
 fn target_mode_at(parent: &std::fs::File, name: &str) -> Option<rustix::fs::Mode> {
     let stat = rustix::fs::statat(parent, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).ok()?;
     Some(rustix::fs::Mode::from_raw_mode(stat.st_mode))
@@ -906,5 +930,41 @@ fn target_mode(path: &Path) -> Option<u32> {
     {
         let _ = path;
         None
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod mode_tests {
+    use super::*;
+
+    /// The inherited mode is masked to permission bits.
+    ///
+    /// `place_atomic` writes a temp file with the target's mode and
+    /// renames it over the target. A rename preserves the temp file's
+    /// mode, and the kernel only strips setuid when a non-owner writes
+    /// a file IN PLACE — so an unmasked mode carried 04755 onto the
+    /// new content, making an ordinary edit produce a setuid file. The
+    /// fs plugin does run as an ordinary user here, so the observable
+    /// must be the mode it ASKS for, not what the kernel later
+    /// normalises.
+    #[test]
+    fn an_inherited_mode_drops_privilege_bits() {
+        // Calls the function `place_atomic` calls, so the policy under
+        // test is the shipped one rather than a copy of it.
+        let raw = rustix::fs::Mode::from_raw_mode(0o104755);
+        assert_eq!(
+            inheritable_mode(raw).bits(),
+            0o755,
+            "setuid and sticky do not survive into the replacement"
+        );
+        // Permission bits themselves are preserved.
+        for want in [0o755u32, 0o600, 0o644, 0o700] {
+            let raw = rustix::fs::Mode::from_raw_mode(want | 0o104000);
+            assert_eq!(
+                inheritable_mode(raw).bits(),
+                want,
+                "permissions survive: {want:o}"
+            );
+        }
     }
 }

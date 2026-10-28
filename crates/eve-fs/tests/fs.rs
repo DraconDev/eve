@@ -1111,3 +1111,45 @@ fn a_replace_keeps_the_mode_of_the_file_it_replaces() {
         & 0o7777;
     assert_eq!(mode, 0o755, "the executable bit survived the edit");
 }
+
+/// A replace never carries privilege bits onto new content.
+///
+/// The mode is inherited from the file being replaced, which is right
+/// for permissions — "a script that was executable stays executable".
+/// It is wrong for setuid/setgid. The kernel clears setuid when a
+/// NON-OWNER writes a file, but this path writes a fresh temp file and
+/// renames it over the target, and a rename preserves the temp file's
+/// mode — so a 04755 target used to leave the NEW content setuid: the
+/// edit changed what the file runs while keeping the privilege it runs
+/// with. Only 0o777 is carried.
+#[cfg(unix)]
+#[test]
+fn a_replace_never_carries_setuid_onto_new_content() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = workspace("mode-setuid");
+    let mut supervised = spawn(&root);
+    let path = root.join("tool.sh").display().to_string();
+    call(
+        &mut supervised,
+        "fs/write",
+        &format!(r#"{{"path": "{path}", "content": "echo one\n"}}"#),
+    )
+    .expect("write works");
+    let file = root.join("tool.sh");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o4755)).expect("chmod");
+    call(
+        &mut supervised,
+        "fs/edit",
+        &format!(r#"{{"path": "{path}", "expected": "one", "replacement": "two"}}"#),
+    )
+    .expect("edit works");
+    let mode = std::fs::metadata(&file)
+        .expect("the file is there")
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(
+        mode, 0o755,
+        "setuid must not survive onto rewritten content, while the executable bits do"
+    );
+}
