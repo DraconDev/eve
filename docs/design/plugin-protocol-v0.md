@@ -73,9 +73,12 @@ ignored, but do not excuse malformed JSON or duplicate keys.
 
 1. Host uses `HostHandshake::begin(id)` to create its opening request.
 2. Plugin's `PluginProtocol::receive` accepts exactly one opening and echoes its
-   id and exact version `0.1.0`. Different versions are `VersionMismatch`, not
-   silently downgraded. Handshake failures require closing the connection
-   (`handshake_version_order_and_correlation`).
+   id and exact version. Two labels are accepted: `"0.1.0"` (v0) and `"1.0.0"`
+   (v1, the same framing declared stable), so a v1 plugin is not a mismatch.
+   Any other version is `VersionMismatch`, not silently downgraded — a v0
+   reader accepts v0 only. Handshake failures require closing the connection
+   (`handshake_version_order_and_correlation`). The negotiated version is
+   recorded; `docs/design/compat-matrix-v0.md` is the contract table.
 3. Host accepts only the matching handshake-response id/version; `ready()`
    remains false after failure. Caller must gate admissions on this result.
 4. Plugin rejects pre-handshake requests and repeated/out-of-order handshakes,

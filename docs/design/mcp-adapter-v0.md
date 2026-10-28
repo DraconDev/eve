@@ -12,7 +12,7 @@ provider/loop authority are refused by construction.
 - **Stdio**: `McpClient::spawn_stdio(absolute_binary, args)`.
   The binary path must be absolute (never resolved via `PATH`);
   spawn is direct (`std::process::Command`, piped stdio, like
-  `eve-git`'not-a-sandbox direct spawn). Unix children start as
+  `eve-git`-style not-a-sandbox direct spawn). Unix children start as
   group leaders; shutdown/timeout kills the negative pgid (the
   `eve-bash` pattern), so descendant servers die too.
 - **Streamable HTTP**: `McpClient::connect_http(http://…)` over a

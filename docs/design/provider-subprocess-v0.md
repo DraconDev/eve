@@ -21,9 +21,9 @@ Host-side driver + scripted fixture + conformance tests:
   the wire contract below; argv-driven modes for death,
   oversize, and cancel behaviors (`<script> [die-after=N]
   [big]`; no env reads, parallel-safe).
-- `tests/conformance.rs`: the six published fixture groups
-  (thirteen supervised-subprocess cases); `src/wire.rs` carries
-  four parser unit tests pinning the adversarial shapes.
+- `tests/conformance.rs`: the published fixture groups as 20
+  supervised-subprocess cases; `src/wire.rs` carries 7 parser unit
+  tests pinning the adversarial shapes.
 
 ## Wire contract (public, versioned by method names)
 
