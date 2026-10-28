@@ -287,24 +287,23 @@ pub(crate) fn board(block: &StartBlock, width: usize, palette: &Palette) -> Stri
     if block.brand.is_empty() {
         return String::new();
     }
-    // Two columns of padding inside each border: one reads as a
-    // bordered list, two read as a card.
-    const PAD: &str = "  ";
-    // The columns the text may use. Deliberately the SAME budget the
-    // card has always wrapped to (the width less both borders and one
-    // padding column) rather than a fresh one: the extra padding is a
-    // margin on the frame, not a narrower column for the facts. Making
-    // it narrower re-wrapped the `keys` row onto a third line at 80
-    // columns, which changed the card's text and not just its paint —
-    // caught by audit, and the kind of drift a restyle must not cause.
-    //
-    // The second padding column is taken from the frame's slack, not
-    // added to the width: `outer` is capped at the terminal width, and
-    // `inner` is then derived FROM `outer` so the two can never
-    // disagree. A card one column too wide is the same defect as a
-    // card one row too tall — the terminal hard-wraps it and it stops
-    // being a card.
+    // One column of padding inside each border — the inset the card
+    // has always had. It is deliberately NOT widened to two: the row
+    // is one border, the padding, the text column and the same again,
+    // so every column spent on inset is a column taken from the facts,
+    // and the facts are the thing this restyle must not disturb. Two
+    // columns of padding made the text budget one column too narrow at
+    // 80 columns, which pushed `approves` onto a third `keys` line:
+    // the wording changed, not just the paint. The card reads as a
+    // designed box from its roles, its title row and its hairline
+    // rule; it does not need to cost the operator a reflow to do it.
+    const PAD: &str = " ";
+    // The whole row's width: both borders, both paddings, the text.
     let outer = width.max(12);
+    // Derived FROM `outer` rather than from `width`, so the frame and
+    // its rows can never disagree. A card one column too wide is the
+    // same defect as a card one row too tall — a terminal hard-wraps
+    // it and it stops being a card.
     let inner = outer.saturating_sub(2 + 2 * PAD.len()).max(8);
     let mut out = String::new();
     let title: String = block
@@ -330,6 +329,7 @@ pub(crate) fn board(block: &StartBlock, width: usize, palette: &Palette) -> Stri
         if index == tagline_rows {
             out.push_str(&rule_row(inner, PAD, palette));
         }
+
         out.push_str(&body_row(row, inner, PAD, palette));
     }
     out.push_str(
@@ -485,14 +485,14 @@ mod tests {
             "title in border: {}",
             rows[0]
         );
-        assert!(rows[1].starts_with("│  ask how"), "tagline: {}", rows[1]);
+        assert!(rows[1].starts_with("│ ask how"), "tagline: {}", rows[1]);
         // The rule is what tells a greeting from a fact.
         assert!(
-            rows[2].starts_with("│  ──"),
+            rows[2].starts_with("│ ──"),
             "a hairline rule separates the tagline from the facts: {}",
             rows[2]
         );
-        assert!(rows[3].starts_with("│  model"), "fact row: {}", rows[3]);
+        assert!(rows[3].starts_with("│ model"), "fact row: {}", rows[3]);
         assert!(rows[4].starts_with('╰'), "bottom: {}", rows[4]);
         assert!(
             rows.iter()
@@ -581,14 +581,6 @@ mod tests {
         );
     }
 
-    /// A theme that names none of the `card_*` roles keeps the
-    /// documented defaults.
-    ///
-    /// Every shipped theme predates these roles, so an unset knob must
-    /// mean "the default", not "plain text": a card that fell back to
-    /// no styling would make five shipped themes lose their look the
-    /// day the knobs arrived.
-    #[test]
     /// A theme that names no `card_*` role keeps that theme's own look.
     ///
     /// This is the whole promise of deriving instead of hardcoding:

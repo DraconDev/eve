@@ -205,9 +205,13 @@ fail() {
 # The card: title in the top border, the rule, and the aligned column.
 grep -q "╭─ eve" "$OUT/line-restyle-card.txt" ||
     fail "the card has no title in its top border"
-grep -q "│  ──" "$OUT/line-restyle-card.txt" ||
+# The inset is however many columns the card spends on padding; the
+# gates below pin the structure (a side border, then the rule or the
+# label column) rather than the exact gap, so a legitimate inset
+# change cannot fail them while a missing rule still does.
+grep -qE "^│ +──" "$OUT/line-restyle-card.txt" ||
     fail "the card has no hairline rule between the tagline and the facts"
-grep -q "^│  model  " "$OUT/line-restyle-card.txt" ||
+grep -qE "^│ +model +no provider" "$OUT/line-restyle-card.txt" ||
     fail "the card's label column is not aligned"
 grep -q "notice\|note" "$OUT/line-restyle-card.txt" ||
     fail "the card lost its standing notice"
