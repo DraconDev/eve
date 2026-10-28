@@ -169,11 +169,31 @@ for lineno, line in enumerate(ledger_lines, 1):
     desc, refs, disposition = m.groups()
 
     files = set()
-    for part in refs.split(","):
-        path = part.strip().rsplit(":", 1)[0]  # drop the line range
+    # Entries cite several paths either comma-separated or, in the older
+    # style, semicolon-separated with a prose clause after each
+    # ("path:50-51 contradicts :12-16"). Splitting on the comma alone
+    # left a whole `;`-joined clause as one token, which
+    # `is_cited_path` rejected for containing whitespace, so those
+    # entries ended up with no file set and the check verified nothing
+    # about them. Take the leading token as the candidate path.
+    for part in re.split(r"[,;]", refs):
+        candidate = part.strip().split()[0] if part.strip() else ""
+        path = candidate.rsplit(":", 1)[0]  # drop the line range
         if is_cited_path(path):
             files.add(path)
     commits = re.findall(r"\b([0-9a-f]{7,8})\b", disposition)
+
+    # An entry whose cited paths are ALL unrecognisable used to pass
+    # while checking nothing: `files` stayed empty, `files - touched`
+    # stayed empty, and the entry counted as verified. Any name that is
+    # not tracked, not on disk, and carries no separator vanished.
+    # Require at least one citable path, so a typo or an invented name is
+    # a failure rather than a silent pass.
+    if not files and not EXCUSE_MARKER.search(desc):
+        unverified.append(
+            f"L{lineno}: {desc[:80]}\n      cites no recognisable repository path"
+        )
+        continue
 
     if not commits:
         unverified.append(f"L{lineno}: {desc[:80]}\n      cites no commit")
