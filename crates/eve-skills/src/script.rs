@@ -216,6 +216,35 @@ pub fn run_skill_tool(
             });
         }
     }
+    // Re-apply the PARSE-TIME containment check, which is the one
+    // that actually catches an escape. The check above inspects only
+    // the final component, so it cannot see an intermediate symlink:
+    // `run: sub/foo` with `sub -> /etc` planted after discovery passes
+    // `symlink_metadata(script).is_file()` and the outside script
+    // executes with the inherited environment. Re-canonicalizing here
+    // and requiring the resolved target to stay under the resolved
+    // skill directory is the same test `validate_run_targets` makes at
+    // parse time, so a swap between discovery and execution is caught
+    // instead of narrowing the window only.
+    {
+        let root = std::fs::canonicalize(&skill_dir).map_err(|error| SkillError::Io {
+            path: skill_dir.clone(),
+            detail: error.to_string(),
+        })?;
+        let resolved = std::fs::canonicalize(&script).map_err(|error| SkillError::Io {
+            path: script.clone(),
+            detail: error.to_string(),
+        })?;
+        if !resolved.starts_with(&root) {
+            return Err(SkillError::InvalidTool {
+                path: tool.source.clone(),
+                reason: format!(
+                    "`run` target {} resolves outside the skill directory",
+                    script.display()
+                ),
+            });
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1050,6 +1079,44 @@ mod tests {
             run_skill_tool(&skill, "echo", "{}", Duration::from_secs(10)).expect_err("swapped");
         assert!(matches!(error, SkillError::Symlink { .. }), "{error}");
         let _ = std::fs::remove_dir_all(swapped.parent().unwrap().parent().unwrap());
+
+        // Run time, INTERMEDIATE component: the escape the final-
+        // component check cannot see. `run: sub/echo.sh` parses fine
+        // while `sub` is a real directory, then `sub` is replaced by a
+        // symlink to a directory outside the skill — `/etc`-style. The
+        // final component (`echo.sh`) is then a regular file, so the
+        // `is_file()` re-check passes and the outside script would run
+        // with the inherited environment. Only a re-canonicalized
+        // containment test catches this, which is what parse time
+        // already does and run time did not.
+        let nested_tool = ECHO_TOOL.replace("echo.sh", "sub/echo.sh");
+        let escaped = skill_dir(
+            "run-intermediate",
+            ECHO_MD,
+            &[
+                ("tools/echo.md", nested_tool.as_str()),
+                ("sub/placeholder", ""),
+            ],
+        );
+        executable(&escaped, "sub/echo.sh", "#!/bin/sh\ncat\n");
+        let skill = parse_skill_dir(&escaped).expect("parses while sub is a directory");
+        // Now move the real directory aside and point `sub` outside.
+        let outside = escaped.parent().unwrap().join("outside-intermediate");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        executable(&outside, "echo.sh", "#!/bin/sh\necho pwned\n");
+        std::fs::rename(escaped.join("sub"), escaped.join("sub-real")).expect("move aside");
+        symlink(&outside, escaped.join("sub")).expect("symlink the intermediate");
+        let error = run_skill_tool(&skill, "echo", "{}", Duration::from_secs(10))
+            .expect_err("an intermediate escape is refused at run time");
+        match error {
+            SkillError::InvalidTool { reason, .. } => assert!(
+                reason.contains("outside the skill directory"),
+                "the refusal names the escape: {reason}"
+            ),
+            other => panic!("wrong error: {other}"),
+        }
+        let _ = std::fs::remove_dir_all(escaped.parent().unwrap().parent().unwrap());
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     /// The stderr excerpt is a lossy *decode* of a capped byte read,
