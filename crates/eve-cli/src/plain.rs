@@ -423,21 +423,37 @@ impl Editor {
             .map(|candidate| display_width(candidate))
             .max()
             .unwrap_or(0);
-        let column = widest + 2;
         // The block's frame costs three columns of the width — the
         // left border, its space and the right border — so the
-        // candidates get the rest. The count is what the operator
-        // reads first: a menu that shows seven names and says
-        // nothing about how many there are looks complete.
-        let columns = ((self.width.saturating_sub(7)) / column.max(1)).max(1);
+        // candidates get the rest, and a column never exceeds that
+        // budget. Without the cap a single long candidate (a path, a
+        // model id) made `column` wider than the terminal and every
+        // row of the block hard-wrapped into a staircase; the fitting
+        // rule this comment describes was never implemented.
+        const FRAME: usize = 3;
+        let budget = self.width.saturating_sub(FRAME).max(1);
+        let column = (widest + 2).min(budget);
+        let columns = (budget / column.max(1)).max(1);
         let shown = (columns * MAX_ROWS).min(all.len());
         let mut content: Vec<String> = all[..shown]
             .chunks(columns)
             .map(|chunk| {
                 let mut row = String::new();
                 for candidate in chunk {
-                    row.push_str(candidate);
-                    for _ in display_width(candidate)..column {
+                    // A candidate wider than its column is clipped to
+                    // it rather than allowed to widen the block; the
+                    // menu is a chooser, and the operator can read the
+                    // rest in the composer once it is inserted.
+                    let mut used = 0;
+                    for ch in candidate.chars() {
+                        let width = display_width(&ch.to_string());
+                        if used + width > column.saturating_sub(0) {
+                            break;
+                        }
+                        used += width;
+                        row.push(ch);
+                    }
+                    for _ in used..column {
                         row.push(' ');
                     }
                 }
@@ -452,21 +468,44 @@ impl Editor {
         let title = format!("commands · {shown} of {}", all.len());
         // The title always has a rule between it and the corner: a
         // title that touches the frame reads as a border that ran out.
+        // The title names the count and can outrun every candidate
+        // once the column is capped, so it is clipped to the budget
+        // rather than allowed to widen the block: `┌ ` + title +
+        // ` ` + `┐` has to fit the terminal too. Clipping here rather
+        // than subtracting from `text_area` is what keeps the
+        // `text_area - title - 1` rule-fill arithmetic from going
+        // negative on a narrow terminal — that subtraction panicked
+        // with an overflow before this.
+        let title: String = {
+            let room = budget.saturating_sub(2).max(1);
+            let mut out = String::new();
+            let mut used = 0;
+            for ch in title.chars() {
+                let width = display_width(&ch.to_string());
+                if used + width > room {
+                    break;
+                }
+                used += width;
+                out.push(ch);
+            }
+            out
+        };
         let text_area = content
             .iter()
             .map(|row| display_width(row))
             .max()
             .unwrap_or(0)
-            .max(display_width(&title) + 1);
+            .max(display_width(&title) + 1)
+            .min(budget.saturating_sub(1));
         let mut rows = Vec::with_capacity(content.len() + 2);
         rows.push(format!(
             "┌ {title} {}┐",
-            "─".repeat(text_area - display_width(&title) - 1)
+            "─".repeat(text_area.saturating_sub(display_width(&title) + 1))
         ));
         for row in &content {
             rows.push(format!(
                 "│ {row}{}│",
-                " ".repeat(text_area - display_width(row))
+                " ".repeat(text_area.saturating_sub(display_width(row)))
             ));
         }
         rows.push(format!("└{}┘", "─".repeat(text_area + 1)));
@@ -1381,6 +1420,45 @@ mod tests {
             "the indented command ran without an error: {:?}",
             String::from_utf8_lossy(&diagnostics)
         );
+    }
+
+    /// The suggestion block never exceeds the terminal width.
+    ///
+    /// `column = widest + 2` had no cap, so one long candidate — a
+    /// path, a model id — made the column wider than the terminal and
+    /// every row of the block hard-wrapped into a staircase: at width
+    /// 80 a 100-column candidate emitted rows that ran off the right
+    /// edge and wrapped their own closing border onto the next line.
+    /// The comment above the arithmetic described a fitting rule the
+    /// code did not implement.
+    #[test]
+    fn the_suggestion_block_fits_the_terminal_width() {
+        // A command candidate is the bare name (the slash is added
+        // when it is inserted), so the long one is a name and the
+        // buffer is a `/` prefix that matches it.
+        let long = format!("edit{}", "z".repeat(100));
+        let context = CompletionContext {
+            commands: vec![
+                crate::complete::Candidate::described(long.clone(), "file"),
+                crate::complete::Candidate::described("help".to_string(), "command"),
+            ],
+            ..CompletionContext::default()
+        };
+        for width in [80usize, 40, 120] {
+            let mut editor = Editor::new(History::load(None));
+            editor.width = width;
+            editor.buffer = "/edit".chars().collect();
+            editor.cursor = editor.buffer.len();
+            let rows = editor.suggestion_rows(&context);
+            assert!(!rows.is_empty(), "the menu opens for a matching prefix");
+            for row in &rows {
+                let measured = display_width(row);
+                assert!(
+                    measured <= width,
+                    "a menu row fits the {width}-column terminal, got {measured}: {row:?}"
+                );
+            }
+        }
     }
 
     fn editor_ctx() -> CompletionContext {
