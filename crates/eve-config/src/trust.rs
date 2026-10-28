@@ -252,8 +252,23 @@ pub(crate) fn atomic_save(path: &Path, text: &str) -> Result<(), TrustError> {
             }
             let mut file = file;
             file.write_all(text.as_bytes())?;
+            // Durable, not merely ordered. `rename` makes the new
+            // contents visible to other processes, but neither the
+            // bytes nor the directory entry are on disk until they are
+            // synced — so a crash or power loss just after `save`
+            // returned could leave the OLD store in place, while the
+            // caller has already been told "stored". Both syncs are
+            // required: the file for its contents, the parent for the
+            // rename that names them. `eve-fs::place_atomic` is the
+            // in-repo model.
+            file.sync_all()?;
             drop(file);
             std::fs::rename(&tmp, path)?;
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::File::open(parent)?.sync_all()?;
+                }
+            }
             Ok(())
         })();
         if write.is_err() {

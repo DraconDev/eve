@@ -593,10 +593,13 @@ fn write_entries(path: &Path, entries: &CredentialEntries) -> Result<(), Credent
     }
     // Atomic placement with secrets never touching loose permissions:
     // the temp is exclusive (`O_EXCL`, pid-qualified against
-    // concurrent stores), chmodded 0600 while still empty, and only
-    // then filled and renamed over the live file. A kill mid-write
+    // concurrent stores), chmodded 0600 while still empty, then
+    // filled, synced, and renamed over the live file. A kill mid-write
     // leaves the previous store intact, never a half file — and a
     // pre-planted symlink errors instead of receiving the secrets.
+    // The syncs are what make that true across a crash or power loss,
+    // not just across an in-process error: without them the rename is
+    // ordered but not durable, and `stored` would be a lie.
     let pid = std::process::id();
     for _ in 0..100 {
         let id = STORE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -626,8 +629,22 @@ fn write_entries(path: &Path, entries: &CredentialEntries) -> Result<(), Credent
             }
             let mut file = file;
             file.write_all(text.as_bytes())?;
+            // Durable, not merely ordered: `rename` publishes the new
+            // contents to other processes, but nothing reaches the
+            // disk until it is synced. Without these two, a crash or
+            // power loss right after `eve login` reported "stored"
+            // could leave the PREVIOUS store in place — the old file,
+            // not a half one, which is why the failure is silent
+            // rather than obvious. The file sync covers the bytes and
+            // the parent sync covers the rename that names them.
+            file.sync_all()?;
             drop(file);
             std::fs::rename(&tmp, path)?;
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::File::open(parent)?.sync_all()?;
+                }
+            }
             Ok(())
         })();
         if write.is_err() {
