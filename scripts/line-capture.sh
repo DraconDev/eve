@@ -175,7 +175,16 @@ rule_row=$(grep -a '│' "$ROOT/card-region.txt" | grep -a '─' | while IFS= re
         *) printf '%s\n' "$row"; break ;;
     esac
 done)
-fact_row=$(grep -a -m1 'model  ' "$ROOT/card-region.txt")
+# The `model` row supplies a label code to subtract from the frame and
+# value codes. Match on the label word plus its gap, not on a pinned
+# inset: the row is `│<inset>model<spaces>value`, so requiring two
+# spaces here silently pinned the old inset and, under `set -e`, made
+# the whole capture die with no message on a correct one-space card.
+fact_row=$(grep -a -m1 -E 'model +' "$ROOT/card-region.txt" || true)
+[ -n "$fact_row" ] || {
+    printf '%s\n' "line-capture: the card has no model row to read its label role from" >&2
+    exit 1
+}
 title_row=$(grep -a -m1 '╭─ eve' "$ROOT/card-region.txt")
 frame_codes=$(printf '%s' "$rule_row" | sgr)
 title_codes=$(printf '%s' "$title_row" | sgr)
@@ -206,13 +215,57 @@ fail() {
 grep -q "╭─ eve" "$OUT/line-restyle-card.txt" ||
     fail "the card has no title in its top border"
 # The inset is however many columns the card spends on padding; the
-# gates below pin the structure (a side border, then the rule or the
-# label column) rather than the exact gap, so a legitimate inset
-# change cannot fail them while a missing rule still does.
+# rule gate pins the structure (a side border, then the rule) rather
+# than the exact gap, so a legitimate inset change cannot fail it
+# while a missing rule still does.
 grep -qE "^│ +──" "$OUT/line-restyle-card.txt" ||
     fail "the card has no hairline rule between the tagline and the facts"
-grep -qE "^│ +model +no provider" "$OUT/line-restyle-card.txt" ||
-    fail "the card's label column is not aligned"
+# Every fact row's value must begin in the SAME column. Measuring the
+# column is the whole point: a regex like `^│ +model +no provider`
+# matches whenever a single space follows the label, so it passes a
+# card whose values start at 8, 9, 10, 11, 12 and 14 — exactly the
+# defect it claims to catch. So each named fact row is located, its
+# label stripped, and the 1-based column of the remaining value
+# recorded; one distinct column is the requirement.
+value_columns() {
+    awk -v labels="$FACT_LABELS" '
+        BEGIN { n = split(labels, want, " ") }
+        /^╭─ / { inside = 1; next }
+        /^╰/   { inside = 0 }
+        !inside { next }
+        {
+            row = $0
+            sub(/^│/, "", row)
+            for (i = 1; i <= n; i++) {
+                label = want[i]
+                if (row !~ ("^ +" label " ")) continue
+                head = row
+                sub("^ +" label " +", "", head)
+                print length(row) - length(head) + 1
+                seen[label] = 1
+            }
+        }
+        END { for (i = 1; i <= n; i++) if (!seen[want[i]]) print "missing:" want[i] }
+    ' "$OUT/line-restyle-card.txt"
+}
+FACT_LABELS="model context commands extensions trust policy keys note"
+columns=$(value_columns)
+# `grep` exits 1 when it matches nothing, and this script runs under
+# `set -eu`, so a bare pipeline in a command substitution would kill
+# the gate silently on the good case — a gate that dies quietly is
+# worse than none, because the silent exit looks like a caught
+# defect. Every derived list here tolerates an empty match.
+missing=$(printf '%s\n' "$columns" | grep -a '^missing:' || true)
+[ -z "$missing" ] || fail "the card lost these fact rows: $(printf '%s' "$missing" | tr '\n' ' ')"
+present=$(printf '%s\n' "$columns" | grep -av '^missing:' || true)
+[ -n "$present" ] || fail "the card produced no fact rows to align"
+nonnumeric=$(printf '%s\n' "$present" | grep -av '^[0-9][0-9]*$' || true)
+[ -z "$nonnumeric" ] ||
+    fail "the card's value columns are not numeric: $(printf '%s' "$nonnumeric" | tr '\n' ' ')"
+distinct=$(printf '%s\n' "$present" | sort -u)
+count=$(printf '%s\n' "$distinct" | wc -l | tr -d ' ')
+[ "$count" -eq 1 ] ||
+    fail "the card's value columns are not aligned (one column expected, got: $(printf '%s' "$distinct" | tr '\n' ' '))"
 grep -q "notice\|note" "$OUT/line-restyle-card.txt" ||
     fail "the card lost its standing notice"
 
