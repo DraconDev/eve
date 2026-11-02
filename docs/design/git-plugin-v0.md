@@ -134,7 +134,15 @@ which also pins that the split is the same for all three verbs).
 | Code   | Meaning                                              |
 | ------ | ---------------------------------------------------- |
 | -32601 | unknown method                                       |
-| -32602 | malformed params (relative repo, bad limit, bad flag, `timeout_ms` out of range) |
+| -32602 | malformed params (bad limit, bad flag, `timeout_ms` out of range) |
+
+`repo` is optional and names the project directory: an absolute path, or
+a path relative to the plugin's working directory (the project the host
+launched it in). Omitted, it defaults to that working directory, so
+`git/status` can be called with no parameters at all. A model is never
+told the absolute path, so the default and the relative form are the only
+spellings it can produce; a path that does not exist is `-32010`
+not-found.
 | -32010 | not-found, two distinguishable causes (see above)     |
 | -32013 | too-large (param over its bound)                     |
 | -32015 | io (spawn/kill/reap failure)                         |

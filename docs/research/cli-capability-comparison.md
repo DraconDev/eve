@@ -1,11 +1,11 @@
 # Eve vs. the other coding CLIs — a capability comparison
 
-Status: current as of **2026-10-22**, against Eve revision `d755451a`
-and the documentation named below. The Eve column's tool-output row was
-checked on 2026-10-22 against the shipped binary in this tree; every
-other cell is from the pass dated 2026-10-20. This compares what a person can
-*do*, not how the code is arranged; the architecture comparison
-already exists in [`harnesses.md`](harnesses.md) and
+Status: competitor documentation was read on 2026-10-20 to 2026-10-23;
+the Eve column was rechecked against the current line CLI on 2026-10-29.
+The fullscreen TUI has since been retired, so no row here describes an
+active fullscreen surface. This compares what a person can *do*, not how
+the code is arranged; the architecture comparison already exists in
+[`harnesses.md`](harnesses.md) and
 [`../design/pi-coding-harness-v0.md`](../design/pi-coding-harness-v0.md).
 
 ## Scope and evidence standard
@@ -15,9 +15,12 @@ not checked. Nothing in the competitor columns is from memory, and no
 competitor was installed or run.
 
 - **Eve** — the shipped binary in this tree and the code behind it.
-  The key set was read from the session's key handler and the line
-  editor, the command set from `crates/eve-cli/src/command_registry.rs`
-  (fifty-seven commands in seven groups, counted on 2026-10-26), the
+  The active key set was read from the line editor in
+  `crates/eve-cli/src/plain.rs`; the command set is the registry in
+  `crates/eve-cli/src/command_registry.rs` (fifty-six commands in seven
+  groups, counted on 2026-10-29). The separately dispatched `eve tui`
+  was not a registry entry, so its retirement does not change this
+  registry count. The
   provider list from `crates/eve-provider/src/shapes.rs` (nineteen
   names: openai, anthropic, gemini, deepseek, xai, groq, mistral,
   openrouter, together, fireworks, cerebras, moonshot, minimax, qwen,
@@ -27,10 +30,10 @@ competitor was installed or run.
   `crates/eve-config/src/discover.rs` (`AGENTS.md`, `CLAUDE.md`,
   `EVE.md`, loaded read-only), and the sandbox ladder from
   `docs/design/exec-sandbox-v0.md`; the surface behaviour was watched
-  on a real pseudo-terminal. The input-experience rows were read
-  against the repo's own parity record
-  ([`../design/pi-terminal-parity.md`](../design/pi-terminal-parity.md)),
-  which says what has shipped and what is still target work. Where a
+  on a real pseudo-terminal. The current input-experience rows were read
+  against the supported line contract
+  ([`../design/plain-cli-v0.md`](../design/plain-cli-v0.md)), not the
+  archived fullscreen parity record. Where a
   row here and that record disagree, the code decides and the record
   is corrected.
 - **Pi** — the locally installed `@earendil-works/pi-coding-agent`
@@ -65,31 +68,26 @@ the provider list - and compares them with the code that produces
 them, so a number or a provider name that has drifted fails the same
 gate. The capability cells were read by hand against the code named
 above, and a capability the code already has is backed by the
-product's own fixtures — the
-`@`-mention expansion by the mention tests in `crates/eve-cli/src/session.rs`,
-the sandbox ladder by `docs/design/exec-sandbox-v0.md`. A cell that
-names a capability without either of those is a claim this document
-makes on its own, and it should be read as one. One capability claim
-is checked mechanically: the chords this document attributes to the
-first paint are compared with the gesture line the surface actually
-prints, so a chord the paint does not name cannot be documented as
-one it names.
+product's own fixtures — the `@`-mention expansion by the mention tests
+in `crates/eve-cli/src/session.rs`, the sandbox ladder by
+`docs/design/exec-sandbox-v0.md`. Other capability cells are source-backed
+review claims, not automated gates.
 
 ## The input experience
 
-This is the part an operator feels first, and it is where the last
-round of work on Eve landed.
+This is the part an operator feels first. Eve's entries describe the
+supported line CLI after the fullscreen renderer's retirement.
 
 | | Eve | Pi | Claude Code | Codex CLI | Aider | OpenCode | Goose |
 |---|---|---|---|---|---|---|---|
-| Terminal TUI | yes | yes | yes | yes | no | yes | yes |
-| Alternate-screen (whole-window) UI | yes | yes | yes | — | no | — | — |
-| Completion list under the caret | yes | yes | — | yes | — | — | — |
-| Completion is fuzzy, not prefix-only | yes | — | — | — | — | — | — |
-| Completion says what each candidate is | yes | — | — | — | — | — | — |
-| Completion offers file paths | yes | — | — | — | — | — | — |
+| Terminal TUI | no | yes | yes | yes | no | yes | yes |
+| Alternate-screen (whole-window) UI | no | yes | yes | — | no | — | — |
+| Completion list under the caret | partial (line CLI shows slash suggestions under the prompt) | yes | — | yes | — | — | — |
+| Completion is fuzzy, not prefix-only | yes (Tab) | — | — | — | — | — | — |
+| Completion says what each candidate is | no | — | — | — | — | — | — |
+| Completion offers file paths | yes (Tab) | — | — | — | — | — | — |
 | Command entry on `/` | yes | yes | yes | yes | — | — | — |
-| Multi-line input | partial | yes | yes | — | yes | yes (`shift+enter`) | yes (`ctrl+j`) |
+| Multi-line input | no | yes | yes | — | yes | yes (`shift+enter`) | yes (`ctrl+j`) |
 | External editor | no | yes (`ctrl+g`) | — | yes (`ctrl+g`) | yes (`/editor`) | — | yes (`GOOSE_PROMPT_EDITOR`) |
 | Word-wise motion and kill | no | yes | yes | partial (`/vim`) | — | no | no |
 | Kill-ring, yank, undo | no | yes | yes | — | — | partial (a prompt stash) | — |
@@ -97,21 +95,20 @@ round of work on Eve landed.
 | Remappable keys | no | yes | yes | yes (`/keymap`) | — | yes (`tui.json`) | partial (the newline key) |
 | `@`-file mentions | yes (`@path` expands on submit) | yes (`@file` as an argument) | yes | yes (`/mention`) | — | — | — |
 | Image input | no | — | yes (`ctrl+v`) | — | yes (`/paste`) | — | — |
-| Shell escapes (`!`) | yes | — | yes | yes | yes (`/run`) | — | — |
-| Tool output in the transcript, collapsed with a key to expand it | yes (`ctrl+t` expands the result in the call's row) | yes (`ctrl+o`) | — | — | — | — | — |
+| Shell escapes (`!`) | no (hard-denied) | — | yes | yes | yes (`/run`) | — | — |
+| Tool output in the transcript, collapsed with a key to expand it | no | yes (`ctrl+o`) | — | — | — | — | — |
 | Transcript search | no | yes (`ctrl+shift+f`) | — | — | — | — | — |
-| Queued follow-up while a turn runs | yes (what the operator types during a run is visible in the composer; `Enter` hands it to a bounded queue that belongs to the running turn — a turn that can carry the message takes it into its next model request, so the model sees it mid-turn, and a turn that ends without one runs it as the next turn; a message past the bound is refused and handed back, a cancelled turn hands the queued messages back to the composer, `Alt+Up` recalls them into the composer without stopping the run, and the queue has its own row above the composer, so a message waiting for the turn is visible rather than invisible — T14 in `../design/pi-terminal-parity.md`) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
-| Shortcut help in the app | no (the first paint names the chords; `ctrl+o` opens the command reference) | yes (`/hotkeys`) | yes (`?`) | — | — | — | — |
+| Queued follow-up while a turn runs | partial (terminal line discipline holds input until the turn settles; no visible queue or mid-turn handoff) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
+| Shortcut help in the app | no | yes (`/hotkeys`) | yes (`?`) | — | — | — | — |
 
-Two things stand out in Eve's column. The **completion list is better
-than the field's**: it ranks by fit rather than by prefix, every
-candidate says what it is, and the descriptions line up in one column
-so the list can be read down. The **composer is worse than the
-field's**: it is a line editor, so there is no word-wise motion, no
-kill-ring, no undo, and no external editor. Claude Code and Pi both
-have all of those; Codex has the external editor and a vim mode.
+Eve's active interface is the line CLI, not a fullscreen transcript.
+Its byte-wise editor provides fuzzy Tab completion, bounded history, and
+a short slash-command suggestion block below the prompt; it does not put
+the list beside a movable caret or show candidate descriptions. The
+composer remains narrower than Pi's and Claude Code's: there is no
+word-wise motion, kill ring, undo, or external editor.
 
-Eve's completion candidates come from the registry's commands and
+The line editor's Tab candidates come from the registry's commands and
 contributed commands, providers, model ids, session ids, named
 checkpoints, theme names, connected MCP servers, and file paths
 (`crates/eve-cli/src/complete.rs`).
@@ -205,56 +202,27 @@ coding session, weighted by how cheap the fix is.
    of these and documents them; Claude Code has the whole emacs set
    (`ctrl+a/e/k/u/w/y`, `alt+b/f/d`, `ctrl+_`); Codex has the external
    editor and a vim mode; Goose has the external editor. *Cost:* the
-   input layer is two places — `crates/eve-cli/src/plain.rs` for the
-   line editor and the session's key handler for the fullscreen one —
-   and the key set is small. *Close it.*
+   input layer is the line editor in `crates/eve-cli/src/plain.rs`, and
+   its fixed key set is small. *Close it.*
 2. **The key set is fixed.** Pi's `keybindings.json`, Codex's `/keymap`
    and Claude Code's custom keybindings all let an operator rebind
-   anything, and Eve has no keymap at all. `eve /hotkeys` lists the
-   *line session's answers* — how to submit, leave, complete, recall,
-   and answer a pending approval or import — and the code says
-   outright that there are no key bindings to list, because the
-   terminal owns line discipline. The fullscreen surface's chords
-   (`ctrl+o`, `ctrl+l`, `ctrl+t`, `tab`, `ctrl+d` and `↑/↓`) are named in its
-   first paint, and `esc` is in the design doc, but neither surface
-   has a printable map. *Cost:* a named-action
-   table, a `keybindings.json` in the agent directory, a printable
-   inventory of the actions, and the dispatch that reads them — pi's
-   `keybindings.json` is the reference, and an empty list disables an
-   action there.
-3. **The masked key prompt is on the wrong surface.** `eve chat` reads
-   the key behind a mask; the default fullscreen surface answers
-   `/login` by pointing at `eve chat`. Pi reads the key inside its
-   terminal application. *Cost:* the fullscreen surface already owns a
-   raw-mode editor; it needs one masked read.
-4. **No shell completion script.** Codex (`codex completion zsh`) and
+   actions, and Eve has no keymap. `eve /hotkeys` describes line-session
+   responses — submit, leave, complete, recall, and answer a pending
+   approval or import — but there is no rebindable-action map. *Cost:*
+   a named-action table, a `keybindings.json` in the agent directory,
+   a printable inventory of the actions, and the dispatch that reads
+   them — pi's `keybindings.json` is the reference, and an empty list
+   disables an action there.
+3. **No shell completion script.** Codex (`codex completion zsh`) and
    Goose (`goose completion bash`) ship one; Eve does not, so `eve
    <tab>` at a shell prompt does nothing. *Cost:* an hour, and the
    cheapest visible win in this list.
-5. **No images, no transcript search, and no picker for `@` mentions.**
-   The mention itself is not a gap: Eve expands `@path` on the submit
-   path and names what it included. What is missing is the picker — the
-   completion list completes a plain path, not the path under an `@` —
-   and images and transcript search are absent altogether. What the
-   operator types during a turn is not lost, on either surface: the
-   fullscreen one holds the keys in its pump and replays them when the
-   turn ends (`crates/eve-cli/src/session.rs`), and the plain one drops
-   its raw-mode guard before the turn, so the terminal's own line
-   discipline holds the line and the loop reads and submits it as the
-   next prompt (`crates/eve-cli/src/plain.rs`). The fullscreen
-   surface's *queue* now ships: what the operator types during a run
-   is visible in the composer, `Enter` hands it to a bounded queue that
-   belongs to the running turn, and a turn that can carry the message
-   takes it into its next model request — so the model sees it
-   mid-turn — while a turn that ends without one runs it as the next
-   turn. A message past the bound is refused and handed back, a
-   cancelled turn hands the queued messages back to the composer, and
-   `Alt+Up` recalls them into the composer so they can be edited
-   without stopping the run, and the queue has a row of its own above
-   the composer saying how many messages are waiting, the chord that
-   takes them back, and the newest one's first line (T14 in
-   `../design/pi-terminal-parity.md`). Each missing item is a real
-   convenience the others have, and each is a feature rather than a fix.
+4. **No images, transcript search, or picker for `@` mentions.** Eve
+   expands `@path` on submit and names what it included, but has no
+   picker for paths under `@`, no image input, and no transcript search.
+   Input typed while a turn runs is held by the terminal line discipline
+   and becomes the next prompt after the turn; there is no visible queue
+   or mid-turn handoff. Each missing item is a feature rather than a fix.
 6. **No hosted surfaces.** No web, desktop, IDE or cloud. That is the
    offline-first thesis and a deliberate non-goal, but it costs reach:
    Claude Code's users work from a phone and a browser, and Codex's
@@ -272,40 +240,29 @@ coding session, weighted by how cheap the fix is.
 
 ## The ranked next moves
 
-1. **A real text editor in the composer** — word-wise motion and kill,
-   a kill-ring, undo, multi-line insert, and `ctrl+g` for the external
-   editor. This is the largest gap to the field, and it is local work.
-2. **Rebindable keys** — the same `keybindings.json` shape pi
-   documents, read from the agent directory, with `eve /hotkeys`
-   printing the effective map.
-3. **A masked key prompt on the fullscreen surface**, so `/login`
-   works where the operator is.
-4. **A shell completion script** for bash, zsh and fish.
-5. **Session forking** to match `/tree` and `/fork`: Eve has a
-   checkpoint ledger and a durable journal, so a branch is a journal
-   boundary rather than a file copy. **Landed**: the turn markers
-   carry a parent pointer, `/tree` shows the turns as a tree, and
-   `/fork <turn>` moves the session's tip without rewriting anything
-   — the abandoned path keeps its turns and is summarised
-   (`docs/design/session-branch-v0.md`). Pi's summary is written by
-   the model; Eve's is a ledger of the journal's own facts, and that
-   is the half still to come.
+1. **A richer text editor** — word-wise motion and kill, a kill ring,
+   undo, multiline insert, and an external editor.
+2. **Rebindable keys** — a `keybindings.json` in the agent directory,
+   with `eve /hotkeys` printing the effective map.
+3. **A shell completion script** for bash, zsh, and fish.
+4. **Images, transcript search, and an `@`-path picker.**
 
-These five are now queue items with contracts of their own, and the
-ranking above has been re-measured against Pi **1.4.0** — the version
-the operator actually runs — in
-[`../reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md),
-which carries seventeen ranked gaps and one queue item each
-(`queueOrder` 17–33). That pass is a capability comparison against Pi
-alone; this one is a field comparison, and the two agree on the head of
-the list.
+The old fullscreen-only masked-key prompt and visible mid-turn queue
+are not current gaps: the supported line CLI masks login input, and
+terminal input typed during a turn becomes the next prompt after it
+settles. The former session-forking item has landed
+(`docs/design/session-branch-v0.md`). The separate Pi 1.4.0 tasklist
+remains a historical capability record; its G4 command inventory was
+rechecked after the line-first cut in
+[`../reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md).
 
 ### Record corrections (Pi 1.4.0, 2026-10-23)
 
 This document's own rule is that *"where a row here and that record
 disagree, the code decides and the record is corrected"*, so the
-corrections are listed rather than folded into the rows above. All of
-them are about Pi's side; the Eve column is unchanged.
+corrections are listed rather than folded into the rows above. These
+2026-10-23 corrections were all about Pi's side; Eve's later line-first
+status update is recorded above.
 
 1. **MCP is in Pi, and the "no built-in MCP" reading is retracted.**
    The Pi column's "yes" is right, but for a newer reason than this

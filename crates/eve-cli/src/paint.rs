@@ -133,7 +133,7 @@ impl Palette {
     /// carrying colours no theme asked for.
     pub(crate) fn defaults() -> Self {
         let mut palette = Self {
-            user: role_from(&[("bold", "true"), ("fg", "lightblue")]),
+            user: role_from(&[("bold", "true"), ("fg", "#2dd4bf")]),
             assistant: role_from(&[("fg", "white")]),
             system: role_from(&[("italic", "true"), ("fg", "gray")]),
             error: role_from(&[("bold", "true"), ("fg", "lightred")]),
@@ -222,13 +222,13 @@ fn role_from(pairs: &[(&str, &str)]) -> Role {
             "underline" if *value == "true" => codes.push("4".to_string()),
             "reverse" if *value == "true" => codes.push("7".to_string()),
             "fg" => {
-                if let Some(code) = color_code(value, false) {
-                    codes.push(code);
+                if let Some(mut found) = foreground_codes(value) {
+                    codes.append(&mut found);
                 }
             }
             "bg" => {
-                if let Some(code) = color_code(value, true) {
-                    background = Some(code);
+                if let Some(found) = background_codes(value) {
+                    background = Some(found.join(";"));
                 }
             }
             _ => {}
@@ -237,8 +237,69 @@ fn role_from(pairs: &[(&str, &str)]) -> Role {
     Role { codes, background }
 }
 
+/// A theme colour as the SGR parameters that paint it.
+///
+/// A `#rrggbb` colour is painted exactly, as a 24-bit foreground, so
+/// a theme states the colour it means and the terminal shows that
+/// colour rather than the nearest of its sixteen. The named colours
+/// are the palette slots, and a terminal's palette is the terminal's
+/// own business: on the Rose Pine ground the cyan slot is a rose, so
+/// a theme that asked for "cyan" got a rose. The exact colour is the
+/// only way to ask for teal and get teal.
+fn foreground_codes(value: &str) -> Option<Vec<String>> {
+    if let Some(rgb) = hex_triplet(value) {
+        return Some(vec![
+            "38".to_string(),
+            "2".to_string(),
+            rgb[0].to_string(),
+            rgb[1].to_string(),
+            rgb[2].to_string(),
+        ]);
+    }
+    color_code(value, false).map(|code| vec![code])
+}
+
+/// The same, for a background: a `#rrggbb` colour is painted exactly,
+/// and a named colour is the palette slot plus ten.
+fn background_codes(value: &str) -> Option<Vec<String>> {
+    if let Some(rgb) = hex_triplet(value) {
+        return Some(vec![
+            "48".to_string(),
+            "2".to_string(),
+            rgb[0].to_string(),
+            rgb[1].to_string(),
+            rgb[2].to_string(),
+        ]);
+    }
+    color_code(value, true).map(|code| vec![code])
+}
+
+/// A `#rrggbb` colour as its three decimal components. A value that is
+/// not exactly six hex digits is not a colour, and the named-colour
+/// path is tried instead.
+fn hex_triplet(value: &str) -> Option<[u32; 3]> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u32; 3];
+    for (index, chunk) in hex.as_bytes().chunks(2).enumerate() {
+        let text = std::str::from_utf8(chunk).ok()?;
+        out[index] = u32::from_str_radix(text, 16).ok()?;
+    }
+    Some(out)
+}
+
 /// Named theme color to its ANSI code; `reset` is the terminal
 /// default. Names fold case and separators, as the grammar allows.
+///
+/// `teal` and `lightteal` are the palette slots a dark theme's primary
+/// accent uses: a terminal has sixteen named colours, and on the dark
+/// grounds these themes are for, the cyan slot is the one that renders
+/// as teal. They are names for the cyan codes, not extra colours — the
+/// bright slot in particular is whatever the terminal's palette makes
+/// of it, so a theme that wants a stable teal asks for the standard
+/// one.
 fn color_code(name: &str, background: bool) -> Option<String> {
     let normalized = name.to_ascii_lowercase().replace(['-', '_', ' '], "");
     let foreground: u32 = match normalized.as_str() {
@@ -249,7 +310,7 @@ fn color_code(name: &str, background: bool) -> Option<String> {
         "yellow" => 33,
         "blue" => 34,
         "magenta" => 35,
-        "cyan" => 36,
+        "cyan" | "teal" => 36,
         "white" => 37,
         "gray" | "grey" | "darkgray" | "darkgrey" => 90,
         "lightred" => 91,
@@ -257,7 +318,7 @@ fn color_code(name: &str, background: bool) -> Option<String> {
         "lightyellow" => 93,
         "lightblue" => 94,
         "lightmagenta" => 95,
-        "lightcyan" => 96,
+        "lightcyan" | "lightteal" => 96,
         _ => return None,
     };
     let code = if background && foreground != 39 {
@@ -436,20 +497,70 @@ mod tests {
     }
 
     #[test]
-    fn the_fresh_default_uses_github_dark_semantic_colors() {
+    fn the_fresh_default_is_dark_semantic_with_a_teal_accent() {
         let palette = Palette::defaults();
-        assert_eq!(palette.user.wrap("you"), "\u{1b}[1;94myou\u{1b}[0m");
+        assert_eq!(
+            palette.user.wrap("you"),
+            "\u{1b}[1;38;2;45;212;191myou\u{1b}[0m"
+        );
         assert_eq!(palette.assistant.wrap("eve"), "\u{1b}[37meve\u{1b}[0m");
         assert_eq!(palette.system.wrap("notice"), "\u{1b}[3;90mnotice\u{1b}[0m");
         assert_eq!(
             palette.card_title.wrap("eve 0.1.0"),
-            "\u{1b}[1;94meve 0.1.0\u{1b}[0m"
+            "\u{1b}[1;38;2;45;212;191meve 0.1.0\u{1b}[0m"
         );
-        assert_eq!(palette.card_label.wrap("model"), "\u{1b}[94mmodel\u{1b}[0m");
+        assert_eq!(
+            palette.card_label.wrap("model"),
+            "\u{1b}[38;2;45;212;191mmodel\u{1b}[0m"
+        );
         assert_eq!(
             palette.card_value.wrap("local"),
             "\u{1b}[1;37mlocal\u{1b}[0m"
         );
+    }
+
+    /// The teal names are the cyan slot and its bright twin, so a
+    /// theme can say what it means and get the code it expects.
+    #[test]
+    fn the_teal_names_are_the_cyan_slot() {
+        let roles = parse_roles(
+            "user = { fg = \"teal\" }\nassistant = { fg = \"lightteal\" }\nerror = { fg = \"teal\", bg = \"teal\" }\n",
+        );
+        let mut palette = Palette::defaults();
+        palette.apply(&roles);
+        assert_eq!(palette.user.wrap("x"), "\u{1b}[36mx\u{1b}[0m");
+        assert_eq!(palette.assistant.wrap("x"), "\u{1b}[96mx\u{1b}[0m");
+        assert_eq!(palette.error.wrap("x"), "\u{1b}[36;46mx\u{1b}[0m");
+    }
+
+    /// An exact colour is painted exactly: a theme that asks for a
+    /// hex triplet gets that colour, not the terminal's nearest
+    /// palette slot. On a ground whose cyan slot is a rose, that is
+    /// the difference between asking for teal and getting teal.
+    #[test]
+    fn a_hex_colour_is_painted_exactly() {
+        let roles = parse_roles(
+            "user = { bold = true, fg = \"#2dd4bf\" }\nerror = { fg = \"#112233\", bg = \"#445566\" }\n",
+        );
+        let mut palette = Palette::defaults();
+        palette.apply(&roles);
+        assert_eq!(
+            palette.user.wrap("x"),
+            "\u{1b}[1;38;2;45;212;191mx\u{1b}[0m",
+            "the foreground is the exact colour"
+        );
+        assert_eq!(
+            palette.error.wrap("x"),
+            "\u{1b}[38;2;17;34;51;48;2;68;85;102mx\u{1b}[0m",
+            "the background is the exact colour too"
+        );
+        // A value that only looks like a colour is not one: it falls
+        // back to the named-colour path, which refuses it, so the
+        // role carries no colour rather than a wrong one.
+        let roles = parse_roles("user = { fg = \"#12345\" }\n");
+        let mut palette = Palette::defaults();
+        palette.apply(&roles);
+        assert_eq!(palette.user.wrap("x"), "x");
     }
 
     #[test]

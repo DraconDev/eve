@@ -21,21 +21,16 @@ compatibility profile over the existing ABI-v0 `dist/loadout/default.json`
 bundle; it is strictly preflighted and transactionally activated, then
 its active catalog feeds the provider schema adapter and the existing
 `AgentLoop` approval/executor/journal/replay/usage path. One typed command
-registry now serves both `eve` argv and interactive slash commands.
-The command palette, deterministic projection states, and local-only
-plugin activation bridge are specified in
-`docs/design/pi-command-platform-v0.md` and covered by the
-`eve-cli` seams rather than a parallel runtime. The fullscreen terminal surface
-is back by an explicit product decision per
-`docs/design/tui-revival-v0.md`: `eve tui` opens it, with a completion
-list under the caret whose candidates are ranked by
-fit and say what they are. The plain line loop keeps the bytes it has
-always owned (a pipe, a redirect, a script, `eve chat` by name, and a
-bare `eve` on a terminal), and
-the pre-retirement driver stays reference source under `archive/tui/`.
-`eve exec` remains reachable by name. The local
-web workbench's `eve web` surface was retired on 2026-Q? per
-`docs/design/web-retirement.md`.
+registry serves `eve` argv and interactive slash commands. The supported
+human interface is the line CLI: `eve chat` and bare `eve` run the same
+prompt loop, while `eve exec` is the pipe-safe one-shot path.
+
+The fullscreen renderer and its CLI driver were retired on 2026-10-29;
+source, tests, captures, and TUI-specific design artifacts are preserved
+under `archive/tui/retirement-20261029/` with pre-cut provenance. The
+frozen `FrontendKind::Tui` v2 tag remains for compatibility fixtures only.
+The local web workbench was retired earlier; neither old UI is a supported
+surface. See `docs/design/plain-cli-v0.md` for current CLI behavior.
 
 The current slice deliberately ends at a durable provider response plus
 complete, approved tool plans; provider follow-up turns, LSP/DAP, remote
@@ -51,76 +46,14 @@ sandboxed. The next phases are:
 3. **Resource trust and discovery:** extend the explicit project-trust
    seam to repo-local skills/templates/plugins, then add scoped recursive
    `AGENTS.md` discovery.
-4. **UX depth:** the fullscreen surface is back
-   (`docs/design/tui-revival-v0.md`) and now says what the run is
-   doing: a live line above the composer carries the phase and what it
-   acts on, a tool row names what the call acted on and why it failed,
-   and the approval question reads in words instead of JSON
-   (`docs/reviews/tui-visibility-review.md`). The live line carries a
-   clock now: the provider's read yields on a short poll interval
-   instead of blocking out the idle deadline, and the supervisor's
-   response wait yields the same way, so a silent provider or a slow
-   call costs the surface a repaint and not a frozen frame, and the
-   border's marker moves while the model thinks or a child works
-   (`docs/design/provider-v0.md`, "the read yields";
-   `docs/design/subprocess-supervision-v0.md`, "the wait yields"). A
-   call that asks for it can now be stopped: the wait asks the caller
-   on every poll, so Escape reaches the call the operator is looking
-   at instead of landing on whatever is pending after it. The calls
-   themselves are in the conversation now: a call joins the transcript
-   as a row carrying the tool's name and its arguments, one row per
-   call, and the strip keeps the settled summary
-   (`docs/design/tui-revival-v0.md`, "the call in the conversation").
-   The row carries what came back, too: the result is collapsed behind
-   a marker that says how many lines are hidden and which key shows
-   them, and `Ctrl+T` expands every result at once. The result is the
-   call's rather than the assistant's, and the line surface's reply
-   falls back to it, so the pipe's bytes do not move.
-   The operator's own message is a block too: it is painted on a field
-   that reaches the right margin, so a long message is a region rather
-   than a wall of tagged text, and the two speakers are told apart by
-   shape rather than by colour — at a monochrome terminal as well, where
-   the shipped theme's reversal carries what a background cannot
-   (`docs/design/tui-revival-v0.md`, "the operator's message").
-   And the border says how long the phase has been running: the
-   elapsed time is the frame's own reading of it, pushed in by the
-   driver that owns the clock, so the number on the screen and the
-   number the frame holds cannot disagree. It moves once a second, so a
-   row that is working says so without flickering
-   (`docs/design/tui-revival-v0.md`, "the run's live state").
-   The surface ships a fifth theme now: a GitHub-inspired dark
-   high-contrast one, with the palette's own accents for the roles
-   that mean something — the operator's own words wear the accent
-   blue, a call in flight wears it too, one that finished wears the
-   success green, one that failed the danger red, and the frame's
-   furniture stays GitHub's muted grey. Nothing in it is painted a mid
-   grey: the one field that repeats, the operator's own message, sits
-   on GitHub's inset canvas — a step below the page — where a grey
-   slab would have put the frame's dullest colour on the row the
-   operator reads most. The default now uses this dark semantic palette
-   too; `/styles github-dark` remains an explicit named switch, and
-   every role it names is the one the operator sees.
-   And the transcript stopped quoting the provider's envelope: the
-   echo fallback answers with the operator's own request, not with
-   the `<project-docs>` markup and the project's `AGENTS.md` that
-   Eve puts in the request — those are the model's context, not the
-   operator's words, and a resumed session replays them clean too
-   (`docs/design/project-docs-v0.md`).
-   And the strip has grown a second line: it says where the session is
-   and what it has spent — the folder, the branch, the session's name,
-   the tokens so far, the cost and the context's fill against the
-   model's window — while the identity line stays the strip's bottom
-   row, so the model stays rightmost where it was. An unknown fact
-   leaves no label behind, and a narrow strip drops whole fields: the
-   spend goes before the place does
-   (`docs/design/tui-revival-v0.md`, "the strip's two lines").
-   The next work
-   is the reference implementation's remaining conveniences over the same
-   terminal-neutral model — a word-wise editor, the `ctrl+g` external
-   editor, per-command argument descriptions, and a history that
-   survives the surface. The line loop, help, and headless contracts
-   stay stable. The web contract is retired with the workbench
-   (`docs/design/web-retirement.md`).
+4. **UX depth:** the fullscreen renderer shipped live status, tool
+   rows, approvals, completion, themes, and transcript presentation, then
+   was retired in 2026-10. Its implementation and evidence remain in
+   `archive/tui/retirement-20261029/`; those achievements are historical,
+   not current product behavior or active acceptance gates. Future UX work
+   targets the line CLI and must preserve its prompt/result and pipe-safe
+   contracts (`docs/design/plain-cli-v0.md`). The local web contract is
+   retired as well (`docs/design/web-retirement.md`).
 5. **Orchestration:** bounded background tasks, fresh-context review,
    and session-owned goal/checkpoint workflows over the existing journal.
 
@@ -158,31 +91,27 @@ closing the chat gap.
 
 [`docs/research/cli-capability-comparison.md`](../research/cli-capability-comparison.md)
 compares Eve against pi, Claude Code, Codex CLI, Aider, OpenCode and
-Goose, from each project's own documentation, and the summary is
-short: **Eve's completion list is ahead of the field's, and Eve's
-composer is behind it.**
+Goose, from each project's own documentation. The current line CLI has
+fuzzy Tab completion and bounded history, but is not a fullscreen
+transcript UI and does not have the field's full editor conveniences.
 
 - Ahead: the journal under everything (replay, resume, export, audit
   and the cost ledger read one record), one command registry for both
-  surfaces, a frozen plugin ABI with a conformance runner, an
-  offline-first build with no distribution, and honesty about what
-  the harness is not.
-- Behind, in order of how often an operator meets it: the composer is
-  a line editor (no word-wise motion, no kill-ring, no undo, no
-  external editor — pi and Claude Code have all of them); the key set
-  is fixed (pi, Codex and Claude Code all let it be rebound); the
-  masked key prompt is on the line surface rather than the default
-  one; and there are no images, transcript search or queued
-  follow-ups, nor a picker for the `@` mentions the session already
-  expands on submit.
+  command surfaces, a frozen plugin ABI with a conformance runner, an
+  offline-first build with no distribution, and honesty about what the
+  harness is not.
+- Behind: the composer is a line editor (no word-wise motion, kill ring,
+  undo, or external editor); the key set is fixed; there are no images,
+  transcript search, visible mid-turn queue, shell completion script,
+  or picker for `@` mentions, which are expanded on submit.
 - Deliberately not: hosted surfaces (web, desktop, IDE, cloud) and a
   long provider list. The offline-first thesis is the point.
 
-The next moves, in the order the comparison ranks them: a real text
-editor in the composer; rebindable keys read from an agent-directory
-`keybindings.json`; a masked key prompt on the fullscreen surface; a
-shell completion script; and session forking, which for Eve is a
-journal boundary rather than a file copy.
+The remaining UX opportunities are a richer editor, rebindable keys,
+a shell completion script, images/transcript search, and an `@`-path
+picker. The former fullscreen-only masked-key prompt is not a gap: the
+line CLI masks login input. Session branching has landed as a journal
+boundary rather than a file copy.
 
 ### The gap to Pi, measured against the version that runs
 
@@ -191,9 +120,9 @@ against a **field**. Since then the gap to Pi itself has been measured
 against the Pi the operator actually runs — **1.4.0**
 (`pi --version`) — in
 [`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md).
-It carries seventeen ranked gaps and **one queue item each**
-(`queueOrder` 17–33, behind the TUI audit's nine). Three findings
-change the picture:
+It carries seventeen ranked historical gaps; TUI-only references are
+not current shipped behavior or active work. Three findings change the
+picture:
 
 - **The gap to Pi is wider than the September record says.** Pi 1.4.0
   registers **90** rebindable key actions (47 `tui.*`, 43 `app.*`),
@@ -270,18 +199,13 @@ fix, and the tasklist has been re-ranked to match:
    `eve/<name>` branch, and merges the work back — safely, or not at all. The
    pool's workers are scripted fixtures that never touch a repository, so they
    have nothing to isolate yet.
-5. **A separated draft** — what the operator types while a run works
-   is visible while they type it, and `Enter` hands it to a bounded
-   queue that belongs to the running turn. A message past the bound is
-   refused and handed back; a cancelled turn hands the queued messages
-   back to the composer. When the turn can carry the message — a
-   follow-up chain is alive — the message rides that turn's next model
-   request and the model sees it mid-turn: **steering**. A turn that
-   ends without carrying it runs the message as the next turn, which
-   is the follow-up. `Alt+Up` **recalls** the queued messages into the
-   composer so they can be edited and sent again, without stopping the
-   run.
-   (`docs/design/pi-terminal-parity.md`, T14.)
+5. **Former fullscreen separated-draft queue (retired):** the archived
+   TUI showed and edited a bounded queue while a turn ran (T14, preserved
+   under `../archive/tui/retirement-20261029/docs/design/pi-terminal-parity.md`).
+   The supported line CLI has no visible composer queue: terminal input
+   typed during a turn becomes the next prompt after the current turn
+   settles. External `eve steer` remains a separate prompt inbox, not a
+   substitute for a visible local queue.
 6. **A supervisor that can speak** — the write side of the tower. The
    session's own queue lives in the session's memory, so a supervisor in
    another shell could watch a run but never say anything to it. Shipped:

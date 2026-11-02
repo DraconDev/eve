@@ -37,7 +37,6 @@ mod share;
 mod steer;
 mod stop;
 mod summary;
-mod tui;
 mod turn;
 mod worktree;
 
@@ -99,10 +98,10 @@ fn usage() -> ! {
     eprintln!("       eve cmd --dir <session-root> --session <id> <command>");
     eprintln!("       eve worktree <add|list|merge|remove> [--project <dir>] [--name <name>]");
     eprintln!("       eve queue status [session-root] [--name <queue>] [--json]");
-    eprintln!("With no subcommand, eve runs the plain prompt loop; `eve chat` is that same");
-    eprintln!("loop by name, `eve tui` is the fullscreen terminal surface, and `eve exec`");
-    eprintln!("runs one-shot turns in a pipe. `eve web` is retired; the browser");
-    eprintln!("workbench is gone, so the command prints that notice and exits 2.");
+    eprintln!("With no subcommand, eve runs the line-oriented prompt loop; `eve chat` is the same");
+    eprintln!("loop by name, and `eve exec` runs one pipe-safe one-shot turn.");
+    eprintln!("`eve web` is retired; the browser workbench is gone, so the command");
+    eprintln!("prints that notice and exits 2.");
     std::process::exit(2);
 }
 
@@ -150,23 +149,10 @@ fn main() {
             // is ever emitted — so the default never needs to know
             // which one it landed on.
             //
-            // The fullscreen surface is `eve tui` by name. A default
-            // that hijacked the terminal would take the operator's
-            // scrollback with it, and the plain loop's own bytes are
-            // the ones a script, a pipe and a redirect have always
-            // owned.
+            // The line loop owns every invocation, including a real
+            // terminal: scripts, pipes and redirects keep the same
+            // prompt/result contract with no fullscreen branch.
             run_plain(root);
-        }
-        CommandId::Tui => {
-            // `eve tui [session-root]`: the fullscreen terminal
-            // surface, by name. The same surface bare `eve` opens on
-            // a terminal; the name stays for the operator who wants
-            // it without changing what a bare `eve` means.
-            let (dir, extra) = (args.next(), args.next());
-            if extra.is_some() {
-                usage();
-            }
-            run_tui(Path::new(&dir.unwrap_or_else(|| ".eve-chat".to_string())));
         }
         CommandId::Exec => {
             // `eve exec [root] [--sandbox LEVEL] [--] prompt words...`:
@@ -1750,8 +1736,8 @@ fn run_headless(root: &Path, session: Option<&str>, require_history: bool) {
     use eve_core::segments::{AdmissionConfig, SegmentConfig};
     use eve_core::{BranchId, SessionId};
     use eve_loop::{
-        AgentLoop, ExecutorCtx, LoopConfig, Provider, ProviderEvent, RunOutcome, ToolError,
-        ToolExecutor,
+        AgentLoop, ExecutorCtx, LoopConfig, Provider, ProviderEvent, RunOutcome, SessionPhase,
+        ToolError, ToolExecutor,
     };
     use eve_plugin_api::approval::{
         ApprovalPolicy, ParamField, ParamKind, ParamSchema, PolicyRule, ToolCatalog, ToolDescriptor,
@@ -1911,10 +1897,33 @@ fn run_headless(root: &Path, session: Option<&str>, require_history: bool) {
         eprintln!("loop open failed: {error}");
         std::process::exit(1);
     });
-    let report = agent_loop.run(0).unwrap_or_else(|error| {
-        eprintln!("loop run failed: {error}");
-        std::process::exit(1);
-    });
+    agent_loop
+        .append_session_phase(SessionPhase::Running)
+        .unwrap_or_else(|error| {
+            eprintln!("could not journal session start: {error}");
+            std::process::exit(1);
+        });
+    let report = match agent_loop.run(0) {
+        Ok(report) => report,
+        Err(error) => {
+            if let Err(phase_error) = agent_loop.append_session_phase(SessionPhase::Failed) {
+                eprintln!("could not journal failed session phase: {phase_error}");
+            }
+            eprintln!("loop run failed: {error}");
+            std::process::exit(1);
+        }
+    };
+    let terminal = if report.outcome == Some(RunOutcome::Completed) {
+        SessionPhase::Done
+    } else {
+        SessionPhase::Failed
+    };
+    agent_loop
+        .append_session_phase(terminal)
+        .unwrap_or_else(|error| {
+            eprintln!("could not journal terminal session phase: {error}");
+            std::process::exit(1);
+        });
     drop(agent_loop);
     println!(
         "outcome={:?} turns={} settled={} failed={} unknown={} denied={}",
@@ -1942,22 +1951,32 @@ fn run_headless(root: &Path, session: Option<&str>, require_history: bool) {
     });
     let kinds: Vec<&str> = replay.events.iter().map(|event| event.kind).collect();
     println!("replayed={} kinds={kinds:?}", replay.events.len());
-    // The script is fixed, so each run appends the same five facts: a
-    // fresh `run` replays 5, a `resume` onto one prior run replays 10.
-    // The binary fails rather than printing a wrong history as success.
+    // The script and its host phases are fixed: every run appends a
+    // RUNNING fact, the five loop facts, and a terminal phase.
+    //
+    // What this checks is the run's *own* events, not the whole journal:
+    // comparing the entire replay to two copies of the script meant
+    // `eve resume` could only ever resume a journal it had written
+    // itself, and refused every session a real `eve chat` had produced —
+    // the one thing a resume is for. The tail of the replay is this
+    // run's script; anything before it is the history being resumed.
     let script = [
+        "custom",
         "message",
         "call-admitted",
         "message",
         "call-settled",
         "custom",
+        "custom",
     ];
-    let expected: Vec<&str> = if require_history {
-        script.iter().chain(script.iter()).copied().collect()
+    let tail: Vec<&str> = if kinds.len() >= script.len() {
+        kinds[kinds.len() - script.len()..].to_vec()
     } else {
-        script.to_vec()
+        kinds.clone()
     };
-    if kinds != expected || replay.truncated {
+    let fresh = !require_history && kinds.len() == script.len();
+    let resumed = require_history && kinds.len() > script.len();
+    if !(fresh || resumed) || tail != script || replay.truncated {
         eprintln!("replay mismatch: {kinds:?}");
         std::process::exit(1);
     }
@@ -2204,62 +2223,6 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
     select_live_provider(ready, &failures)
 }
 
-/// The fullscreen terminal surface: a person at a terminal gets the
-/// whole screen, the completion list under the caret, and the chords
-/// their hands already know.
-///
-/// `eve tui [session-root]` opens it by name. A bare `eve` is the
-/// plain prompt loop on every surface, so the fullscreen one is
-/// something the operator asks for. A pipe, a redirect, or a script
-/// keeps the plain line contract exactly — that path never touches a
-/// terminal crate, and this one never sees a byte of a pipe.
-///
-/// The session, its journal and its provider live behind
-/// `ChatSession`; the frame is drawn from the same view model the
-/// plain surface prints.
-fn run_tui(root: &Path) {
-    use std::io::IsTerminal;
-    // The keyboard comes from stdin and the screen goes to stdout, so
-    // both have to be terminals. A stdout that is a file or a pipe
-    // would receive the frames as escape sequences, and the plain
-    // contract is that a redirected stream never sees one.
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        // A terminal surface needs a terminal. A pipe that asked for
-        // it gets the plain loop instead of a frame it cannot draw.
-        eprintln!(
-            "eve: the terminal surface needs a terminal; use `eve chat` for the plain \
-             prompt loop, or `eve exec` for a one-shot turn"
-        );
-        std::process::exit(2);
-    }
-    std::fs::create_dir_all(root).unwrap_or_else(|error| {
-        eprintln!("cannot create session root {}: {error}", root.display());
-        std::process::exit(1);
-    });
-    let live = discover_live(Some(root)).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        std::process::exit(1);
-    });
-    let regular = session::ChatSession::read_tui_mode().0;
-    let mut chat = if regular {
-        session::ChatSession::open_regular(root, live)
-    } else {
-        session::ChatSession::open_fullscreen(root, live)
-    }
-    .unwrap_or_else(|error| {
-        eprintln!("{error}");
-        std::process::exit(1);
-    });
-    match tui::run(&mut chat) {
-        Ok(true) => {}
-        Ok(false) => std::process::exit(1),
-        Err(error) => {
-            eprintln!("eve: {}", plain::printable(&error));
-            std::process::exit(1);
-        }
-    }
-}
-
 /// Non-interactive single turn for CI: opens the session, applies
 /// the sandbox level, runs one prompt headless, prints the reply.
 /// Exit 0: turn completed. Exit 1: turn refused or failed (reason
@@ -2335,7 +2298,6 @@ fn run_exec(root: &Path, level: session::SandboxLevel, prompt: &str) {
         std::process::exit(1);
     });
     chat.set_sandbox(level);
-    chat.authorize_shell_for_exec();
     match chat.exec_turn(prompt) {
         Ok(reply) => println!("{reply}"),
         Err(reason) => {

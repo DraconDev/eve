@@ -22,9 +22,9 @@ argv / interactive command registry
 ```
 
 The durable `AgentLoop` remains authoritative for turn admission, tool
-approval, journaling, replay, and usage. The local web/RPC and headless
-`exec` surfaces both submit through `ChatSession`; the web adapter
-projects plain view-model data and performs no independent runtime I/O.
+approval, journaling, replay, and usage. Bare `eve` and `eve chat` use
+the line adapter through `ChatSession`; headless `eve exec` uses the same
+execution path for one-shot turns. The former web/RPC workbench is retired.
 
 ## The `coding` loadout
 
@@ -64,11 +64,11 @@ ambient user authority and are not sandboxed.
 
 ## Commands and terminal shell
 
-The canonical taxonomy, palette state model, help metadata, cross-surface
-errors, and headless/CLI/web evidence are specified in
-`docs/design/pi-command-platform-v0.md`. One typed registry resolves both
-`eve` argv and interactive slash input while established leaf parsers keep
-ownership of argument tails. The web/RPC and headless projections share
+The historical taxonomy and help metadata are recorded in
+`docs/design/pi-command-platform-v0.md`; the active line prompt/exec
+contract is `docs/design/plain-cli-v0.md`. One typed registry resolves
+`eve` argv and interactive slash input while established leaf parsers
+keep ownership of argument tails. The line and headless surfaces share
 that registry; neither becomes a second dispatcher or I/O path.
 
 `/loadout`, `/tools`, and `/status` sit alongside the established model,
@@ -86,14 +86,16 @@ successful attempt is published only when the finish reason is
 are bounded JSON objects, and IDs are unique. Partial state is discarded
 on every retry. Model-originated calls retain provider call IDs and enter
 the same approval gate, supervisor, executor, journal, replay, and usage
-paths as user-initiated calls. Destructive loadout operations ask by
-default, and `exec` fails rather than hanging on an unresolved `Ask`.
-The host `tool/edit` exception used by `/edit` is not inherited by a
-model-originated edit: provider-authored `tool/edit` calls are prompted
-even when the ordinary policy is `Allow`. Other destructive loadout
-operations follow the configured policy, so an explicit headless
-`policy.destructive_ask = false` remains an operator choice; an `Ask`
-still reaches the interactive seam.
+paths as user-initiated calls. The production CLI default allows valid
+catalog calls except the immutable exact-name hard denies `tool/shell`
+and `bash/run`; user/project `policy.deny_tools` entries add exact
+denials and never grant. No destructive-name classification or
+shell-argument pattern filter changes that default. Model-authored
+`tool/edit` calls follow the same default and are allowed unless an
+explicit `Ask`, `Deny`, or exact hard denial applies. A direct `!command`
+is also a `tool/shell` call and is hard-denied, including in
+`eve exec`; an Ask-ruled non-hard-denied call prints and waits in the
+line CLI, while headless `exec` fails closed rather than hanging.
 
 A deliberately unresolved follow-up model turn is outside this first
 slice: provider response text and usage are journaled before dispatch,
@@ -104,14 +106,16 @@ contract without changing the existing loop or journal ABI.
 
 ## Safety boundary
 
-Ordinary tools are YOLO-by-default in a trusted project. Project trust
-is an explicit seam for repository-local docs/assets. The executable
-default loadout policy pins `tool/shell` to Ask while the ordinary policy
-is Allow; configured destructive policy can also cover filesystem and
-other classified operations. Command trust/destructive markers explain
-that path but never replace it. Subprocess plugins retain ambient user
-authority and are not sandboxed. Users should run untrusted plugins or
-repositories in a separate container, VM, or equivalent environment.
+The mutable CLI approval default is Allow, independent of project
+trust. The immutable hard-deny set is `tool/shell` and `bash/run`, with
+additional exact names supplied only through `policy.deny_tools`; a
+configuration or per-tool Allow cannot release those names. The setting
+matches tool names only and never inspects command arguments. Project
+trust remains an explicit seam for repository-local docs/assets, while
+command trust/destructive markers remain discoverability metadata.
+Subprocess plugins retain ambient user authority and are not sandboxed.
+Users should run untrusted plugins or repositories in a separate
+container, VM, or equivalent environment.
 
 ## Verification and rollout
 

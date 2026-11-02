@@ -419,33 +419,28 @@ fn mode_behavior() {
         !matches!(headless, ModeView::Rows(_)),
         "headless absence is explicit"
     );
-    // Terminal: rows, byte-identical to the RPC projection.
-    //
-    // `Tui` is folded into the same arm as `Rpc` in `Registry::render`,
-    // so without this the new kind would be proven only by the compiler:
-    // a future edit that moved it to `Null` — plausible, since "headless
-    // gets absence" invites "every non-RPC kind gets absence" — would
-    // blank the terminal surface and stay green. The assertion is
-    // equality with the RPC rows, not a length check, so a terminal
-    // projection that drifted from the surface it mirrors would also
-    // fail here.
+    // Frozen TUI compatibility tag: rows, byte-identical to the RPC
+    // projection. `Tui` shares the `Rpc` arm in `Registry::render`, so
+    // without this test a future edit could change the v2 projection
+    // while all active consumers stay green. Equality pins the full
+    // compatibility shape, not just the row count.
     let tui = registry.render(FrontendKind::Tui);
     assert_eq!(tui.version(), UI_SCHEMA_VERSION);
     let ModeView::Rows(tui_rows) = tui else {
-        panic!("the terminal surface renders rows, not absence");
+        panic!("the frozen TUI kind renders rows, not absence");
     };
     assert_eq!(
         tui_rows, rows,
-        "the terminal surface projects the same rows as the web surface"
+        "the TUI compatibility projection matches the RPC projection"
     );
-    // And the distinction the match encodes is exactly one: absence is
-    // for the kind with nothing to draw into, not for "not RPC".
+    // And the frozen distinction remains exact: absence is reserved for
+    // headless, not for every kind other than RPC.
     assert_eq!(
         [FrontendKind::Rpc, FrontendKind::Tui]
             .iter()
             .all(|k| matches!(registry.render(*k), ModeView::Rows(_))),
         true,
-        "rows for every drawing surface"
+        "rows for the RPC and TUI compatibility kinds"
     );
     assert_eq!(
         registry.render(FrontendKind::Headless),

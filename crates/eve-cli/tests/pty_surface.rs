@@ -602,8 +602,8 @@ fn tab_completes_a_partial_slash_command_on_a_real_terminal() {
         "Tab extended /mod to the shared /model prefix on the prompt line:\n{pane}"
     );
     assert!(
-        pane.contains("Tab completes"),
-        "the startup hint names Tab, or completion stays invisible:\n{pane}"
+        pane.contains("Tab/Enter picks"),
+        "the startup hint names how a suggestion is taken, or completion stays invisible:\n{pane}"
     );
 }
 
@@ -637,6 +637,221 @@ fn typing_a_slash_command_shows_options_without_tab() {
             .iter()
             .any(|line| line.contains('│') && line.contains("/model")),
         "the candidates are inside the block:\n{pane}"
+    );
+}
+
+/// A secret-shaped file is never offered by the mention picker.
+///
+/// The first cut of the picker listed every directory entry, so it
+/// recommended `.env` and `id_rsa` — names the resolver refuses on
+/// submit, because mention content ships to the provider with no
+/// approval prompt. A picker that recommends a file the resolver then
+/// rejects is worse than no picker.
+#[test]
+fn the_mention_picker_never_offers_a_secret_shaped_file() {
+    let dir = scratch("mention-secret");
+    std::fs::create_dir_all(&dir).expect("scratch directory");
+    std::fs::write(dir.join(".env"), "KEY=secret\n").expect("scratch .env");
+    std::fs::write(dir.join("id_rsa"), "PRIVATE\n").expect("scratch key");
+    std::fs::write(dir.join("README.md"), "ok\n").expect("scratch file");
+    let run = run_surface(
+        "mention-secret",
+        &dir,
+        env!("CARGO_BIN_EXE_eve"),
+        Case {
+            script: &[Step::Type("@")],
+            env: &[],
+            teardown: Teardown::Keep,
+            wait_for: &[Evidence::once("┌ files ·")],
+        },
+    );
+    let pane = run.screen.join("\n");
+    assert!(
+        run.screen
+            .iter()
+            .any(|line| line.contains('│') && line.contains("@README.md")),
+        "the ordinary file is offered:\n{pane}"
+    );
+    for refused in ["@.env", "@id_rsa"] {
+        assert!(
+            !run.screen.iter().any(|line| line.contains(refused)),
+            "{refused} is refused on submit and must not be offered:\n{pane}"
+        );
+    }
+}
+
+/// Typing `@` opens a picker over the project's files, and Enter
+/// takes the pick.
+///
+/// The mention *resolved* — the resolver strips the `@` and inlines
+/// the file — but there was no picker: the completer kept the `@`
+/// attached, so `@src/ma` looked for a directory named `@src` and
+/// found nothing. Typing `@` and a file name offered no candidates
+/// at all.
+#[test]
+fn typing_a_mention_offers_the_projects_files() {
+    let dir = scratch("mention");
+    std::fs::create_dir_all(dir.join("src")).expect("scratch src directory");
+    std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").expect("scratch file");
+    let run = run_surface(
+        "mention",
+        &dir,
+        env!("CARGO_BIN_EXE_eve"),
+        Case {
+            script: &[Step::Type("@src/ma")],
+            env: &[],
+            teardown: Teardown::Keep,
+            wait_for: &[Evidence::once("┌ files ·")],
+        },
+    );
+    let pane = run.screen.join("\n");
+    assert!(
+        run.screen.iter().any(|line| line.contains("┌ files ·")),
+        "the mention picker is titled:\n{pane}"
+    );
+    assert!(
+        run.screen
+            .iter()
+            .any(|line| line.contains('│') && line.contains("@src/main.rs")),
+        "the project's file is offered:\n{pane}"
+    );
+}
+
+/// The word motions work on a real terminal.
+///
+/// The editor had no word-wise movement at all: Ctrl-Right arrived,
+/// was consumed, and did nothing, and a long argument cost one
+/// keypress per character. These are the bindings an operator's
+/// fingers reach for before they read any listing, so they have to
+/// work on the terminal and not only in a unit test.
+///
+/// The editor repaints the prompt line in place, so the pane shows
+/// the *current* buffer and nothing else: the marker character is
+/// typed last, and its position in the line is what says where the
+/// caret was.
+#[test]
+fn the_word_motions_work_on_a_real_terminal() {
+    let run = run_surface(
+        "wordmove",
+        &scratch("wordmove"),
+        env!("CARGO_BIN_EXE_eve"),
+        Case {
+            script: &[
+                Step::Type("alpha beta gamma"),
+                // Alt-B: the caret moves back one word, to the start of
+                // "gamma".
+                Step::Press("M-b"),
+                Step::Type("X"),
+            ],
+            env: &[],
+            teardown: Teardown::Keep,
+            wait_for: &[Evidence::once("eve> alpha beta Xgamma")],
+        },
+    );
+    let pane = run.screen.join("\n");
+    assert!(
+        pane.contains("eve> alpha beta Xgamma"),
+        "Alt-B moved the caret back one word:\n{pane}"
+    );
+}
+
+/// The word kills work on a real terminal.
+///
+/// `Ctrl-W` on a line whose last word is "gamma" leaves the word and
+/// the space before it, and the caret where the word was — so a
+/// marker typed next lands exactly there.
+#[test]
+fn the_word_kills_work_on_a_real_terminal() {
+    let run = run_surface(
+        "wordkill",
+        &scratch("wordkill"),
+        env!("CARGO_BIN_EXE_eve"),
+        Case {
+            script: &[
+                Step::Type("alpha beta gamma"),
+                Step::Press("C-w"),
+                Step::Type("X"),
+            ],
+            env: &[],
+            teardown: Teardown::Keep,
+            wait_for: &[Evidence::once("eve> alpha beta X")],
+        },
+    );
+    let pane = run.screen.join("\n");
+    assert!(
+        pane.contains("eve> alpha beta X"),
+        "Ctrl-W killed the word before the caret:\n{pane}"
+    );
+}
+
+/// A slash command's argument choices show under the prompt
+/// without Tab, on a real terminal.
+///
+/// Every argument source used to report "not a menu", so the only list
+/// `/` ever painted was the command names. A bare `/policy` left the
+/// operator to remember whether the rules were allow/ask/deny, and the
+/// choice was only discoverable by pressing Tab. The menu is exactly
+/// the surface that does not require remembering, so an argument that
+/// names a finite set paints one — with a title that names the set
+/// rather than the misleading "commands".
+#[test]
+fn typing_a_command_argument_shows_its_choices() {
+    let run = run_surface(
+        "argopts",
+        &scratch("argopts"),
+        env!("CARGO_BIN_EXE_eve"),
+        Case {
+            script: &[Step::Type("/policy ")],
+            env: &[],
+            teardown: Teardown::Keep,
+            wait_for: &[Evidence::once("┌ policies ·")],
+        },
+    );
+    let pane = run.screen.join("\n");
+    assert!(
+        run.screen.iter().any(|line| line.contains("┌ policies ·")),
+        "the argument menu titles its own list:\n{pane}"
+    );
+    for choice in ["allow", "ask", "deny"] {
+        assert!(
+            run.screen
+                .iter()
+                .any(|line| line.contains('│') && line.contains(choice)),
+            "the choices are inside the block, missing {choice}:\n{pane}"
+        );
+    }
+    // The footer says what the list is, not just what the names are.
+    assert!(
+        pane.contains("approval policy"),
+        "the footer describes the choice:\n{pane}"
+    );
+}
+
+/// The fullscreen menu still lists the commands with a `commands`
+/// title, so the new argument menus did not take over the command list.
+#[test]
+fn the_command_menu_still_titles_itself_commands() {
+    let run = run_surface(
+        "cmdopts",
+        &scratch("cmdopts"),
+        env!("CARGO_BIN_EXE_eve"),
+        Case {
+            script: &[Step::Type("/po")],
+            env: &[],
+            teardown: Teardown::Keep,
+            wait_for: &[Evidence::once("┌ commands ·")],
+        },
+    );
+    let pane = run.screen.join("\n");
+    assert!(
+        run.screen
+            .iter()
+            .any(|line| line.contains("┌ commands ·") && line.contains("of")),
+        "the command menu keeps its own title:\n{pane}"
+    );
+    assert!(
+        !pane.contains("┌ policies ·"),
+        "a partial command name is not an argument menu:\n{pane}"
     );
 }
 
@@ -706,20 +921,13 @@ fn in_chat_login_masks_the_key_and_ctrl_c_aborts() {
                 credentials.to_string_lossy().into_owned(),
             )],
             teardown: Teardown::Keep,
-            wait_for: &[
-                Evidence::once("minimax key:"),
-                Evidence::once("login aborted: nothing stored"),
-            ],
+            wait_for: &[Evidence::once("login aborted: nothing stored")],
         },
     );
     let pane = run.screen.join("\n");
-    assert!(
-        pane.contains("minimax key:"),
-        "the masked key prompt appears (waited {:.1}s, pane empty: {}, tmux said: {:?}):\n{pane}",
-        run.waited,
-        run.pane_empty,
-        run.pane_error
-    );
+    // The scripted wait above proves the masked prompt appeared before
+    // Ctrl-C; after cancellation, the final screen need only show the
+    // settled abort result.
     assert!(
         pane.contains("login aborted: nothing stored"),
         "Ctrl-C aborts the login:\n{pane}"

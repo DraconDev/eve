@@ -154,10 +154,6 @@ pub const ARGV_ONLY_DECISIONS: &[(CommandId, &str)] = &[
         "skills install and run scripts, and the install is the shell's: run `eve skills` at a shell",
     ),
     (
-        CommandId::Tui,
-        "a terminal cannot be opened from inside one: run `eve tui` at a shell",
-    ),
-    (
         CommandId::Version,
         "the start card already names the version: run `eve version` at a shell",
     ),
@@ -190,7 +186,6 @@ pub enum CommandId {
     // print the retirement notice, until the next removal item
     // deletes the variant itself.
     Web,
-    Tui,
     Exec,
     Usage,
     Login,
@@ -252,7 +247,6 @@ impl CommandId {
         match self {
             Self::Chat => "chat",
             Self::Web => "web",
-            Self::Tui => "tui",
             Self::Exec => "exec",
             Self::Usage => "usage",
             Self::Login => "login",
@@ -553,12 +547,10 @@ impl CommandRegistry {
     /// existing nested command parsers keep their documented syntax.
     /// Bare `eve` is the plain prompt loop.
     ///
-    /// A bare `eve` resolves to the line-oriented prompt loop, on
-    /// the reasoning that a prompt loop works with or without a
-    /// terminal: piped stdin is read as prompts, EOF quits cleanly,
-    /// and no escape sequences are ever emitted. The fullscreen
-    /// surface is `eve tui` by name — a default that took over the
-    /// operator's terminal would take their scrollback with it.
+    /// A bare `eve` resolves to the line-oriented prompt loop: piped
+    /// stdin is read as prompts and EOF quits cleanly. Terminal output
+    /// may use its selected theme, but no alternate screen or fullscreen
+    /// renderer is active; that renderer is archived, not a command.
     pub fn resolve_argv(&self, args: &[String]) -> Result<CommandInvocation, CommandError> {
         let Some(first) = args.first() else {
             return Ok(CommandInvocation {
@@ -756,14 +748,6 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandSurface::Argv,
             "retired: the browser workbench is gone (use `eve chat` or `eve exec`)",
             "eve web [session-root] [--port <port>]  → retired, prints notice and exits 2",
-        ),
-        spec(
-            CommandId::Tui,
-            &[],
-            CommandCategory::Session,
-            CommandSurface::Argv,
-            "open the fullscreen terminal surface",
-            "eve tui [session-root]  → the fullscreen terminal surface",
         ),
         spec(
             CommandId::Exec,
@@ -1272,7 +1256,7 @@ fn spec(
     // intentionally exhaustive: adding a command cannot silently omit
     // its trust/effect classification.
     let (argument_hint, trust, destructive) = match id {
-        CommandId::Chat | CommandId::Tui | CommandId::Exec => {
+        CommandId::Chat | CommandId::Exec => {
             ("[session-root]", CommandTrust::Builtin, false)
         }
         CommandId::Web => (
@@ -1694,7 +1678,7 @@ mod tests {
             argv_only,
             [
                 "auth", "chat", "cmd", "eval", "events", "exec", "fleet", "goals", "list",
-                "logout", "models", "plugin", "queue", "replay", "run", "skills", "steer", "tui",
+                "logout", "models", "plugin", "queue", "replay", "run", "skills", "steer",
                 "version", "web", "worker", "worktree",
             ],
             "the argv-only set is exact: a command added here must have a \

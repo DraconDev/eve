@@ -1,23 +1,17 @@
 # Eve
 
-A Rust coding-agent harness with a fullscreen terminal surface and a
-plain CLI prompt/result frontend, extensive community-oriented runtime
-plugin support, and a tiny trusted core. The local web workbench was
-retired on 2026-Q? (per `docs/design/web-retirement.md`); there is no
-browser UI. The fullscreen terminal surface is back by an explicit
-product decision (per `docs/design/tui-revival-v0.md`): its renderer
-lives in-tree at `crates/eve-tui` and a shipped binary uses it again.
-`archive/tui/` holds the pre-retirement driver and session-integration
-snapshot.
+A Rust coding-agent harness with a line-oriented CLI, extensive
+community-oriented runtime plugin support, and a tiny trusted core. The
+local web workbench was retired (per `docs/design/web-retirement.md`);
+there is no browser UI. The fullscreen TUI is retired: `eve tui` is an unknown command;
+its source, tests, captures, and design artifacts
+remain under `archive/tui/retirement-20261029/` with pre-cut provenance.
 
-Bare `eve` runs the plain line-oriented prompt loop, on a terminal or
-not: each submitted line prints one settled result; necessary questions
-and actionable errors go to stderr, and the line loop never emits an
-escape sequence, token animation, or live transcript. `eve tui
-[session-root]` opens the fullscreen surface by name — the alternate
-screen, the transcript, the status strip, and a completion list under
-the caret that ranks its candidates by fit and says what each one is
-— and `eve exec` runs one-shot turns in a pipe.
+Bare `eve` and `eve chat` run the same line-oriented prompt loop on a
+terminal or not: each submitted line prints one settled result; necessary
+questions and actionable errors go to stderr, and the line loop never
+emits an escape sequence, token animation, or live transcript. `eve exec`
+runs one pipe-safe one-shot turn.
 
 This repository contains the shipped workspace and the approved
 research/design documents. The implementation follows the gated
@@ -45,11 +39,11 @@ The rest are the plugin hosts (`eve-plugin-wasm`, `eve-mcp`,
 orchestration layers (`eve-fs`, `eve-bash`, `eve-git`, `eve-queue`,
 `eve-goals`, `eve-tasks`, `eve-loop`, `eve-fanout`, `eve-subagents`,
 `eve-supervise`, `eve-share`, `eve-fleet`), the frontends
-(`eve-frontend`, `eve-tui`), the command and hook layers
+(`eve-frontend`), the command and hook layers
 (`eve-commands`, `eve-hooks`), and the release surface
 (`eve-install`, `eve-config`, `eve-community`, `eve-conformance`,
 `eve-m0`, `eve-eval`, `eve-soak`, `eve-observe`, `eve-templates`).
-The workspace has thirty-six members; the full list is the member
+The workspace has thirty-five members; the full list is the member
 list in `Cargo.toml`.
 
 Dependency rule: `eve-core` and `eve-plugin-api` never depend on providers,

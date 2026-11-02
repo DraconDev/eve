@@ -1,13 +1,13 @@
 # Slash commands (EVE-56)
 
-This file records the original EVE-56 navigation slice. The current
-command taxonomy, `/` palette, argument hints, surface/trust/destructive
-markers, stable unknown/unavailable errors, and shared headless/RPC
-(the "web" adapter half retired with the workbench per
-`docs/design/web-retirement.md`)
-contract are canonical in `docs/design/pi-command-platform-v0.md`.
+This file records the original EVE-56 navigation slice. Its fullscreen
+palette and web/RPC interaction descriptions are historical: the TUI and
+web workbench are retired. Current prompt behavior is specified in
+`docs/design/plain-cli-v0.md`; the typed command registry remains the
+source of command names, surfaces, trust, and destructive metadata.
 
-`/` lines in the active frontend dispatch to session commands; anything else submits
+Slash lines in the active line frontend dispatch to session commands;
+anything else submits
 a turn. Commands run through `handle_key`, the same function used by
 headless and RPC input adapters (the retired workbench's web adapter
 did too before `docs/design/web-retirement.md`). Tests type characters

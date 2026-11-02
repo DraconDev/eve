@@ -35,7 +35,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Session root every queue verb falls back to when none is named: the
-/// same default `eve tui` and `eve exec` use.
+/// the default line loop and `eve exec` use.
 const DEFAULT_ROOT: &str = ".eve-chat";
 
 /// What one invocation of `eve queue` is asked for.

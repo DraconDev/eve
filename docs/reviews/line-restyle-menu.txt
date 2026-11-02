@@ -6,16 +6,16 @@
 │ commands    35 · /help lists them                                            │
 │ extensions  none                                                             │
 │ trust       undecided                                                        │
-│ policy      allow+destructive-ask                                            │
-│ keys        type to prompt · / commands · Tab completes · ↑ history · Esc    │
-│             interrupts a turn · /quit or Ctrl+D to leave · `y`/`n` approves  │
+│ policy      allow                                                            │
+│ keys        type to prompt · / commands · Tab/Enter picks · ↑/↓ picks ·      │
+│             Ctrl+C clears · /quit or Ctrl+D exits · `y`/`n` approves         │
 │ note        Eve is not a sandbox — run untrusted repos in a container        │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 eve> /mo
-┌ commands · 2 of 2 ┐
-│ /model   /import  │
-└───────────────────┘
-
+┌ commands · 2 of 2 ────────────────────────────────────────────────────┐
+│ ▸ /model     /import                                                  │
+│ takes [id] — show or switch the active model (across authed providers)│
+└───────────────────────────────────────────────────────────────────────┘
 
 
 

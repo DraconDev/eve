@@ -1,11 +1,10 @@
 # Declarative UI contributions v0 (`eve-frontend::contrib`)
 
-> **Current surface note:** the supported production frontends are the
-> terminal surface (`eve tui` by name) and headless
-> consumers. The local web workbench was retired on 2026-Q? per
-> `docs/design/web-retirement.md`. The TUI-specific rendering language
-> below is historical; RPC/web rows remain the transport-neutral
-> contract, and headless remains explicit absence.
+> **Current surface note:** the supported human frontend is the line
+> CLI, with headless consumers for automation. The fullscreen TUI and web
+> workbench are retired. This v0 contribution contract and its RPC/TUI
+> tags remain for compatibility; renderer-specific language below is
+> historical and does not claim an active UI renderer.
 
 Panels, status items, and prompt widgets contributed by plugins under
 host-owned rendering. A contribution is declarative content plus
@@ -38,7 +37,8 @@ schema test alongside the frontend-host tags.
 - `StatusItem`: one-line badge (`label: value`), composed into the
   status strip in registration order.
 - `PromptWidget`: question with bounded options; the host projects it
-  as a dialog request (RPC/web) or explicit absence (headless) — never
+  as a dialog request in the compatibility projection or explicit
+  absence (headless) — never
   a silent skip.
 
 ## Registration and identity
@@ -115,19 +115,16 @@ notice per entry, in disposal order, so tests observe the order.
 
 `UiRegistry::render(kind: FrontendKind) -> ModeView`:
 
-- `ModeView::Rows(Vec<UiRow>)` for RPC/web and for the terminal
-  surface. `UiRow { owner, name, kind: &'static str, title, body }` —
-  plain data, no widget handles. Web/RPC serializes rows into dialog
-  payloads (`PromptWidget` rows carry the `prompt-widget` tag).
-  `FrontendKind::Tui` renders the same rows as `FrontendKind::Rpc`,
-  byte for byte: the terminal surface draws panels, status items and
-  prompt widgets for real, so absence would be a lie. Pinned from both
-  sides — `mode_behavior` on the registry, and
-  `ui_contribution_projection_conformance` on a real terminal peer
-  that handshakes as `Tui`, registers the same contribution, and must
-  reach the same view. The fixture frontend projects for the kind it
-  negotiated rather than a hardcoded one (`FixtureFrontend::contrib_view`),
-  so a terminal peer's declared kind reaches the projection at all.
+- `ModeView::Rows(Vec<UiRow>)` for RPC and the compatibility-only TUI
+  kind. `UiRow { owner, name, kind: &'static str, title, body }` —
+  plain data, no widget handles. RPC serialization and the TUI kind's
+  row projection remain frozen for compatibility fixtures. The TUI tag
+  still projects the same rows as RPC byte-for-byte, but no active
+  terminal or web renderer consumes them. `mode_behavior` and
+  `ui_contribution_projection_conformance` pin this schema behavior via
+  fixture frontends, not a shipped terminal peer. The fixture projects
+  for the kind it negotiated rather than a hardcoded one
+  (`FixtureFrontend::contrib_view`).
 - `ModeView::Null` for headless: explicit absence, never silent.
   Headless callers see `Null`, not an empty row list that could be
   mistaken for "no contributions" (`mode_behavior`; the same rule is
@@ -140,11 +137,9 @@ notice per entry, in disposal order, so tests observe the order.
   empty headless view passed the whole suite
   (`headless_absence_survives_an_empty_registry`, which also records the
   asymmetry instead of hiding it: headless is absence unconditionally,
-  while RPC projects rows and an empty registry there is honestly an
-  empty row list). The terminal surface projects rows like RPC and is
-  pinned to do so (`mode_behavior`, which asserts `Tui` renders rows
-  byte-identical to `Rpc`, and that `Null` stays reserved for
-  `Headless`).
+  while RPC and the frozen TUI compatibility kind project rows and an
+  empty registry there is honestly an empty row list; `mode_behavior`
+  pins TUI/RPC byte equality and reserves `Null` for `Headless`).
 - Rendering never fails: rows are projections of already-validated
   state, so `render` returns no `Result`.
 

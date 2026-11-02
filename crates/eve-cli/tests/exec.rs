@@ -286,11 +286,11 @@ fn an_exec_turn_is_visible_to_usage_and_resume() {
         "the exec session is listable: {listed:?}"
     );
 
-    // The turn itself is in the ledger as a first-class turn: a user
-    // fact, the answer as a provider message, and the turn marker. The
-    // echo fallback bills nothing and dispatches no tool plan, so three
-    // facts and no call pair is the expected shape — a bare string
-    // answer would show up as a different count.
+    // The turn itself is in the ledger as a first-class turn: RUNNING,
+    // a user fact, the answer as a provider message, the turn marker,
+    // and DONE. The echo fallback bills nothing and dispatches no tool
+    // plan, so five facts and no call pair is the expected shape — a
+    // bare string answer would show up as a different count.
     let replay = run_other(
         &dir,
         &creds,
@@ -298,8 +298,8 @@ fn an_exec_turn_is_visible_to_usage_and_resume() {
     );
     let facts = String::from_utf8(replay.stdout).expect("replay output is text");
     assert!(
-        facts.contains("high-water=3 events=3"),
-        "one exec turn journals three facts: {facts}"
+        facts.contains("high-water=5 events=5"),
+        "one exec turn journals five lifecycle and turn facts: {facts}"
     );
     assert_eq!(
         facts
@@ -316,7 +316,7 @@ fn an_exec_turn_is_visible_to_usage_and_resume() {
 }
 
 #[test]
-fn exec_read_only_refuses_shell() {
+fn exec_read_only_refuses_shell_before_dispatch() {
     let (dir, creds) = eve();
     let root = dir.join("sess");
     let out = run(
@@ -331,15 +331,19 @@ fn exec_read_only_refuses_shell() {
         ],
     );
     assert_eq!(out.status.code(), Some(1), "denied escape exits 1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("read-only"),
-        "reason on stderr: {:?}",
-        String::from_utf8_lossy(&out.stderr)
+        stderr.contains("read-only") && stderr.contains("shell escapes disabled"),
+        "the sandbox refuses shell before dispatch: {stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("hi"),
+        "the shell command never ran"
     );
 }
 
 #[test]
-fn exec_workspace_runs_contained_shell() {
+fn exec_workspace_cannot_relax_the_exact_shell_hard_deny() {
     let (dir, creds) = eve();
     let root = dir.join("sess");
     let out = run(
@@ -353,21 +357,21 @@ fn exec_workspace_runs_contained_shell() {
             "!echo hi",
         ],
     );
+    assert_eq!(out.status.code(), Some(1), "denied escape exits 1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success(),
-        "harmless escape runs: {}",
-        String::from_utf8_lossy(&out.stderr)
+        stderr.contains("DeniedByHardDeny") && stderr.contains("tool/shell"),
+        "the workspace sandbox cannot release the exact hard deny: {stderr}"
     );
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("hi"),
-        "output on stdout: {:?}",
-        String::from_utf8_lossy(&out.stdout)
+        !String::from_utf8_lossy(&out.stdout).contains("hi"),
+        "the shell command never ran"
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn exec_workspace_blocks_absolute_parent_and_symlink_escapes() {
+fn exec_workspace_hard_denies_shell_independent_of_arguments() {
     use std::os::unix::fs::symlink;
     let (dir, creds) = eve();
     let root = dir.join("sess");
@@ -375,8 +379,8 @@ fn exec_workspace_blocks_absolute_parent_and_symlink_escapes() {
     let link = dir.join("escape-link");
     symlink(&outside, &link).expect("escape symlink creates");
 
-    // The shell sees the project at /workspace; its absolute link
-    // target still resolves inside the private root, never host.
+    // A path-targeting shell command is refused by tool name before
+    // the executor can resolve the symlink target.
     let link_command = "!printf escaped > /workspace/escape-link";
     let out = run(
         &dir,
@@ -394,9 +398,13 @@ fn exec_workspace_blocks_absolute_parent_and_symlink_escapes() {
         "symlink escape must not touch host target: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("DeniedByHardDeny"),
+        "the exact shell name is denied regardless of its arguments: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
-    // `cd ..` reaches only the private tmpfs root; this absolute
-    // path never materializes next to the workspace on the host.
+    // Different shell syntax is denied by the same exact tool name.
     let escaped = dir.parent().expect("temp parent").join("eve-escaped");
     let out = run(
         &dir,
@@ -414,9 +422,14 @@ fn exec_workspace_blocks_absolute_parent_and_symlink_escapes() {
         "parent escape must stay in namespace: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("DeniedByHardDeny"),
+        "a different command string does not change exact-name policy: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
-    // A pre-existing hardlink is also harmless because the project
-    // bind is read-only to shell commands.
+    // A write-shaped command likewise cannot reach a pre-existing
+    // hardlink alias.
     let hard_source = dir.join("hard-source.txt");
     let hard_alias = dir.join("hard-alias.txt");
     std::fs::write(&hard_source, "source").expect("hard source writes");
@@ -438,29 +451,27 @@ fn exec_workspace_blocks_absolute_parent_and_symlink_escapes() {
         "shell cannot modify hardlink alias"
     );
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("Read-only file system"),
-        "read-only verdict is visible: {:?}",
-        String::from_utf8_lossy(&out.stdout)
+        String::from_utf8_lossy(&out.stderr).contains("DeniedByHardDeny"),
+        "even a write-shaped command is denied by its exact tool name: {:?}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
-/// Headless exec authorizes shell from the invoking command line:
-/// no human can answer a prompt, so the destructive gate releases
-/// while sandbox scoping still applies. The default (off) sandbox
-/// keeps pre-gate behavior for explicit invocations.
+/// The default sandbox does not release the immutable `tool/shell`
+/// deny, even when the user authored the command on the argv line.
 #[test]
-fn exec_default_sandbox_runs_invoked_shell() {
+fn exec_default_sandbox_blocks_invoked_shell_by_exact_name() {
     let (dir, creds) = eve();
     let root = dir.join("sess");
     let out = run(&dir, &creds, &[root.to_str().unwrap(), "--", "!echo hi"]);
+    assert_eq!(out.status.code(), Some(1), "denied escape exits 1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success(),
-        "invoked escape runs: {}",
-        String::from_utf8_lossy(&out.stderr)
+        stderr.contains("DeniedByHardDeny") && stderr.contains("tool/shell"),
+        "argv-originated shell is still an exact-name hard denial: {stderr}"
     );
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("hi"),
-        "output on stdout: {:?}",
-        String::from_utf8_lossy(&out.stdout)
+        !String::from_utf8_lossy(&out.stdout).contains("hi"),
+        "the shell command never ran"
     );
 }

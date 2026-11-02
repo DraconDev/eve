@@ -1,18 +1,14 @@
 # Eve architecture
 
-> **Current implementation note:** the supported frontend direction is
-> the plain line-oriented CLI, with a headless/event-log seam. The
-> local web workbench was retired on 2026-Q? per
-> `docs/design/web-retirement.md`, and the fullscreen terminal
-> surface came back per `docs/design/tui-revival-v0.md` as `eve tui`
-> by name: a bare `eve` runs the plain prompt loop in
-> `crates/eve-cli`, and the renderer source lives in-tree at
-> `crates/eve-tui` behind that name. The supported web/RPC and
-> headless projections remain the current transport-neutral frontend
-> seam.
-> Remaining TUI and workbench references in this historical architecture
-> document are superseded unless explicitly labelled as future or
-> research context.
+> **Current implementation note:** the supported human surface is the
+> line-oriented CLI (`eve chat` or bare `eve`), with `eve exec` for a
+> pipe-safe one-shot turn and a read-only headless/event-log seam. Both
+> the fullscreen TUI and local web workbench are retired. The TUI source,
+> driver, tests, and captures are archived under
+> `archive/tui/retirement-20261029/`; the frozen frontend-v2 TUI tag is
+> compatibility-only. Remaining TUI and workbench references in this
+> historical architecture document are superseded unless explicitly
+> labelled as past implementation or research context.
 
 Status: research and design complete; Designer checkpoint complete — verdict **proceed-with-changes, no P0 blockers** ([`designer-review.md`](designer-review.md)) — and its findings applied. Contract-rehearsal findings were addressed by the author (not a reviewer-issued passing verdict). Detached audit rounds 1–2 identified replay and storage-policy gaps; this revision adds lossless quota/admission semantics and the corresponding plan gates. The research/design package was approved on 2026-09-17 at 17:30:43 UTC in audit round 3 ([archived record](../../.pi-glla/archive/20260917163205-2fpzgf.md#audit-history)); this is not implementation verification. Execution ownership is mapped in [implementation-backlog.md](implementation-backlog.md).
 
@@ -118,7 +114,7 @@ The following **lossless v0 policy supersedes the snapshot-based history-retirem
 ## Open items (explicitly unresolved)
 
 1. JSON-RPC plugin protocol schema details — shaped by the reviewed contracts (Codex client handshake, DeepSeek loader entries, pi ExtensionAPI); finalized after the Designer checkpoint.
-2. The terminal renderer is no longer an open item: the fullscreen surface is back per `docs/design/tui-revival-v0.md`, its source lives in-tree at `crates/eve-tui`, and a shipped binary uses it again as `eve tui` by name — the bare `eve` default stays the plain prompt loop. The web/RPC and headless projections remain the transport-neutral frontend seam, and the terminal surface consumes that same contract rather than defining a second one.
+2. The former fullscreen renderer shipped, then was retired in 2026-10. Its source and evidence are preserved under `archive/tui/retirement-20261029/`; `FrontendKind::Tui` remains only as a frozen compatibility tag. The supported frontend direction is the line CLI and headless/event readers, with details in `docs/design/plain-cli-v0.md`.
 3. WASM phase-2 scope: WIT components vs Extism-style manifest plugins — decide at M3 entry with SDK evidence.
 4. Registry/catalog: remote installation stays disabled; a future catalog may describe local materialization only, and any own registry remains deferred.
 5. Subagent/parallel-agent design: plugin over a session-orchestration contract (pi-subagents demonstrates viability, pinned `07bd09e`); the v0 contract is implemented in [`subagents-v0.md`](subagents-v0.md).

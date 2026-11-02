@@ -1,7 +1,7 @@
-//! Static run report for non-TUI surfaces.
+//! Static run report for the line CLI and headless surfaces.
 //!
-//! The fullscreen TUI shows what a run is doing while it moves; this
-//! module says what a run did once it settled, as static text. It reads
+//! The retired fullscreen TUI showed what a run was doing while it
+//! moved; this module says what a run did once it settled, as static text. It reads
 //! settled facts — the transcript, the tool rows with their measured
 //! `took` fact, the call results, the approvals the gate decided, the
 //! spend — and writes nothing to a pipe: pretty output goes to a
@@ -9,15 +9,14 @@
 //! (`docs/design/plain-cli-v0.md`).
 //!
 //! Durations are facts at settle time: the renderer reads `took`, never
-//! a clock. The shape is the TUI strip's own rule — `4.2s`, then
-//! `1m 30s`, then `2h 3m 4s` — one rule, not two
-//! (`crates/eve-tui/src/render.rs`, `format_elapsed`).
+//! a clock. Formatting is local to this report and does not depend on
+//! the archived TUI renderer.
 //!
 //! The report is rendered from one set of facts ([`RunFacts`]) by one
 //! function ([`render_run_report`]), and the facts have two producers:
 //! the live session's settled view, and a finished session's journal.
 //! Two producers, one renderer — so a report read from disk and a
-//! report read from the screen are the same document.
+//! report read from the live session are the same document.
 
 use eve_frontend::view::{ApprovalFact, ResultFact, SessionView};
 use std::time::Duration;
@@ -177,7 +176,7 @@ impl RunFacts {
 }
 
 /// The duration in the shape a duration is read: `4.2s`, then
-/// `1m 30s`, then `2h 3m 4s`. The same rule the TUI strip uses.
+/// `1m 30s`, then `2h 3m 4s`.
 pub fn format_took(took: Duration) -> String {
     let seconds = took.as_secs_f64();
     if seconds < 60.0 {

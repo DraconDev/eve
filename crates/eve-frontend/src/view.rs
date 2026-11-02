@@ -750,8 +750,9 @@ pub const START_NOTICE_LABEL: &str = "note";
 /// only place the operator can see what the session is holding:
 /// which project docs feed the model, how many commands answer, which
 /// contributed commands are present, and the two standings that
-/// decide what the session may do. The fullscreen surface shows the
-/// same facts elsewhere, so its card stays the compact one.
+/// decide what the session may do. The retired fullscreen renderer
+/// showed those facts elsewhere; the supported line surface keeps them
+/// on its compact start card.
 pub const START_CONTEXT_LABEL: &str = "context";
 pub const START_COMMANDS_LABEL: &str = "commands";
 pub const START_EXTENSIONS_LABEL: &str = "extensions";
@@ -1834,16 +1835,10 @@ pub struct SessionView {
     /// the view so every renderer draws the same height. Clamped to
     /// 3–20 when it is set, so the list is always drawable.
     completion_rows: usize,
-    /// Whether a `/` typed on an empty composer opens the command
-    /// palette instead of being typed.
-    ///
-    /// Both answers are defensible, so the surface picks. The plain
-    /// line surface has no palette of its own to draw, so a `/` is
-    /// typed and the suggestion list under the prompt completes it.
-    /// A fullscreen surface has room for the palette, but the
-    /// reference implementation's shape is a completion list under
-    /// the caret, and a modal that swallows the keystroke is the one
-    /// thing an inline completion cannot be.
+    /// Compatibility state for whether a `/` typed on an empty
+    /// composer opens the former fullscreen command palette instead of
+    /// being typed. The active line editor types `/` and shows
+    /// suggestions below the prompt; no fullscreen consumer is shipped.
     palette_on_slash: bool,
 }
 
@@ -2259,12 +2254,9 @@ impl SessionView {
         self.completion = CompletionPopup::default();
     }
 
-    /// Whether a `/` typed on an empty composer opens the command
-    /// palette instead of being typed.
-    ///
-    /// The surface decides, because the two answers are about what
-    /// the surface can show: a line editor completes the `/` it was
-    /// given, and a fullscreen surface has a palette it can open.
+    /// Whether the compatibility consumer treats `/` as a fullscreen
+    /// palette action rather than input. The active line editor keeps
+    /// it in the prompt and shows the suggestion rows below.
     pub fn set_palette_on_slash(&mut self, on_slash: bool) {
         self.palette_on_slash = on_slash;
     }

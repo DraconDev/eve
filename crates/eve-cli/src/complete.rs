@@ -158,6 +158,14 @@ pub(crate) struct CompletionContext {
     pub providers: Vec<Candidate>,
     /// The live provider, whose catalog feeds one-arg `/model`.
     pub live_provider: Option<String>,
+    /// The turns `/fork` may name, newest first.
+    ///
+    /// A fork names a turn that exists, and the numbers the tree would
+    /// print are the only ones that qualify. Reading them from the
+    /// journal the session already has open keeps the menu and `/tree`
+    /// in agreement; counting from the transcript would drift as soon
+    /// as a branch was abandoned.
+    pub turns: Vec<Candidate>,
     /// Cached model ids per provider name.
     pub models: Vec<(String, Vec<Candidate>)>,
     /// Durable session ids under the session root, for `/resume`.
@@ -187,6 +195,24 @@ pub(crate) struct Completion {
     /// completer knows about and nothing answered, which is the one
     /// case where the surface has to say so rather than show nothing.
     pub no_match: bool,
+    /// What the candidates are, for the menu's title.
+    ///
+    /// The list under the prompt is not always a list of commands:
+    /// `/login min` completes provider names, and a menu titled
+    /// "commands" over a list of providers is a title that lies. The
+    /// source names itself here, once, where it is known.
+    pub label: &'static str,
+    /// Whether the candidates belong in the menu under the prompt.
+    ///
+    /// The command names and the argument choices do: a bare `/policy`
+    /// with no menu left the operator to remember the three rules, and
+    /// a menu is exactly the surface that does not require that. The
+    /// command list and every argument source that names a finite set
+    /// open the menu; a path or a model id does not — those are
+    /// argument whose list is the filesystem, and a prompt that
+    /// happens to contain a path-shaped word is an ordinary prompt,
+    /// not a menu. Tab still completes those.
+    pub in_menu: bool,
 }
 
 /// How well a candidate matches what was typed. Lower sorts first.
@@ -321,7 +347,14 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
                     )
                 })
                 .collect();
-            return Some(finish_named(start, all));
+            return Some(finish_named(start, all, "commands", true));
+        }
+        // A mention opens the picker: the operator typed `@` and the
+        // project's files are what they are choosing from. The menu
+        // is the picker — the mention is inserted, not typed.
+        if is_mention(token) {
+            let found = mention_candidates(ctx, token);
+            return Some(finish_named(start, found, "files", true));
         }
         if path_like(token) {
             let found = path_candidates(ctx, token);
@@ -333,6 +366,13 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
     let mut prior = head[..start].split_whitespace();
     let command_token = prior.next()?;
     if !command_token.starts_with('/') {
+        // A mention in an ordinary prompt. The resolver reads `@` at
+        // a word boundary, and the completer's token is the word, so
+        // the two agree on which `@` starts a mention.
+        if is_mention(token) {
+            let found = mention_candidates(ctx, token);
+            return Some(finish_named(start, found, "files", true));
+        }
         if path_like(token) {
             let found = path_candidates(ctx, token);
             return Some(finish(start, found));
@@ -343,42 +383,125 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
     let prior_args: Vec<&str> = prior.collect();
     let arg_index = prior_args.len(); // 0 = first argument
 
-    let found: Vec<Candidate> = match command {
-        "model" => model_candidates(ctx, arg_index, &prior_args, token),
-        "policy" if arg_index == 0 => fixed(&["allow", "ask", "deny"], token, "approval policy"),
-        "trust" if arg_index == 0 => fixed(&["always", "never", "forget"], token, "project trust"),
-        "loadout" if arg_index == 0 => fixed(&["default", "coding"], token, "tool loadout"),
-        "goal" if arg_index == 0 => fixed(
+    // Each source names itself and says whether it belongs in the
+    // menu. A source that names a finite set of choices — the policy
+    // rules, the trust verbs, the live sessions — opens the menu,
+    // because a menu is what saves the operator from remembering the
+    // set. A source whose list is the filesystem or a provider catalog
+    // does not: there the menu would push the transcript up on every
+    // keystroke that happened to look like a path, and Tab already
+    // completes it.
+    let source = match command {
+        "model" => Source::new(model_candidates(ctx, arg_index, &prior_args, token)).menu("models"),
+        "policy" if arg_index == 0 => {
+            Source::fixed(&["allow", "ask", "deny"], token, "approval policy").menu("policies")
+        }
+        "trust" if arg_index == 0 => {
+            Source::fixed(&["always", "never", "forget"], token, "project trust").menu("trust")
+        }
+        "loadout" if arg_index == 0 => {
+            Source::fixed(&["default", "coding"], token, "tool loadout").menu("loadouts")
+        }
+        "goal" if arg_index == 0 => Source::fixed(
             &["open", "report", "done", "block", "status"],
             token,
             "goal ledger",
-        ),
+        )
+        .menu("goal verbs"),
         "styles" if arg_index == 0 => {
-            let mut verbs: Vec<Candidate> = ["show", "reload", "reset", "list"]
+            // The verbs the session actually answers. `reset` was
+            // listed here and nowhere else: the menu offered it, Enter
+            // inserted it, and `/styles reset` then answered "no theme
+            // named reset" — a completion that led the operator into an
+            // error. A verb belongs in this list only when the session
+            // has an arm for it.
+            let mut verbs: Vec<Candidate> = ["show", "reload", "list"]
                 .iter()
                 .map(|verb| Candidate::described(*verb, "theme verb"))
                 .collect();
             verbs.extend(ctx.styles.iter().cloned());
-            rank(verbs.iter(), token)
+            Source::new(rank(verbs.iter(), token)).menu("themes")
         }
-        "resume" | "continue" if arg_index == 0 => rank(ctx.sessions.iter(), token),
-        "restore" if arg_index == 0 => rank(ctx.checkpoints.iter(), token),
-        "edit" | "import" | "export" if arg_index == 0 => path_candidates(ctx, token),
+        "resume" | "continue" if arg_index == 0 => {
+            Source::new(rank(ctx.sessions.iter(), token)).menu("sessions")
+        }
+        "restore" if arg_index == 0 => {
+            Source::new(rank(ctx.checkpoints.iter(), token)).menu("checkpoints")
+        }
+        // `/login <provider>` completes the provider names, so the
+        // operator never has to know one exactly: a prefix of the name
+        // they half-remember is enough, and the list says which are
+        // already logged in.
+        "login" if arg_index == 0 => {
+            Source::new(rank(ctx.providers.iter(), token)).menu("providers")
+        }
+        // `/fork <turn>` completes the turn numbers the tree lists, so
+        // the operator reads them instead of counting back through the
+        // transcript. The numbers come from the journal the session
+        // already has open, so a fork names a turn that exists.
+        "fork" if arg_index == 0 => Source::new(rank(ctx.turns.iter(), token)).menu("turns"),
+        // A path is not a menu: its list is the filesystem, and the
+        // operator is usually mid-word rather than choosing.
+        "edit" | "import" | "export" if arg_index == 0 => Source::new(path_candidates(ctx, token)),
         "share" => match arg_index {
-            0 => fixed(&["export", "import", "verify"], token, "share verb"),
-            1 => path_candidates(ctx, token),
-            _ => Vec::new(),
+            0 => Source::fixed(&["export", "import", "verify"], token, "share verb")
+                .menu("share verbs"),
+            1 => Source::new(path_candidates(ctx, token)),
+            _ => Source::new(Vec::new()),
         },
         "mcp" => match (arg_index, prior_args.first().copied()) {
-            (0, _) => fixed(&["connect", "list", "disconnect"], token, "mcp verb"),
-            (1, Some("disconnect")) => rank(ctx.mcp_servers.iter(), token),
-            _ if path_like(token) => path_candidates(ctx, token),
-            _ => Vec::new(),
+            (0, _) => Source::fixed(&["connect", "list", "disconnect"], token, "mcp verb")
+                .menu("mcp verbs"),
+            (1, Some("disconnect")) => {
+                Source::new(rank(ctx.mcp_servers.iter(), token)).menu("servers")
+            }
+            _ if path_like(token) => Source::new(path_candidates(ctx, token)),
+            _ => Source::new(Vec::new()),
         },
-        _ if path_like(token) => path_candidates(ctx, token),
-        _ => Vec::new(),
+        _ if path_like(token) => Source::new(path_candidates(ctx, token)),
+        _ => Source::new(Vec::new()),
     };
-    Some(finish(start, found))
+    Some(source.finish(start))
+}
+
+/// One source's candidates plus what the menu should say about them.
+///
+/// Carrying the two together is what keeps the title honest: a list of
+/// providers titled "commands" is a title that lies, and the only place
+/// that knows a list is providers is the source that built it.
+struct Source {
+    candidates: Vec<Candidate>,
+    label: &'static str,
+    in_menu: bool,
+}
+
+impl Source {
+    /// A source whose list is not a menu until it says so.
+    fn new(candidates: Vec<Candidate>) -> Self {
+        Self {
+            candidates,
+            label: "commands",
+            in_menu: false,
+        }
+    }
+
+    /// The fixed values a verb argument accepts, each naming the
+    /// command it belongs to.
+    fn fixed(values: &[&str], prefix: &str, detail: &str) -> Self {
+        Self::new(fixed(values, prefix, detail))
+    }
+
+    /// The menu this source opens under the prompt, and its title.
+    fn menu(mut self, label: &'static str) -> Self {
+        self.label = label;
+        self.in_menu = true;
+        self
+    }
+
+    /// The completion this source answers with.
+    fn finish(self, start: usize) -> Completion {
+        finish_named(start, self.candidates, self.label, self.in_menu)
+    }
 }
 
 /// Longest common character prefix of the candidates, the text an
@@ -411,21 +534,7 @@ pub(crate) fn common_prefix(candidates: &[Candidate]) -> String {
 /// The order is left alone. The ranked sources have already put
 /// their best match first, and the path source sorts its own names.
 fn finish(start: usize, candidates: Vec<Candidate>) -> Completion {
-    let mut seen: Vec<String> = Vec::with_capacity(candidates.len());
-    let mut unique: Vec<Candidate> = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        if seen.contains(&candidate.text) {
-            continue;
-        }
-        seen.push(candidate.text.clone());
-        unique.push(candidate);
-    }
-    unique.truncate(MAX_CANDIDATES);
-    Completion {
-        start,
-        candidates: unique,
-        no_match: false,
-    }
+    finish_named(start, candidates, "commands", false)
 }
 
 /// The same, for a token that named something: an empty result here
@@ -436,8 +545,29 @@ fn finish(start: usize, candidates: Vec<Candidate>) -> Completion {
 /// position with nothing in it, and telling the operator "no matching
 /// commands" about their argument would be a sentence about the wrong
 /// thing.
-fn finish_named(start: usize, candidates: Vec<Candidate>) -> Completion {
-    let mut completion = finish(start, candidates);
+fn finish_named(
+    start: usize,
+    candidates: Vec<Candidate>,
+    label: &'static str,
+    in_menu: bool,
+) -> Completion {
+    let mut seen: Vec<String> = Vec::with_capacity(candidates.len());
+    let mut unique: Vec<Candidate> = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if seen.contains(&candidate.text) {
+            continue;
+        }
+        seen.push(candidate.text.clone());
+        unique.push(candidate);
+    }
+    unique.truncate(MAX_CANDIDATES);
+    let mut completion = Completion {
+        start,
+        candidates: unique,
+        no_match: false,
+        label,
+        in_menu,
+    };
     completion.no_match = completion.candidates.is_empty();
     completion
 }
@@ -494,6 +624,167 @@ fn models_for<'a>(ctx: &'a CompletionContext, provider: &str) -> &'a [Candidate]
         }
     }
     &[]
+}
+
+/// A mention token: `@` at the start of the word, then a path.
+///
+/// The `@` is what makes it a mention, and the rule for where one may
+/// start is the resolver's own: `mention_tokens` reads a mention at
+/// the start of a line or after whitespace, and the completer's token
+/// is the whitespace-delimited word ending at the caret. So the same
+/// rule holds here, and the `@` in `me@example.com` is never read as
+/// the start of a mention — it is not at a word boundary.
+fn is_mention(token: &str) -> bool {
+    token.starts_with('@')
+}
+
+/// The project files a mention may name.
+///
+/// The `@` is stripped before the path is resolved, because a
+/// directory literally named `@src` does not exist — which is why
+/// `@src/ma` offered nothing at all. The `@` comes back on each
+/// candidate, because the inserted text has to be a mention and not a
+/// bare path.
+///
+/// The list is the resolver's own list. Offering a name the resolver
+/// then refuses is worse than offering nothing: the operator picks
+/// the candidate the surface recommended and gets an error for it. So
+/// every rule `expand_mentions` applies on submit is applied here —
+/// inside the project root, not secret-shaped, not a directory, not
+/// binary — and a candidate this returns is a candidate that submits.
+fn mention_candidates(ctx: &CompletionContext, token: &str) -> Vec<Candidate> {
+    let Some(rest) = token.strip_prefix('@') else {
+        return Vec::new();
+    };
+    // The resolver canonicalizes the project root and compares every
+    // target against it. A picker that answered first would offer
+    // `@/etc/passwd` and `@../secrets` — names the resolver refuses as
+    // escapes — so the root is read first and nothing outside it is
+    // listed.
+    let Ok(root) = std::fs::canonicalize(&ctx.cwd) else {
+        return Vec::new();
+    };
+    let dir_part = match rest.rfind('/') {
+        Some(at) => &rest[..=at],
+        None => "",
+    };
+    // The directory has to be listable *and* inside the project. An
+    // absolute path is checked against the root; a relative one is
+    // joined and then checked, so `../` cannot walk out.
+    let base = if dir_part.starts_with('/') {
+        // An absolute directory is only listable when it is already
+        // inside the project. Anything else is an escape, and the
+        // resolver would refuse it.
+        let absolute = PathBuf::from(dir_part);
+        match std::fs::canonicalize(&absolute) {
+            Ok(path) if path.starts_with(&root) => path,
+            _ => return Vec::new(),
+        }
+    } else if dir_part.starts_with('~') {
+        // A `~` path is outside the project by definition: the
+        // resolver refuses it, so the picker does not suggest it.
+        return Vec::new();
+    } else {
+        let joined = if dir_part.is_empty() {
+            root.clone()
+        } else {
+            root.join(dir_part)
+        };
+        match std::fs::canonicalize(&joined) {
+            Ok(path) if path.starts_with(&root) => path,
+            _ => return Vec::new(),
+        }
+    };
+    // The candidates are listed from the directory that was just
+    // validated, so the walk itself cannot leave the project.
+    let mut found: Vec<Candidate> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&base) else {
+        return Vec::new();
+    };
+    let file_prefix = match rest.rfind('/') {
+        Some(at) => &rest[at + 1..],
+        None => rest,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(file_prefix) {
+            continue;
+        }
+        if name.starts_with('.') && !file_prefix.starts_with('.') {
+            continue;
+        }
+        let relative = format!("{dir_part}{name}");
+        let is_dir = entry.path().is_dir();
+        // A directory is offered with its trailing slash so the
+        // operator can walk into it, and it is not submit-able on its
+        // own. A file has to survive the resolver's own rules.
+        if is_dir {
+            found.push(Candidate::described(format!("@{relative}/"), "directory"));
+        } else if mention_survives_submit(&root, &relative) {
+            found.push(Candidate::described(format!("@{relative}"), "file"));
+        }
+        if found.len() >= MAX_CANDIDATES {
+            break;
+        }
+    }
+    found.sort_by(|left, right| left.text.cmp(&right.text));
+    found
+}
+
+/// Whether a mention candidate would survive `expand_mentions`.
+///
+/// The picker's job is to offer names that submit, so each rule the
+/// resolver applies is checked here rather than discovered by the
+/// operator after picking. The named candidate is a path relative to
+/// the project root (or an absolute one already inside it).
+fn mention_survives_submit(root: &std::path::Path, relative: &str) -> bool {
+    let Ok(target) = std::fs::canonicalize(root.join(relative)) else {
+        return false;
+    };
+    if !target.starts_with(root) {
+        return false;
+    }
+    let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if crate::session::is_secret_file_name(name) {
+        return false;
+    }
+    match std::fs::metadata(&target) {
+        Err(_) => return false,
+        // A directory is picked by continuing into it, not by
+        // choosing it: the resolver refuses `@src/` as a directory,
+        // and a pick that submits a refusal is not a pick.
+        Ok(meta) if meta.is_dir() => return false,
+        // Only a regular file is offered, and the check is positive
+        // because opening is what this function does next: opening a
+        // FIFO blocks in the kernel until a writer appears, so a
+        // picker that inspected one froze the *keystroke* waiting for
+        // a partner that never came. The resolver refuses the same
+        // shapes for the same reason.
+        Ok(meta) if !meta.is_file() => return false,
+        Ok(_) => {}
+    }
+    // A binary file is refused on submit, so it is not offered. The
+    // read is bounded: only the head has to be inspected for a NUL,
+    // and a mention caps its own bytes anyway.
+    match read_head_has_nul(&target) {
+        Some(binary) => !binary,
+        None => false,
+    }
+}
+
+/// Whether the first few KiB of `path` contain a NUL byte.
+///
+/// `None` means the file could not be read, which is a candidate the
+/// resolver would refuse as unreadable. Bounded so a picker over a
+/// large file costs the same as one over a small file.
+fn read_head_has_nul(path: &std::path::Path) -> Option<bool> {
+    use std::io::Read;
+    let mut head = [0u8; 4096];
+    let mut file = std::fs::File::open(path).ok()?;
+    let read = file.read(&mut head).ok()?;
+    Some(head[..read].contains(&0))
 }
 
 /// A token the filesystem should complete: anything already naming
@@ -803,6 +1094,10 @@ mod tests {
                 Candidate::described("loadout", "show the tool loadout"),
             ],
             contrib: vec![Candidate::described("team/deploy", "ship it")],
+            turns: vec![
+                Candidate::described("7", "turn"),
+                Candidate::described("6", "turn"),
+            ],
             providers: vec![
                 Candidate::described("agnes", "logged in"),
                 Candidate::described("mock", "needs login"),
@@ -894,6 +1189,334 @@ mod tests {
         // The replacement starts at the slash, not mid-token.
         let completion = candidates(&ctx, "/mod", 4).expect("candidates exist");
         assert_eq!(completion.start, 0);
+    }
+
+    /// `/login <provider>` completes the provider names, so the
+    /// operator never has to know one exactly.
+    ///
+    /// The bare `/login` used to print a usage line and stop, which
+    /// meant the only way in was to already know the provider's exact
+    /// name. A prefix of the name is enough now, and the candidates
+    /// say which ones are already logged in.
+    #[test]
+    fn completion_login_offers_the_provider_names() {
+        let ctx = ctx();
+        assert_eq!(complete(&ctx, "/login ag"), vec!["agnes"]);
+        assert_eq!(complete(&ctx, "/login mock"), vec!["mock"]);
+        // A prefix that matches nothing is an empty list, not every
+        // provider: the menu is a filter, not a dump.
+        assert!(complete(&ctx, "/login zzz").is_empty());
+        // The replacement starts at the provider argument, after the
+        // command word, so taking the pick rewrites the argument and
+        // leaves `/login ` in place.
+        let completion = candidates(&ctx, "/login ag", 9).expect("candidates exist");
+        assert_eq!(completion.start, 7);
+        assert_eq!(completion.label, "providers");
+    }
+
+    /// An argument that names a finite set opens its own menu.
+    ///
+    /// Every argument source used to report `in_menu: false`, so the
+    /// only menu `/` ever opened was the command list. A bare
+    /// `/policy` left the operator to remember whether the rules were
+    /// allow/ask/deny or allow/confirm/deny, and Tab completed the word
+    /// without ever showing the set. The choices are exactly what a
+    /// menu is for.
+    #[test]
+    fn a_finite_argument_set_opens_its_own_menu() {
+        let ctx = ctx();
+        for (line, label, first) in [
+            ("/policy ", "policies", "allow"),
+            ("/trust ", "trust", "always"),
+            ("/loadout ", "loadouts", "coding"),
+            ("/goal ", "goal verbs", "block"),
+            ("/share ", "share verbs", "export"),
+            ("/mcp ", "mcp verbs", "connect"),
+            ("/resume ", "sessions", "chat"),
+            ("/restore ", "checkpoints", "before-refactor"),
+            ("/fork ", "turns", "6"),
+        ] {
+            let completion = candidates(&ctx, line, line.len())
+                .unwrap_or_else(|| panic!("{line:?} has a source"));
+            assert!(completion.in_menu, "{line:?} belongs in the menu");
+            assert_eq!(completion.label, label, "{line:?} titles its own list");
+            assert_eq!(
+                completion.candidates.first().map(|c| c.text.as_str()),
+                Some(first),
+                "{line:?} lists its choices"
+            );
+        }
+    }
+
+    /// A mention offers the project's files.
+    ///
+    /// The mention *resolved* — the resolver strips the `@`, inlines
+    /// the file, and refuses anything outside the project — but there
+    /// was no picker: the completer's token kept the `@` attached, so
+    /// `@src/ma` looked in a directory literally named `@src`, which
+    /// does not exist, and `@ma` was not path-like at all. Typing `@`
+    /// and a file name offered nothing. Ever.
+    #[test]
+    fn a_mention_offers_the_projects_files() {
+        let root = eve_test_support::scratch::scratch("eve-complete-mention");
+        let path = root.as_path().to_path_buf();
+        let src = path.join("src");
+        std::fs::create_dir_all(&src).expect("scratch src directory");
+        std::fs::write(src.join("main.rs"), "fn main() {}\n").expect("scratch file");
+        let ctx = CompletionContext {
+            cwd: path,
+            ..CompletionContext::default()
+        };
+
+        // The bare `@` opens the picker over the project root.
+        let completion = candidates(&ctx, "@", 1).expect("a mention source");
+        assert!(completion.in_menu, "the mention opens a picker");
+        assert_eq!(completion.label, "files");
+        let texts: Vec<&str> = completion
+            .candidates
+            .iter()
+            .map(|candidate| candidate.text.as_str())
+            .collect();
+        assert!(
+            texts.iter().any(|text| text.ends_with("src/")),
+            "the project's directories are offered: {texts:?}"
+        );
+
+        // A partial path after the `@` narrows to the file, and the
+        // candidate carries the `@` so the inserted text is a mention.
+        let completion = candidates(&ctx, "@src/ma", 7).expect("a mention source");
+        let texts: Vec<&str> = completion
+            .candidates
+            .iter()
+            .map(|candidate| candidate.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["@src/main.rs"],
+            "the file is offered: {texts:?}"
+        );
+        assert_eq!(completion.candidates[0].detail, "file");
+
+        // A mention inside an ordinary prompt is the same thing.
+        let completion = candidates(&ctx, "look at @src/ma", 14).expect("a mention source");
+        assert!(
+            completion
+                .candidates
+                .iter()
+                .any(|c| c.text == "@src/main.rs"),
+            "the mention in a sentence offers the file too"
+        );
+        assert_eq!(completion.start, 8, "the pick replaces the mention token");
+    }
+
+    /// The mention picker offers nothing the resolver would refuse.
+    ///
+    /// The first cut of the picker listed every directory entry, so it
+    /// recommended `.env`, `id_rsa`, `credentials`, binary files, and
+    /// even `@/etc/passwd` and `@../outside.txt` — and every one of
+    /// those is refused by `expand_mentions` on submit. A picker that
+    /// hands the operator a name the resolver then rejects is worse
+    /// than no picker: it costs them the pick, the submit, and the
+    /// trust in the list.
+    #[test]
+    fn the_mention_picker_offers_only_names_that_submit() {
+        let root = eve_test_support::scratch::scratch("eve-mention-rules");
+        let path = root.as_path().to_path_buf();
+        let outside = path.parent().expect("a parent directory").to_path_buf();
+        let outside_file = outside.join("eve-mention-outside.txt");
+        std::fs::write(&outside_file, "outside\n").expect("outside file");
+        for (name, body) in [
+            (".env", "KEY=secret\n"),
+            ("id_rsa", "PRIVATE\n"),
+            ("credentials", "CREDS\n"),
+            ("prog.bin", "MZ\0binary"),
+            ("README.md", "ok\n"),
+        ] {
+            std::fs::write(path.join(name), body).expect("scratch file");
+        }
+        std::fs::create_dir_all(path.join("src")).expect("scratch directory");
+        std::fs::write(path.join("src/main.rs"), "fn main() {}\n").expect("scratch file");
+
+        let ctx = CompletionContext {
+            cwd: path.clone(),
+            ..CompletionContext::default()
+        };
+        let texts = |line: &str| -> Vec<String> {
+            candidates(&ctx, line, line.len())
+                .map(|completion| {
+                    completion
+                        .candidates
+                        .into_iter()
+                        .map(|candidate| candidate.text)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // The bare `@` lists the project, minus everything the
+        // resolver refuses.
+        let offered = texts("@");
+        assert!(
+            offered.contains(&"@README.md".to_string()),
+            "an ordinary file is offered: {offered:?}"
+        );
+        for refused in ["@.env", "@id_rsa", "@credentials", "@prog.bin"] {
+            assert!(
+                !offered.contains(&refused.to_string()),
+                "{refused} is refused on submit and must not be offered: {offered:?}"
+            );
+        }
+        // A directory is offered so the operator can walk into it.
+        assert!(
+            offered.contains(&"@src/".to_string()),
+            "a directory is walkable: {offered:?}"
+        );
+
+        // A name outside the project is refused as an escape on
+        // submit, so no spelling of it is offered.
+        assert!(texts("@../").is_empty(), "a parent walk is not listed");
+        assert!(
+            texts("@/etc/pass").is_empty(),
+            "an absolute path outside the project is not listed"
+        );
+        assert!(
+            texts("@~").is_empty(),
+            "a home path is outside the project and is not listed"
+        );
+        let _ = std::fs::remove_file(&outside_file);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    /// The mention picker never opens a FIFO.
+    ///
+    /// The picker's shape check refused directories and then read the
+    /// head of everything else — and opening a FIFO blocks in the
+    /// kernel until a writer appears. A project holding a named pipe
+    /// therefore froze the *keystroke*: typing `@` hung the line
+    /// editor with no menu and no way back. Only a regular file is
+    /// offered, and the check is positive for exactly that reason.
+    #[test]
+    #[cfg(unix)]
+    fn the_mention_picker_never_opens_a_named_pipe() {
+        let root = eve_test_support::scratch::scratch("eve-mention-fifo");
+        let path = root.as_path().to_path_buf();
+        std::fs::write(path.join("note.txt"), "ordinary\n").expect("scratch file");
+        let made = std::process::Command::new("mkfifo")
+            .arg(path.join("pipe"))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success(), "the fixture creates a named pipe");
+
+        // The predicate answers without opening the path.
+        assert!(
+            mention_survives_submit(&path, "note.txt"),
+            "a regular file submits"
+        );
+        assert!(
+            !mention_survives_submit(&path, "pipe"),
+            "a named pipe is never offered"
+        );
+
+        let ctx = CompletionContext {
+            cwd: path,
+            ..CompletionContext::default()
+        };
+        let offered: Vec<String> = candidates(&ctx, "@", 1)
+            .map(|completion| {
+                completion
+                    .candidates
+                    .into_iter()
+                    .map(|candidate| candidate.text)
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            offered.contains(&"@note.txt".to_string()),
+            "the regular file is offered: {offered:?}"
+        );
+        assert!(
+            !offered.iter().any(|text| text == "@pipe"),
+            "the named pipe is not offered: {offered:?}"
+        );
+    }
+
+    /// The `@` in an email address is not a mention.
+    ///
+    /// The resolver reads a mention at the start of a line or after
+    /// whitespace, and the completer's token is the whitespace-
+    /// delimited word. So `me@example.com` is one word that does not
+    /// start with `@`, and a picker over the project's files would be
+    /// the wrong answer to it.
+    #[test]
+    fn an_email_address_is_not_a_mention() {
+        let ctx = ctx();
+        for line in ["me@example.com", "write to someone@example.com now"] {
+            let completion = candidates(&ctx, line, line.len());
+            assert!(
+                !completion.map(|c| c.in_menu).unwrap_or(false),
+                "{line:?} is an address, not a mention"
+            );
+        }
+    }
+
+    /// A path stays out of the menu; a model catalog does not.
+    ///
+    /// The menu pushes the transcript up, so it is reserved for a list
+    /// of choices an operator reads. A path is mid-word typing: it is
+    /// completed by Tab, and a prompt that happens to contain a
+    /// path-shaped word is an ordinary prompt, not a menu. A model id
+    /// is the opposite — `/model <provider> ` is choosing from that
+    /// provider's catalog, which is the picker the menu exists for.
+    #[test]
+    fn a_path_stays_out_of_the_menu_but_a_model_catalog_does_not() {
+        let ctx = ctx();
+        for line in ["/edit src/", "/import ./"] {
+            if let Some(completion) = candidates(&ctx, line, line.len()) {
+                assert!(
+                    !completion.in_menu,
+                    "{line:?} is typing, not choosing: {completion:?}"
+                );
+            }
+        }
+        let models = candidates(&ctx, "/model agnes ", 13).expect("a catalog source");
+        assert!(
+            models.in_menu,
+            "choosing a model is what the menu is for: {models:?}"
+        );
+        assert_eq!(models.label, "models");
+    }
+
+    /// Every verb the completer offers is one the session answers.
+    ///
+    /// `/styles reset` was offered here and nowhere else: the menu
+    /// printed it, Enter inserted it, and the session then answered
+    /// "no theme named reset". A completion that leads the operator
+    /// into an error is worse than no completion, so the offered verbs
+    /// are pinned to the ones the handler has arms for.
+    #[test]
+    fn the_styles_verbs_are_the_ones_the_session_answers() {
+        let ctx = ctx();
+        let offered = complete(&ctx, "/styles ");
+        for verb in ["show", "reload", "list"] {
+            assert!(
+                offered.iter().any(|text| text == verb),
+                "{verb} is answered by the session and offered: {offered:?}"
+            );
+        }
+        assert!(
+            !offered.iter().any(|text| text == "reset"),
+            "`reset` has no arm in the session and must not be offered: {offered:?}"
+        );
+    }
+
+    /// The command menu still names itself `commands`, so a menu
+    /// titled `providers` over provider names is a title that says
+    /// what is listed.
+    #[test]
+    fn the_command_menu_is_titled_commands() {
+        let ctx = ctx();
+        let completion = candidates(&ctx, "/mo", 3).expect("candidates exist");
+        assert_eq!(completion.label, "commands");
     }
 
     #[test]

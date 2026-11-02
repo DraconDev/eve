@@ -56,6 +56,29 @@ fn call(supervised: &mut Supervisor, method: &str, params: &str) -> Result<Vec<u
     call_failure(supervised, method, params).map_err(|failure| failure.code)
 }
 
+/// The vocabulary a denial can be written in: grammatical negation, the
+/// negative auxiliaries ("n't " covers won't, isn't, doesn't, can't) and the
+/// predicates that deny a thing outright. Both denial rules read this one
+/// list, so a word added here works wherever a denial can appear.
+const DENIALS: [&str; 16] = [
+    "not ",
+    "n't ",
+    "never ",
+    "cannot",
+    "unsupported",
+    "disallowed",
+    "invalid",
+    "rejected",
+    "refused",
+    "forbidden",
+    "prohibited",
+    "banned",
+    "unusable",
+    "unavailable",
+    "useless",
+    "fails",
+];
+
 /// The same call, keeping the whole error reply. A `path` is
 /// caller-controlled text that lands inside a frame message, and
 /// `Frame::validate` rejects a message over 1024 bytes or holding
@@ -152,11 +175,51 @@ fn stale_and_ambiguous_edits_conflict_without_writing() {
     assert_eq!(read_file(&root, "f.txt"), b"one two one");
 }
 
+/// An absolute path outside the root is refused *with a way forward*.
+///
+/// The bare `outside-root: path escapes the plugin root` told a model
+/// nothing it could act on: a live session asked for `/`, got that
+/// refusal, retried the same spelling, and then answered `unknown`. The
+/// message now names the accepted form, and this pins it — a message the
+/// model can read is a message worth testing.
 #[test]
-fn escapes_and_relative_paths_are_refused() {
+fn an_absolute_path_outside_the_root_names_the_accepted_form() {
+    let root = workspace("hint");
+    let mut supervised = spawn(&root);
+    let failure = call_failure(&mut supervised, "fs/list", r#"{"path": "/"}"#)
+        .expect_err("the filesystem root is not the plugin root");
+    assert_eq!(failure.code, -32011, "still the outside-root code");
+    // The refusal has to be actionable, not a fixed phrase: it must say
+    // the accepted form is a path relative to the plugin root and show
+    // one. A rewording that still does both passes; a bare "denied"
+    // does not.
+    assert!(
+        file_raw_refusal_hints(&failure.message),
+        "the refusal names the accepted form and gives an example: {}",
+        failure.message
+    );
+    // And the form it names really works, so the hint is not a lie.
+    std::fs::write(root.join("note.txt"), b"inside").unwrap();
+    assert_eq!(read_file(&root, "note.txt"), b"inside");
+    assert_eq!(
+        call(&mut supervised, "fs/list", r#"{"path": "."}"#).expect("the root lists"),
+        {
+            let mut names = std::fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            names.sort();
+            names.join("\n").into_bytes()
+        }
+    );
+}
+
+#[test]
+fn escapes_are_refused_and_relative_paths_resolve_under_the_root() {
     let root = workspace("escape");
     let outside = workspace("escape-out");
     std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+    std::fs::write(root.join("note.txt"), b"inside").unwrap();
     // Symlink inside the root pointing outside.
     #[cfg(unix)]
     std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("link.txt")).unwrap();
@@ -170,9 +233,26 @@ fn escapes_and_relative_paths_are_refused() {
     )
     .expect_err("outside absolute refused");
     assert_eq!(code, -32011);
-    // Relative path: refused.
-    let code =
-        call(&mut supervised, "fs/read", r#"{"path": "note.txt"}"#).expect_err("relative refused");
+    // A path relative to the root resolves: the tool descriptions
+    // promise "a file under the plugin root", the model is never told
+    // what that root's absolute path is, and a model therefore cannot
+    // spell anything else. This assertion used to say "relative
+    // refused", but it only ever exercised a file that did not exist,
+    // so the refusal it pinned was about the spelling rather than the
+    // escape it was meant to protect. The escape assertions below are
+    // the contract that actually matters, and they are unchanged.
+    assert_eq!(read_file(&root, "note.txt"), b"inside");
+    assert_eq!(
+        call(&mut supervised, "fs/read", r#"{"path": "note.txt"}"#).expect("relative inside reads"),
+        b"inside".to_vec()
+    );
+    // Relative traversal that escapes: refused, not folded.
+    let code = call(
+        &mut supervised,
+        "fs/read",
+        r#"{"path": "../escape-out/secret.txt"}"#,
+    )
+    .expect_err("relative traversal refused");
     assert_eq!(code, -32011);
     // Parent traversal that escapes: refused.
     let traversal = format!(
@@ -1152,4 +1232,376 @@ fn a_replace_never_carries_setuid_onto_new_content() {
         mode, 0o755,
         "setuid must not survive onto rewritten content, while the executable bits do"
     );
+}
+
+/// A refusal is actionable when it names the accepted form — a path
+/// relative to the plugin root — and shows an example, without naming a form
+/// the plugin refuses.
+///
+/// Wording is free: "plugin root" and "plugin directory" are the same place,
+/// the possessive spelling counts, and the pronoun form ("relative to it")
+/// works once the message has named the root. What is not free is the
+/// *place*: "relative to the current directory" is a different directory, so
+/// it is not actionable — and a message that recommends an absolute path, or
+/// negates the relative one, contradicts the refusal instead of resolving
+/// it. Keyword presence alone cannot tell "not a path relative to the plugin
+/// directory" from "a path relative to the plugin directory", so the words
+/// are read against the negation that governs them, before or after: a lead-in
+/// ("not a path relative to the plugin root"), or a later clause that denies
+/// the form the hint just named ("that form is not accepted").
+fn file_raw_refusal_hints(message: &str) -> bool {
+    // "the plugin's root" and "the plugin root" name the same place.
+    let lower = message
+        .to_ascii_lowercase()
+        .replace("'s ", " ")
+        .replace("\u{2019}s ", " ");
+    const NEGATIONS: [&str; 5] = ["not ", "never", "instead of", "rather than", "avoid "];
+    const IMPERATIVES: [&str; 6] = ["use ", "pass ", "write ", "prefer ", "give ", "provide "];
+    // The run of text before a word is what decides whether that word is
+    // being recommended or ruled out.
+    let before = |at: usize, width: usize| lower[at.saturating_sub(width)..at].to_string();
+    let ruled_out = |word: &str| {
+        lower.match_indices(word).any(|(at, _)| {
+            NEGATIONS
+                .iter()
+                .any(|negation| before(at, 24).contains(negation))
+        })
+    };
+    // A clause that follows the suggested form and denies it withdraws the
+    // hint as plainly as a negation written in front: "use a path relative to
+    // the plugin directory … that won't work". The denial has to land on the
+    // suggestion, so it is bound to the clause's subject rather than to the
+    // presence of any negative word:
+    //   * a predicate about absolute paths, or about a different base, denies
+    //     something else — "note that absolute paths are not allowed" leaves
+    //     the hint standing. Clauses are split at "and"/"but"/… first, so a
+    //     denial joined to such a remark is judged on its own subject;
+    //   * the subject is the form when a head noun ("form", "path",
+    //     "suggestion", "wording", …) stands behind a determiner that points
+    //     back — "the form", "the above form", "this suggestion";
+    //   * a demonstrative or personal pronoun counts as the subject when it
+    //     opens its own clause followed by a verb ("that won't work"), never
+    //     as the conjunction in "note that …";
+    //   * "not only … but …" adds to a hint rather than denying it;
+    //   * a hint that names an example and then denies that example
+    //     contradicts itself even though neither half denies the form;
+    //   * bare "relative paths won't work" names the form itself, while
+    //     "relative to <base>" has to name the plugin root.
+    let clauses = clauses(&lower);
+    let contradicts_after = clauses
+        .iter()
+        .flat_map(|clause| predicates(clause))
+        .any(|clause| {
+            // "not only … but …" is a construction that adds to a statement
+            // rather than denying it, so its "not" is not a negation.
+            let clause = clause.trim().replace("not only ", "");
+            let clause = clause.as_str();
+            if clause.contains("absolute") {
+                return false;
+            }
+            let about_the_form = if clause.contains("relative") {
+                !clause.contains(" to ")
+                    || names_the_plugin_base(clause)
+                    || clause.contains("relative to it")
+                    || clause.contains("relative to the root")
+            } else {
+                names_the_form(clause)
+                    || (opens_with_pronoun_subject(clause)
+                        && !(clause.starts_with("it ") && clause.contains(" to ")))
+            };
+            about_the_form && DENIALS.iter().any(|denial| clause.contains(denial))
+        });
+    // The imperative that recommends an absolute path is looked for in the
+    // clause that contains it, so a negation anywhere ahead of it still
+    // counts: "it is not supported to use absolute paths" recommends nothing.
+    let recommends_absolute = lower.match_indices("absolute path").any(|(at, _)| {
+        let clause_start = lower[..at]
+            .rfind([';', '.', ':', ','])
+            .map_or(0, |end| end + 1);
+        let lead = &lower[clause_start..at];
+        IMPERATIVES.iter().any(|verb| lead.contains(verb))
+            && !NEGATIONS.iter().any(|negation| lead.contains(negation))
+    });
+    // The base is the plugin root, named outright ("plugin root"/"plugin
+    // directory") or implied by the "-relative" spelling. A pronoun stands
+    // for it only after it has been named; "relative to the current
+    // directory" names a different place and never qualifies.
+    let names_plugin_base = names_the_plugin_base(&lower);
+    let points_at_plugin_base = lower.contains("root-relative")
+        || lower.contains("relative to the plugin")
+        || (names_plugin_base
+            && (lower.contains("relative to it") || lower.contains("relative to the root")));
+    let gives_example = message.contains(".txt")
+        || message.contains(".md")
+        || message.contains('/')
+        || message.contains("e.g.")
+        || message.contains("for example")
+        || message.contains("such as");
+    points_at_plugin_base
+        && lower.contains("relative")
+        && gives_example
+        && !recommends_absolute
+        && !ruled_out("relative")
+        && !contradicts_after
+        && !denies_its_example(&lower)
+}
+
+/// Split prose into predicate-sized pieces without cutting a name in half:
+/// sentence ends become clause ends, so "…, such as README.md; note that
+/// README.md is not allowed" keeps its example and its denial together.
+fn clauses(text: &str) -> Vec<String> {
+    text.replace(". ", ";")
+        .replace(".\n", ";")
+        .split([';', ':', ','])
+        .map(|piece| piece.trim().trim_end_matches('.').to_string())
+        .collect()
+}
+
+/// A clause whose subject is the form the hint named: the head nouns a
+/// refusal hint would use, standing behind a determiner that points back at
+/// what was just said rather than introducing something new. "the form",
+/// "this suggestion", "the above form" and "such a path" all qualify; "a
+/// path relative to the current directory" does not.
+fn names_the_form(predicate: &str) -> bool {
+    const HEADS: [&str; 8] = [
+        "form",
+        "path",
+        "approach",
+        "suggestion",
+        "spelling",
+        "wording",
+        "alternative",
+        "convention",
+    ];
+    const POINTERS: [&str; 10] = [
+        "the",
+        "this",
+        "that",
+        "such",
+        "above",
+        "suggested",
+        "recommended",
+        "proposed",
+        "same",
+        "its",
+    ];
+    HEADS.iter().any(|head| {
+        predicate.match_indices(head).any(|(at, _)| {
+            let mut words = predicate[..at].split_whitespace().rev();
+            let pointer = words
+                .next()
+                .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()));
+            match pointer {
+                Some(word) if POINTERS.contains(&word) => true,
+                // "such a path" keeps its determiner one word further back.
+                Some("a" | "an") => {
+                    words
+                        .next()
+                        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+                        == Some("such")
+                }
+                _ => false,
+            }
+        })
+    })
+}
+
+/// A clause that opens with a demonstrative or personal pronoun followed by a
+/// verb — "that won't work", "this is not accepted" — so the pronoun stands as
+/// the subject. "note that …" opens with a verb, not with a pronoun.
+fn opens_with_pronoun_subject(predicate: &str) -> bool {
+    const PRONOUNS: [&str; 4] = ["that", "this", "it", "they"];
+    const VERBS: [&str; 16] = [
+        "is", "isn't", "was", "wasn't", "won't", "will", "does", "doesn't", "did", "didn't",
+        "cannot", "can't", "never", "remains", "stays", "fails",
+    ];
+    fn word(text: &str) -> &str {
+        text.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+    }
+    let mut words = predicate.split_whitespace();
+    let first = words.next().map(word);
+    let second = words.next().map(word);
+    matches!(
+        (first, second),
+        (Some(subject), Some(verb)) if PRONOUNS.contains(&subject) && VERBS.contains(&verb)
+    )
+}
+
+/// The example a hint names, cut to a stem: the introducer's first token before
+/// any dot, so "such as README.md" yields "readme" even though predicates are
+/// split at dots. A stem too short to be distinctive yields nothing.
+fn example_stem(message: &str) -> Option<String> {
+    const INTRODUCERS: [&str; 3] = ["such as ", "e.g. ", "for example "];
+    let token = |c: char| c.is_alphanumeric() || c == '/' || c == '_' || c == '-';
+    INTRODUCERS.iter().find_map(|introducer| {
+        let rest = &message[message.find(introducer)? + introducer.len()..];
+        let stem: String = rest
+            .chars()
+            .skip_while(|c| !token(*c))
+            .take_while(|c| token(*c))
+            .take_while(|c| *c != '.')
+            .collect();
+        (stem.len() >= 3).then_some(stem)
+    })
+}
+
+/// Whether `word` appears in `text` as a whole token, so "readme" matches
+/// "readme.md" but not "readme2".
+fn mentions_word(text: &str, word: &str) -> bool {
+    let boundary = |c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-');
+    text.match_indices(word).any(|(at, _)| {
+        text[..at].chars().next_back().is_none_or(boundary)
+            && text[at + word.len()..].chars().next().is_none_or(boundary)
+    })
+}
+
+/// A hint that names an example and then denies that same example contradicts
+/// itself: "use a path relative to the plugin root, such as README.md; note
+/// that README.md is not allowed".
+fn denies_its_example(message: &str) -> bool {
+    let Some(stem) = example_stem(message) else {
+        return false;
+    };
+    let clauses = clauses(message);
+    clauses
+        .iter()
+        .flat_map(|clause| predicates(clause))
+        .any(|predicate| {
+            let predicate = predicate.trim().replace("not only ", "");
+            mentions_word(&predicate, &stem)
+                && DENIALS.iter().any(|denial| predicate.contains(denial))
+        })
+}
+
+/// Split a clause at its coordinating conjunctions, so each predicate can be
+/// judged against its own subject: "the suggested form is not accepted and
+/// absolute paths are not allowed" denies the hint in one predicate and
+/// remarks on a different form in the other.
+fn predicates(clause: &str) -> Vec<&str> {
+    const CONJUNCTIONS: [&str; 6] = [
+        " and ",
+        " but ",
+        " while ",
+        " whereas ",
+        " although ",
+        " yet ",
+    ];
+    let mut pieces = vec![clause];
+    for conjunction in CONJUNCTIONS {
+        pieces = pieces
+            .iter()
+            .flat_map(|piece| piece.split(conjunction))
+            .collect();
+    }
+    pieces
+}
+
+/// "the plugin root" and "the plugin directory" name the same place.
+fn names_the_plugin_base(text: &str) -> bool {
+    text.contains("plugin root") || text.contains("plugin directory")
+}
+
+#[test]
+fn the_refusal_hint_check_tolerates_rewording_but_not_silence() {
+    // Actionable: each names the plugin root (or the "-relative" spelling),
+    // points at it, and shows an example. Wording, possessive and pronoun
+    // forms are free.
+    for message in [
+        "use a root-relative path, for example README.md",
+        "use a path relative to the plugin directory, such as README.md",
+        "denied: pass a path relative to the plugin root, such as src/lib.rs",
+        "use a path relative to the plugin's root, such as README.md",
+        "outside-root: path escapes the plugin root; use a path relative to it, such as README.md or .",
+        "not an absolute path — use a path relative to the plugin root, e.g. README.md",
+        // A clause about a different form leaves the hint standing: it denies
+        // absolute paths, not the suggestion, and "that" is a conjunction.
+        "use a path relative to the plugin directory, such as README.md; note that absolute paths are not allowed",
+        "outside-root: use a path relative to the plugin root, e.g. README.md; absolute paths won't work.",
+        "use a path relative to the plugin directory, such as README.md; a path relative to the current directory won't work",
+        "use a path relative to the plugin directory, such as README.md; it is not supported to use absolute paths",
+        // "not only … but …" adds to the hint instead of denying it.
+        "use a path relative to the plugin directory, such as README.md; it is not only allowed but required",
+        // A remark that asks for the example is not a denial of it.
+        "use a path relative to the plugin directory, such as README.md; note that README.md is required",
+    ] {
+        assert!(
+            file_raw_refusal_hints(message),
+            "an actionable hint was rejected: {message}"
+        );
+    }
+
+    // Not actionable, each false for a stated reason. A fixture caught by two
+    // rules passes while either one is broken, so where a message trips more
+    // than one rule a second fixture isolates each rule on its own — removing
+    // any single rule still breaks this test.
+    //   * silence: no form and no example;
+    //   * a complaint without guidance, and guidance without an example;
+    //   * the refused absolute form, recommended outright;
+    //   * the same with the relative form negated in the same breath — it
+    //     carries "relative", "directory" and "/", so a keyword count reads
+    //     it as a hint, and two rules catch it;
+    //   * a different directory, which is a different place;
+    //   * a lead-in that rules the form out — "not a path relative to …",
+    //     "avoid a path relative to …" — with everything else in order. The
+    //     "not" wording is also denied by the later-clause rule, since the
+    //     denial sits in the same clause as the form, so the "avoid" wording
+    //     is the fixture that isolates this rule;
+    //   * an absolute form preferred over the relative one (the absolute
+    //     rule alone);
+    //   * a suggestion withdrawn in a later clause — "that form is not
+    //     accepted", "that won't work", "this won't work" — which the
+    //     leading-negation rule cannot see (the suffix rule alone);
+    //   * a pronoun whose root is never named — the root requirement rejects
+    //     it, and the production message shows that same requirement is what
+    //     admits "relative to it" once the root has been named.
+    for message in [
+        "denied",
+        "path outside the plugin root",
+        "use a path relative to the plugin root",
+        "use an absolute path, e.g. /etc/passwd",
+        "use an absolute path, not a path relative to the plugin directory, e.g. /etc/passwd",
+        "use a path relative to the current directory, such as README.md",
+        "outside-root: not a path relative to the plugin root; use README.md, such as note.txt",
+        "outside-root: avoid a path relative to the plugin root and use README.md instead",
+        // The absolute rule on its own: the relative form is named, nothing
+        // negates it, and only "prefer an absolute path" rejects this.
+        "outside-root: prefer an absolute path such as /etc/passwd to a path relative to the plugin root",
+        // The suggestion is made and then withdrawn after it: a rejection
+        // in a later clause contradicts the hint just as plainly.
+        "Use a path relative to the plugin directory, such as README.md; that form is not accepted.",
+        "Use a path relative to the plugin directory, such as README.md; that won't work.",
+        "Use a path relative to the plugin directory, such as README.md; this won't work.",
+        // Denials that spell the same judgement with a different word.
+        "Use a path relative to the plugin directory, such as README.md; that form is unsupported.",
+        "Use a path relative to the plugin directory, such as README.md; that form is disallowed.",
+        "Use a path relative to the plugin directory, such as README.md; that form is invalid.",
+        "Use a path relative to the plugin directory, such as README.md; that form won't be accepted.",
+        "Use a path relative to the plugin directory, such as README.md; that form is rejected.",
+        "Use a path relative to the plugin directory, such as README.md; that form isn't accepted.",
+        "Use a path relative to the plugin directory, such as README.md; it won't work.",
+        "Use a path relative to the plugin directory, such as README.md; relative paths won't work.",
+        // A denial joined to an absolute-path remark still denies the hint:
+        // the remark is about another form, the denial is not.
+        "Use a path relative to the plugin directory, such as README.md; the suggested form is not accepted and absolute paths are not allowed",
+        "Use a path relative to the plugin directory, such as README.md; that form is not accepted and absolute paths are not allowed",
+        "Use a path relative to the plugin directory, such as README.md; this won't work and absolute paths are not allowed",
+        // The subject is the form, named by a determiner rather than one of a
+        // fixed set of phrases.
+        "Use a path relative to the plugin directory, such as README.md; the form is not accepted",
+        "Use a path relative to the plugin directory, such as README.md; the above form is not accepted and absolute paths are not allowed",
+        "Use a path relative to the plugin directory, such as README.md; this suggestion is rejected",
+        "Use a path relative to the plugin directory, such as README.md; the above path is prohibited",
+        "Use a path relative to the plugin directory, such as README.md; such wording is banned",
+        // The hint denies the example it just gave.
+        "use a path relative to the plugin directory, such as README.md; note that README.md is not allowed",
+        "outside-root: use a path relative to the plugin root, such as src/lib.rs; note that src/lib.rs is refused",
+        "use a path relative to the plugin directory, such as README.md; note that README.md is prohibited",
+        "outside-root: use a path relative to the plugin root, such as src/lib.rs; note that src/lib.rs is banned",
+        "use a path relative to it, such as README.md",
+    ] {
+        assert!(
+            !file_raw_refusal_hints(message),
+            "a non-actionable hint was accepted: {message}"
+        );
+    }
 }

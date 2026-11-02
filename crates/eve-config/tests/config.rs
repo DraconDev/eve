@@ -288,41 +288,67 @@ fn summaries_and_errors_redact_secrets() {
     assert!(!text.contains(secret), "{text}");
 }
 
-/// The defect this pins: `policy.destructive_ask` is the gate
-/// the repo advertises for destructive tools. When the key is
-/// `false`, the Ask pins are cleared at session start
-/// (`crates/eve-cli/src/session.rs:2525-2533`), so every
-/// destructive `RunPolicy::Allow` promotes to
-/// `AllowDestructive` without a per-tool confirmation.
-/// `EffectiveConfig::redacted_summary` is the one-line summary
-/// the host logs at session start, and omitting the field
-/// from that summary hides the gate's state from the very
-/// audit trail that would notice the change. The fix is to
-/// include `destructive_ask=...` in the summary so a logged
-/// config always shows whether the gate is on or off.
 #[test]
-fn redacted_summary_names_the_destructive_ask_gate() {
-    // Default config: the gate is on.
-    let config = base();
-    let effective: EffectiveConfig = config.resolve().unwrap();
-    let summary = effective.redacted_summary();
-    assert!(
-        summary.contains("destructive_ask=true"),
-        "the default gate state is named in the summary: {summary}"
+fn deny_tools_merge_additively_and_are_named_in_the_summary() {
+    let mut config = base();
+    config.apply_layer(
+        parse_layer(
+            "policy.deny_tools = tool/one, tool/shared\n",
+            Path::new("user"),
+        )
+        .unwrap(),
+        LayerKind::User,
     );
+    config.apply_layer(
+        parse_layer(
+            "policy.deny_tools = tool/two, tool/shared\n",
+            Path::new("project"),
+        )
+        .unwrap(),
+        LayerKind::Project,
+    );
+    config
+        .set_session("policy.deny_tools", "tool/session")
+        .unwrap();
 
-    // The operator flips the gate off. The summary must reflect
-    // the change so a logged config is not silent about it.
+    let expected = vec![
+        "tool/one".to_string(),
+        "tool/session".to_string(),
+        "tool/shared".to_string(),
+        "tool/two".to_string(),
+    ];
+    assert_eq!(config.denied_tools().unwrap(), expected);
+    let effective: EffectiveConfig = config.resolve().unwrap();
+    assert_eq!(effective.deny_tools, expected);
+    assert!(
+        effective
+            .redacted_summary()
+            .contains("deny_tools=[tool/one,tool/session,tool/shared,tool/two]"),
+        "the effective restrictive list is auditable"
+    );
+}
+
+#[test]
+fn deny_tools_requires_nonempty_valid_exact_names() {
+    for value in [",tool/one", "tool/one,,tool/two", "tool/\u{0001}"] {
+        let mut config = base();
+        config.set_session("policy.deny_tools", value).unwrap();
+        let error = config.denied_tools().expect_err("invalid name must fail");
+        assert!(error.to_string().contains("policy.deny_tools"), "{error}");
+    }
     let mut config = base();
     config
-        .set_session("policy.destructive_ask", "false")
-        .expect("policy.destructive_ask is a known key");
-    let effective: EffectiveConfig = config.resolve().unwrap();
-    let summary = effective.redacted_summary();
-    assert!(
-        summary.contains("destructive_ask=false"),
-        "the operator-set gate state is named in the summary: {summary}"
+        .set_session("policy.deny_tools", "tool/*, tool/?")
+        .unwrap();
+    assert_eq!(
+        config.denied_tools().unwrap(),
+        vec!["tool/*".to_string(), "tool/?".to_string()],
+        "glob characters remain literal names, not patterns"
     );
+
+    let error = parse_layer("policy.allow_tools = tool/one\n", Path::new("config"))
+        .expect_err("configuration has no grant-list setting");
+    assert!(matches!(error, ConfigError::UnknownKey { .. }), "{error}");
 }
 
 #[test]
@@ -615,26 +641,14 @@ fn error_map_proves_no_journal_leak_surface() {
     assert!(!format!("{effective:?}").contains(secret));
 }
 
-/// The destructive-ask gate defaults on (YOLO keeps exactly one
-/// gate), flips off explicitly, and rejects anything but booleans.
 #[test]
-fn destructive_ask_defaults_on_and_validates() {
-    let effective = base().resolve().unwrap();
-    assert!(effective.destructive_ask, "gate defaults on");
+fn legacy_destructive_ask_setting_is_accepted_but_has_no_effect() {
+    let entries = parse_layer("policy.destructive_ask = false\n", Path::new("config"))
+        .expect("old config remains loadable");
     let mut config = base();
-    config
-        .set_session("policy.destructive_ask", "false")
-        .unwrap();
-    assert!(!config.resolve().unwrap().destructive_ask);
-    let mut config = base();
-    config
-        .set_session("policy.destructive_ask", "sometimes")
-        .unwrap();
-    let error = config.resolve().expect_err("non-boolean fails");
-    assert!(
-        error.to_string().contains("policy.destructive_ask"),
-        "{error}"
-    );
+    config.apply_layer(entries, LayerKind::User);
+    assert!(config.denied_tools().unwrap().is_empty());
+    assert!(config.resolve().is_ok());
 }
 
 /// Both provider timeouts are **ranged and refused**, never clamped.

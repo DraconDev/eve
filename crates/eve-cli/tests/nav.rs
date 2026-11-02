@@ -56,6 +56,116 @@ fn list_shows_session_after_run() {
     assert!(err.contains("skipped=0"), "clean set skips nothing: {err}");
 }
 
+/// `eve resume --headless` resumes a journal a **live** session wrote.
+///
+/// It used to compare the whole replay against two copies of its own
+/// seven-event script, so it could only ever resume a journal it had
+/// written itself — and refused every session `eve chat` had produced,
+/// printing `replay mismatch` and exiting 1. That is the one thing a
+/// resume exists for, and the matrix met it with a real session.
+///
+/// The journal here is written by hand to the same shape a live turn
+/// leaves behind, so the test needs no provider: a RUNNING phase, a user
+/// fact, an assistant message, a usage record, a turn marker, then a
+/// terminal phase.
+#[test]
+fn resume_accepts_a_journal_a_live_turn_wrote() {
+    use eve_core::quota::QuotaConfig;
+    use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+    use eve_core::writer::WriteMode;
+    use eve_core::{
+        encode_envelope, BranchId, EventEnvelope, EventKind, SchemaVersion, Sequence, SessionId,
+    };
+
+    let root = root("resume-live");
+    let session = SessionId::new("chat").expect("a usable session id");
+    let (mut writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+        &root.join("segments"),
+        session.clone(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+    )
+    .expect("the journal opens");
+    let mut seq = 0u64;
+    let mut push = |writer: &mut LockedSegmentWriter, kind: EventKind, body: &[u8]| {
+        seq += 1;
+        let envelope = EventEnvelope {
+            session: session.clone(),
+            branch: BranchId::new("b").expect("a usable branch"),
+            sequence: Sequence::new(seq).expect("a non-zero sequence"),
+            parent: if seq > 1 {
+                Some(Sequence::new(seq - 1).expect("a non-zero sequence"))
+            } else {
+                None
+            },
+            kind,
+            call: None,
+            // A custom fact carries the plugin that wrote it; the
+            // journal refuses one without provenance.
+            plugin: if kind == EventKind::Custom {
+                Some(eve_core::PluginId::new("eve-loop").expect("a usable plugin id"))
+            } else {
+                None
+            },
+            schema: SchemaVersion::V0,
+            payload: body.to_vec(),
+        };
+        writer
+            .append(&encode_envelope(&envelope).into_bytes())
+            .expect("append works");
+    };
+    push(
+        &mut writer,
+        EventKind::Custom,
+        b"eve/session-phase-v0\n{\"v\":1,\"phase\":\"RUNNING\"}",
+    );
+    push(
+        &mut writer,
+        EventKind::Custom,
+        b"eve/chat-user-v0\nsay hello",
+    );
+    push(&mut writer, EventKind::Message, b"hello");
+    push(&mut writer, EventKind::Usage, b"{}");
+    push(
+        &mut writer,
+        EventKind::Custom,
+        b"eve/loop-turn-v0\nturn=1 outcome=completed parent=root",
+    );
+    push(
+        &mut writer,
+        EventKind::Custom,
+        b"eve/session-phase-v0\n{\"v\":1,\"phase\":\"DONE\"}",
+    );
+    drop(writer);
+
+    let resume = Command::new(eve())
+        .args(["resume", "--headless"])
+        .arg(&root)
+        .arg("chat")
+        .output()
+        .expect("eve resumes");
+    assert!(
+        resume.status.success(),
+        "resume must accept a live journal: {}",
+        String::from_utf8_lossy(&resume.stderr)
+    );
+    let stdout = String::from_utf8(resume.stdout).expect("resume output is text");
+    assert!(
+        stdout.contains("outcome=Some(Completed)"),
+        "the resumed run completes: {stdout}"
+    );
+    // It replayed the live history and then appended its own script.
+    assert!(
+        !stdout.contains("replayed=7 "),
+        "the resume replayed the history as well as its own run: {stdout}"
+    );
+}
+
 #[test]
 fn list_counts_strays_and_missing_dir_is_empty() {
     let root = root("stray");
@@ -105,7 +215,8 @@ fn resume_continues_existing_session_and_refuses_empty() {
         "resumed run completes: {stdout}"
     );
 
-    // History grew: two scripted runs journaled back to back.
+    // History grew: two scripted runs journaled back to back, each
+    // with RUNNING and terminal phase facts around the five loop facts.
     let replay = Command::new(eve())
         .args(["replay"])
         .arg(root.join("segments"))
@@ -113,7 +224,10 @@ fn resume_continues_existing_session_and_refuses_empty() {
         .output()
         .expect("eve replays");
     let out = String::from_utf8(replay.stdout).expect("replay output is text");
-    assert!(out.contains("high-water=10"), "two runs, ten facts: {out}");
+    assert!(
+        out.contains("high-water=14"),
+        "two runs, fourteen facts: {out}"
+    );
 
     let empty = Command::new(eve())
         .args(["resume", "--headless"])

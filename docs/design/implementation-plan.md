@@ -1,12 +1,12 @@
 # Eve implementation plan
 
-> **Current implementation note:** the TUI milestones below are retained
-> as historical planning records. The supported product surfaces are the
-> terminal surface (`eve tui` by name) and headless/CLI
-> consumers (the local web workbench `eve web` was retired on 2026-Q?
-> per `docs/design/web-retirement.md`), with a headless/event-log
-> seam; use
-> `docs/design/pi-command-platform-v0.md` for current gates.
+> **Current implementation note:** this plan is historical. The
+> fullscreen TUI and local web workbench are retired; the supported human
+> surface is the line CLI (`eve chat` or bare `eve`), with `eve exec` for
+> one-shot headless use and a read-only event-log seam. TUI and web/RPC
+> milestone language below is not an active gate. See
+> `docs/design/plain-cli-v0.md` for the current CLI contract and
+> `docs/development.md` for active verification gates.
 
 Status: research and design complete; primary-source reviews integrated (pinned revisions); Designer checkpoint complete (proceed-with-changes, no P0 blockers) with all findings applied; contract-rehearsal findings addressed by the author, not independently re-approved; audit rounds 1–2 prompted the explicit lag→resync gate and lossless all-files quota/admission policy with storage failure gates. The research/design package was approved in audit round 3 on 2026-09-17 at 17:30:43 UTC ([archived record](../../.pi-glla/archive/20260917163205-2fpzgf.md#audit-history)); all implementation gates remain future work. Task dependencies and gate owners: [implementation-backlog.md](implementation-backlog.md). Architecture rationale: [`eve-architecture.md`](eve-architecture.md). Evidence standard: [`../research/harnesses.md`](../research/harnesses.md).
 
@@ -18,10 +18,11 @@ Deliverable: minimal workspace, no features, all contracts exercised by tests.
 
 - `eve-core`: event spine (typed events, per-session journal, bounded fan-out with lag markers), session store (append-only JSONL + resume), agent loop with fake provider, tool registry + permission gate (allow/ask/deny, decisions logged). The journal machinery includes size-triggered segment rollover without automatic history deletion, optional capped core-state snapshots, and the all-files quota/admission reservations specified in the architecture. These safety semantics ship at M0; M6 measures them under sustained load.
 - `eve-plugin-api` (subprocess JSON-RPC v0): handshake + version negotiation, tool discovery schema (Eve's own, MCP-mapped only in the adapter), invocation with cancellation, error taxonomy; **v0 bakes in max frame size, per-call output byte caps, slow-consumer policy, unknown-field/unknown-method tolerance, and a cancellation-escalation ladder (cancel → grace T per class → SIGKILL process group → outcome-unknown)**.
-- **Terminal surface milestone (historical, shipped):** the former ratatui
-  interface was retired once and is a supported surface again — it is what
-  `eve tui` opens. Its durable frontend contract is represented by the
-  terminal/web/headless projection and replay tests.
+- **Terminal surface milestone (historical, retired):** the former ratatui
+  interface shipped, then was removed from the active workspace in
+  2026-10. Its source and evidence are archived under
+  `archive/tui/retirement-20261029/`; the frozen frontend-v2 `tui` tag
+  remains only for compatibility fixtures.
 - `eve-cli`: binary wiring; `--headless` mode is the same core with a null frontend.
 
 **Acceptance gates:** `cargo fmt --check`; `cargo clippy -- -D warnings`; `cargo test` includes (a) agent-loop behavioral test with scripted fake provider, (b) session crash/resume test **plus torn-tail recovery and journal-format-version/branch-field tests**, (c) plugin handshake + invocation + cancellation + crash-of-plugin tests using a fixture plugin, **plus a cancel-ignored fixture plugin exercising the full escalation ladder to SIGKILL with outcome-unknown recorded**, (d) projection parity through the shared neutral view: the web/RPC view, the headless reducer, and the terminal surface must each carry the same facts in the same order, asserted across all three rather than assumed for any one of them, (e) bounded-queue/lag-marker **and byte-cap/frame-size** unit tests, (f) startup-cancellation test: a contributor that stalls at startup is dropped and the persistence writer remains reopenable (Codex's `startup_cancellation` seam at `fcf05456`), (g) **shutdown-drain durability in both persistence/loop mount orders** (DeepSeek's tested contract), (h) **transactional registration rollback** (pi #8423 pattern) for a failing plugin factory/activation, (i) **frontend lag→journal-resync reconstruction gate**: a consumer that misses a window of live events (drop-oldest overflow) resyncs via the journal-replay primitive and its reconstructed state exactly matches an uninterrupted consumer — no lost fact, no duplicate application; capture high-water H, replay retained journal through H, resume live events after H and deduplicate by session/sequence. Compare the same versioned durable-state reducer, including raw custom-entry replay for a fresh projection; also test a compatible core snapshot and fallback after snapshot removal/version mismatch.
@@ -71,14 +72,14 @@ Deliverable: scripted 8h soak harness measuring the full process tree — RSS, t
 | JSON-RPC contract v0 turns out too tool-shaped (provider/policy don't fit) | Provider-over-subprocess is exercised and gated at M1 (streaming, mid-stream cancel, outcome-unknown, usage events, byte caps) precisely to discover this before M3 freezes the WASM ABI |
 | Wasmtime/component tooling churn | Pin wasmtime; gate WASM release on componentization stability; keep JSON-RPC path first-class |
 | Plugin API v0 poisoning (too early, hard to migrate) | Conformance suite + current−1 policy from day one; breaking changes require migration notes; pi's transactional registration rollback (regression-tested) is the lifecycle reference |
-| Former TUI renderer burden (historical) | Retired; current web/RPC and headless projections avoid a shipped TUI renderer |
+| Former TUI renderer burden (historical) | Retired; current line CLI and headless event readers avoid a shipped renderer |
 | Session-file growth / search cost (zerostack parses all session files; pi adds tree branches) | Lossless segments + optional capped snapshot caches; all-files quota and admission/settlement reservations at M0, measured at M6; saturation stops new work instead of dropping acknowledged facts; no claim of unlimited progress within finite storage |
 | Community reach stalls | MCP adapter at M2 + templates/conformance at M5; cargo as *one* channel, not the identity |
 | Driver-replacement scope creep | v1 promises interposition hooks, provider/tool replacement, and persistence *projections* (journal format invariants stay core); full driver replacement stays experimental until demand appears |
 
 ## Unresolved decisions (defaults chosen, revisit triggers stated)
 
-1. Former TUI renderer choice: historical only; current frontend work targets the web/RPC and headless projections.
+1. Former TUI renderer choice: historical only; current frontend work targets the line CLI and headless event readers.
 2. WASM phase-2 shape: WIT components (default) vs Extism manifest plugins — decide at M3 entry with SDK evidence.
 3. Registry: none (default) until M4 evidence shows catalog demand.
 4. Subagents: plugin over session-orchestration contract (default) — the bounded handoff/fresh-review slice is implemented by `eve-subagents` (EVE-63), and a session can now fan bounded worker agents out through the existing supervision layer (`eve-fanout`, see `docs/design/subagent-fanout-v0.md`): concurrency caps, cancellation, and one terminal record per promised child ship; depth stamping, parent-ledger budget carving, and the full supervision fixture set remain follow-up work.

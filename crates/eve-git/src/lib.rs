@@ -96,14 +96,8 @@ pub struct Params {
 }
 
 impl Params {
-    fn get_str(&self, name: &str) -> Result<&str, RpcError> {
-        match self.fields.get(name) {
-            Some(Param::Str(value)) => Ok(value),
-            Some(_) => Err(malformed(format!("{name} must be a string"))),
-            None => Err(malformed(format!("missing {name}"))),
-        }
-    }
-
+    // `repo` became optional, so a required-string accessor with no
+    // caller would be dead code; `opt_str` is the one the tools use.
     fn opt_str(&self, name: &str) -> Result<Option<&str>, RpcError> {
         match self.fields.get(name) {
             None => Ok(None),
@@ -653,11 +647,40 @@ fn render_status(raw: &[u8]) -> Vec<u8> {
 }
 
 fn check_repo(params: &Params) -> Result<std::path::PathBuf, RpcError> {
-    let repo = params.get_str("repo")?;
+    // `repo` is optional and defaults to the working directory.
+    //
+    // A model asking "what is the git status" has no way to name the
+    // repository: it is never told the absolute path, and it was not
+    // told that `.` was an acceptable spelling either — so it asked the
+    // operator "which repository should I check?" and made no call at
+    // all. The project the plugin was launched in is the only sensible
+    // default, and it is the same directory a relative path resolves
+    // against.
+    let repo = match params.opt_str("repo")? {
+        Some(text) if !text.trim().is_empty() => text.to_string(),
+        _ => ".".to_string(),
+    };
+    let repo = repo.as_str();
+    // A model is never told the absolute repository path, so the
+    // spelling it can actually produce is the relative one: `.`, `.`
+    // for the project it is editing, or a subdirectory. Refusing that
+    // left every `git/*` call unusable from a real session — the model
+    // asked for `git/status` on `"."` and got `-32602 repo must be
+    // absolute` back, three times, and then correctly reported that the
+    // tools did not work. A relative path resolves against the process
+    // working directory, which is the project directory the host
+    // launched this plugin in.
+    //
+    // Nothing is widened by accepting it: this plugin has no root
+    // confinement, so an absolute path outside the project was already
+    // accepted here. Both forms end at the same canonicalize below.
     let path = Path::new(repo);
-    if !path.is_absolute() {
-        return Err(malformed("repo must be absolute"));
-    }
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(io)?.join(path)
+    };
+    let path = path.as_path();
     if !path.is_dir() {
         return Err(not_found(format!(
             "repo missing: {}",
@@ -788,18 +811,19 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
     vec![
         ToolDescriptor {
             name: "git/status".to_string(),
-            description: "read-only working tree status with conflict count".to_string(),
+            description: "read-only working tree status with conflict count; the project working directory when repo is omitted".to_string(),
             params: ParamSchema {
-                required: vec![field("repo", ParamKind::String)],
-                optional: vec![field("timeout_ms", ParamKind::Integer)],
+                required: vec![],
+                optional: vec![field("repo", ParamKind::String), field("timeout_ms", ParamKind::Integer)],
             },
         },
         ToolDescriptor {
             name: "git/diff".to_string(),
-            description: "read-only unified diff of unstaged or staged changes".to_string(),
+            description: "read-only unified diff of unstaged or staged changes; the project working directory when repo is omitted".to_string(),
             params: ParamSchema {
-                required: vec![field("repo", ParamKind::String)],
+                required: vec![],
                 optional: vec![
+                    field("repo", ParamKind::String),
                     field("staged", ParamKind::Integer),
                     field("path", ParamKind::String),
                     field("timeout_ms", ParamKind::Integer),
@@ -808,10 +832,11 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         },
         ToolDescriptor {
             name: "git/log".to_string(),
-            description: "read-only recent commit list".to_string(),
+            description: "read-only recent commit list; the project working directory when repo is omitted".to_string(),
             params: ParamSchema {
-                required: vec![field("repo", ParamKind::String)],
+                required: vec![],
                 optional: vec![
+                    field("repo", ParamKind::String),
                     field("limit", ParamKind::Integer),
                     field("timeout_ms", ParamKind::Integer),
                 ],

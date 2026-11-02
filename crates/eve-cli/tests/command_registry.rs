@@ -48,7 +48,6 @@ fn help_exposes_argument_surface_trust_and_destructive_markers() {
     assert!(help.contains("surface=session; trust=builtin"), "{help}");
 }
 
-#[test]
 /// The matrix says a wrong-surface command "produces a stable
 /// `unavailable on argv|session` error and names the other surface" —
 /// symmetric wording, and neither side had a fixture. The existing ones
@@ -320,37 +319,38 @@ fn the_state_alias_resolves_on_the_session_surface_only() {
     );
 }
 
-/// `eve help` lists the prompt loop and marks the retired surfaces.
-///
-/// The overlay comparison this file used to carry is gone with the
-/// terminal surface it drew on. What remains worth pinning at the
-/// registry level: `chat` is the documented prompt loop, `tui` and
-/// `web` are marked retired in the same listing, and a bare `eve`
-/// resolves to the prompt loop rather than to a surface that needs
-/// a terminal.
+/// The fullscreen command has left the active registry, while the
+/// documented prompt loop and the independent retired-web notice remain.
+/// Session completion draws from `session_specs`, so the same source
+/// proves `/tui` is not offered as a slash command.
 #[test]
-fn help_lists_the_prompt_loop_and_marks_retired_surfaces() {
+fn help_and_session_completion_omit_tui_but_preserve_chat_and_web_notice() {
     let registry = CommandRegistry::builtins().expect("built-in registry");
     let help = registry.help();
+    assert!(help.contains("chat"), "help lists the prompt loop: {help}");
     assert!(
-        help.contains("chat"),
-        "help lists the chat prompt loop: {help}"
+        help.contains("web"),
+        "the separate web retirement remains: {help}"
     );
-    for retired in ["tui", "web"] {
-        assert!(
-            help.contains(retired),
-            "help still names the retired {retired} command: {help}"
-        );
-    }
     assert!(
-        help.to_lowercase().contains("retired"),
-        "and the listing says retired: {help}"
+        !help.contains("eve tui"),
+        "help does not advertise eve tui: {help}"
+    );
+    assert!(
+        registry
+            .session_specs()
+            .iter()
+            .all(|spec| spec.canonical != "tui"),
+        "session command completion is projected from the registry and omits tui"
+    );
+    assert!(
+        matches!(
+            registry.resolve_argv(&["tui".into()]),
+            Err(CommandError::Unknown { source: InvocationSource::Argv, token, .. }) if token == "tui"
+        ),
+        "eve tui is an unknown argv command"
     );
     let bare = registry.resolve_argv(&[]).expect("bare eve resolves");
-    assert_eq!(
-        bare.id,
-        CommandId::Chat,
-        "a bare `eve` runs the prompt loop, not the retired surface"
-    );
+    assert_eq!(bare.id, CommandId::Chat, "bare eve runs the prompt loop");
     assert!(bare.args.is_empty(), "and takes no arguments");
 }

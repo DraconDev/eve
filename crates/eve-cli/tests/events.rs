@@ -24,10 +24,12 @@ use eve_core::quota::QuotaConfig;
 use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
 use eve_core::writer::WriteMode;
 use eve_core::{
-    encode_envelope, BranchId, EventEnvelope, EventKind, SchemaVersion, Sequence, SessionId,
+    encode_envelope, BranchId, EventEnvelope, EventKind, PluginId, SchemaVersion, Sequence,
+    SessionId,
 };
 use eve_frontend::events_json::event_to_json;
 use eve_frontend::headless::HeadlessRunner;
+use eve_loop::SessionPhase;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -102,16 +104,38 @@ fn journal_records(root: &Path, session: &SessionId) -> usize {
 }
 
 /// The lines a consumer would get from the contract's own projection.
-fn contract_lines(root: &Path, session: &SessionId) -> Vec<String> {
+fn contract_events(root: &Path, session: &SessionId) -> Vec<eve_frontend::FrontendEvent> {
     let runner = HeadlessRunner::open(&root.join("segments"), session.clone(), "eve-events-test")
         .expect("the session opens");
-    runner
-        .replay(None)
-        .expect("the session replays")
-        .events
+    runner.replay(None).expect("the session replays").events
+}
+
+fn contract_lines(root: &Path, session: &SessionId) -> Vec<String> {
+    contract_events(root, session)
         .iter()
         .map(event_to_json)
         .collect()
+}
+
+fn phase_event(session: &SessionId, sequence: u64, phase: SessionPhase) -> EventEnvelope {
+    let mut payload = eve_loop::SESSION_PHASE_SCHEMA.as_bytes().to_vec();
+    payload.push(b'\n');
+    payload.extend_from_slice(&phase.encode_payload());
+    EventEnvelope {
+        session: session.clone(),
+        branch: BranchId::new("b").expect("a usable branch"),
+        sequence: Sequence::new(sequence).expect("a usable sequence"),
+        parent: if sequence > 1 {
+            Some(Sequence::new(sequence - 1).expect("a usable sequence"))
+        } else {
+            None
+        },
+        kind: EventKind::Custom,
+        call: None,
+        plugin: Some(PluginId::new(eve_loop::LOOP_PLUGIN).expect("loop plugin id")),
+        schema: SchemaVersion::V0,
+        payload,
+    }
 }
 
 #[test]
@@ -164,6 +188,15 @@ fn a_headless_run_reads_back_as_one_json_object_per_line() {
         lines.len(),
         journal_records(&root, &session),
         "one line per journalled record"
+    );
+    let phases: Vec<SessionPhase> = contract_events(&root, &session)
+        .iter()
+        .filter_map(|event| SessionPhase::parse_payload(&event.payload))
+        .collect();
+    assert_eq!(
+        phases,
+        [SessionPhase::Running, SessionPhase::Done],
+        "the headless run's versioned lifecycle facts are in the stream"
     );
 }
 
@@ -460,16 +493,95 @@ fn a_follower_prints_what_the_session_journals_while_it_watches() {
             None => break,
         }
     }
-    assert_eq!(
-        lines,
-        contract_lines(&root, &session),
-        "the follower prints the journal, in order, as it is journalled"
-    );
+    let expected = contract_lines(&root, &session);
+    if lines != expected {
+        // A failing follower is usually a follower that died, and its
+        // reason is on stderr — which is only readable once the child
+        // ends. Interrupting here is what makes the failure name its
+        // cause instead of an empty list.
+        let _ = follower.interrupt();
+        panic!(
+            "the follower prints the journal, in order, as it is journalled\n\
+             stdout: {lines:?}\n\
+             stderr: {:?}",
+            follower.stderr_text()
+        );
+    }
 
     // And the interrupt ends it: the stream has no "session ended"
     // event, so Ctrl-C is the stop condition.
     let status = follower.interrupt();
     assert!(status.success(), "the follower exits 0 on the interrupt");
+}
+
+/// The live reader exposes versioned session phases as durable custom
+/// facts, in journal order; `--after` can resume from any phase.
+#[test]
+fn a_follower_streams_and_replays_versioned_session_phases() {
+    let dir = scratch("follow-phases");
+    let root = dir.join("sess");
+    std::fs::create_dir_all(&root).expect("the root exists");
+    let session = SessionId::new("s-follow").expect("a usable id");
+    let mut follower = spawn_follower(&dir, &root, "s-follow", &[]);
+    let phases = [
+        SessionPhase::Running,
+        SessionPhase::WaitingForHuman,
+        SessionPhase::Done,
+        SessionPhase::Failed,
+    ];
+    let mut writer = journal(&root, &session);
+    for (index, phase) in phases.iter().enumerate() {
+        let event = phase_event(&session, index as u64 + 1, *phase);
+        writer
+            .append(&encode_envelope(&event).into_bytes())
+            .expect("append phase");
+        writer
+            .commit()
+            .expect("phase is durable before the next transition");
+    }
+    drop(writer);
+
+    let mut lines = Vec::new();
+    while lines.len() < phases.len() {
+        match follower.next_line(FOLLOW_WAIT) {
+            Some(line) => lines.push(line),
+            None => break,
+        }
+    }
+    let replayed = contract_events(&root, &session);
+    let observed: Vec<(u64, SessionPhase)> = replayed
+        .iter()
+        .filter_map(|event| {
+            SessionPhase::parse_payload(&event.payload).map(|phase| (event.sequence, phase))
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        phases
+            .iter()
+            .enumerate()
+            .map(|(index, phase)| (index as u64 + 1, *phase))
+            .collect::<Vec<_>>(),
+        "the v1 payload is recognizable and ordered"
+    );
+    assert_eq!(
+        lines,
+        replayed.iter().map(event_to_json).collect::<Vec<_>>(),
+        "--follow exposes every durable phase as the ordinary event projection"
+    );
+
+    let after = events(&dir, &root, "s-follow", &["--after", "1"]);
+    assert!(
+        after.status.success(),
+        "phase replay succeeds: {}",
+        stderr_of(&after)
+    );
+    assert_eq!(
+        stdout_of(&after).lines().collect::<Vec<_>>(),
+        lines[1..].iter().map(String::as_str).collect::<Vec<_>>(),
+        "--after resumes after the RUNNING fact without losing later phases"
+    );
+    assert!(follower.interrupt().success(), "the follower exits cleanly");
 }
 
 /// A follower attached before the session it watches exists waits for

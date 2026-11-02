@@ -6,8 +6,9 @@ side effect happens through tools under the durable approval policy —
 never through the command itself. Nothing in this contract loads code,
 adds a wire method, or changes the frozen subprocess ABI. It answers
 the "Future contract" row of
-`docs/design/terminal-platform-boundary.md` (command discovery) and
-the P2/T12 row of `docs/design/pi-terminal-parity.md`: namespace,
+`../../archive/tui/retirement-20261029/docs/design/terminal-platform-boundary.md` (command discovery) and
+the P2/T12 row of
+`../../archive/tui/retirement-20261029/docs/design/pi-terminal-parity.md`: namespace,
 collision, surface, trust, and disable semantics for contributed
 commands, with ABI-v0 compatibility stated outright rather than
 assumed. Bridging any source to the registry and palette is later

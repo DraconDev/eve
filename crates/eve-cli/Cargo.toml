@@ -18,13 +18,6 @@ eve-conformance = { path = "../eve-conformance" }
 eve-install = { path = "../eve-install" }
 eve-plugin-api = { path = "../eve-plugin-api" }
 eve-frontend = { path = "../eve-frontend" }
-# The fullscreen terminal surface: the renderer, the frame buffer and
-# the terminal's own event source. The plain line surface names none
-# of them - it is the contract for pipes and scripts, and it writes
-# no escape sequence ever.
-eve-tui = { path = "../eve-tui" }
-ratatui = "0.29"
-crossterm = "0.28.1"
 eve-loop = { path = "../eve-loop" }
 # The provider-over-subprocess driver: a contributed provider is a
 # plugin the session's turns go to, and the driver is what speaks to

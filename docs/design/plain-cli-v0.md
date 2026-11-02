@@ -1,140 +1,155 @@
-# Plain CLI prompt/result contract
+# Line CLI prompt/result contract
 
-This decision superseded fullscreen-terminal recommendations in the
-earlier TUI and web-retirement designs, and it has since been amended
-by `docs/design/tui-revival-v0.md`: the fullscreen surface came back
-as `eve tui` by name, and this contract covers the bytes the line
-loop has always owned - a pipe, a redirect, a script, `eve chat` by
-name, and a bare `eve` on a terminal as well.
-
-What did not change is the contract itself. The line loop is still
-one bounded line in, one settled result out, no escape sequences ever,
-and the terminal still lives in one module of the renderer crate
-(`crates/eve-tui/src/term.rs`) with the line surface naming no
-terminal crate at all. The archived driver and session-integration
-snapshot stay under `archive/tui/` as reference source; the renderer
-is in-tree at `crates/eve-tui` and a shipped binary uses it again.
+The supported human and full-auto surfaces are line-oriented. `eve chat`
+and bare `eve` run a prompt loop; `eve exec` runs one pipe-safe prompt and
+exits. The fullscreen TUI is retired: `eve tui` is an unknown command, and
+its source, tests, captures, and design artifacts are preserved under
+`archive/tui/retirement-20261029/` with the pre-cut revision in
+`PROVENANCE.md`. The archive is historical reference, not a supported UI.
 
 ## Supported interaction
 
-- `eve chat [session-root]` runs a plain line-oriented prompt loop, and so
-  does a bare `eve`, on a terminal or not. No alternate screen, token
-  animation, or live transcript. EOF and `/quit`
-  leave cleanly. Each ordinary line submits one prompt; successive lines
-  share the same durable session. When stdin and stderr are both terminals,
-  the line being typed is read by a byte-wise editor with Tab completion
-  (commands, `/model` providers/models, paths, sessions, checkpoints,
-  styles, contributed commands) and up/down history from a bounded 0600
-  history file; the terminal mode required for that exists only while a
-  line is read (entered and restored around each line, via the `stty`
-  subprocess — the binary carries no terminal library) and is always
-  restored before a turn runs. The masked key read that follows a
-  `/login` line is part of that same line read, so the mode is never
-  dropped between the two. Cursor redraws are confined to the prompt
-  line being edited. When the mode cannot be entered, the loop degrades
-  to plain line discipline exactly. Pipes and scripts always use plain
-  line discipline, byte-for-byte as before, and write no history. The
-  one line that differs is `/login`: a pipe has no masked key prompt, so
-  the line is an ordinary session turn that names the terminal path, and
-  no piped line is ever read as a key.
-  On that same terminal-only surface, the print layer paints: a boxed
-  start card (the brand, the facts, the standing notice), an
-  auto-shown suggestion
-  menu under the prompt as a slash command is typed, theme-styled
-  settled replies (assistant role), slash-command answers as `▌`
-  system boards, and errors in the error role. The card on this
-  surface is the big one: it files the session's own inventory as
-  labelled rows — `context` (the project docs that feed the model),
-  `commands` (how many commands answer), `extensions` (the
-  contributed commands present), `trust` and `policy` (the two
-  standings that decide what the session may do) — between the model
-  row and the keys row, because this surface has no strip and no
-  palette to carry them anywhere else. Every row is the session's
-  own reading, never a hardcoded list, and an empty inventory says
-  `none` rather than disappearing. The fullscreen surface keeps the
-  compact card: its strip shows the model, the policy and the trust,
-  and its palette lists the commands, so a bigger card there would
-  say the same thing twice. The suggestion menu is a
-  **titled, bordered block**: a top border carrying the name and the
-  count (`commands · 28 of 39`), the candidates inside it, and a
-  closing rule — a bare list of names reads on screen as part of
-  whatever frame is above it, and a menu that shows eight names
-  without saying how many there are looks complete. The block is
-  terminal-only, like the rest of this layer, so no piped byte
-  moves. A turn that ended on a
-  call settles with that call's result: the output belongs to the call
-  in the transcript, and the reply is still the answer the operator was
-  shown — the same bytes, read from the call's row. Colors come from the
-  active theme (`~/.config/eve/styles.toml`, the `/styles` files);
-  the line session re-reads it as it paints. Painting is styling of
-  the settled text only — content, ordering, and pipe bytes are
-  unchanged, and no escape reaches a non-terminal. The operator's role
-  paints the prompt here, and a prompt is a label rather than a message,
-  so the line session drops that role's background: a background fills a
-  region, and the line surface has no transcript to fill
-  (`docs/design/tui-revival-v0.md`, "the operator's message"). On a terminal,
-  `/login <provider>` also lives in chat: the driver prompts for the key
-  masked (never a command argument, never journaled or historied), stores
-  it in the 0600 credential store, and attaches the provider to the
-  running session so `/model` works without a restart. The key is read
-  inside the same terminal mode as the line that asked for it, so it is
-  never echoed and a Ctrl-C at that prompt aborts the login instead of
-  signalling the process group.
-- `eve exec` remains one-shot and pipe-safe. It does not consume additional
-  piped lines as approval answers: an unresolved approval fails closed.
-- During execution, default output is limited to necessary questions and
-  actionable errors. A settled result is printed once. Diagnostic commands
-  may deliberately print history/logs; normal execution never requires the
-  operator to watch the terminal.
-- Approval questions state the tool, relevant detail, and grant scope; only
-  an explicit affirmative answer allows the operation. EOF, interruption,
-  or an invalid answer must never grant permission.
-- Provider/tool cancellation remains cooperative and bounded by the existing
-  execution deadlines. Ctrl-C must stop work without publishing a successful
-  result for a cancelled turn: mid-edit it discards the line being typed,
-  and a running turn always executes under the operator's restored terminal
-  settings. This contract governs the line loop's input: it is a line
-  editor, and the fullscreen surface's keystroke and mouse adapter is a
-  separate surface with its own contract
-  (`docs/design/tui-revival-v0.md`).
-- Transport-neutral `eve-frontend` models, execution state, approval policy,
-  journals, replay, and explicit developer `plugin dev --watch` remain active.
-  Presentation-specific commands cannot silently open archived UI surfaces.
+- `eve chat [session-root]` and bare `eve` share the same session loop.
+  Each ordinary input line submits one prompt; slash commands remain
+  session commands; EOF and `/quit` leave cleanly. Intermediate model
+  fragments update session state but are not printed. The answer and
+  settled tool results print once, with actionable errors on refusal or
+  failure. No alternate screen or fullscreen repaint path is active.
+- When stdin and stderr are terminals, the prompt has a byte-wise editor
+  with Tab completion, bounded history, and the word-wise motions and
+  kills an operator's fingers reach for: `Alt-B`/`Alt-F` and
+  `Ctrl-Left`/`Ctrl-Right` move by word, `Ctrl-W` and `Alt-Backspace`
+  kill the word before the caret, and `Alt-D` kills the word after it.
+  `/hotkeys` lists them. Terminal mode is entered only while a line is
+  read and is restored before execution. Pipes and scripts
+  use plain line discipline and emit no terminal styling. If approval is
+  pending, the next input line is consumed as its `y`/`n` answer—not as a
+  second prompt—and EOF refuses. On a terminal, settled output may use the
+  selected theme; the prompt editor does not turn the session into a
+  fullscreen application.
+- Typing a `/` prefix paints a titled menu of matching commands under the
+  prompt. The menu is a chooser, not decoration: `↑`/`↓` move its pick,
+  and Enter on a bare command word takes the picked name instead of
+  submitting the fragment. A line with arguments is submitted as typed,
+  because there the pick completes only the first word.
+- An argument that names a finite set opens the same menu, titled with
+  what it lists: `/policy ` shows `policies`, `/trust ` shows `trust`,
+  `/goal ` shows `goal verbs`, `/resume ` shows `sessions`, `/fork `
+  shows `turns`, and `/login ` shows `providers`. `/model ` shows
+  `models`, and `/model <provider> ` shows that provider's catalog. Tab
+  still completes every argument; only a source with a list of choices
+  takes the screen. A path stays on Tab alone: a prompt that happens to
+  contain a path-shaped word is an ordinary prompt, not a chooser.
+- The menu's footer says one line about the row the marker is on: the
+  command's summary and the argument hint it takes, or a provider's
+  login state. So `/login min` says whether `minimax` is already logged
+  in instead of leaving the operator to try it.
+- `/login` completes the provider names, so the operator never has to
+  know one exactly: `/login min` offers the providers that match, the
+  menu says which are already logged in, and Enter takes the pick and
+  opens that provider's masked key prompt. A bare `/login` lists every
+  provider the same way.
+- Every offered verb is one the session answers. `/styles` lists `show`,
+  `reload`, `list` and the theme names; it no longer offers `reset`,
+  which had no handler and answered "no theme named reset".
+- Typing `@` opens a picker over the project's files, and Enter takes
+  the pick as a mention: `@src/ma` offers `@src/main.rs`, and the
+  inserted text is a mention, so the resolver inlines the file on
+  submit. The `@` is only a mention at the start of a word, exactly as
+  the resolver reads it, so the `@` in an email address opens no
+  picker.
+- The picker offers only names that submit. Everything the resolver
+  refuses on submit is absent from the list: secret-shaped basenames
+  (`.env`, `id_rsa`, `credentials`, `*.pem`, `*.key`, …), binary files,
+  and any path outside the project root — `@/etc/passwd`, `@../x` and
+  `@~/x` are never suggested, because the resolver refuses them as
+  escapes. A picker that recommends a name the resolver then rejects
+  costs the operator the pick, the submit, and their trust in the
+  list, so the rules live in one place and the picker asks them.
+- Only a regular file is inlined, and both the picker and the resolver
+  check for one *positively*, before opening anything. Opening a named
+  pipe blocks in the kernel until a writer appears, so a project holding
+  a FIFO used to freeze the keystroke that typed `@` — no menu, no
+  error, no timeout — and `@pipe` submitted directly hung the turn the
+  same way. A FIFO, socket, or device now refuses by name
+  (`not a regular file, so it cannot be inlined`) and is never offered.
+- A directory is a move, not an answer: Enter on `@src/` walks into it
+  and leaves the line open, so the next menu is that directory's
+  contents. Every other pick is submitted.
+- A user-typed `!command` maps to the exact `tool/shell` name and is
+  hard-denied, like model calls to `tool/shell` and `bash/run`. The denial
+  is uniform for every command string; Eve does not filter shell arguments
+  by pattern. Use a separate trusted shell when a command is required.
+- `eve exec [session-root] [--sandbox LEVEL] [--] <prompt...>` remains a
+  one-shot, pipe-safe turn. It prints one settled result and exits with a
+  failure status for a refused or failed call. It does not consume extra
+  piped lines as approval answers; an unresolved Ask fails closed.
+- `eve tui` is not an alias and is not suggested in help or completion.
+  Shared `eve-frontend` state and the frozen `FrontendKind::Tui` v2 wire
+  contract remain for compatibility fixtures; that contract does not mean
+  a TUI implementation is shipped.
 
-## Developer utilities (explicitly not session UX)
+## Theme
 
-- `eve plugin dev [dir]` builds a scaffolded plugin dir once, prints one
-  conformance report, and exits with the report's status. It never opens
-  a session and never watches anything.
-- `eve plugin dev [dir] --watch` stays up after the first report and
-  re-runs on mtime changes until interrupted. The flag is opt-in per
-  invocation; the session prompt loop has no watch mode, polls no
-  filesystem, and rebuilds nothing. An author who wants rebuilds runs
-  the dev loop; an operator who wants answers runs the prompt loop.
-- Process fixtures pin both halves: the one-shot refusal on a bare dir
-  (`crates/eve-cli/tests/plugin_dev.rs`) and the watch loop surviving
-  past its first poll interval, alongside the `dev_once` unit fixtures
-  for scaffold detection and offline build failure.
+The shipped default theme (`dist/themes/default.toml`) is a **dark
+semantic theme with a teal primary accent**: the terminal's own dark ground
+is the canvas, teal marks what is interactive (the operator's words, a call
+in flight, the start card's brand and field names), green is success,
+yellow is attention, red is danger, grey is context, and white is content.
+
+A theme colour is either one of the terminal's palette slots (`white`,
+`gray`, `lightred`, `teal`, …) or an exact `#rrggbb` colour, which is
+painted as a 24-bit colour and is therefore the colour the theme named on
+every terminal that can show it. The default's teal is exact for that
+reason: a palette slot is the terminal's business — on the Rose Pine
+ground the cyan slot is a rose — so a theme that means teal asks for teal.
+
+`/styles <name>` switches the active theme (`~/.config/eve/styles.toml`);
+the other shipped themes are `solarized`, `github-dark` (GitHub's blue
+accent), `high-contrast`, and `mono`.
+
+## Approval and execution boundary
+
+The production CLI's mutable approval default is `Allow` for cataloged,
+schema-valid calls except the immutable exact-name hard denies `tool/shell`
+and `bash/run`. User/project `policy.deny_tools` entries may add exact
+denials and never grant. `/policy ask` prints a question and waits in the
+line CLI; headless `eve exec` cannot ask and fails closed. `/policy allow`
+changes only the mutable default and cannot release a hard-denied name.
+
+`--sandbox off|workspace|read-only` retains its existing fail-closed
+scoping for supported tools. It does not override a hard denial and does
+not sandbox subprocess plugins. Plugins run with ambient user authority;
+Eve does not claim isolation or certification. Run untrusted repositories
+and plugins in a container or VM. Project trust and tool authorization are
+separate decisions.
+
+## Developer utilities (not session UX)
+
+- `eve plugin dev [dir]` builds a scaffolded plugin directory once, prints
+  one conformance report, and exits with the report's status. It never
+  opens a session or watches files.
+- `eve plugin dev [dir] --watch` is opt-in and reruns the report on file
+  changes until interrupted. The prompt loop has no watch mode.
 
 ## Migration seams and verification
 
-`ChatSession` remains the execution owner. The plain adapter submits through
-its existing turn/policy path with a no-op draw callback: intermediate model
-fragments update state but are never printed. Pending questions are exposed
-explicitly to the line adapter, not handled by a screen event loop. Result
-selection is scoped to the current invocation so a failing or empty turn
-cannot accidentally reprint an earlier assistant answer.
+`ChatSession` remains the execution owner. The line adapter submits through
+the existing turn and approval path; a pending question is exposed to the
+line reader, not a screen event loop. Result selection is scoped to the
+current invocation so a failing or empty turn cannot reprint an earlier
+answer. `eve exec` shares that execution path but has no interactive
+approver.
 
-Archive the old driver/theme code and renderer tests with provenance before
-removing active dependencies. Retire the TUI claim-loop gate with the claims
-it validated, rather than weakening it into a vacuous active check. Keep the
-plugin protocol guide and its wire facts unchanged. Keep unused vendored
-sources as offline build inputs; remove dependencies only from the active
-Cargo graph and refresh the root lockfile offline.
+TUI-only tests and claims were retired with the implementation they
+exercised; meaningful line CLI, approval, journal, event, frontend v2,
+plugin ABI-v0, and negative-gate checks remain active. The renderer crate,
+TUI driver, goldens, and captures are archived, not deleted. Vendored
+sources remain offline build inputs even when no active crate depends on
+them.
 
-Process tests must cover multiple input lines, required approval questions,
-EOF/refusal, final-only output, one-shot/piped use, actionable errors and
-cancellation without requiring a live provider or credentials. Local provider
-fixtures can prove that intermediate fragments remain absent from output.
-Test active dependency reachability and intentional retirement behavior.
-Run the bounded repository quality and negative-fixture gates after migration.
+The supported-surface contract is checked by the command registry and
+`eve tui` negative fixtures, the CLI prompt/exec tests, the event-reader
+fixtures, and the existing `eve-frontend` compatibility suite. Run the
+bounded workspace quality gate and negative controls after changes:
+`bash scripts/verify.sh` and `bash scripts/test-gates.sh`.

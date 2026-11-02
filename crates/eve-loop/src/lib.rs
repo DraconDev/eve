@@ -101,6 +101,58 @@ pub const MAX_TURN_MARKER_BYTES: usize = 128;
 /// provenance on custom entries; this names the core loop as the
 /// producer for forensics. It claims no sandbox and grants nothing.
 pub const LOOP_PLUGIN: &str = "eve-loop";
+/// Journal schema tag for host-owned session phase facts. They use the
+/// existing `Custom` envelope, leaving the frozen event-kind contract
+/// unchanged while giving observers a versioned status vocabulary.
+pub const SESSION_PHASE_SCHEMA: &str = "eve/session-phase-v0";
+/// Version of the session-phase payload shape.
+pub const SESSION_PHASE_VERSION: u32 = 1;
+
+/// The durable state of the latest submitted run. Each transition is
+/// an ordered journal fact, not a projection reconstructed from prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionPhase {
+    Running,
+    WaitingForHuman,
+    Done,
+    Failed,
+}
+
+impl SessionPhase {
+    /// Stable phase tag written into the versioned payload.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Running => "RUNNING",
+            Self::WaitingForHuman => "WAITING_FOR_HUMAN",
+            Self::Done => "DONE",
+            Self::Failed => "FAILED",
+        }
+    }
+
+    /// Encodes the versioned JSON body stored after the schema tag.
+    pub fn encode_payload(self) -> Vec<u8> {
+        format!(
+            r#"{{"v":{SESSION_PHASE_VERSION},"phase":"{}"}}"#,
+            self.tag()
+        )
+        .into_bytes()
+    }
+
+    /// Parses only the exact supported payload shape. Unknown versions
+    /// and phases remain opaque custom facts to older readers.
+    pub fn parse_payload(payload: &[u8]) -> Option<Self> {
+        let body = payload
+            .strip_prefix(SESSION_PHASE_SCHEMA.as_bytes())?
+            .strip_prefix(b"\n")?;
+        Some(match body {
+            b"{\"v\":1,\"phase\":\"RUNNING\"}" => Self::Running,
+            b"{\"v\":1,\"phase\":\"WAITING_FOR_HUMAN\"}" => Self::WaitingForHuman,
+            b"{\"v\":1,\"phase\":\"DONE\"}" => Self::Done,
+            b"{\"v\":1,\"phase\":\"FAILED\"}" => Self::Failed,
+            _ => return None,
+        })
+    }
+}
 
 /// Something said in the conversation, and who said it.
 ///
@@ -1300,6 +1352,13 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         self.gate.set_destructive_gate(on);
     }
 
+    /// Adds exact hard-denied names to the approval gate. The set
+    /// only grows for this loop and outranks default rules, per-tool
+    /// rules, and restored session grants.
+    pub fn set_approval_hard_denies(&mut self, tools: impl IntoIterator<Item = String>) {
+        self.gate.add_hard_denies(tools);
+    }
+
     /// Pins one tool's approval rule mid-session (per-tool
     /// overrides survive default changes).
     pub fn set_approval_tool_rule(&mut self, tool: &str, rule: PolicyRule) {
@@ -1758,6 +1817,15 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         let raw = encode_envelope(&event).into_bytes();
         self.writer.append(&raw)?;
         self.sync_parent();
+        Ok(())
+    }
+
+    /// Journals one versioned session-phase fact and commits it before
+    /// returning, so a separate `eve events --follow` reader can observe
+    /// the transition while the run is still in progress.
+    pub fn append_session_phase(&mut self, phase: SessionPhase) -> Result<(), WriterError> {
+        self.append_custom(SESSION_PHASE_SCHEMA, phase.encode_payload())?;
+        self.writer.commit()?;
         Ok(())
     }
 

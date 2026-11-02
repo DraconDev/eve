@@ -70,6 +70,22 @@ fn outside_root() -> RpcError {
     err(-32011, "outside-root: path escapes the plugin root")
 }
 
+/// The refusal for a path that is outside the root but *names* the
+/// accepted form.
+///
+/// A model is never told the absolute root, so the absolute spellings
+/// it reaches for — `/`, `/README.md` — are outside the root by
+/// definition and land here. The bare "escapes the plugin root" told
+/// it nothing it could act on: a session retried `/`, got the same
+/// refusal, and then answered "unknown". This says what to write
+/// instead, which is the difference between a dead end and a retry.
+fn outside_root_with_hint() -> RpcError {
+    err(
+        -32011,
+        "outside-root: path escapes the plugin root; use a path relative to it, such as README.md or .",
+    )
+}
+
 fn conflict(what: impl Into<String>) -> RpcError {
     err(-32012, what.into())
 }
@@ -311,22 +327,53 @@ pub fn parse_params(raw: &[u8]) -> Result<Params, RpcError> {
     Ok(params)
 }
 
-/// Resolves `path` under `root`: absolute-only, symlinks resolved via
-/// the deepest existing ancestor, lexical remainder folded without
-/// ever popping above the canonical root. Non-existent tails resolve
-/// for creation; nothing is created here.
-pub fn scope_path(root: &Path, path: &str) -> Result<PathBuf, RpcError> {
+/// The user's `path` resolved against the plugin root, before any
+/// containment check.
+///
+/// Both spellings are accepted, and both go through the same prefix
+/// checks afterwards, so neither can leave the root:
+///
+/// * a path **relative to the root** — `README.md`, `src/main.rs`.
+///   This is the form a model naturally writes, and the form the tool
+///   descriptions promise ("a file under the plugin root").
+/// * an **absolute** path already inside the root.
+///
+/// A relative path is joined, never canonicalized here: the join keeps
+/// any `..` component visible to the caller's component check, which
+/// refuses it rather than folding it. Returning a lexical path also
+/// means a file that does not exist yet still resolves for creation —
+/// `fs/write` depends on that.
+fn rooted(root: &Path, path: &str) -> Result<(PathBuf, PathBuf), RpcError> {
     if path.is_empty() {
-        return Err(outside_root());
-    }
-    let candidate = Path::new(path);
-    if !candidate.is_absolute() {
         return Err(outside_root());
     }
     let canonical_root = std::fs::canonicalize(root).map_err(io)?;
     if !canonical_root.is_dir() {
         return Err(io(std::io::Error::other("plugin root is not a directory")));
     }
+    let candidate = Path::new(path);
+    let candidate = if candidate.is_absolute() {
+        // An absolute path is accepted only inside the root. One
+        // outside it is usually a model writing `/` or an absolute
+        // guess, so the refusal names the form that works.
+        if !candidate.starts_with(&canonical_root) {
+            return Err(outside_root_with_hint());
+        }
+        candidate.to_path_buf()
+    } else {
+        canonical_root.join(candidate)
+    };
+    Ok((canonical_root, candidate))
+}
+
+/// Resolves `path` under `root`: relative to the root or already
+/// absolute inside it, symlinks resolved via the deepest existing
+/// ancestor, lexical remainder folded without ever popping above the
+/// canonical root. Non-existent tails resolve for creation; nothing is
+/// created here.
+pub fn scope_path(root: &Path, path: &str) -> Result<PathBuf, RpcError> {
+    let (canonical_root, candidate) = rooted(root, path)?;
+    let candidate = candidate.as_path();
     // Deepest existing ancestor, collecting the unresolved tail.
     let mut existing = candidate;
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
@@ -508,11 +555,7 @@ fn open_scoped_file(root: &Path, relative: &Path) -> Result<std::fs::File, RpcEr
 }
 
 fn relative_scoped_path(root: &Path, path: &str) -> Result<PathBuf, RpcError> {
-    let canonical_root = std::fs::canonicalize(root).map_err(io)?;
-    let candidate = Path::new(path);
-    if !candidate.is_absolute() {
-        return Err(outside_root());
-    }
+    let (canonical_root, candidate) = rooted(root, path)?;
     let relative = candidate
         .strip_prefix(&canonical_root)
         .map_err(|_| outside_root())?;

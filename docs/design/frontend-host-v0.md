@@ -1,7 +1,7 @@
 # Frontend host contract v0 (`eve-frontend`)
 
 Versioned, transport-independent contract between the session host
-and its CLI, web, and headless frontends. It describes WHO may read a
+and its read-only CLI and headless consumers. It describes WHO may read a
 session, WHAT they receive, and HOW versions stay compatible.
 
 **The standing rule: a frontend owns presentation and nothing else.**
@@ -13,11 +13,11 @@ a rule about every surface, not a description of how one ended: this
 contract is not a widget toolkit or a rendering library, and it does not
 become one because a new surface renders through it.
 
-The terminal surface keeps to the same rule without joining this crate.
-`eve tui` draws through `eve-tui` over the CLI's `ChatSession` and
-holds no journal, lock, quota, or dispatch state; this contract's
-transport-neutral projection is what the web and headless frontends
-read.
+The former fullscreen terminal client is retired and preserved under
+`archive/tui/retirement-20261029/`. `FrontendKind::Tui` remains in the
+frozen v2 contract for compatibility fixtures only; there is no active
+TUI command or renderer. The supported CLI continues to use
+`ChatSession` as the execution owner.
 
 ## Non-goals
 
@@ -42,20 +42,21 @@ derived from the contract's own projection rather than from the types.
 
 ## Handshake and capabilities
 
-- `CONTRACT_VERSION: u32 = 2`. Version 2 adds the `tui` frontend kind;
-  the v1 tags are unchanged and frozen. `FrontendHello { name, kind,
+- `CONTRACT_VERSION: u32 = 2`. Version 2 introduced the `tui` frontend
+  kind, now retained for compatibility only; the v1 tags are unchanged
+  and frozen. `FrontendHello { name, kind,
   contract_version, want }`; the host grants only an exact version
   match — anything else fails as `IncompatibleContract { have, want
   }`. Strict v0: forward compatibility is a named future version's
   job, not a silent assumption.
-- `FrontendKind::{Rpc, Headless, Tui}` with wire tags
+- `FrontendKind::{Rpc, Headless, Tui}` with frozen wire tags
   `"rpc" | "headless" | "tui"`. Unknown kind strings are refused
   visibly (`UnknownKind`); the negotiated kind is echoed back and stays
-  attached to the session. The web adapter uses the RPC/read projection
-  contract. `Tui` is the terminal surface, and it projects UI
-  contributions as rows exactly as `Rpc` does — only `Headless` is
-  explicit absence, because it is the one kind with nothing to draw
-  into (`Registry::render`).
+  attached to the session. The retired web adapter historically used
+  the RPC/read projection contract. `Tui` remains a compatibility tag;
+  it projects UI contributions as rows like `Rpc` for schema fixtures,
+  while `Headless` remains explicit absence (`Registry::render`). No
+  active TUI or web renderer is shipped.
 - `Capability::{History, LiveEvents, SessionInfo}` with wire tags
   `"history" | "live-events" | "session-info"`. Unknown capability
   strings are refused (`UnknownCapability`). Calls without the
@@ -63,9 +64,9 @@ derived from the contract's own projection rather than from the types.
   success (`missing_capability_fails_never_empty`, with the exact
   version match and echoed kind in
   `handshake_negotiates_exact_version_and_echoes_kind`).
-- Per-kind obligations (documented, enforced where checkable): the
-  web/RPC and terminal projections honor `truncated` by re-requesting
-  with `after`; headless never blocks on input. v0 checks: kind
+- Per-kind compatibility obligations (enforced where checkable):
+  readers honor `truncated` by re-requesting with `after`; headless
+  never blocks on input. v0 checks: kind
   echoed, unknown kinds refused, truncation flagged, and every kind tag
   pinned and round-tripped
   (`every_frontend_kind_tag_parses_back_to_itself`).
@@ -123,8 +124,9 @@ Empty (not yet written) directories read as empty history.
 `catch_up` then `join_live` batches through a transcript reducer
 (`headless_and_test_frontend_share_session_and_resync_paths`, which
 drives the same cursor and reducer paths a second frontend does).
-The CLI web adapter and replay command use the same canonical journal
-path; web presentation state is a projection, not a second event source.
+The active CLI event projection and replay command use the same
+canonical journal path; the retired web adapter used the same source,
+not a second event truth.
 
 ## The byte projection (`eve events`)
 
@@ -133,6 +135,14 @@ path; web presentation state is a projection, not a second event source.
 exactly the `FrontendEvent`s `Session::replay` projects: the kinds
 above, the `sequence`, the `call`, and the payload in the journal's own
 base64. The schema tag is `eve/session-events-v0`.
+
+Host session phases are loop-owned `custom` events, not new frontend
+event kinds, so this does not change `CONTRACT_VERSION` or the frozen
+`FrontendEvent` kind set. After base64 decoding, the phase payload is
+`eve/session-phase-v0\n{"v":1,"phase":"RUNNING"}` (the phase value is
+one of `RUNNING`, `WAITING_FOR_HUMAN`, `DONE`, or `FAILED`). Each phase
+is committed as an ordered journal event; the same `--after` cursor and
+`--follow` reader expose it without a write endpoint or prose parsing.
 
 It is the CLI's only byte surface for a session's record, and it adds
 nothing to the contract: the contract is *what* a consumer may read,
@@ -146,9 +156,10 @@ See `docs/design/session-event-stream-v0.md`.
 
 ## Compatibility promise
 
-v1 readers accept exactly v1 tags. Version 2 is the current version:
-it widens the set of kinds a hello may declare with `tui`, and leaves
-every v1 tag byte-for-byte unchanged, so a v1 frontend still works
-against a v1-capable host. Any future version bumps
+v1 readers accept exactly v1 tags. Version 2 is the current version
+and introduced the `tui` kind; that tag is now retained for compatibility
+only, with no active TUI command. Every v1 tag stays byte-for-byte
+unchanged, so a v1 frontend still works against a v1-capable host. Any
+future version bumps
 `CONTRACT_VERSION` again, keeps the v1 and v2 tags frozen, and
 negotiates. The schema test pins every wire tag byte-for-byte.

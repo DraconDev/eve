@@ -176,12 +176,12 @@ pub fn build_theme_palette(
 ) -> Vec<eve_frontend::view::PaletteCommand> {
     use eve_frontend::view::PaletteCommand;
     const DESCRIPTIONS: &[(&str, &str)] = &[
-        (
-            "default",
-            "GitHub-inspired dark semantic, high-contrast default",
-        ),
+        ("default", "dark semantic theme with a teal primary accent"),
         ("solarized", "warm, muted colors for dim rooms"),
-        ("github-dark", "GitHub-inspired dark, high contrast"),
+        (
+            "github-dark",
+            "GitHub-inspired dark, blue accent, high contrast",
+        ),
         ("high-contrast", "bold, bright, accessibility-first"),
         ("mono", "no color, just bold/italic/reverse"),
     ];
@@ -401,7 +401,7 @@ mod tests {
             .find(|entry| entry.name == "default")
             .expect("default in palette");
         assert_eq!(
-            other.summary, "GitHub-inspired dark semantic, high-contrast default",
+            other.summary, "dark semantic theme with a teal primary accent",
             "a shipped theme says what it is"
         );
     }
@@ -555,10 +555,8 @@ mod tests {
 
     /// Parse the role overlay the theme file actually uses. The
     /// grammar is a single line per role: `role = { key = value, ... }`
-    /// with values for color keys as quoted strings. The renderer
-    /// does the real parse in `eve-tui`; this is the gate the CLI
-    /// needs to keep the active `eve-cli` dependency free of any
-    /// TUI surface.
+    /// with values for color keys as quoted strings. This parser keeps
+    /// the active line CLI independent of the archived TUI renderer.
     fn parse_role_overlay(body: &str) -> (Vec<(String, ParsedRole)>, Vec<String>) {
         let mut out = Vec::new();
         let mut problems = Vec::new();

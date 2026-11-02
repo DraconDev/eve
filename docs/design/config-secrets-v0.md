@@ -110,20 +110,17 @@ load, exactly as `connect_timeout_ms` behaves),
 comma-separated plugin names), `plugins.dir` (default empty;
 absolute directory holding plugin binaries),
 `session.quota_bytes` (default 1073741824 = 1 GiB, minimum
-1048576), `policy.destructive_ask` (default `true`; when
-`false`, the destructive-tool Ask pins the repo advertises are
-cleared at session start so every destructive `RunPolicy::Allow`
-promotes to `AllowDestructive` without a per-tool confirmation
-— see `crates/eve-cli/src/session.rs:2525-2533` and the
-`Destructive-ask gate` block at `crates/eve-cli/src/session.rs:2237-2242`),
+1048576), `policy.deny_tools` (default empty; comma-separated exact
+names that add immutable tool denials to the CLI's built-in
+`tool/shell` and `bash/run` names; user and project lists union;
+`*` and `?` are literal characters, not patterns),
 `ui.completion_rows` (default 8, **clamped to 3–20** rather than
 refused: the completion list's visible height is the operator's taste,
 and the surface gets the last word on what it can draw — a list that
 promises more rows than the terminal has would cover the transcript).
-The default is `true` and stays `true` unless an operator
-explicitly sets `policy.destructive_ask = false`; the gate is
-documented here precisely so the flag is audit-visible rather
-than an undocumented switch.
+The legacy `policy.destructive_ask` key is accepted only as a
+migration no-op; it no longer changes tool approval and the CLI emits
+a deprecation notice. There is no `policy.allow_tools` grant list.
 
 Validation (`InvalidValue`, naming the key and the constraint):
 
@@ -137,10 +134,12 @@ Validation (`InvalidValue`, naming the key and the constraint):
   minimum inclusive. Pinned by
   `both_timeouts_are_ranged_and_quota_has_an_inclusive_floor`.
 - `plugins.dir`, when set, must be absolute.
-- `policy.destructive_ask` must parse as a boolean (`true` or
-  `false`); any other value is `InvalidValue`. The default is
-  `true`, so a config that omits the key still has the gate
-  on.
+- `policy.deny_tools` must contain nonempty, valid exact tool names;
+  empty list entries are refused. Names are deduplicated and sorted,
+  but wildcard-looking characters remain literal. `policy.allow_tools`
+  is an `UnknownKey`: config can add restrictions, never grants.
+- `policy.destructive_ask` is accepted for compatibility but ignored;
+  it has no boolean parsing or approval effect.
 - `ui.completion_rows` must parse as a row count. A value outside
   3–20 is **clamped**, not refused: the key is a taste, and the
   surface cannot draw a list of one row or of a hundred. A value that

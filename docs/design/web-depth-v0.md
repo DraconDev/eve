@@ -1,9 +1,14 @@
 # Web depth v0 (R2)
 
-Status: retired 2026-Q?. The workbench was removed per
+Status: retired. The workbench was removed per
 `docs/design/web-retirement.md`; this document remains as a historical
-record and is kept unchanged as the record of what was decided and when.
+record of what was decided and when, not an active product contract.
 
+> Later surface update (2026-10-29): the fullscreen TUI was also retired.
+> References below to bare `eve` opening a terminal surface describe the
+> historical state at the time, not the current line CLI behavior. See
+> `docs/design/plain-cli-v0.md` for the supported interface.
+>
 > Historical record. This was the design as drafted for R2, amended in
 > place through 2026-09-28. The shipped contract was
 > [`workbench-contract-v1.md`](workbench-contract-v1.md) (itself now

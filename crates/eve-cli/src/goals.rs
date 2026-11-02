@@ -25,7 +25,7 @@ use eve_goals::{GoalRecord, GoalState};
 use std::path::{Path, PathBuf};
 
 /// Session root every goals verb falls back to when none is named: the
-/// same default `eve tui` and `eve exec` use.
+/// the default line loop and `eve exec` use.
 const DEFAULT_ROOT: &str = ".eve-chat";
 
 /// What one invocation of `eve goals` is asked for.

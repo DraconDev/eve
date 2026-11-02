@@ -67,6 +67,33 @@ The payload is base64 and the kinds are the contract's own: this is a
 fixture asserts the CLI's stdout equals `event_to_json` of every event
 the contract replays. The command adds nothing and drops nothing.
 
+## Versioned session-phase facts
+
+Run lifecycle transitions are ordinary loop-owned `custom` journal
+records, not new frontend event kinds. The decoded payload is the schema
+tag, a newline, and a versioned JSON body; for example:
+
+```text
+eve/session-phase-v0
+{"v":1,"phase":"RUNNING"}
+```
+
+Version 1 phases are exactly `RUNNING`, `WAITING_FOR_HUMAN`, `DONE`,
+and `FAILED`. A run commits `RUNNING` before doing work, commits
+`WAITING_FOR_HUMAN` while the line CLI waits on an approval question,
+then commits `RUNNING` after an answer and `DONE` or `FAILED` when the
+run settles. Headless Ask remains fail-closed and terminates as
+`FAILED`; it does not claim a human is waiting. `eve run --headless`
+uses the same `RUNNING` and terminal facts. Every phase has the normal
+session-wide event sequence, so `--after` resumes between transitions
+without a separate cursor or prose parser. The event reader remains
+read-only; no remote approval-answer endpoint is introduced.
+
+In `eve events` output, this payload is base64 like every other event
+payload. A consumer decodes the bytes above while keeping the outer
+`sequence` as the ordering source; no event-kind or frontend-contract
+version changes.
+
 The identifier escaping and the base64 encoding are **one escaper and
 one encoder**: `eve_core::write_json_string` and `eve_core::b64_encode`,
 the same functions the journal's envelope codec uses. Two surfaces that
@@ -122,11 +149,13 @@ attach before the session it watches exists. `tail -f` waits for a
 file to appear; so does the follower, and it says on stderr which root
 it is waiting for.
 
-**The interrupt is the stop condition.** The stream has no "session
-ended" kind — the journal's kinds are `message`, `call-admitted`,
-`call-settled`, `usage`, `custom` — so Ctrl-C is how a follow ends.
-The follower exits 0 with everything it has read, and the interrupt is
-noticed within 25 ms even when the poll interval is a minute.
+**The interrupt is the stop condition.** There is no special
+`session-ended` kind: journal kinds remain `message`, `call-admitted`,
+`call-settled`, `usage`, and `custom`. The `DONE` and `FAILED`
+session-phase facts describe a run's outcome, not the lifetime of the
+reader process, so Ctrl-C still ends a follow. The follower exits 0 with
+everything it has read, and the interrupt is noticed within 25 ms even
+when the poll interval is a minute.
 
 The follower is **read-only**, exactly like the catch-up half: it takes
 no session lock, writes no segment, and creates no directory.

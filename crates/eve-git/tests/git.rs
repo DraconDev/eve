@@ -303,6 +303,42 @@ fn conflicted_state_counts_unmerged() {
     assert_eq!(snapshot(&git, &repo), before, "conflict untouched by reads");
 }
 
+/// A relative `repo` resolves against the plugin's working directory.
+///
+/// The regression this pins: `repo` used to be absolute-only and was
+/// refused with `-32602` before any spawn. A model is never told the
+/// absolute repository path, so `"."` is the only spelling it can
+/// produce — meaning `git/status`, `git/diff` and `git/log` were all
+/// unusable from a real session, and the model correctly reported that
+/// its tools did not work.
+#[test]
+fn a_relative_repo_resolves_against_the_working_directory() {
+    let git = git_binary();
+    let mut supervised = spawn(&git);
+    // `git/status` output is a bounded name list, so against the
+    // working directory it must actually succeed.
+    let out = call(&mut supervised, "git/status", r#"{"repo": "."}"#)
+        .unwrap_or_else(|code| panic!("git/status on a relative repo must not fail with {code}"));
+    assert!(!out.is_empty(), "status on the working directory was empty");
+    // `git/diff` and `git/log` are pinned to the *contract*, not to a
+    // success: the plugin inherits whatever tree the test process runs
+    // in, and diffing this repository's whole working tree legitimately
+    // exceeds the output cap. The regression under guard is the old
+    // absolute-only refusal (-32602), which is exactly what these two
+    // returned before the fix.
+    for method in ["git/diff", "git/log"] {
+        if let Err(code) = call(&mut supervised, method, r#"{"repo": "."}"#) {
+            assert_ne!(
+                code, -32602,
+                "{method} still refuses a relative repo as malformed"
+            );
+        }
+    }
+    // `repo` omitted entirely: the working directory is the default.
+    let out = call(&mut supervised, "git/status", "{}").expect("git/status needs no repo");
+    assert!(!out.is_empty(), "status with no params was empty");
+}
+
 #[test]
 fn missing_repos_fail_without_spawning_mutation() {
     let git = git_binary();
@@ -334,10 +370,17 @@ fn missing_repos_fail_without_spawning_mutation() {
         .expect_err("non-repo fails");
         assert_eq!(code, -32010, "{method}");
     }
-    // Relative repos are malformed before any spawn.
+    // A relative repo resolves against the plugin's working
+    // directory, which is the project the host launched it in. It used
+    // to be `-32602` before any spawn, which made every `git/*` call
+    // unusable from a real session: a model is never told the absolute
+    // path, so `"."` is the only spelling it can produce.
     let code = call(&mut supervised, "git/status", r#"{"repo": "rel/path"}"#)
-        .expect_err("relative refused");
-    assert_eq!(code, -32602);
+        .expect_err("missing relative path refused");
+    assert_eq!(
+        code, -32010,
+        "a missing relative repo is not-found, not malformed"
+    );
 }
 
 #[test]
@@ -494,8 +537,23 @@ fn manifest_matches_served_methods() {
     assert_eq!(catalog.len(), 3);
     for (descriptor, method) in catalog.iter().zip(METHODS) {
         assert_eq!(descriptor.name, method);
-        assert_eq!(descriptor.params.required.len(), 1);
-        assert_eq!(descriptor.params.required[0].name, "repo");
+        // `repo` is optional, defaulting to the working directory.
+        // It used to be required, which meant a model asking "what is
+        // the git status" had to invent a repository path — it is
+        // never told the absolute one — and asked the operator instead
+        // of calling the tool.
+        assert!(
+            descriptor.params.required.is_empty(),
+            "{method} requires no parameter"
+        );
+        assert!(
+            descriptor
+                .params
+                .optional
+                .iter()
+                .any(|field| field.name == "repo"),
+            "{method} offers repo as an optional parameter"
+        );
     }
 }
 

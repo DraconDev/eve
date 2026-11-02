@@ -8,12 +8,12 @@ run's journal through the same renderer (`crate::report`).
 
 Without the fullscreen TUI there is no single artifact showing what a run
 did. The transcript lives in the view, per-call durations live only in
-the TUI tool row (`ToolRow::took`, `docs/reviews/tui-parity-audit.md` F8),
+the retired TUI tool row (`ToolRow::took`,
+`../../archive/tui/retirement-20261029/docs/reviews/tui-parity-audit.md` F8),
 approvals live as inline `[y/n]` questions plus `sys:` verdict rows, and
 tokens/cost live in the usage ledger (`eve usage`). `eve replay` prints a
-raw event census, not a rendered transcript. Operators who never open the
-TUI need one static page per run: transcript, calls, durations,
-approvals, spend.
+raw event census, not a rendered transcript. Line-CLI operators need one
+static page per run: transcript, calls, durations, approvals, and spend.
 
 ## What it is
 
@@ -23,9 +23,9 @@ approvals, spend.
    outcome (done / failed / cancelled).
 2. Transcript: user and assistant text in order, plain, no escapes.
 3. Calls: one row per settled call — tool name, arguments, outcome, and
-   `Took …` from the measured `took` fact (same `4.2s` / `1m 30s` shape
-   the TUI strip uses, one rule not two).
-4. Results: collapsed by the same policy as the TUI row — first K lines
+   `Took …` from the measured `took` fact (the same duration format
+   retained from the former TUI strip).
+4. Results: bounded by the same policy as the former TUI row — first K lines
    plus `… (N more lines)` and the byte count; full bytes stay in the
    journal/`export` JSONL.
 5. Approvals: one row per approval — tool, scope, decision, policy source.

@@ -1,8 +1,13 @@
 # The gap to Pi — a tasklist
 
-**Status:** 2026-10-23, against Eve revision `ca617d20` and the
-installed `@earendil-works/pi-coding-agent` **1.4.0** — the binary the
-operator actually runs (`pi --version` → `1.4.0`).
+**Status:** Historical field comparison dated 2026-10-23, against Eve
+revision `ca617d20` and the installed
+`@earendil-works/pi-coding-agent` **1.4.0** — the binary the operator
+actually runs (`pi --version` → `1.4.0`). The G4 command inventory was
+rechecked on 2026-10-29 after the line-first cut; the remaining TUI
+references describe the retired surface, not a currently shipped UI. See
+[`../design/plain-cli-v0.md`](../design/plain-cli-v0.md) for the current
+supported CLI contract.
 
 ## What this is
 
@@ -17,7 +22,7 @@ work items; it is also the first pass measured against Pi 1.4.0 rather
 than against the 1.3.0-era reading the repo's records carry.
 
 It is a **capability** comparison, so it sits beside
-[`tui-parity-audit.md`](tui-parity-audit.md), which is a **frame**
+[`tui-parity-audit.md`](../../archive/tui/retirement-20261029/docs/reviews/tui-parity-audit.md), which is a **frame**
 comparison (what the surface looks like). Nothing here overlaps the
 audit's F-findings except where it says so, and nothing here changed
 any crate's source to produce it.
@@ -57,7 +62,7 @@ Two honesty notes about the baseline:
 ### The baseline moved under the repo's records
 
 The repo's parity plan pins Pi 1.0.4
-(`docs/design/pi-terminal-parity.md`); the Sept comparison read an
+(`archive/tui/retirement-20261029/docs/design/pi-terminal-parity.md`); the Sept comparison read an
 earlier install; the audit re-pinned 1.3.0. **1.4.0 is materially
 larger than any of those readings**, and three of its changes move the
 gaps in this document:
@@ -79,7 +84,7 @@ and documents **virtual models** (`docs/virtual-models.md:3`) and four
 |---|---|
 | The composer | **Well behind.** Pi's editor is a text editor — word-wise motion, word and line kills, a kill ring, snapshot undo, bracketed paste, a 100-entry history. Eve's is a line editor with a handful of chords. |
 | The keys | **Well behind.** Pi has 90 named actions, a `keybindings.json`, a disable convention, conflict detection and `/hotkeys` printing the *resolved* map. Eve has no binding file and no printable map of its own chords. |
-| The commands | **About level on reach, behind on count.** Eve ships 57 commands where Pi ships 24 built-ins — but **22 of Eve's are argv-only**, so a third of the registry cannot be typed in a session. |
+| The commands | **About level on reach, behind on count.** Eve's registry has 56 entries in seven groups, compared with Pi's 24 built-ins; **21 are argv-only**, so a third of the registry cannot be typed in a session. The retired standalone `eve tui` was not a registry entry and is excluded from the count. |
 | The context window | **Behind, and behind in the way that hurts.** Both compact. Pi asks the model to write the summary; Eve's policy throws the detail away and leaves a byte count. |
 | The turn | **Behind.** Pi steers a running turn and queues a follow-up. Eve preserves what was typed and replays it after the turn ends — the code says so itself. |
 | The session | **Behind on branching, ahead on durability.** Pi's session is a tree that can fork and clone; Eve's journal is linear but is replayable, auditable and exportable. |
@@ -370,20 +375,22 @@ echoed, and the transcript carries no trace of it.
 
 ---
 
-### G4. Twenty-two of fifty-seven commands cannot be typed in a session
+### G4. Twenty-one of fifty-six commands cannot be typed in a session
 
 **What Pi does.** Every built-in is typed in the session: the 24 in
 `BUILTIN_SLASH_COMMANDS` (`src/core/slash-commands.ts:19-44`), plus
 the extension, prompt and skill commands merged into one namespace
 with provenance.
 
-**What Eve does.** The shipped binary's own `--help` prints 57 commands,
-each tagged with a surface. Counted from that output: **22 are
-`surface=argv`, 8 are `surface=argv+session`, 27 are `surface=session`**.
-The 22 argv-only commands are `/plugin`, `/skills`, `/auth`,
+**What Eve does.** The command registry that produces help has
+**56 commands** in seven groups, each tagged with a surface. Rechecked on
+2026-10-29: **21 are `surface=argv`, 8 are `surface=argv+session`,
+27 are `surface=session`**. The removed `eve tui` was a separate top-level
+dispatch, not a registry entry, so it does not change the gated count.
+The 21 argv-only commands are `/plugin`, `/skills`, `/auth`,
 `/logout`, `/models`, `/chat`, `/cmd`, `/eval`, `/events`, `/exec`,
 `/fleet`, `/goals`, `/list`, `/queue`, `/replay`, `/run`, `/steer`,
-`/tui`, `/version`, `/web`, `/worker` and `/worktree`.
+`/version`, `/web`, `/worker` and `/worktree`.
 
 **Landed, first slice.** Every argv-only command now carries a
 **recorded decision** — why it cannot be typed in a session and where
@@ -408,14 +415,14 @@ already (`/goal`, `/model`, `/resume`), and the shell form does
 something the session's cannot — the goal ledger's repair path, a
 named provider's catalogue, an arbitrary segments directory.
 `/auth`, `/logout`, `/skills` and `/plugin` are the shell's business
-outright: a credential store, an install, an approval. `/chat` and
-`/tui` *are* the surfaces, `/web` is retired, and `/version` is on
-the start card.
+outright: a credential store, an install, an approval. `/chat` is the
+supported line surface; `/tui` was retired and is no longer a command;
+`/web` is retired, and `/version` is on the start card.
 
-**The fix.** Decide each of the 19 and act on the decision: either the
-command becomes `argv+session` and gets a handler, or it says why it
-cannot be one. `/auth` and `/logout` beside `/login` (which already
-works in-session) is the obvious first move.
+**Current disposition.** The 2026-10-23 recommendation is historical:
+argv-only decisions are recorded and pinned against the registry by the
+active claim test. The retired `/tui` entry was removed from the current
+inventory; the meaningful registry/count checks remain in place.
 
 **Cost.** Medium — one handler per command that earns one, and a
 decision recorded for the rest.
@@ -592,7 +599,7 @@ what was said, not what is pending), and it is terminal-only, because
 the line surface's piped bytes are a contract.
 
 **Cost.** Medium, and the repo already has the design target (T14 in
-`docs/design/pi-terminal-parity.md`).
+`archive/tui/retirement-20261029/docs/design/pi-terminal-parity.md`).
 
 **The contract it breaks.** None — but the queue must be a *view*
 state, not journal state: the journal records what was said, not what
@@ -661,6 +668,45 @@ proposal, and the mention's own guards still apply on submit.
 asserts the completion list offers the matching project file with its
 path, and that the inserted text submits as a mention that inlines the
 file.
+
+**Landed.** The completer now reads the `@` the way the resolver does
+— at the start of a word — and offers the project's files for the
+remainder. The candidate carries its `@` back, so the inserted text is
+a mention rather than a bare path, and the mention is what the resolver
+inlines on submit. The `@` in an email address is not at a word
+boundary, so it opens no picker: the picker is offered where a mention
+is, and nowhere else. Covered by
+`a_mention_offers_the_projects_files` and
+`an_email_address_is_not_a_mention`, with a real-terminal gate
+(`typing_a_mention_offers_the_projects_files`) that fails when the
+picker is switched off.
+
+The picker was then audited against the resolver and found to offer
+names the resolver refuses: the first cut listed every directory
+entry, so it recommended `.env`, `id_rsa`, `credentials`, binary
+files, and even `@/etc/passwd` and `@../outside.txt`. Each of those
+fails on submit — a secret-shaped basename is refused, a binary is
+refused, and a path outside the root is refused as an escape — so the
+picker was handing the operator a name the surface had just
+recommended and then rejecting it. It now applies the resolver's own
+rules before offering anything, and a directory pick walks into the
+directory instead of submitting a name the resolver refuses as a
+directory. Covered by
+`the_mention_picker_offers_only_names_that_submit` (red when the
+resolver rules are removed) and `a_directory_pick_walks_instead_of_submitting`.
+
+Auditing that fix against the resolver found a worse defect underneath
+it: both paths refused directories and then *opened* everything else,
+and opening a FIFO blocks in the kernel until a writer appears. A
+project holding a named pipe froze the keystroke that typed `@` — no
+menu, no error, no timeout — and `@pipe` submitted directly hung the
+turn the same way (observed as `wait_for_partner` in
+`/proc/<pid>/wchan`). The shape check is now positive in both places:
+a regular file is the only thing that can be read, and anything else
+refuses by name. Covered by
+`the_mention_picker_never_opens_a_named_pipe` and
+`mention_refuses_a_named_pipe_instead_of_blocking_on_it`; without
+either guard the test hangs and the gate deadline is what fails it.
 
 ---
 
@@ -939,7 +985,7 @@ chosen for the results chord instead (`view.rs:71-79`).
 terminal, read it back.
 
 **Cost.** Small-to-medium, and the repo already has the design target
-(T16 in `docs/design/pi-terminal-parity.md`).
+(T16 in `archive/tui/retirement-20261029/docs/design/pi-terminal-parity.md`).
 
 **The contract it breaks.** None, provided the surface restores the
 terminal exactly — and a failed editor must leave the draft untouched.

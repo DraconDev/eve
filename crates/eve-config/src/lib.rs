@@ -54,7 +54,7 @@ pub fn default_project_config_path() -> PathBuf {
     }
 }
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -247,10 +247,10 @@ fn is_known_key(key: &str) -> bool {
             | "provider.idle_timeout_ms"
             | "plugins.allow"
             | "plugins.dir"
-            | "policy.destructive_ask"
+            | "policy.deny_tools"
+            | "policy.destructive_ask" // legacy no-op; retained so old configs do not block startup
             | "session.quota_bytes"
             | "ui.completion_rows"
-            | "ui.tui_mode"
     )
 }
 
@@ -330,6 +330,10 @@ pub struct Config {
     /// check can report the user file's own path/line, not the
     /// merged (possibly project) value's path.
     user_dir: Option<(String, u32)>,
+    /// Additive exact tool-name denies from each loaded layer. Unlike
+    /// ordinary per-key values, a higher layer can only add names; it
+    /// cannot remove a lower-layer or built-in deny.
+    deny_tool_entries: Vec<(String, LayerKind, u32)>,
 }
 
 impl Default for Config {
@@ -340,6 +344,7 @@ impl Default for Config {
             project_path: None,
             user_allow: (Vec::new(), 0),
             user_dir: None,
+            deny_tool_entries: Vec::new(),
         };
         config.values.insert(
             "provider.base_url".to_string(),
@@ -378,8 +383,8 @@ impl Default for Config {
             (DEFAULT_QUOTA_BYTES.to_string(), LayerKind::Default, 0),
         );
         config.values.insert(
-            "policy.destructive_ask".to_string(),
-            ("true".to_string(), LayerKind::Default, 0),
+            "policy.deny_tools".to_string(),
+            (String::new(), LayerKind::Default, 0),
         );
         config
     }
@@ -391,6 +396,10 @@ impl Config {
     /// layer kind explicitly so precedence is visible.
     pub fn apply_layer(&mut self, entries: Vec<Entry>, kind: LayerKind) {
         for entry in entries {
+            if entry.key == "policy.deny_tools" {
+                self.deny_tool_entries
+                    .push((entry.value.clone(), kind, entry.line));
+            }
             if kind == LayerKind::User {
                 match entry.key.as_str() {
                     "plugins.allow" => {
@@ -417,6 +426,10 @@ impl Config {
                 key: key.to_string(),
                 line: 0,
             });
+        }
+        if key == "policy.deny_tools" {
+            self.deny_tool_entries
+                .push((value.to_string(), LayerKind::Session, 0));
         }
         self.values
             .insert(key.to_string(), (value.to_string(), LayerKind::Session, 0));
@@ -551,6 +564,34 @@ impl Config {
         }
     }
 
+    /// Resolve the additive exact-name deny lists from loaded layers.
+    /// Names are matched literally; `*` and `?` have no pattern
+    /// semantics. Invalid lists fail closed at the caller.
+    pub fn denied_tools(&self) -> Result<Vec<String>, ConfigError> {
+        let mut names = BTreeSet::new();
+        for (raw, kind, line) in &self.deny_tool_entries {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let path = self.err_path(*kind);
+            for item in raw.split(',') {
+                let name = item.trim();
+                if name.is_empty() || !eve_core::ids::is_valid_id_syntax(name) {
+                    return Err(ConfigError::InvalidValue {
+                        path: path.clone(),
+                        key: "policy.deny_tools".to_string(),
+                        line: if *line == 0 { None } else { Some(*line) },
+                        reason: format!(
+                            "expected comma-separated exact tool names; {name:?} is not a valid protocol name"
+                        ),
+                    });
+                }
+                names.insert(name.to_string());
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
     fn parse_u64(&self, key: &str) -> Result<(u64, LayerKind), ConfigError> {
         let (text, kind) = self.raw(key);
         text.parse::<u64>().map(|n| (n, kind)).map_err(|_| {
@@ -589,17 +630,6 @@ impl Config {
                 format!("must be within 1..={MAX_IDLE_TIMEOUT_MS}"),
             ));
         }
-        let (flag, _) = self.raw("policy.destructive_ask");
-        let destructive_ask = match flag.as_str() {
-            "true" => true,
-            "false" => false,
-            _ => {
-                return Err(self.invalid(
-                    "policy.destructive_ask",
-                    "must be `true` or `false`".to_string(),
-                ));
-            }
-        };
         let (quota_bytes, _) = self.parse_u64("session.quota_bytes")?;
         if quota_bytes < MIN_QUOTA_BYTES {
             return Err(self.invalid(
@@ -662,6 +692,7 @@ impl Config {
                 plugins_allow.push(name);
             }
         }
+        let deny_tools = self.denied_tools()?;
         Ok(EffectiveConfig {
             base_url,
             model,
@@ -671,7 +702,7 @@ impl Config {
             plugins_allow,
             plugins_dir,
             quota_bytes,
-            destructive_ask,
+            deny_tools,
         })
     }
 
@@ -819,10 +850,10 @@ pub struct EffectiveConfig {
     pub plugins_dir: Option<String>,
     /// Per-session storage budget in bytes.
     pub quota_bytes: u64,
-    /// Shell calls prompt even under the Allow default (the one
-    /// gate YOLO keeps): arbitrary commands are the destructive
-    /// vector no static list can enumerate.
-    pub destructive_ask: bool,
+    /// Additive exact tool names denied by user/project/session layers.
+    /// Built-in host hard denies are applied separately and cannot be
+    /// removed through configuration.
+    pub deny_tools: Vec<String>,
 }
 
 impl EffectiveConfig {
@@ -851,15 +882,11 @@ impl EffectiveConfig {
     }
 
     /// One-line summary safe for logs (no key material: only the
-    /// variable *name* appears). `destructive_ask` is included
-    /// because it is a security-relevant gate: when `false`, the
-    /// destructive-tool Ask pins the repo advertises are cleared
-    /// at session start, and a logged config summary that omits
-    /// the field hides the gate's state from the very audit trail
-    /// that would notice the change.
+    /// variable *name* appears). The restrictive tool-name list is
+    /// included so the effective policy is visible in audit output.
     pub fn redacted_summary(&self) -> String {
         format!(
-            "base_url={} model={} api_key_env=${} connect_timeout_ms={} idle_timeout_ms={} plugins=[{}] plugins_dir={} quota_bytes={} destructive_ask={}",
+            "base_url={} model={} api_key_env=${} connect_timeout_ms={} idle_timeout_ms={} plugins=[{}] plugins_dir={} quota_bytes={} deny_tools=[{}]",
             self.base_url,
             self.model,
             self.api_key_env,
@@ -868,7 +895,7 @@ impl EffectiveConfig {
             self.plugins_allow.join(","),
             self.plugins_dir.as_deref().unwrap_or("<unset>"),
             self.quota_bytes,
-            self.destructive_ask,
+            self.deny_tools.join(","),
         )
     }
 }

@@ -4,12 +4,12 @@ Eve's line surface is a plain CLI: submit a prompt, answer required
 questions, receive a settled result. That contract still holds for the bytes
 it owns - a pipe, a redirect, a script, `eve chat` by name.
 
-The fullscreen surface is back, by an explicit product decision
-(`docs/design/tui-revival-v0.md`): `eve tui` opens it.
-This directory stays reference source. The driver that runs today is
-`crates/eve-cli/src/tui.rs`, written against the current session API; the
-files under `cli/src/` are the pre-retirement snapshot, kept for what they
-say about the shape rather than for what they do.
+The fullscreen surface was revived for a period, then retired again on
+2026-10-29 in favor of the line-oriented CLI. The revival-era renderer,
+driver, TUI-only tests/goldens, capture tooling, screenshots, and design
+records are preserved under `retirement-20261029/`; see its `PROVENANCE.md`
+for the exact pre-cut Git revision. No tag was created. The files under
+`cli/src/` below remain the earlier pre-retirement reference snapshot.
 
 ## Provenance
 
@@ -21,15 +21,14 @@ The session snapshot includes shared execution code for context; the active
 session implementation remains authoritative for current execution behavior.
 `cli/tests/` preserves the former fullscreen/default-surface expectations.
 
-Further retired presentation scripts and design/claim-gate artifacts
-are relocated here during the migration, with their original layout
-recorded in the migration notes. The fullscreen *renderer* was not:
-its source is preserved in-tree at `crates/eve-tui`, where a shipped binary
-uses it again, and it is built and tested by the workspace gates.
-This directory is reference material, not a
-supported build target. Historical manifests and tests may refer to their
-original workspace-relative paths; they are not runnable unchanged here.
-Do not use archived claims or test names as evidence of current CLI behavior.
+The earlier retirement moved only the first-generation driver and related
+session sources; the fullscreen renderer itself was later revived. This
+second retirement archives that renderer and its current integration under
+`retirement-20261029/`, outside the active Cargo graph. The archive is
+reference material, not a supported build target. Historical manifests and
+tests may refer to their original workspace-relative paths; they are not
+runnable unchanged here. Do not use archived claims or test names as evidence
+of current CLI behavior.
 
 No vendored build inputs are removed as part of retirement. Transport-neutral
 `eve-frontend` models and journal/replay contracts remain active. Explicit

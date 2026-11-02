@@ -503,11 +503,63 @@ fn run_eve(
     child.wait_with_output().expect("collect eve output")
 }
 
+/// The newest modification time under a directory, or `None` when it
+/// cannot be read.
+fn newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest = None;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
+                newest = Some(match newest {
+                    Some(seen) if seen >= modified => seen,
+                    _ => modified,
+                });
+            }
+        }
+    }
+    newest
+}
+
 fn ensure_loadout_binaries() {
     let profile = Path::new(EVE_BIN).parent().expect("eve profile");
     let target = profile.parent().expect("cargo target");
+    // Rebuilt when a plugin source is newer than the binary, never
+    // "the file exists, skip": a stale binary from an earlier revision
+    // makes every plugin-behaviour test pass against code that no longer
+    // exists. Rebuilding unconditionally would serialise every test binary
+    // behind cargo's build lock, so the mtime comparison decides.
     let required = ["eve-fs", "eve-bash", "eve-git"];
-    if required.iter().all(|name| profile.join(name).is_file()) {
+    let newest_source = required
+        .iter()
+        .filter_map(|name| {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join("crates")
+                .join(name)
+                .join("src");
+            newest_mtime(&dir)
+        })
+        .max();
+    let stale = match newest_source {
+        Some(source) => required.iter().any(|name| {
+            let binary = profile.join(name);
+            match std::fs::metadata(&binary).and_then(|m| m.modified()) {
+                Ok(built) => built <= source,
+                Err(_) => true,
+            }
+        }),
+        None => true,
+    };
+    if !stale {
         return;
     }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());

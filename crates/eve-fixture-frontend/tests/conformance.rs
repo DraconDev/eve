@@ -648,20 +648,20 @@ fn ui_contribution_projection_conformance() {
         ),
         "while the same registry projects rows for an Rpc peer"
     );
-    // And the terminal surface projects them too: only the kind with
-    // nothing to draw into gets absence. Asserted from a frontend's own
-    // side here, and from the registry's side in `mode_behavior`.
+    // The frozen TUI compatibility kind projects rows too: only the
+    // headless kind has explicit absence. Asserted from a frontend
+    // fixture's side here and from the registry's side in `mode_behavior`.
     assert!(
         matches!(
             headless_registry.render(FrontendKind::Tui),
             ModeView::Rows(_)
         ),
-        "a terminal peer projects rows as well; absence is headless-only"
+        "the TUI compatibility kind projects rows; absence is headless-only"
     );
     assert_eq!(
         headless_registry.render(FrontendKind::Tui),
         headless_registry.render(FrontendKind::Rpc),
-        "the terminal projection is the Rpc projection, not a near-miss"
+        "the TUI compatibility projection matches Rpc byte-for-byte"
     );
     assert_eq!(
         frontend.contrib_view().version(),

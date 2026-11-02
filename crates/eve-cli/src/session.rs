@@ -13,7 +13,9 @@ use eve_frontend::view::{
     ActivityPhase, Banner, InputKey, PaletteAction, PaletteCommand, Role, SessionView as ChatView,
     StartBlock, StatusSnapshot, StripState, ToolStatus,
 };
-use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, RunOutcome, USER_NOTE_SCHEMA};
+use eve_loop::{
+    AgentLoop, CallUsage, LoopConfig, ProviderEvent, RunOutcome, SessionPhase, USER_NOTE_SCHEMA,
+};
 use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
 use eve_plugin_api::registry::{Activator, Disposable};
 use std::cell::RefCell;
@@ -60,9 +62,12 @@ impl eve_loop::Provider for QueueProvider {
 }
 
 /// The one tool the chat loop catalogs: local shell escapes.
-/// Routed through the approval gate like any plugin tool — policy
-/// `Allow` runs, `Deny` refuses, `Ask` prompts through the active frontend.
+/// It is hard-denied in production, independently of the mutable
+/// approval default and per-tool rules.
 const SHELL_TOOL: &str = "tool/shell";
+/// Exact tool names the host never dispatches. Config may add names
+/// through `policy.deny_tools`, but cannot remove these entries.
+const BUILTIN_HARD_DENY_TOOLS: [&str; 2] = [SHELL_TOOL, "bash/run"];
 /// File edits proposed through `/edit`, dispatched through the
 /// same gate: the Ask prompt shows the unified diff, the grant
 /// journals it as the call output.
@@ -90,20 +95,9 @@ const INITIAL_SESSION_ID: &str = "chat";
 const NEW_SESSION_NAME_LIMIT: usize = 1024;
 /// Rendered edit diffs truncate here with a marker.
 const EDIT_DIFF_MAX: usize = 8 << 10;
-/// Loadout operations pinned to Ask by the default
-/// `policy.destructive_ask` gate. Host shell keeps its legacy Ask
-/// behavior; host edit remains user-invoked, while subprocess methods
-/// use their ABI names. Model-originated host edit is additionally
-/// forced through the explicit prompt by `model_call_requires_ask`;
-/// an explicit `policy.destructive_ask = false` remains the operator's
-/// choice for loadout subprocess operations.
-const DESTRUCTIVE_TOOLS: [&str; 4] = [SHELL_TOOL, "fs/edit", "fs/write", "bash/run"];
-/// Whether the named tool is destructive for the prompt's
-/// "destructive" badge. The runtime gate's `Ask` pin is
-/// shape-based (EVE-85, `eve_plugin_api::approval::destructive_class`),
-/// so the prompt marks the same set; a classified catalog name
-/// shows the destructive badge even when it is not in the static
-/// four.
+/// Whether the named tool is destructive for the permission prompt's
+/// informational badge. This does not affect the approval rule: the
+/// host's hard-deny policy matches exact tool names only.
 fn is_destructive_tool_name(name: &str) -> bool {
     eve_plugin_api::approval::destructive_class(name).is_some()
 }
@@ -196,10 +190,6 @@ fn load_project_docs(dir: &std::path::Path) -> Vec<ProjectDoc> {
 /// Converts the active validated catalog into provider tool schemas.
 /// The provider crate stays transport-neutral; this is the deliberate
 /// CLI-layer adapter from registry metadata to OpenAI function tools.
-fn model_call_requires_ask(name: &str) -> bool {
-    name == EDIT_TOOL
-}
-
 /// The submitted line with its leading whitespace removed.
 ///
 /// A line the operator indented by accident is still a command. The
@@ -2375,7 +2365,6 @@ impl ChatSession {
     /// shows.
     pub(crate) fn run_policy(&self) -> eve_queue::RunPolicy {
         match self.policy_rule {
-            PolicyRule::Allow if self.destructive_ask => eve_queue::RunPolicy::AllowDestructiveAsk,
             PolicyRule::Allow => eve_queue::RunPolicy::Allow,
             PolicyRule::Ask => eve_queue::RunPolicy::Ask,
             PolicyRule::Deny => eve_queue::RunPolicy::Deny,
@@ -2397,7 +2386,12 @@ impl ChatSession {
     /// through the same trust gate as dispatch (`contrib_allowed`),
     /// so completion can never advertise a command the session
     /// would refuse.
-    pub(crate) fn completion_context(&self) -> crate::complete::CompletionContext {
+    #[cfg(test)]
+    pub(crate) fn set_palette_on_slash(&mut self, on_slash: bool) {
+        self.view.set_palette_on_slash(on_slash);
+    }
+
+    pub(crate) fn completion_context(&mut self) -> crate::complete::CompletionContext {
         // Every candidate carries one line about itself, because a
         // popup that lists nineteen providers with no word about them
         // is a list the operator has to decode. The registry's
@@ -2507,11 +2501,34 @@ impl ChatSession {
             .keys()
             .map(|name| crate::complete::Candidate::described(name.clone(), "server"))
             .collect();
+        // `/fork <turn>` can only name a turn the journal holds, so the
+        // numbers come from the same markers `/tree` renders. A read
+        // that fails leaves the source empty rather than aborting the
+        // whole snapshot: completion is a convenience, and a journal
+        // the session is already refusing to read is reported by `/tree`
+        // in its own words.
+        let turns: Vec<crate::complete::Candidate> = self
+            .agent_loop
+            .turn_markers()
+            .map(|markers| {
+                let mut turns: Vec<crate::complete::Candidate> = markers
+                    .iter()
+                    .map(|marker| {
+                        crate::complete::Candidate::described(marker.turn.to_string(), "turn")
+                    })
+                    .collect();
+                // Newest first: the turn an operator forks from is
+                // usually the one they just finished reading.
+                turns.reverse();
+                turns
+            })
+            .unwrap_or_default();
         crate::complete::CompletionContext {
             commands,
             contrib,
             providers,
             live_provider,
+            turns,
             models,
             sessions,
             checkpoints,
@@ -3332,7 +3349,6 @@ impl ChatSession {
             None => "undecided",
         };
         let policy = match self.policy_rule {
-            PolicyRule::Allow if self.destructive_ask => "allow+destructive-ask",
             PolicyRule::Allow => "allow",
             PolicyRule::Ask => "ask",
             PolicyRule::Deny => "deny",
@@ -3785,9 +3801,6 @@ pub(crate) struct ChatSession {
     /// that answers "no" is how a failed run becomes a successful
     /// one.
     run_failed: bool,
-    /// Which surface this session was opened for. The first paint
-    /// names that surface's keys.
-    surface: Surface,
     calls: Rc<RefCell<Vec<CallSummary>>>,
     /// The transcript row each dispatched call owns, by durable call
     /// id. Reserved at dispatch, read at settle: the row map is how a
@@ -3847,11 +3860,10 @@ pub(crate) struct ChatSession {
     /// because the gate only exposes the effective per-tool rule.
     /// Restored from durable UI state on open, persisted on mutate.
     policy_rule: PolicyRule,
-    /// Destructive-ask gate (`policy.destructive_ask`, default on):
-    /// shell prompts even under the Allow default. Read best-effort
-    /// from the user config at open; malformed config fails closed
-    /// to prompting.
-    destructive_ask: bool,
+    /// Exact names that cannot be dispatched. Includes immutable
+    /// host denies plus names added by user/project config; the set is
+    /// carried across every loop reopen.
+    hard_deny_tools: BTreeSet<String>,
     /// Project-trust decision for `project_dir` (`/trust`): `None`
     /// is undecided — docs still load YOLO-style, and the host says
     /// so instead of inventing an answer.
@@ -3969,58 +3981,23 @@ pub(crate) struct ChatSession {
     restore_fallback_failures: usize,
 }
 
-/// Which surface a session was opened for.
-///
-/// The surface changes one thing: the first paint names the keys that
-/// surface has. A line editor and a fullscreen surface have different
-/// keys, and a welcome that names the wrong ones teaches the wrong
-/// thing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Surface {
-    /// The plain line loop: one line at a time, no escape sequences.
-    Plain,
-    /// The fullscreen terminal surface.
-    Fullscreen,
-    /// The regular terminal surface: the fullscreen frame on the main
-    /// screen, so the terminal's own scrollback holds the transcript.
-    Regular,
-}
-
-impl Surface {
-    /// The gesture line the first paint carries.
-    fn gestures(self) -> &'static str {
-        match self {
-            Self::Plain => {
-                "type to prompt · / commands · Tab completes · ↑ history · Esc interrupts a turn · /quit or Ctrl+D to leave · `y`/`n` approves"
-            }
-            Self::Fullscreen | Self::Regular => {
-                "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Esc interrupts a turn · Ctrl+D leaves · `y`/`n` approves"
-            }
-        }
-    }
-}
-
 impl ChatSession {
-    /// Open a session for the plain line loop.
+    /// Open a session for the line-oriented prompt loop.
     pub(crate) fn open(root: &Path, live: Option<LiveProvider>) -> Result<Self, String> {
-        Self::open_for(root, live, Surface::Plain)
+        let (hard_deny_tools, policy_notice) = Self::read_hard_deny_tools()?;
+        Self::open_with_policy(root, live, hard_deny_tools, policy_notice)
     }
 
-    /// Open a session for the fullscreen terminal surface.
-    pub(crate) fn open_fullscreen(root: &Path, live: Option<LiveProvider>) -> Result<Self, String> {
-        Self::open_for(root, live, Surface::Fullscreen)
+    #[cfg(test)]
+    fn open_without_hard_denies(root: &Path, live: Option<LiveProvider>) -> Result<Self, String> {
+        Self::open_with_policy(root, live, BTreeSet::new(), None)
     }
 
-    /// Open a session for the regular terminal surface.
-    pub(crate) fn open_regular(root: &Path, live: Option<LiveProvider>) -> Result<Self, String> {
-        Self::open_for(root, live, Surface::Regular)
-    }
-
-    /// Open a session for a named surface.
-    pub(crate) fn open_for(
+    fn open_with_policy(
         root: &Path,
         live: Option<LiveProvider>,
-        surface: Surface,
+        hard_deny_tools: BTreeSet<String>,
+        policy_notice: Option<String>,
     ) -> Result<Self, String> {
         let calls: Rc<RefCell<Vec<CallSummary>>> = Rc::new(RefCell::new(Vec::new()));
         let call_rows: Rc<RefCell<std::collections::HashMap<String, usize>>> =
@@ -4037,7 +4014,6 @@ impl ChatSession {
         // launched from — never the session root, which holds the
         // journal the loop writer guards against foreign files.
         let project_dir = std::env::current_dir().unwrap_or_else(|_| root.to_path_buf());
-        let (destructive_ask, flag_notice) = Self::read_destructive_flag();
         // Seed the shipped themes before anything reads the themes
         // directory. `/styles <name>` used to be the only caller, which
         // ran AFTER the completion rows and the palette were built, so
@@ -4053,7 +4029,6 @@ impl ChatSession {
                 .map(|error| format!("could not seed {}: {error}", dir.display()))
         });
         let (completion_rows, completion_rows_notice) = Self::read_completion_rows();
-        let (_tui_regular, tui_mode_notice) = Self::read_tui_mode();
         let (local_plugins, local_plugin_notice) = Self::read_local_plugin_config();
         let project_docs = load_project_docs(&project_dir);
         let sandbox: Rc<RefCell<Sandbox>> = Rc::new(RefCell::new(Sandbox {
@@ -4125,7 +4100,7 @@ impl ChatSession {
             &last_failure,
             &applied_edits,
             &sandbox,
-            destructive_ask,
+            &hard_deny_tools,
             active_loadout,
             &mcp,
             &share,
@@ -4190,7 +4165,6 @@ impl ChatSession {
             completion_context_cache: None,
             completion_shown: Vec::new(),
             run_failed: false,
-            surface,
             calls,
             call_rows,
             root: root.to_path_buf(),
@@ -4210,7 +4184,7 @@ impl ChatSession {
             checkpoints,
             goals,
             policy_rule: PolicyRule::Allow,
-            destructive_ask,
+            hard_deny_tools,
             trust: None,
             commands,
             contrib,
@@ -4236,16 +4210,13 @@ impl ChatSession {
             #[cfg(test)]
             restore_fallback_failures: 0,
         };
-        if let Some(notice) = flag_notice {
+        if let Some(notice) = policy_notice {
             session.view.push_system(&notice);
         }
         if let Some(notice) = completion_rows_notice {
             session.view.push_system(&notice);
         }
         if let Some(notice) = themes_notice {
-            session.view.push_system(&notice);
-        }
-        if let Some(notice) = tui_mode_notice {
             session.view.push_system(&notice);
         }
         if let Some(notice) = local_plugin_notice {
@@ -4436,11 +4407,40 @@ impl ChatSession {
         Ok(session)
     }
 
-    /// Best-effort destructive-ask flag from the user config: missing
-    /// file means the default (on); anything unreadable or malformed
-    /// fails closed to prompting with a one-line notice.
-    fn read_destructive_flag() -> (bool, Option<String>) {
-        Self::destructive_flag_from_file(&eve_config::default_config_path())
+    /// Read the immutable host hard-deny names plus additive exact
+    /// restrictions from user and project config. A malformed or
+    /// unreadable policy file prevents session startup rather than
+    /// silently dropping a requested restriction.
+    fn read_hard_deny_tools() -> Result<(BTreeSet<String>, Option<String>), String> {
+        Self::hard_deny_tools_from_files(
+            &eve_config::default_config_path(),
+            &eve_config::default_project_config_path(),
+        )
+    }
+
+    fn hard_deny_tools_from_files(
+        user_path: &Path,
+        project_path: &Path,
+    ) -> Result<(BTreeSet<String>, Option<String>), String> {
+        let mut config = eve_config::Config::default();
+        config
+            .load(user_path, eve_config::LayerKind::User)
+            .map_err(|error| format!("user tool policy config: {error}"))?;
+        config
+            .load(project_path, eve_config::LayerKind::Project)
+            .map_err(|error| format!("project tool policy config: {error}"))?;
+        let configured = config
+            .denied_tools()
+            .map_err(|error| format!("tool policy config: {error}"))?;
+        let mut names: BTreeSet<String> = BUILTIN_HARD_DENY_TOOLS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        names.extend(configured);
+        let legacy_notice = config.get("policy.destructive_ask").map(|_| {
+            "policy.destructive_ask is deprecated and ignored; add exact restrictions with policy.deny_tools".to_string()
+        });
+        Ok((names, legacy_notice))
     }
 
     /// Best-effort completion-list height from the user config: a
@@ -4511,59 +4511,6 @@ impl ChatSession {
         }
     }
 
-    /// Whether the terminal surface runs fullscreen or regular: the
-    /// operator's `ui.tui_mode` setting, `fullscreen` by default. An
-    /// unknown value keeps fullscreen and says so, because a surface
-    /// the operator did not ask for is worse than the default they
-    /// know.
-    pub(crate) fn read_tui_mode() -> (bool, Option<String>) {
-        Self::tui_mode_from_file(&eve_config::default_config_path())
-    }
-
-    fn tui_mode_from_file(path: &std::path::Path) -> (bool, Option<String>) {
-        use eve_config::parse_layer;
-        let text = match std::fs::read_to_string(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return (false, None);
-            }
-            Err(error) => {
-                return (
-                    false,
-                    Some(format!(
-                        "user config unreadable ({error}); the terminal surface stays fullscreen"
-                    )),
-                );
-            }
-            Ok(text) => text,
-        };
-        let entries = match parse_layer(&text, path) {
-            Err(error) => {
-                return (
-                    false,
-                    Some(format!(
-                        "user config malformed ({error}); the terminal surface stays fullscreen"
-                    )),
-                );
-            }
-            Ok(entries) => entries,
-        };
-        for entry in &entries {
-            if entry.key == "ui.tui_mode" {
-                return match entry.value.trim() {
-                    "regular" => (true, None),
-                    "fullscreen" => (false, None),
-                    other => (
-                        false,
-                        Some(format!(
-                            "ui.tui_mode is not a surface ({other}); the terminal surface stays fullscreen"
-                        )),
-                    ),
-                };
-            }
-        }
-        (false, None)
-    }
-
     /// Whether contributed prompt-asset commands may load: the EVE-83
     /// rule is that `/trust never` drops them exactly like foreign
     /// docs, since a repo-local command body is model-visible prompt
@@ -4613,79 +4560,11 @@ impl ChatSession {
         crate::command_contrib::ContribIndex::from_directory(&scope)
     }
 
-    /// Pure flag reader over one config file, so the matrix is
-    /// exactly testable without touching process environment.
-    fn destructive_flag_from_file(path: &std::path::Path) -> (bool, Option<String>) {
-        use eve_config::parse_layer;
-        let text = match std::fs::read_to_string(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return (true, None);
-            }
-            Err(error) => {
-                return (
-                    true,
-                    Some(format!(
-                        "user config unreadable ({}); destructive prompts stay on",
-                        error
-                    )),
-                );
-            }
-            Ok(text) => text,
-        };
-        let entries = match parse_layer(&text, path) {
-            Err(error) => {
-                return (
-                    true,
-                    Some(format!(
-                        "user config malformed ({error}); destructive prompts stay on"
-                    )),
-                );
-            }
-            Ok(entries) => entries,
-        };
-        for entry in &entries {
-            if entry.key == "policy.destructive_ask" {
-                return match entry.value.as_str() {
-                    "false" => (false, None),
-                    "true" => (true, None),
-                    other => (
-                        true,
-                        Some(format!(
-                            "policy.destructive_ask = {other:?} is not true|false; destructive prompts stay on"
-                        )),
-                    ),
-                };
-            }
-        }
-        (true, None)
-    }
-
-    /// Headless exec release: the invoking command line authorizes
-    /// shell for this run because no human can answer a prompt.
-    /// Sandbox scoping still refuses before approval, so read-only
-    /// stays refused and workspace stays contained. The gate is
-    /// shape-based (EVE-85), so removing the per-tool pin would
-    /// leave `tool/shell` classified `Ask`; an explicit per-tool
-    /// `Allow` pin is needed to beat the classifier, and the headless
-    /// exec run is short-lived so the pin persisting for its
-    /// lifetime is correct.
-    pub(crate) fn authorize_shell_for_exec(&mut self) {
-        self.agent_loop
-            .set_approval_tool_rule(SHELL_TOOL, PolicyRule::Allow);
-    }
-
-    /// Applies one approval default plus the destructive-ask gate.
-    /// Under the default Allow policy, writes and arbitrary commands
-    /// remain Ask when the gate is enabled; under any other default
-    /// the gate is suppressed so classification never relaxes `Deny`
-    /// or narrows `Ask`. The gate is shape-based (EVE-85), so a
-    /// single flag covers the static four and every classified
-    /// dynamic catalog name at once.
+    /// Applies the mutable approval default. The separate hard-deny
+    /// set remains in the gate and cannot be widened by this command.
     fn apply_policy_rule(&mut self, rule: PolicyRule) {
         self.agent_loop.set_approval_default(rule);
         self.policy_rule = rule;
-        self.agent_loop
-            .set_approval_destructive_gate(self.destructive_ask && rule == PolicyRule::Allow);
     }
 
     /// Applies the stored project-trust decision to the loaded docs:
@@ -4755,7 +4634,7 @@ impl ChatSession {
     /// drifting apart: adding a rule is a compile error here.
     fn approval_word(rule: PolicyRule) -> (&'static str, &'static str) {
         match rule {
-            PolicyRule::Allow => ("no prompts", "tools run without prompts"),
+            PolicyRule::Allow => ("allow by default", "non-denied tools run without prompts"),
             PolicyRule::Ask => ("ask first", "tools ask first"),
             PolicyRule::Deny => ("denied", "tools denied"),
         }
@@ -4776,44 +4655,19 @@ impl ChatSession {
         }
     }
 
-    /// Whether the destructive gate is armed: destructive tools ask
-    /// even under the Allow default. Shared by both formatters.
-    /// The session cache is consulted too — `ApprovalGate::check_ask`
-    /// inserts a tool into `session_approvals` on a `y` grant, after
-    /// which the next dispatch is silent (the rule stays `Ask`, but
-    /// the cache is what determines whether a prompt fires). The
-    /// posture line is the honesty surface named in
-    /// `docs/design/safety-yolo-v0.md`, so any destructive tool
-    /// already granted in the session cache is a tool the gate is
-    /// *not* asking about right now, and the gate is not "armed" in
-    /// the sense the posture claims. The check therefore looks at
-    /// both: every destructive tool is `Ask` per the rule AND
-    /// none of them have been granted for this session.
-    fn destructive_gate(&self) -> bool {
-        if !self.destructive_ask {
-            return false;
-        }
-        if self.policy_rule != PolicyRule::Allow {
-            return false;
-        }
-        let session_grants = self.agent_loop.session_approvals();
-        DESTRUCTIVE_TOOLS.iter().all(|tool| {
-            self.agent_loop.approval_rule(tool) == PolicyRule::Ask
-                && !session_grants.iter().any(|granted| granted == tool)
-        })
-    }
-
-    /// One-line safety posture: what prompts, what the project
-    /// decided, and the boundary Eve does not provide.
+    /// One-line safety posture: the mutable approval default, exact
+    /// hard-denied names, the project trust standing, and the boundary
+    /// Eve does not provide.
     fn posture_facts(&self) -> String {
         let (_, approvals) = Self::approval_word(self.policy_rule);
-        let destructive = if self.destructive_gate() {
-            "; loadout writes + shell ask (destructive gate)"
-        } else {
-            ""
-        };
+        let denied = self
+            .hard_deny_tools
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
         let (_, trust) = Self::trust_word(self.trust);
-        format!("{approvals}{destructive}; {trust}")
+        format!("{approvals}; hard-denied exact tools: {denied}; {trust}")
     }
 
     fn posture_line(&self) -> String {
@@ -4978,11 +4832,40 @@ impl ChatSession {
     /// Execute one plain-CLI input, exposing only necessary questions
     /// and a settled reply. Rendering callbacks deliberately do nothing;
     /// the CLI never prints provider fragments or live view updates.
+    /// Non-slash runs publish durable phase facts around their work.
     pub(crate) fn prompt_turn(
         &mut self,
         text: &str,
         pump: &mut dyn TurnPump,
         answer: &mut dyn FnMut(&str) -> Result<bool, String>,
+    ) -> Result<Option<String>, String> {
+        let mut track_phase = !command_line(text).starts_with('/');
+        if track_phase {
+            self.journal_session_phase(SessionPhase::Running)?;
+        }
+        let result = self.prompt_turn_inner(text, pump, answer, &mut track_phase);
+        if track_phase {
+            let terminal = if result.is_ok() {
+                SessionPhase::Done
+            } else {
+                SessionPhase::Failed
+            };
+            if let Err(phase_error) = self.journal_session_phase(terminal) {
+                return match result {
+                    Ok(_) => Err(phase_error),
+                    Err(error) => Err(format!("{error}; {phase_error}")),
+                };
+            }
+        }
+        result
+    }
+
+    fn prompt_turn_inner(
+        &mut self,
+        text: &str,
+        pump: &mut dyn TurnPump,
+        answer: &mut dyn FnMut(&str) -> Result<bool, String>,
+        track_phase: &mut bool,
     ) -> Result<Option<String>, String> {
         let first_line = self.view.lines().len();
         let first_call = self.calls.borrow().len();
@@ -4997,13 +4880,33 @@ impl ChatSession {
             self.submit_with_pump(text, &mut draw, pump);
         }
         while self.pending_tool.is_some() || self.pending_import.is_some() {
+            if !*track_phase {
+                if let Err(error) = self.journal_session_phase(SessionPhase::Running) {
+                    self.handle_input_with_pump(InputKey::Char('n'), &mut draw, pump);
+                    self.note_run_failure();
+                    return Err(error);
+                }
+                *track_phase = true;
+            }
+            if let Err(error) = self.journal_session_phase(SessionPhase::WaitingForHuman) {
+                self.handle_input_with_pump(InputKey::Char('n'), &mut draw, pump);
+                self.note_run_failure();
+                return Err(error);
+            }
             let question = self
                 .view
                 .permission()
                 .map(|prompt| prompt.ask())
                 .ok_or_else(|| "pending question has no permission detail".to_string())?;
             let allowed = match answer(&question) {
-                Ok(allowed) => allowed,
+                Ok(allowed) => {
+                    if let Err(error) = self.journal_session_phase(SessionPhase::Running) {
+                        self.handle_input_with_pump(InputKey::Char('n'), &mut draw, pump);
+                        self.note_run_failure();
+                        return Err(error);
+                    }
+                    allowed
+                }
                 Err(error) => {
                     // EOF or I/O failure is never consent. Settle the
                     // refusal before returning the input error.
@@ -5039,6 +4942,22 @@ impl ChatSession {
         // later turn with the same stale banner) and reports the
         // reason; the fullscreen surface peeks and leaves the banner
         // in its frame.
+        // A slash command may *rebuild* the transcript rather than append
+        // to it — `/resume <id>` on this very root replays the journal
+        // from scratch. The baseline above was captured before that
+        // rebuild, so it now sits past the end of the view, every line
+        // looks older than the turn, and a successful resume was reported
+        // as "no result recorded" and exited 1. Re-anchor to the rebuilt
+        // view: its own resume line is this turn's result.
+        // The rebuilt view *is* the turn's result: starting from zero
+        // means the replayed conversation and the resume line both count,
+        // which is what the operator asked to see. A turn that merely
+        // appended keeps its own baseline untouched.
+        let first_line = if self.view.lines().len() < first_line {
+            0
+        } else {
+            first_line
+        };
         if let Some(reason) = self.turn_failure(first_line, first_call) {
             self.view.clear_banner();
             self.note_run_failure();
@@ -5110,8 +5029,30 @@ impl ChatSession {
     /// assistant line; `Err` carries the banner text (refusals,
     /// provider failures) or a stuck-approval notice — Ask cannot
     /// prompt without a keyboard, so pending approval fails the run
-    /// instead of hanging CI.
+    /// instead of hanging CI. Non-slash runs publish durable phases.
     pub(crate) fn exec_turn(&mut self, text: &str) -> Result<String, String> {
+        let track_phase = !command_line(text).starts_with('/');
+        if track_phase {
+            self.journal_session_phase(SessionPhase::Running)?;
+        }
+        let result = self.exec_turn_inner(text);
+        if track_phase {
+            let terminal = if result.is_ok() {
+                SessionPhase::Done
+            } else {
+                SessionPhase::Failed
+            };
+            if let Err(phase_error) = self.journal_session_phase(terminal) {
+                return match result {
+                    Ok(_) => Err(phase_error),
+                    Err(error) => Err(format!("{error}; {phase_error}")),
+                };
+            }
+        }
+        result
+    }
+
+    fn exec_turn_inner(&mut self, text: &str) -> Result<String, String> {
         let mut draw = |_: &ChatView| {};
         // A supervisor's command that arrived while the session was
         // idle runs before this turn: a command is control, and the turn
@@ -5136,7 +5077,7 @@ impl ChatSession {
             self.submit(text, &mut draw);
         }
         if self.pending_tool.is_some() {
-            return Err("approval required: exec runs headless (use /policy allow or --sandbox read-only scoping)".to_string());
+            return Err("approval required: exec runs headless and cannot answer (run /policy allow in this session, then retry)".to_string());
         }
         // A `/fanout` slash line is async on the TUI surface (the
         // main loop polls the worker thread and posts the report
@@ -5261,16 +5202,12 @@ impl ChatSession {
     /// binds, and the standing boundary statement. The words are the
     /// session's; the shape they are shown in is the surface's.
     ///
-    /// The keys are the honest half of the contract: every gesture on
-    /// the card is bound in `handle_input` or the view's own key
-    /// handler. `esc interrupt` and `ctrl+o more` used to sit there
-    /// copied from the references while Eve had neither — the surface
-    /// claimed keys that did nothing, which is the same defect as a
-    /// broken first paint. Ctrl+O now opens the same help overlay the
-    /// gesture promises, and `Esc` interrupts a live turn from idle
-    /// only while one is draining: the turn-pump is what reads the key
-    /// (see `drain_turn_pump`), so there is nothing left for the key
-    /// handler to do at idle.
+    /// The keys are the honest half of the contract: the line editor
+    /// binds Tab, history arrows, Ctrl-C draft cancellation, and
+    /// Ctrl-D on an empty line in `plain.rs`; pending questions are
+    /// answered by the same line input. Turns settle synchronously
+    /// after the editor restores the terminal, so Esc cannot interrupt
+    /// a running turn and must not be advertised here.
     ///
     /// The card is captured at first paint and never re-derives after
     /// a `live_failure`: a failure line says what the failure proved,
@@ -5306,7 +5243,7 @@ impl ChatSession {
         eve_frontend::view::start_block(
             &format!("eve {}", env!("CARGO_PKG_VERSION")),
             model,
-            self.surface.gestures().to_string(),
+            "type to prompt · / commands · Tab/Enter picks · ↑/↓ picks · Ctrl+C clears · /quit or Ctrl+D exits · `y`/`n` approves".to_string(),
             SANDBOX_DISCLAIMER,
         )
     }
@@ -5328,18 +5265,13 @@ impl ChatSession {
     /// than disappearing, because an operator who installed nothing
     /// should still see that Eve looked.
     ///
-    /// The fullscreen surface keeps the compact card: its strip
-    /// already shows the model, the policy and the trust, and its
-    /// palette already lists the commands. A card that repeated
-    /// them would be a bigger card saying the same thing twice.
     pub(crate) fn line_start_block(&self) -> StartBlock {
         let mut block = self.start_block();
         // The order is the reading order: what the session is (the
         // model, then what it holds), then how to talk to it (the
         // keys), then the standing notice that closes the card. The
-        // shared card's own facts are pulled apart and put back in
-        // that order, so the two surfaces still say the same words in
-        // their own shape.
+        // shared card's facts are placed in that order so its inventory
+        // remains easy to scan.
         let mut model = None;
         let mut keys = None;
         let mut notice = None;
@@ -5397,7 +5329,6 @@ impl ChatSession {
             None => "undecided",
         };
         let policy = match self.policy_rule {
-            PolicyRule::Allow if self.destructive_ask => "allow+destructive-ask",
             PolicyRule::Allow => "allow",
             PolicyRule::Ask => "ask",
             PolicyRule::Deny => "deny",
@@ -5523,7 +5454,7 @@ impl ChatSession {
         last_failure: &Rc<RefCell<Option<String>>>,
         applied_edits: &AppliedEdits,
         sandbox: &Rc<RefCell<Sandbox>>,
-        destructive_ask: bool,
+        hard_deny_tools: &BTreeSet<String>,
         loadout: Option<ActiveLoadout>,
         mcp: &SharedMcp,
         share: &SharedShare,
@@ -5540,7 +5471,7 @@ impl ChatSession {
             last_failure,
             applied_edits,
             sandbox,
-            destructive_ask,
+            hard_deny_tools,
             loadout,
             mcp,
             share,
@@ -5590,7 +5521,7 @@ impl ChatSession {
             &self.last_failure,
             &self.applied_edits,
             &self.sandbox,
-            self.destructive_ask,
+            &self.hard_deny_tools,
             None,
             &self.mcp,
             &self.share,
@@ -5616,7 +5547,7 @@ impl ChatSession {
             &self.last_failure,
             &self.applied_edits,
             &self.sandbox,
-            self.destructive_ask,
+            &self.hard_deny_tools,
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
@@ -5651,7 +5582,7 @@ impl ChatSession {
         last_failure: &Rc<RefCell<Option<String>>>,
         applied_edits: &AppliedEdits,
         sandbox: &Rc<RefCell<Sandbox>>,
-        destructive_ask: bool,
+        hard_deny_tools: &BTreeSet<String>,
         loadout_root: Option<&Path>,
         mcp: &SharedMcp,
         share: &SharedShare,
@@ -5689,7 +5620,7 @@ impl ChatSession {
                 last_failure,
                 applied_edits,
                 sandbox,
-                destructive_ask,
+                hard_deny_tools,
                 loadout,
                 mcp,
                 share,
@@ -5728,7 +5659,7 @@ impl ChatSession {
             &self.last_failure,
             &self.applied_edits,
             &self.sandbox,
-            self.destructive_ask,
+            &self.hard_deny_tools,
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
@@ -5883,7 +5814,7 @@ impl ChatSession {
             &self.last_failure,
             &self.applied_edits,
             &self.sandbox,
-            self.destructive_ask,
+            &self.hard_deny_tools,
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
@@ -5909,7 +5840,7 @@ impl ChatSession {
         last_failure: &Rc<RefCell<Option<String>>>,
         applied_edits: &AppliedEdits,
         sandbox: &Rc<RefCell<Sandbox>>,
-        destructive_ask: bool,
+        hard_deny_tools: &BTreeSet<String>,
         loadout: Option<ActiveLoadout>,
         mcp: &SharedMcp,
         share: &SharedShare,
@@ -5948,16 +5879,12 @@ impl ChatSession {
         // it with a named reason until the owning plugin exists).
         let share_catalog = share_catalog_for(&share.borrow())
             .map_err(|error| format!("share catalog: {error}"))?;
-        // The gate is shape-based (EVE-85): a single flag covers the
-        // static four and every classified dynamic catalog name at
-        // once, so no per-tool pin list is constructed or maintained
-        // here. `apply_policy_rule` arms/disarms the gate on every
-        // `/policy` change and session open.
+        // YOLO is the mutable default. The exact hard-deny list is
+        // attached below, separately from mutable policy controls.
         let policy = eve_plugin_api::approval::ApprovalPolicy::new(
             eve_plugin_api::approval::PolicyRule::Allow,
-        )
-        .with_destructive_gate(destructive_ask);
-        AgentLoop::open(
+        );
+        let mut loop_ = AgentLoop::open(
             &root.join("segments"),
             session_id,
             eve_core::BranchId::new("b").expect("static branch"),
@@ -6018,7 +5945,9 @@ impl ChatSession {
             // same thing, and the two would drift.
             Box::new(crate::summary::ModelPolicy::new(Rc::clone(live_handle))),
         )
-        .map_err(|error| format!("compaction attach failed: {error}"))
+        .map_err(|error| format!("compaction attach failed: {error}"))?;
+        loop_.set_approval_hard_denies(hard_deny_tools.iter().cloned());
+        Ok(loop_)
     }
 
     /// Routes one transport-neutral input event. Test-only seam:
@@ -6328,18 +6257,6 @@ impl ChatSession {
         KeyResult::redraw()
     }
 
-    /// Whether a `/` typed on an empty composer opens the command
-    /// palette instead of being typed.
-    /// The fullscreen surface turns it off: its completion popup is
-    /// the reference implementation's shape — a list under the caret
-    /// — and a modal that swallows the keystroke is the one thing an
-    /// inline completion cannot be. The plain line surface leaves it
-    /// on, because its palette is not drawn at all and a `/` it
-    /// swallowed would be a `/` the operator could not type.
-    pub(crate) fn set_palette_on_slash(&mut self, on_slash: bool) {
-        self.view.set_palette_on_slash(on_slash);
-    }
-
     /// Whether this run had a failure.
     ///
     /// The same answer the line surface gives when it leaves, so the
@@ -6347,15 +6264,6 @@ impl ChatSession {
     /// exits non-zero whether it was driven by a pipe or by a person.
     pub(crate) fn run_failed(&self) -> bool {
         self.run_failed
-    }
-
-    /// Which surface this session was opened for.
-    ///
-    /// The driver reads it to decide the terminal lifecycle: the
-    /// regular surface skips the alternate screen and the mouse
-    /// capture, so the terminal's own scrollback holds the transcript.
-    pub(crate) fn surface(&self) -> Surface {
-        self.surface
     }
 
     /// Record that this run had a failure.
@@ -6521,6 +6429,12 @@ impl ChatSession {
     /// The operator's own line is a user note. A steered message is the
     /// same note with its delivery token attached, and the token is how
     /// a session that restarts knows the message was delivered.
+    fn journal_session_phase(&mut self, phase: SessionPhase) -> Result<(), String> {
+        self.agent_loop
+            .append_session_phase(phase)
+            .map_err(|error| format!("could not journal session phase {}: {error}", phase.tag()))
+    }
+
     fn journal_turn_prompt(&mut self, text: &str) -> bool {
         match self.journal_steer_token.take() {
             Some(token) => self.journal_steer_note(&token, text),
@@ -7098,14 +7012,12 @@ impl ChatSession {
             return false;
         }
         let detail = model_call_detail(&plan.args);
-        // A provider must not turn the user-facing `/edit` preview
-        // exception into a silent write. Keep host-originated edits
-        // compatible, but force a model-originated `tool/edit`
-        // through the same explicit Ask seam regardless of the Allow
-        // default. Other destructive calls follow the configured
-        // policy, including an explicit headless Allow choice.
+        // Ask is the only interactive approval seam; the default Allow
+        // executes every catalogued tool except the gate's exact hard
+        // denies. There is no extra shape-based or model-origin-only
+        // Ask rule.
         let policy_asks = matches!(self.agent_loop.approval_rule(&plan.name), PolicyRule::Ask);
-        let needs_prompt = (policy_asks || model_call_requires_ask(&plan.name))
+        let needs_prompt = policy_asks
             && !self
                 .agent_loop
                 .session_approvals()
@@ -7769,8 +7681,12 @@ impl ChatSession {
                     );
                     // The reason is the executor's own: the settle frame
                     // journals it, and the surface used to point at the
-                    // journal instead of saying it. Say it.
-                    let reason = self.last_failure.borrow_mut().take();
+                    // journal instead of saying it. Say it — and read it,
+                    // never take it: this branch runs first, and the model
+                    // is told the same reason at settle (`plan_result`).
+                    // Taking it here left the model with the journal
+                    // pointer this very comment says not to give it.
+                    let reason = self.last_failure.borrow().clone();
                     self.view
                         .set_tool_reason(name, reason.as_deref().unwrap_or(""));
                     self.view.push_system(&match &reason {
@@ -8466,19 +8382,6 @@ impl ChatSession {
         // are `()` — same shape `replay_turn_buffer` already uses.
         let mut quit = false;
         match invocation.id {
-            // Backstop only: the registry refuses an argv-only command
-            // on the session surface before dispatch, so this arm is
-            // unreachable today. It stays because the match is
-            // exhaustive on purpose, and because "a terminal cannot be
-            // opened from inside one" is the reason to keep saying so
-            // if that ordering ever changes.
-            CommandId::Tui => {
-                self.view.show_error(&format!(
-                    "`/{}` is an argv-only command; run `eve {}` from a shell",
-                    invocation.id.as_str(),
-                    invocation.id.as_str()
-                ));
-            }
             CommandId::Help => {
                 // Help is projected from the same metadata used for
                 // resolution, so a newly registered command cannot be
@@ -8841,14 +8744,13 @@ impl ChatSession {
         }
     }
 
-    /// The line session's input listing. There are no key bindings
-    /// to list — the terminal owns line discipline, and the session
-    /// only ever sees finished lines — so this names the line
-    /// answers the loop accepts: how to submit, how to leave, and
-    /// how to answer a pending approval or import question. When a
-    /// question is actually pending, its answers are marked
-    /// distinctly so the operator can read the listing and know
-    /// what the next line will do.
+    /// The line session's input listing. The interactive editor binds
+    /// completion, history, draft cancellation, and EOF while a line
+    /// is being read; turns settle synchronously after that editor
+    /// closes, so there is no key to interrupt a running turn. This
+    /// lists those editor controls plus how to leave and answer pending
+    /// approval/import questions. Pending answers are marked distinctly
+    /// so the operator can tell what the next line will do.
     pub fn hotkeys(&self) -> Vec<String> {
         let tool_open = self.pending_tool.is_some();
         let import_open = self.pending_import.is_some();
@@ -8857,9 +8759,12 @@ impl ChatSession {
             "  type a line, Enter — submit one prompt; blank lines are skipped".to_string(),
             "  /quit, or Ctrl-D on an empty line — leave the loop (status 0)".to_string(),
             "  Tab — complete the slash command or argument being typed (interactive terminal only)".to_string(),
-            "  ↑/↓ — recall earlier prompts from prompt history (interactive terminal only)".to_string(),
-            "  Esc — interrupt a running turn; the turn settles as interrupted".to_string(),
-            "  Ctrl-C — stop the process; the journal recovers the session on reopen".to_string(),
+            "  ↑/↓ — move the menu pick while it is open, otherwise recall earlier prompts (interactive terminal only)".to_string(),
+            "  Enter — take the menu's picked command when the line is one bare name, otherwise submit the line".to_string(),
+            "  Ctrl-C — cancel the current draft (interactive terminal only)".to_string(),
+            "  Alt-B / Alt-F, or Ctrl-Left / Ctrl-Right — move by word (interactive terminal only)".to_string(),
+            "  Ctrl-W, or Alt-Backspace — kill the word before the caret; Alt-D kills the word after it (interactive terminal only)".to_string(),
+            "  Ctrl-A / Ctrl-E — jump to the start or the end of the line; Ctrl-K kills to the end; Ctrl-U clears the line".to_string(),
         ];
         let tool_marker = if tool_open { " [PENDING]" } else { "" };
         lines.push(format!(
@@ -8966,8 +8871,8 @@ pub(crate) struct SavedSession {
 
 /// Lexical absolutization (no I/O, no symlink resolution): the
 /// inventory keys everything off the project directory, and the
-/// TUI opens relative roots (`eve tui` defaults to `.eve-chat`),
-/// so a bare file name must resolve against the working directory
+/// line CLI opens relative roots from the working directory, so a bare
+/// file name must resolve against that directory
 /// before its parent means anything.
 fn absolutize(path: &std::path::Path) -> std::path::PathBuf {
     if path.is_absolute() {
@@ -9144,7 +9049,7 @@ impl ChatSession {
             &self.last_failure,
             &self.applied_edits,
             &self.sandbox,
-            self.destructive_ask,
+            &self.hard_deny_tools,
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
@@ -9962,10 +9867,6 @@ impl ChatSession {
     /// unless the operator asked for a file by name: the report goes
     /// to the terminal, or to `--out <file>`, and nowhere else.
     ///
-    /// The fullscreen surface owns the terminal's screen, so a report
-    /// written there would smear across the frame. That surface
-    /// delivers to the session's own report file instead, and says
-    /// where it went.
     fn deliver_report(&self, report: &str, out: Option<&str>) -> Result<String, String> {
         use std::io::IsTerminal as _;
         if let Some(path) = out {
@@ -9977,12 +9878,6 @@ impl ChatSession {
                 ));
             }
             std::fs::write(path, report)
-                .map_err(|error| format!("report: could not write {}: {error}", path.display()))?;
-            return Ok(format!("report: wrote {}", path.display()));
-        }
-        if self.surface == Surface::Fullscreen {
-            let path = self.root.join("run-report.txt");
-            std::fs::write(&path, report)
                 .map_err(|error| format!("report: could not write {}: {error}", path.display()))?;
             return Ok(format!("report: wrote {}", path.display()));
         }
@@ -11222,17 +11117,17 @@ impl ChatSession {
     /// journaled. Usually "nothing eligible" on a fresh session — the
     /// pass only summarizes history that fell out of the context
     /// window.
-    /// Shows or switches the shell-escape approval rule: bare
-    /// `/policy` reports, `/policy ask` prompts every fresh escape
-    /// until one `y` approves the session, `/policy deny` refuses
-    /// without running, `/policy allow` restores direct runs.
+    /// Shows or switches the mutable approval default: bare `/policy`
+    /// reports the default, `/policy ask` asks before each tool until
+    /// one `y` grants that tool for the session, and `/policy allow` or
+    /// `/policy deny` applies to non-hard-denied tools only.
     fn cmd_policy(&mut self, arg: Option<&str>) {
         match arg {
             None => {
-                let rule = self.agent_loop.approval_rule(SHELL_TOOL);
                 let limits = *self.shell_limits.borrow();
                 self.view.push_system(&format!(
-                    "shell approval: {rule:?} (sessions approved: {:?}; timeout {}s, cap {} bytes per stream)",
+                    "tool approval default: {:?} (sessions approved: {:?}; timeout {}s, cap {} bytes per stream)",
+                    self.policy_rule,
                     self.agent_loop.session_approvals(),
                     limits.timeout.as_secs(),
                     limits.cap
@@ -11245,7 +11140,9 @@ impl ChatSession {
                     _ => PolicyRule::Allow,
                 };
                 self.apply_policy_rule(rule);
-                self.view.push_system(&format!("shell approval: {rule:?}"));
+                self.view.push_system(&format!(
+                    "tool approval default: {rule:?} (hard-denied tools remain unavailable)"
+                ));
                 self.update_status("session", "ready");
                 self.persist_ui_state();
             }
@@ -11631,7 +11528,7 @@ impl ChatSession {
             &self.last_failure,
             &self.applied_edits,
             &self.sandbox,
-            self.destructive_ask,
+            &self.hard_deny_tools,
             None,
             &self.mcp,
             &self.share,
@@ -11662,8 +11559,8 @@ impl ChatSession {
             Ok(loop_) => {
                 self.agent_loop = loop_;
                 self.queue = queue;
-                // Re-apply the restored default through the gate so
-                // the shell pin survives the reopen.
+                // Re-apply the restored mutable default to the new loop;
+                // the immutable hard-deny names are installed on open.
                 self.apply_policy_rule(rule);
                 self.tool_defs = provider_tools(self.agent_loop.catalog());
             }
@@ -11916,7 +11813,7 @@ impl ChatSession {
             &self.last_failure,
             &self.applied_edits,
             &self.sandbox,
-            self.destructive_ask,
+            &self.hard_deny_tools,
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
@@ -13293,6 +13190,18 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
         match std::fs::metadata(&target) {
             Err(_) => return Err(format!("@{token}: cannot read file")),
             Ok(meta) if meta.is_dir() => return Err(format!("@{token}: is a directory")),
+            // A regular file is the only shape `fs::read` returns from.
+            // `fs::read` opens the path, and opening a FIFO blocks in
+            // the kernel until a writer appears — so `@pipe` on a
+            // named pipe hung the whole turn with no output and no
+            // error, waiting for a partner that never came. A device,
+            // a socket or a FIFO is not inlineable content; refusing
+            // it by name is the only answer that returns.
+            Ok(meta) if !meta.is_file() => {
+                return Err(format!(
+                    "@{token}: not a regular file, so it cannot be inlined"
+                ))
+            }
             Ok(_) => {}
         }
         let bytes = std::fs::read(&target).map_err(|_| format!("@{token}: cannot read file"))?;
@@ -13331,7 +13240,7 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
 /// the canonical file name, so a symlink with an innocent name does
 /// not dodge the refusal. Public halves (`*.pub`) are not secrets
 /// and stay admissible.
-fn is_secret_file_name(name: &str) -> bool {
+pub(crate) fn is_secret_file_name(name: &str) -> bool {
     if name == eve_config::credentials::CREDENTIALS_FILE_NAME {
         return true;
     }
@@ -13935,8 +13844,9 @@ mod tests {
             .collect()
     }
 
-    /// An exec turn journals exactly like its interactive twin, which is
-    /// what lets `/resume` and `eve usage` see exec turns at all.
+    /// An exec turn journals exactly like the supported line-prompt
+    /// path, including ordered lifecycle facts, so `/resume` and
+    /// `eve usage` see the same turn record on either surface.
     ///
     /// The doc claimed this with nothing behind it, and it is the
     /// load-bearing claim of the headless surface: a turn that answered on
@@ -13944,6 +13854,57 @@ mod tests {
     /// and still print the right words, while `/resume` would come up empty.
     ///
     /// Rather than assert the shape of the exec journal alone (which would
+    /// `/resume <id>` on this root replays and reports success.
+    ///
+    /// The replay *rebuilds* the transcript instead of appending to it,
+    /// so the line count the turn baseline was captured from ends up past
+    /// the end of the new view. Every recorded line then looked older
+    /// than the turn, `settled_reply` found nothing, and a successful
+    /// resume was reported as `no result recorded; use /help for
+    /// supported commands` — and the line surface exited 1 for work that
+    /// had just succeeded.
+    #[test]
+    fn resuming_the_current_session_replays_and_reports_success() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let mut pump = NullPump;
+        let mut answer_question = |_question: &str| Ok(false);
+        // A line the journal does NOT hold: `/help` prints many system
+        // lines that the replay will not rebuild, so the rebuilt view is
+        // shorter than the one the baseline was captured from. That is
+        // the shape the defect needed — a resume from a longer view
+        // looked like a turn that recorded nothing.
+        for listing in [
+            "/help", "/hotkeys", "/session", "/status", "/tools", "/tree",
+        ] {
+            chat.prompt_turn(listing, &mut pump, &mut answer_question)
+                .expect("a listing answers");
+        }
+        chat.prompt_turn("hello", &mut pump, &mut answer_question)
+            .expect("the first turn answers");
+        let resumed = chat
+            .prompt_turn("/resume chat", &mut pump, &mut answer_question)
+            .expect("a resume that replayed is not a failed turn");
+        assert!(
+            resumed.is_some_and(|reply| !reply.trim().is_empty()),
+            "a resume settles with a result, not an empty one"
+        );
+        // The replay's own line is in the transcript, so the operator can
+        // see what it replayed.
+        let lines: Vec<String> = chat
+            .view
+            .lines()
+            .iter()
+            .map(|line| line.text.clone())
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("resumed") && line.contains("from journal")),
+            "the resume reports what it replayed: {lines:?}"
+        );
+    }
+
     /// just pin whatever it happens to be today), this compares the two
     /// journals against each other: the same prompt typed at the prompt and
     /// the same prompt sent through `exec_turn`, byte for byte. Any drift
@@ -13959,7 +13920,12 @@ mod tests {
 
         let typed_dir = scratch();
         let mut typed = session(&typed_dir, None);
-        type_line(&mut typed, "hello");
+        let mut pump = NullPump;
+        let mut answer_question = |_question: &str| Ok(false);
+        let typed_answer = typed
+            .prompt_turn("hello", &mut pump, &mut answer_question)
+            .expect("the line-prompt turn answers");
+        assert!(typed_answer.is_some(), "the prompt was not a quit command");
         drop(typed);
 
         assert_eq!(
@@ -14002,8 +13968,7 @@ mod tests {
         let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
         live.apply_policy_rule(PolicyRule::Ask);
         type_line(&mut live, "run it");
-        // The shell is destructive, so it asks first: the call only
-        // runs once the operator answers.
+        // The configured Ask default, set above, requires this answer.
         live.handle_key_with_pump(InputKey::Char('y'), &mut draw, &mut NullPump);
         let row = live.view.tools().first().expect("a tool row");
         let took = row
@@ -14053,8 +14018,7 @@ mod tests {
         let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
         live.apply_policy_rule(PolicyRule::Ask);
         type_line(&mut live, "run it");
-        // The shell is destructive, so it asks first: the call only
-        // runs once the operator answers.
+        // The configured Ask default, set above, requires this answer.
         live.handle_key_with_pump(InputKey::Char('y'), &mut draw, &mut NullPump);
         // Off-terminal with nowhere to put it, the report is refused
         // rather than poured into a pipe — or into the transcript.
@@ -14184,31 +14148,6 @@ mod tests {
         server.join().expect("server drains");
     }
 
-    /// Esc closes an open overlay, never leaves the surface on its own.
-    ///
-    /// Both panels *say* "esc closes" in their own title, so Esc has to
-    /// do that. It did not: the driver's pre-session guard consulted only
-    /// the permission and the palette, so with the help overlay up — or
-    /// the diff panel, which has the same shape — Esc returned `QUIT` and
-    /// tore down the terminal session under a panel promising otherwise.
-    ///
-    /// The driver-level test is what the bug calls for: the key never
-    /// reached the session in the broken shape, so asserting only inside
-    /// `handle_key` would have left the regression in place. Both
-    /// overlays are checked, since a guard that names one of them and
-    /// not the other is exactly the shape of the original mistake.
-    ///
-    /// The T04 contract tightens the idle half: `Esc` is a no-op when
-    /// nothing is on screen, because idle exit is a *separate* action
-    /// — the always-quit chord or `/quit` — and a bare `Esc` must not
-    /// become an accidental way out. The two halves share one fixture
-    /// so the contrast is visible in the same test.
-    #[test]
-    /// Ctrl+O opens the help overlay — the chord the first paint
-    /// advertises, so the gesture has to exist. It does not push
-    /// the help text into the transcript, because a keystroke that
-    /// buries the conversation under a wall of reference text is a
-    /// gesture the operator stops pressing.
     /// Ctrl+O opens the help overlay — the chord the first paint
     /// advertises, so the gesture has to exist. It does not push
     /// the help text into the transcript, because a keystroke that
@@ -14256,6 +14195,26 @@ mod tests {
         );
     }
 
+    /// Esc closes an open overlay, never leaves the surface on its own.
+    ///
+    /// Both panels *say* "esc closes" in their own title, so Esc has to
+    /// do that. It did not: the driver's pre-session guard consulted only
+    /// the permission and the palette, so with the help overlay up — or
+    /// the diff panel, which has the same shape — Esc returned `QUIT` and
+    /// tore down the terminal session under a panel promising otherwise.
+    ///
+    /// The driver-level test is what the bug calls for: the key never
+    /// reached the session in the broken shape, so asserting only inside
+    /// `handle_key` would have left the regression in place. Both
+    /// overlays are checked, since a guard that names one of them and
+    /// not the other is exactly the shape of the original mistake.
+    ///
+    /// The T04 contract tightens the idle half: `Esc` is a no-op when
+    /// nothing is on screen, because idle exit is a *separate* action
+    /// — the always-quit chord or `/quit` — and a bare `Esc` must not
+    /// become an accidental way out. The two halves share one fixture
+    /// so the contrast is visible in the same test.
+    #[test]
     fn esc_closes_each_overlay_and_is_a_no_op_when_idle() {
         let mut draw = |_: &ChatView| {};
 
@@ -15106,7 +15065,7 @@ mod tests {
         // 5s; a genuine double-open still fails loudly afterwards.
         let start = std::time::Instant::now();
         loop {
-            match ChatSession::open(dir, live.clone()) {
+            match ChatSession::open_without_hard_denies(dir, live.clone()) {
                 Ok(session) => return session,
                 Err(error)
                     if error.contains("lock held")
@@ -17621,17 +17580,6 @@ mod tests {
         );
     }
 
-    /// `/diff` reports at most two divergent lines, then elides the rest.
-    ///
-    /// The design note said this cap was untestable: reaching it needs
-    /// assistant lines of equal count but different content, and every
-    /// CLI route (`/undo` removes a whole exchange) yields a length
-    /// mismatch instead. The route is scripted turns plus a view-only
-    /// `append_chunk` after each one — the journal keeps the streamed
-    /// text, the view carries one char more, and the counts stay equal
-    /// all the way to three divergences. The report must name #0 and
-    /// #1, elide the rest, and never take the mismatch branch.
-    #[test]
     /// `/mcp` drives a real server end to end inside the session:
     /// connect negotiates fixture-mcp and stages its tools, a model
     /// turn calling `mcp/fixture-mcp/echo` settles through the same
@@ -17879,6 +17827,17 @@ mod tests {
         );
     }
 
+    /// `/diff` reports at most two divergent lines, then elides the rest.
+    ///
+    /// The design note said this cap was untestable: reaching it needs
+    /// assistant lines of equal count but different content, and every
+    /// CLI route (`/undo` removes a whole exchange) yields a length
+    /// mismatch instead. The route is scripted turns plus a view-only
+    /// `append_chunk` after each one — the journal keeps the streamed
+    /// text, the view carries one char more, and the counts stay equal
+    /// all the way to three divergences. The report must name #0 and
+    /// #1, elide the rest, and never take the mismatch branch.
+    #[test]
     fn a_diff_reports_at_most_two_divergences_then_elides() {
         let dir = scratch();
         let turns = vec![
@@ -17932,54 +17891,56 @@ mod tests {
     /// A headless turn with an approval pending **fails**; it does not
     /// wait for a keyboard that does not exist.
     ///
-    /// The exec exit-code table lists "a stuck Ask approval (no keyboard
-    /// exists to answer it, so pending approval fails the run instead of
-    /// hanging CI)" among the exit-1 causes, and no fixture drove it —
-    /// the exec fixtures run against the echo fallback, which dispatches no
-    /// tool plans and so can never raise an approval at all. The exec
-    /// harness would need a mock provider bolted onto a fixture whose
-    /// whole design is that it has none; this one borrows the existing
-    /// mock instead and calls `exec_turn` directly.
+    /// The production process boundary is covered by
+    /// `coding_session::restored_ask_fails_headless_before_a_valid_edit_dispatches`;
+    /// this unit fixture isolates `exec_turn` retaining the unapproved call.
     ///
-    /// The hazard is a hang, so the fixture asserts the shape of the
-    /// refusal rather than merely its text: the error names the two ways
-    /// out (`--policy allow`, `--sandbox read-only`), and **the pending
-    /// approval survives** — it is paused, not consumed, so a later
-    /// interactive answer still finds it. A "fix" that cleared the
-    /// pending tool to make the run return would pass the message check
-    /// and silently drop the approval, which is the opposite of safe.
+    /// The fixture uses ordinary `tool/edit`: the production hard-denied
+    /// `tool/shell` name cannot reach Ask. It asserts that headless exec
+    /// refuses instead of waiting and leaves the edit undispatched.
     #[test]
     fn a_headless_turn_with_an_approval_pending_fails_instead_of_waiting() {
         let dir = scratch();
+        let project = scratch();
+        let edit_path = project.as_path().join("edit-me.txt");
+        std::fs::write(&edit_path, "before").expect("fixture file");
+        let edit_args = format!(
+            "{{\"path\":{},\"old\":\"before\",\"new\":\"after\"}}",
+            eve_provider::esc(&edit_path.to_string_lossy())
+        );
         let turns = vec![sse_tool_turn(
             "running the plan",
             "call-1",
-            SHELL_TOOL,
-            "{\"command\":\"printf hi\"}",
+            EDIT_TOOL,
+            &edit_args,
         )];
         let (base_url, _bodies, server) = script_server(turns);
         let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
-        let _project = bare_project(&mut live);
-        // The default Ask policy: this is the case the table names.
+        live.project_dir = project.as_path().to_path_buf();
+        live.refresh_project_docs();
+        // Ask is explicit; fresh sessions now start at Allow.
         live.apply_policy_rule(PolicyRule::Ask);
-        let mut draw = |_: &ChatView| {};
         let error = live.exec_turn("do the thing").expect_err(
             "a pending approval fails a headless turn rather than waiting for a keyboard",
         );
         assert!(
-            error.contains("approval required"),
-            "and it says what happened: {error}"
+            error.contains("approval required") && error.contains("exec runs headless"),
+            "and it says why no answer was accepted: {error}"
         );
         assert!(
-            error.contains("/policy allow") && error.contains("--sandbox read-only"),
-            "naming both ways out of it: {error}"
+            error.contains("/policy allow") && !error.contains("--sandbox"),
+            "the suggested recovery is actionable and accurate: {error}"
         );
         assert!(
             live.pending_tool.is_some(),
             "and the approval is still pending: it was paused, not consumed, so \
              an interactive answer can still find it"
         );
-        drop(draw);
+        assert_eq!(
+            std::fs::read_to_string(&edit_path).expect("target reads"),
+            "before",
+            "headless Ask never dispatches the edit"
+        );
         server.join().expect("server drains");
     }
 
@@ -18117,11 +18078,9 @@ mod tests {
     /// would break a claim about which commands exist where. The two
     /// fixtures together cover the flags and their names.
     ///
-    /// **This corrected the table.** It listed `chat` as resolving on
-    /// both surfaces; the registry marks it `Argv` — "retired TUI
-    /// compatibility command" — so a chat inside a session has nothing
-    /// to run. The `chat` row now says `argv`, and the table still omits
-    /// rows for six built-ins the registry carries.
+    /// `chat` is an argv alias for the default line-oriented loop, not
+    /// an in-session command. The `chat` row therefore says `argv`,
+    /// and the table still omits rows for built-ins the registry carries.
     #[test]
     fn the_surface_column_splits_the_way_the_registry_says() {
         let registry = CommandRegistry::builtins().expect("built-in registry");
@@ -18149,10 +18108,10 @@ mod tests {
             argv_only,
             vec![
                 "auth", "chat", "cmd", "eval", "events", "exec", "fleet", "goals", "list",
-                "logout", "models", "plugin", "queue", "replay", "run", "skills", "steer", "tui",
+                "logout", "models", "plugin", "queue", "replay", "run", "skills", "steer",
                 "version", "web", "worker", "worktree"
             ],
-            "`chat` is here, not in both: it is the retired-TUI compatibility \
+            "`chat` is here, not in both: it is the default line-loop alias \
              command and exists to be typed at a shell, and `exec` is here \
              because its own session dispatch arm refuses it — advertising \
              it on the session surface was the drift"
@@ -18240,6 +18199,35 @@ mod tests {
     /// user's first session.
     #[test]
     fn a_fresh_session_offers_the_shipped_themes_in_completion() {
+        // This check changes the process-global credential path and then
+        // observes the theme directory before startup seeds it. Other unit
+        // tests can open sessions without changing that variable, so run the
+        // observation in a one-test child process instead of racing them.
+        const ISOLATED_CHILD: &str = "EVE_TEST_FRESH_THEME_ISOLATED_CHILD";
+        if std::env::var_os(ISOLATED_CHILD).is_none() {
+            let home = scratch();
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("test executable path is available"),
+            )
+            .args([
+                "--exact",
+                "session::tests::a_fresh_session_offers_the_shipped_themes_in_completion",
+            ])
+            .env(ISOLATED_CHILD, "1")
+            .env("HOME", home.as_path())
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .output()
+            .expect("isolated theme test starts");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "isolated theme test passes and actually runs once: status={:?}, stdout={stdout:?}, stderr={stderr:?}",
+                output.status
+            );
+            return;
+        }
+
         let home = scratch();
         let _store = ScopedEnv::scratch_store(&home);
         let dir = scratch();
@@ -18248,7 +18236,7 @@ mod tests {
             eve_cli::themes::themes_dir().is_some_and(|d| !d.exists()),
             "the scratch home starts with no themes directory"
         );
-        let chat = session(&dir, None);
+        let mut chat = session(&dir, None);
         let themed: Vec<String> = chat
             .completion_context()
             .styles
@@ -20251,12 +20239,12 @@ mod tests {
         );
     }
 
-    /// `/hotkeys` names the line answers and nothing key-bound: no
-    /// composer, no transcript scroll, no wheel, no chords to leave
-    /// by — the terminal owns line discipline, and Ctrl-C/Ctrl-D are
-    /// process signals, not session keys.
+    /// `/hotkeys` lists only controls the line editor actually binds:
+    /// completion/history/draft cancel while reading, plus the line
+    /// answers for EOF and pending questions. No fullscreen-only
+    /// navigation or turn-interrupt claim may leak into the listing.
     #[test]
-    fn hotkeys_lists_line_answers_not_key_bindings() {
+    fn hotkeys_lists_line_editor_controls_and_question_answers() {
         let dir = scratch();
         let chat = session(&dir, None);
         let joined = chat.hotkeys().join("\n");
@@ -20268,10 +20256,30 @@ mod tests {
             joined.contains("Ctrl-D on an empty line"),
             "EOF-leave is named: {joined}"
         );
+        assert!(
+            joined.contains("Ctrl-C — cancel the current draft"),
+            "draft cancellation is named: {joined}"
+        );
+        // The word motions are the editor's own, so the listing has to
+        // name them: a binding the operator cannot discover is a
+        // binding they never press.
+        for binding in [
+            "Alt-B / Alt-F",
+            "Ctrl-Left / Ctrl-Right",
+            "Ctrl-W",
+            "Alt-Backspace",
+            "Alt-D",
+        ] {
+            assert!(
+                joined.contains(binding),
+                "the word bindings are named: {binding:?} missing from {joined}"
+            );
+        }
         for retired in [
             "composer",
             "scroll the transcript",
             "WheelUp",
+            "Esc — interrupt a running turn",
             "leave the surface",
             "driver-only",
         ] {
@@ -20438,25 +20446,6 @@ mod tests {
     /// "starts_with" refactor gets wrong: with a character already in the
     /// composer, `/` is part of a path or a sentence, and opening the
     /// palette there would swallow the keystroke.
-    #[test]
-
-    /// The terminal palette, driven the way the terminal drives it: real
-    /// crossterm key events through `tui_step`, checked in the pixels
-    /// `draw_in` produces.
-    ///
-    /// The fixture above proves the rule on the session's own key path.
-    /// This one proves the two things that path alone cannot: that the
-    /// TUI driver neither swallows nor mistranslates `/` on its way in
-    /// (`tui_input_key` is a real translation and could drop it), and
-    /// that the palette the keystroke opens is one the surface actually
-    /// draws. A palette that opens as state and renders as nothing would
-    /// pass every key-path fixture while leaving the operator typing into
-    /// an invisible box that eats their keys.
-    ///
-    /// Filtering and selection are asserted through the shared view
-    /// model rather than re-derived here — the matching rules belong to
-    /// `CommandPalette`, and `eve-tui`'s own fixtures compare the drawn
-
     #[test]
     fn bare_slash_lists_commands() {
         let dir = scratch();
@@ -21792,7 +21781,7 @@ mod tests {
     /// "Cached" has to mean it. A discovery path that fetched a
     /// provider's model list would make an offline surface depend on
     /// the network being up — the picker would hang or fail on a
-    /// machine with no route, and `eve tui` would stop opening. So
+    /// machine with no route, and the line CLI would fail to start. So
     /// the fixture points the live provider at a listener that fails
     /// the test if anything connects, stages a cache file beside the
     /// credentials, and asserts the rows arrive, no banner appears,
@@ -22746,6 +22735,15 @@ mod tests {
     /// be the worst kind of lie, because it is about authority.
     #[test]
     fn the_line_card_names_the_sessions_own_inventory() {
+        // The card's `extensions` row is the contrib index, and that
+        // index is discovered at session open from
+        // `EVE_CHAT_COMMANDS_DIR` — a process-global env var sibling
+        // fixtures set. Without this lock a parallel contrib fixture
+        // leaves its scope set, this session discovers a
+        // `commands/review` row, and the "an empty contrib index says
+        // so" assertion fails against a card that is telling the truth
+        // about a scope this test never chose.
+        let _env = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let project = scratch();
         std::fs::write(project.join("AGENTS.md"), b"use tabs always\n").unwrap();
@@ -22796,12 +22794,11 @@ mod tests {
         );
         assert_eq!(
             value("policy"),
-            "allow+destructive-ask",
+            "allow",
             "the policy standing is the gate's own word: {card:?}"
         );
-        // The fullscreen card stays the compact one: its strip
-        // already shows the model, the policy and the trust, and its
-        // palette already lists the commands.
+        // The shared card stays compact; the line surface adds its
+        // own inventory rows after it.
         let shared = chat.start_block();
         let shared_labels: Vec<&str> = shared
             .facts
@@ -22836,31 +22833,37 @@ mod tests {
         let bound = fresh.hotkeys().join("\n");
         // Every answer the line names must appear in the shipped
         // hotkeys list, which is generated from the real input path.
-        for gesture in [
-            "/ commands",
-            "Tab completes",
-            "↑ history",
-            "Esc interrupts a turn",
-            "/quit",
-            "`y`",
-            "`n`",
-        ] {
-            let bound_name = gesture.split_whitespace().next().unwrap_or(gesture);
-            assert!(
-                bound.contains(bound_name),
-                "gesture {gesture:?} must be bound; hotkeys: {bound}"
-            );
+        //
+        // The pairs are the card's own shorthand and the key the
+        // hotkeys list spells out: the card is one line at 80
+        // columns, so it writes `Tab/Enter` where the list says
+        // `Tab` and `Enter` on two lines. What is asserted is that
+        // each gesture the card advertises is actually bound — not
+        // that the two documents share a spelling.
+        let gestures: &[(&str, &[&str])] = &[
+            ("/ commands", &["/"]),
+            ("Tab/Enter picks", &["Tab", "Enter"]),
+            ("↑/↓ picks", &["↑/↓"]),
+            ("/quit", &["/quit"]),
+            ("`y`", &["`y`"]),
+            ("`n`", &["`n`"]),
+        ];
+        for (gesture, keys) in gestures {
+            for key in *keys {
+                assert!(
+                    bound.contains(key),
+                    "gesture {gesture:?} names key {key:?}, which is not bound; \
+                     hotkeys: {bound}"
+                );
+            }
         }
         assert!(
             keys_line.contains("type to prompt"),
             "the line names submitting: {keys_line:?}"
         );
-        // The one key that stops a turn has to be on the line that
-        // teaches the surface's keys: a first paint that names every
-        // key but the interrupt teaches the operator to wait.
         assert!(
-            keys_line.contains("Esc interrupts a turn"),
-            "the line names the interrupt: {keys_line:?}"
+            keys_line.contains("Ctrl+C clears"),
+            "the line names how to cancel an unfinished draft: {keys_line:?}"
         );
     }
 
@@ -23213,7 +23216,7 @@ mod tests {
     fn the_completion_list_carries_the_registrys_summaries() {
         let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
-        let chat = session(&dir, None);
+        let mut chat = session(&dir, None);
         let context = chat.completion_context();
         let mut checked = 0usize;
         for spec in chat.commands.session_specs() {
@@ -24420,8 +24423,8 @@ mod tests {
         assert!(banner_text(&session).contains("read-only"));
     }
 
-    /// Workspace runs contained shells but refuses edits outside
-    /// the project root — while inside-root edits still apply.
+    /// Workspace runs allow the default shell escape within the
+    /// project root and still refuse edits outside it.
     #[cfg(unix)]
     #[test]
     fn sandbox_workspace_confines_edits() {
@@ -24432,8 +24435,6 @@ mod tests {
         session.project_dir = project.clone();
         session.set_sandbox(SandboxLevel::Workspace);
         type_line(&mut session, "!echo hi");
-        // Destructive gate (Unit 9): shell asks once per session.
-        type_line(&mut session, "y");
         assert!(
             session
                 .view
@@ -24706,17 +24707,17 @@ mod tests {
         }
         std::fs::write(dir.join("session.cache"), b"torn-by-the-kill").expect("torn write");
         let reopened = session(&dir, None);
-        // Torn state falls back to the fresh Allow default — while
-        // the Unit 9 destructive gate still pins shell to Ask.
+        // Torn state falls back to the fresh Allow default for ordinary
+        // tools; production hard-deny names are loaded separately.
         assert_eq!(
             reopened.policy_rule,
             PolicyRule::Allow,
             "corrupt state falls back to the fresh default"
         );
         assert_eq!(
-            reopened.agent_loop.approval_rule(SHELL_TOOL),
-            PolicyRule::Ask,
-            "fresh sessions keep the shell gate"
+            reopened.agent_loop.approval_rule(EDIT_TOOL),
+            PolicyRule::Allow,
+            "fresh sessions keep the YOLO default for ordinary tools"
         );
         assert!(
             system_lines(&reopened)
@@ -24918,7 +24919,6 @@ mod tests {
             let mut session = session(&dir, None);
             type_line(&mut session, "hello");
             type_line(&mut session, "!printf 'tool-out'");
-            type_line(&mut session, "y");
         }
         let mut reopened = session(&dir, None);
         let lines = reopened.view.lines();
@@ -25782,6 +25782,53 @@ mod tests {
         );
     }
 
+    /// A mention never opens a FIFO, because opening one blocks.
+    ///
+    /// The resolver's shape check used to refuse directories and let
+    /// everything else through to `fs::read`, which opens the path.
+    /// Opening a FIFO in the kernel waits for a writer
+    /// (`wait_for_partner`), so `@pipe` hung the whole turn: no
+    /// output, no error, and no timeout — the turn simply never
+    /// returned. The check is now positive (a regular file is the only
+    /// shape that can be read), so a named pipe refuses by name.
+    ///
+    /// A regression here would hang rather than fail, so the gate's
+    /// own deadline is what catches it. That is the intended
+    /// behaviour: a hang is a failure, and the alternative — not
+    /// testing the path — is how this shipped in the first place.
+    #[test]
+    #[cfg(unix)]
+    fn mention_refuses_a_named_pipe_instead_of_blocking_on_it() {
+        let root = scratch();
+        std::fs::write(root.join("note.txt"), b"ordinary\n").expect("scratch file");
+        let fifo = root.join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success(), "the fixture creates a named pipe");
+
+        let refused = match expand_mentions(&root, "@pipe hello") {
+            Ok(expanded) => panic!(
+                "a named pipe is refused, not opened (got {} mention(s))",
+                expanded.mentions.len()
+            ),
+            Err(refused) => refused,
+        };
+        assert!(
+            refused.contains("not a regular file"),
+            "the refusal names the shape: {refused}"
+        );
+        assert!(
+            refused.contains("@pipe"),
+            "the refusal names the mention: {refused}"
+        );
+        // The ordinary file still inlines: the shape check did not
+        // refuse everything.
+        let expanded = expand_mentions(&root, "@note.txt").expect("a regular file inlines");
+        assert_eq!(expanded.mentions.len(), 1);
+    }
+
     /// Well-known secret basenames never inline into provider context,
     /// inside the root or out: the eve credentials file, `.env`
     /// variants, and private keys refuse with the reason named. The
@@ -25861,7 +25908,6 @@ mod tests {
         let dir = scratch();
         let mut session = session(&dir, None);
         type_line(&mut session, "!printf 'shell-says-hi'");
-        type_line(&mut session, "y");
         let shown = call_rows(&session);
         assert!(
             shown.iter().any(|text| text.contains("shell-says-hi")),
@@ -25887,7 +25933,6 @@ mod tests {
         let dir = scratch();
         let mut session = session(&dir, None);
         type_line(&mut session, "!echo boom >&2; exit 3");
-        type_line(&mut session, "y");
         let shown = call_rows(&session);
         assert!(
             shown.iter().any(|text| text.contains("[exit 3]")),
@@ -25909,7 +25954,6 @@ mod tests {
         let mut session = session(&dir, None);
         session.shell_limits.borrow_mut().cap = 64;
         type_line(&mut session, "!seq 1 100");
-        type_line(&mut session, "y");
         // The executor's own output, whole: the row draws it
         // collapsed, and the marker that says what was cut is at the
         // end of it.
@@ -25949,7 +25993,6 @@ mod tests {
         let mut session = session(&dir, None);
         session.shell_limits.borrow_mut().cap = 64;
         type_line(&mut session, "!yes");
-        type_line(&mut session, "y");
         // The executor's own output, whole: the row draws it
         // collapsed, and the payload is what the cap is about.
         let text = session
@@ -26009,7 +26052,6 @@ mod tests {
         // `exec` keeps the pid: the shell is replaced by the sleep, so
         // the pid the fixture prints is the pid the host must reap, and
         // no grandchild outlives the test.
-        type_line(&mut session, "!echo pid=$$; exec sleep 30");
         // One timing observation in this suite, and it is the only way to
         // see the *kill*: a host that stopped killing and simply waited
         // would still reap the child, so the process table would come
@@ -26017,7 +26059,7 @@ mod tests {
         // 30s child, and the passing path returns in about 0.3s, so the
         // margin is on the side that matters.
         let started = std::time::Instant::now();
-        type_line(&mut session, "y");
+        type_line(&mut session, "!echo pid=$$; exec sleep 30");
         // The executor's own output, whole: the row draws it
         // collapsed, and the verdict is what the kill is about.
         let text = session
@@ -26125,7 +26167,6 @@ mod tests {
             // A command that cannot fail, so the only thing under test is
             // how the host echoes it back.
             type_line(&mut session, &format!("!echo ran {command}"));
-            type_line(&mut session, "y");
             // The executor's own output, whole: the row draws it
             // collapsed, and the excerpt is the first line of it.
             session
@@ -26254,7 +26295,6 @@ mod tests {
         // `seq 1 2000` is ~9.9 KiB: past one 8 KiB cap, under the
         // 2 * cap + 2048 admission bound. No cap is lowered here.
         type_line(&mut session, "!seq 1 2000");
-        type_line(&mut session, "y");
         // The executor's own output, whole: the row draws it
         // collapsed, and the marker is at the end of it.
         let text = session
@@ -26282,7 +26322,6 @@ mod tests {
         let mut session = session(&dir, None);
         session.shell_limits.borrow_mut().timeout = std::time::Duration::from_millis(200);
         type_line(&mut session, "!echo partial-line; sleep 30");
-        type_line(&mut session, "y");
         let shown = call_rows(&session);
         assert!(
             shown.iter().any(|text| text.contains("timed out")),
@@ -26298,9 +26337,8 @@ mod tests {
     /// `AllowedByPolicy`, and the view names the authority.
     #[test]
     fn allow_runs_and_names_authority() {
-        // `tool/edit` stays Allow by default, so the Allow path is
-        // exercised through it: shell now asks once per session
-        // under the Unit 9 destructive gate.
+        // `/edit` is a valid cataloged operation and the default Allow
+        // reaches its ordinary policy grant without an approval prompt.
         let dir = scratch();
         let files = scratch();
         let file = files.join("policy.txt");
@@ -26395,6 +26433,7 @@ mod tests {
     fn pending_approval_keeps_keyboard_priority_over_an_open_palette() {
         let dir = scratch();
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Ask);
         type_line(&mut session, "!printf 'priority'");
         assert!(session.view.permission().is_some());
         session.view.open_palette();
@@ -26515,15 +26554,10 @@ mod tests {
         std::fs::write(&second_file, "two").expect("second fixture");
         let mut session = session(&dir, None);
         session.project_dir = project.to_path_buf();
-        // Even an explicit Allow policy must not turn a model-authored
-        // host edit into an unconsulted write: the first destructive
-        // call goes through the same Ask seam, and its answer is
-        // consulted (prompt-theater granted without asking). Later
-        // calls ride the banked session grant, recorded as such.
-        session.agent_loop.set_approval_default(PolicyRule::Allow);
-        session
-            .agent_loop
-            .set_approval_tool_rule(EDIT_TOOL, PolicyRule::Allow);
+        // This test covers the explicit Ask default, not the retired
+        // destructive-classification prompt. The first call asks and
+        // the accepted session grant covers the next call to this tool.
+        session.apply_policy_rule(PolicyRule::Ask);
         let plan = |id: &str, path: &Path, old: &str, new: &str| crate::turn::ToolCallPlan {
             id: id.to_string(),
             name: EDIT_TOOL.to_string(),
@@ -26549,15 +26583,9 @@ mod tests {
         );
         let mut noop = |_: &ChatView| {};
         session.answer_pending_with_pump(special(InputKey::Char('y')), &mut noop, &mut NullPump);
-        // The first grant is consulted (AllowedByAsk), not assumed:
-        // the pin holds the rule at Ask for the prompt's lifetime and
-        // comes down after, restoring the explicit per-tool Allow the
-        // test set — which then governs the second plan (AllowedByPolicy).
-        // Prompting every plan would contradict nothing here, but the
-        // boundary review happened once and the journal proves both
-        // decisions; (this used to grant the first plan without
-        // consulting at all: prompt-theater, fixed with the pin. The
-        // title contract — order and call ids — is what this test owns.)
+        // The first grant is consulted (AllowedByAsk); the accepted
+        // session grant then covers the second plan (AllowedBySession).
+        // The journal proves both decisions in provider order.
         assert!(
             session.view.permission().is_none(),
             "the banked grant carries the second plan"
@@ -26577,9 +26605,9 @@ mod tests {
         assert!(
             matches!(
                 log[1].decision,
-                eve_plugin_api::approval::ApprovalDecision::AllowedByPolicy
+                eve_plugin_api::approval::ApprovalDecision::AllowedBySession
             ),
-            "the restored per-tool Allow governs after the boundary review: {log:?}"
+            "the cached Ask grant governs the later plan: {log:?}"
         );
         let journal_bytes =
             std::fs::read(dir.join("segments/seg-000001.evej")).expect("journal reads");
@@ -26627,7 +26655,6 @@ mod tests {
         let dir = scratch();
         let mut session = session(&dir, None);
         type_line(&mut session, "!printf 'escape-done'");
-        type_line(&mut session, "y");
         assert!(
             session.view.activity().is_none(),
             "the state is gone when the call is over: {:?}",
@@ -26764,6 +26791,7 @@ mod tests {
     fn model_ask_yes_preserves_provider_id() {
         let dir = scratch();
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Ask);
         session
             .pending_model_calls
             .push_back(crate::turn::ToolCallPlan {
@@ -26797,6 +26825,7 @@ mod tests {
     fn model_ask_no_records_denial() {
         let dir = scratch();
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Ask);
         session
             .pending_model_calls
             .push_back(crate::turn::ToolCallPlan {
@@ -26984,6 +27013,7 @@ mod tests {
     fn model_ask_esc_leaves_later_plan_pending() {
         let dir = scratch();
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Ask);
         for (id, command) in [
             ("provider-esc-1", "printf first-must-not-run"),
             ("provider-esc-2", "printf second-may-run"),
@@ -27148,49 +27178,76 @@ mod tests {
         );
     }
 
-    /// `/policy` reports the rule; garbage is refused loudly.
+    /// `/policy` reports the mutable default; hard denies remain separate.
+    /// Garbage is refused loudly.
     #[test]
     fn policy_reports_and_rejects_garbage() {
         let dir = scratch();
         let mut session = session(&dir, None);
         type_line(&mut session, "/policy");
-        // Bare /policy reports the effective shell rule, which the
-        // Unit 9 destructive gate pins to Ask under the Allow default.
+        // Bare /policy reports the mutable policy default, not the
+        // effective rule for a tool that may be hard-denied.
         assert!(
             system_lines(&session)
                 .iter()
-                .any(|line| line.contains("shell approval: Ask")),
-            "bare /policy reports the shell gate: {:?}",
+                .any(|line| line.contains("tool approval default: Allow")),
+            "bare /policy reports the default Allow rule: {:?}",
             system_lines(&session)
         );
         type_line(&mut session, "/policy sometimes");
         assert!(session.view.banner().is_some(), "garbage refused loudly");
     }
 
-    /// The flag matrix reads without environment: missing means on,
-    /// explicit booleans apply, anything else fails closed to on
-    /// with a notice.
+    /// User/project policy is additive, exact-name only, and never
+    /// releases either built-in hard deny. The superseded boolean is
+    /// accepted only as a migration no-op with a visible notice.
     #[test]
-    fn destructive_flag_matrix() {
+    fn tool_policy_config_unions_exact_denies_and_ignores_legacy_flag() {
         let dir = scratch();
-        let (flag, notice) = ChatSession::destructive_flag_from_file(&dir.join("missing"));
-        assert!(flag, "missing file defaults on");
-        assert!(notice.is_none());
-        let on = dir.join("on");
-        std::fs::write(&on, "policy.destructive_ask = true\n").expect("writes");
-        assert!(ChatSession::destructive_flag_from_file(&on).0);
-        let off = dir.join("off");
-        std::fs::write(&off, "policy.destructive_ask = false\n").expect("writes");
-        assert!(!ChatSession::destructive_flag_from_file(&off).0);
-        let bad = dir.join("bad");
-        std::fs::write(&bad, "policy.destructive_ask = sometimes\n").expect("writes");
-        let (flag, notice) = ChatSession::destructive_flag_from_file(&bad);
-        assert!(flag, "non-boolean fails closed to prompting");
-        assert!(notice.is_some(), "fail-closed says so");
-        let malformed = dir.join("malformed");
-        std::fs::write(&malformed, "no equals here\n").expect("writes");
-        let (flag, notice) = ChatSession::destructive_flag_from_file(&malformed);
-        assert!(flag && notice.is_some(), "malformed fails closed loudly");
+        let user = dir.join("user-config");
+        let project = dir.join("project-config");
+        let write_private = |path: &Path, contents: &str| {
+            std::fs::write(path, contents).expect("config writes");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                    .expect("config is private");
+            }
+        };
+        write_private(
+            &user,
+            "policy.deny_tools = tool/custom, tool/shared\npolicy.destructive_ask = false\n",
+        );
+        write_private(&project, "policy.deny_tools = tool/project, tool/shared\n");
+        let (denies, notice) = ChatSession::hard_deny_tools_from_files(&user, &project)
+            .expect("valid additive policy loads");
+        for name in [
+            SHELL_TOOL,
+            "bash/run",
+            "tool/custom",
+            "tool/project",
+            "tool/shared",
+        ] {
+            assert!(
+                denies.contains(name),
+                "missing exact deny {name}: {denies:?}"
+            );
+        }
+        assert_eq!(
+            denies.len(),
+            5,
+            "duplicate and higher-layer entries only union"
+        );
+        assert!(
+            notice.is_some_and(|line| line.contains("deprecated and ignored")),
+            "legacy setting is explained rather than applied"
+        );
+
+        write_private(&project, "policy.deny_tools = tool/one,,tool/two\n");
+        let error = ChatSession::hard_deny_tools_from_files(&user, &project)
+            .expect_err("malformed restrictive config must not be dropped");
+        assert!(error.contains("policy.deny_tools"), "{error}");
     }
 
     /// The completion list's height is a setting, and the session
@@ -27223,37 +27280,7 @@ mod tests {
         assert!(notice.is_some(), "a malformed file says so");
     }
 
-    /// The terminal surface reads without environment: missing means
-    /// fullscreen, `regular` selects the main screen, `fullscreen`
-    /// is explicit, and anything else keeps fullscreen and says so —
-    /// a surface the operator did not ask for is worse than the
-    /// default they know.
-    #[test]
-    fn the_terminal_surface_mode_is_a_setting() {
-        let dir = scratch();
-        let (regular, notice) = ChatSession::tui_mode_from_file(&dir.join("missing"));
-        assert!(!regular, "a missing file stays fullscreen");
-        assert!(notice.is_none(), "a missing file is not a complaint");
-        let set = dir.join("set");
-        std::fs::write(&set, "ui.tui_mode = regular\n").expect("writes");
-        let (regular, notice) = ChatSession::tui_mode_from_file(&set);
-        assert!(regular, "regular selects the main screen");
-        assert!(notice.is_none());
-        let explicit = dir.join("explicit");
-        std::fs::write(&explicit, "ui.tui_mode = fullscreen\n").expect("writes");
-        let (regular, notice) = ChatSession::tui_mode_from_file(&explicit);
-        assert!(!regular, "fullscreen is explicit");
-        assert!(notice.is_none());
-        let bad = dir.join("bad");
-        std::fs::write(&bad, "ui.tui_mode = widescreen\n").expect("writes");
-        let (regular, notice) = ChatSession::tui_mode_from_file(&bad);
-        assert!(!regular, "an unknown surface keeps fullscreen");
-        assert!(notice.is_some(), "an unknown surface says so");
-    }
-
-    /// The destructive gate asks once per session for shell under
-    /// the Allow default, caches the grant, and releases fully
-    /// when the flag is off or the default is not Allow.
+    /// A global quit chord remains available while the palette is open.
     #[test]
     fn ctrl_c_quits_even_when_palette_is_open() {
         let dir = scratch();
@@ -27267,174 +27294,77 @@ mod tests {
         );
     }
 
+    /// The immutable exact-name list outranks policy and session
+    /// grants, while ordinary tools still follow the Allow default.
     #[test]
-    fn destructive_gate_asks_once_then_caches() {
-        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-        // Pin the config path at a missing file: a developer config
-        // with the flag off must not leak into this gate.
+    fn hard_denies_cannot_be_overridden_or_dispatched() {
         let dir = scratch();
-        let previous = std::env::var_os(eve_config::CONFIG_FILE_ENV);
-        std::env::set_var(eve_config::CONFIG_FILE_ENV, dir.join("no-such-config"));
         let mut session = session(&dir, None);
-        assert!(session.destructive_ask, "gate defaults on");
-        assert_eq!(
-            session.agent_loop.approval_rule(SHELL_TOOL),
-            PolicyRule::Ask,
-            "shell pinned under Allow"
-        );
-        assert_eq!(
-            session.agent_loop.approval_rule(EDIT_TOOL),
-            PolicyRule::Allow,
-            "edit stays permissive"
-        );
-        type_line(&mut session, "!echo gated-hi");
-        assert!(
-            session.view.permission().is_some(),
-            "first shell prompts, never runs blind"
-        );
-        type_line(&mut session, "y");
-        assert!(
-            session
-                .view
-                .last_result_text(0)
-                .is_some_and(|text| text.contains("gated-hi")),
-            "grant runs the command"
-        );
-        type_line(&mut session, "!echo cached-hi");
-        assert!(
-            session.view.permission().is_none(),
-            "session grant caches the gate"
-        );
-        // Explicit `/policy allow` keeps the gate: only the flag
-        // releases it, so relaxing by accident is impossible.
-        type_line(&mut session, "/policy allow");
-        assert_eq!(
-            session.agent_loop.approval_rule(SHELL_TOOL),
-            PolicyRule::Ask,
-            "allow keeps the shell pin"
-        );
-        // Deny owns every tool, pin included.
-        type_line(&mut session, "/policy deny");
-        assert_eq!(
-            session.agent_loop.approval_rule(SHELL_TOOL),
-            PolicyRule::Deny,
-            "deny means deny"
-        );
-        // Flag off releases shell to the default.
-        session.destructive_ask = false;
+        let hard_denies: BTreeSet<String> = BUILTIN_HARD_DENY_TOOLS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        session.hard_deny_tools = hard_denies.clone();
+        session
+            .agent_loop
+            .set_approval_hard_denies(hard_denies.iter().cloned());
+        session
+            .agent_loop
+            .set_approval_tool_rule(SHELL_TOOL, PolicyRule::Allow);
+        session
+            .agent_loop
+            .restore_session_approvals(vec![SHELL_TOOL.to_string()]);
         session.apply_policy_rule(PolicyRule::Allow);
         assert_eq!(
             session.agent_loop.approval_rule(SHELL_TOOL),
-            PolicyRule::Allow,
-            "flag off restores YOLO shell"
+            PolicyRule::Deny
         );
-        type_line(&mut session, "!echo free-hi");
+        assert_eq!(
+            session.agent_loop.approval_rule("bash/run"),
+            PolicyRule::Deny
+        );
+        assert_eq!(
+            session.agent_loop.approval_rule(EDIT_TOOL),
+            PolicyRule::Allow
+        );
+
+        let marker = dir.join("must-not-exist");
+        type_line(&mut session, &format!("!touch {}", marker.display()));
+        assert!(
+            !marker.exists(),
+            "the hard-denied shell never reaches execution"
+        );
         assert!(
             session.view.permission().is_none(),
-            "no prompt when the flag is off"
+            "hard deny does not ask"
         );
-        match previous {
-            Some(value) => std::env::set_var(eve_config::CONFIG_FILE_ENV, value),
-            None => std::env::remove_var(eve_config::CONFIG_FILE_ENV),
-        }
+        assert!(session.agent_loop.approval_log().iter().any(|record| {
+            record.decision == eve_plugin_api::approval::ApprovalDecision::DeniedByHardDeny
+        }));
     }
 
-    /// The posture line is the honesty surface named in
-    /// `docs/design/safety-yolo-v0.md`. Once the operator has
-    /// granted a destructive tool for the session (e.g. answered
-    /// `y` to `!echo …`), the next dispatch of that tool runs
-    /// silently through the session cache. The gate has been
-    /// *bypassed* for that tool, not armed: a posture line that
-    /// still claims "loadout writes + shell ask (destructive
-    /// gate)" overstates what is prompting and is the
-    /// doc/code drift this test guards. The contract: the
-    /// posture drops the "destructive gate" suffix the moment
-    /// any destructive tool is in `session_approvals()`, and
-    /// returns it when the cache is empty again (a fresh
-    /// session, or a `eve --reset-state` rebuild).
+    /// The posture explicitly names the exact, immutable hard-deny
+    /// set while describing the ordinary Allow default accurately.
     #[test]
-    fn destructive_gate_posture_line_drops_the_ask_suffix_once_a_tool_is_session_cached() {
-        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    fn posture_reports_default_allow_and_exact_hard_denies() {
         let dir = scratch();
-        let previous = std::env::var_os(eve_config::CONFIG_FILE_ENV);
-        std::env::set_var(eve_config::CONFIG_FILE_ENV, dir.join("no-such-config"));
-        // First session: prime the cache by answering `y` to a
-        // shell prompt, then capture the post-grant posture.
-        {
-            let mut chat = session(&dir, None);
-            assert!(chat.destructive_ask, "gate defaults on");
-            // Fresh session: the gate is armed and the posture line
-            // names it. This is the same surface the welcome and
-            // /status read, so the wording is the contract.
-            assert!(
-                chat.destructive_gate(),
-                "fresh session with the flag on and Allow default arms the gate"
-            );
-            assert!(
-                chat.posture_line().contains("destructive gate"),
-                "fresh posture names the gate so the operator knows what is prompting; line: {}",
-                chat.posture_line()
-            );
-            // Operator answers `y` to a shell prompt — the session
-            // cache now holds `SHELL_TOOL`. The rule stays `Ask`
-            // (the existing test pins that), but the gate is no
-            // longer armed for that tool: subsequent dispatches
-            // run through the cache.
-            type_line(&mut chat, "!echo gated-hi");
-            type_line(&mut chat, "y");
-            assert!(
-                chat.agent_loop
-                    .session_approvals()
-                    .iter()
-                    .any(|tool| tool == SHELL_TOOL),
-                "y-grant puts shell into the session cache"
-            );
-            // The rule is still `Ask` for shell (pin survives a
-            // grant), so a posture that only looked at rules would
-            // still say "destructive gate". The fix makes the
-            // posture look at the cache too: shell is no longer
-            // prompting for this session, so the suffix goes.
-            assert_eq!(
-                chat.agent_loop.approval_rule(SHELL_TOOL),
-                PolicyRule::Ask,
-                "rule stays Ask; the cache is what made the prompt silent"
-            );
-            assert!(
-                !chat.destructive_gate(),
-                "a session-cached destructive tool means the gate is not armed for it"
-            );
-            assert!(
-                !chat.posture_line().contains("destructive gate"),
-                "posture must drop the ask suffix once a destructive tool is session-cached; line: {}",
-                chat.posture_line()
-            );
-            // `chat` drops here, releasing the journal lock so
-            // the second `session(...)` call can acquire it for
-            // the cross-session re-arm check.
-        }
-        // After a clean rebuild (no session cache, no flag, no
-        // rules) the posture returns to its fresh-state wording
-        // — the gate is armed again because nothing in this
-        // session has been granted. A fresh `dir` is used so
-        // the journal lock from the dropped session is not a
-        // race condition under the existing `session()` retry
-        // loop, which would otherwise be a fragile timing
-        // dependency on the heartbeat tick.
-        let dir2 = scratch();
-        let mut fresh = session(&dir2, None);
+        let mut chat = session(&dir, None);
+        let hard_denies: BTreeSet<String> = BUILTIN_HARD_DENY_TOOLS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        chat.hard_deny_tools = hard_denies.clone();
+        chat.agent_loop
+            .set_approval_hard_denies(hard_denies.iter().cloned());
+        let posture = chat.posture_line();
         assert!(
-            fresh.destructive_ask,
-            "gate still defaults on across sessions"
+            posture.contains("non-denied tools run without prompts"),
+            "the default is accurately described: {posture}"
         );
         assert!(
-            fresh.posture_line().contains("destructive gate"),
-            "fresh session re-arms the gate; line: {}",
-            fresh.posture_line()
+            posture.contains("hard-denied exact tools: bash/run, tool/shell"),
+            "the exact fixed deny names are visible: {posture}"
         );
-        match previous {
-            Some(value) => std::env::set_var(eve_config::CONFIG_FILE_ENV, value),
-            None => std::env::remove_var(eve_config::CONFIG_FILE_ENV),
-        }
     }
 
     /// Project-trust matrix: `never` drops foreign docs, `always`
@@ -28361,8 +28291,9 @@ mod tests {
         let turns = vec![sse_tool_turn("improve it", "call-1", EDIT_TOOL, &args)];
         let (base_url, _bodies, server) = script_server(turns);
         let mut chat = session(&dir, Some(mock_live_on("m1", &base_url)));
+        chat.apply_policy_rule(PolicyRule::Ask);
         type_line(&mut chat, "improve it");
-        assert!(chat.view.permission().is_some(), "model edit prompts");
+        assert!(chat.view.permission().is_some(), "configured Ask prompts");
         assert!(
             chat.view.diff_is_open(),
             "proposal opens beside a model prompt"
@@ -28391,9 +28322,8 @@ mod tests {
             "before\n",
             "refused means unapplied"
         );
-        // The parked prompt is decided by its answer even under the
-        // Allow default: `n` denies (no prompt-theater grant) and the
-        // rule pin comes down, leaving exactly what parking found.
+        // The explicit Ask default is decided by the answer: `n`
+        // denies, and the session remains in Ask for later calls.
         let log = chat.agent_loop.approval_log();
         assert!(
             log.iter().any(|record| matches!(
@@ -28404,18 +28334,17 @@ mod tests {
         );
         assert_eq!(
             chat.agent_loop.approval_rule(EDIT_TOOL),
-            eve_plugin_api::approval::PolicyRule::Allow,
-            "the pin restores the default rule"
+            eve_plugin_api::approval::PolicyRule::Ask,
+            "the configured Ask default remains in force"
         );
         server.join().expect("server drains");
     }
 
-    /// Approval of a model edit under the Allow default grants through
-    /// the pinned Ask consult (not around it): the change applies once
-    /// and `/diff` shows it once — the proposal rows retract first and
+    /// Approval of a model edit under an explicit Ask default applies
+    /// once and `/diff` shows it once — proposal rows retract first and
     /// dispatch re-records the applied diff.
     #[test]
-    fn model_edit_approval_applies_once_through_the_pin() {
+    fn model_edit_approval_under_explicit_ask_applies_once() {
         let mut draw = |_: &ChatView| {};
         let dir = scratch();
         let files = scratch();
@@ -28428,8 +28357,9 @@ mod tests {
         let turns = vec![sse_tool_turn("improve it", "call-1", EDIT_TOOL, &args)];
         let (base_url, _bodies, server) = script_server(turns);
         let mut chat = session(&dir, Some(mock_live_on("m1", &base_url)));
+        chat.apply_policy_rule(PolicyRule::Ask);
         type_line(&mut chat, "improve it");
-        assert!(chat.view.permission().is_some(), "model edit prompts");
+        assert!(chat.view.permission().is_some(), "configured Ask prompts");
         assert!(
             !chat
                 .handle_key_with_pump(InputKey::Char('y'), &mut draw, &mut NullPump)
@@ -28471,7 +28401,6 @@ mod tests {
         let mut session = session(&dir, None);
         type_line(&mut session, "first turn");
         type_line(&mut session, "!printf 'checkpoint-me'");
-        type_line(&mut session, "y");
         // The checkpoint command journals its own user-note first,
         // so the frozen read happens after it: the checkpoint
         // stores exactly these bytes.
@@ -28480,7 +28409,6 @@ mod tests {
         let frozen_bytes: usize = frozen.iter().map(|(_, bytes)| bytes.len()).sum();
         assert!(frozen_bytes > 0, "snapshot holds journal bytes");
         type_line(&mut session, "second turn");
-        // The first `y` cached the shell grant for the session.
         type_line(&mut session, "!printf 'post-checkpoint'");
         let assistants_before = session
             .view
@@ -29836,7 +29764,6 @@ mod tests {
         ]);
         let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
         let _project = bare_project(&mut session);
-        session.destructive_ask = false;
         session.apply_policy_rule(PolicyRule::Allow);
         type_line(&mut session, "run it");
         server.join().expect("server drains");
@@ -29905,7 +29832,6 @@ mod tests {
         ]);
         let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
         let _project = bare_project(&mut live);
-        live.destructive_ask = false;
         live.apply_policy_rule(PolicyRule::Allow);
         let reply = live
             .exec_turn("run it")
@@ -30287,7 +30213,6 @@ mod tests {
         ]);
         let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
         let _project = bare_project(&mut session);
-        session.destructive_ask = false;
         session.apply_policy_rule(PolicyRule::Allow);
         session.sandbox.borrow_mut().level = SandboxLevel::ReadOnly;
         type_line(&mut session, "run it");
@@ -30440,7 +30365,6 @@ mod tests {
         let (base_url, bodies, server) = script_server(turns);
         let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
         let _project = bare_project(&mut live);
-        live.destructive_ask = false;
         live.apply_policy_rule(PolicyRule::Allow);
         type_line(&mut live, "go");
         server.join().expect("server drains");
@@ -30498,7 +30422,6 @@ mod tests {
         )]);
         let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
         let _project = bare_project(&mut session);
-        session.destructive_ask = false;
         session.apply_policy_rule(PolicyRule::Allow);
         // 260_000 streams (under the 256 KiB standard budget) but
         // the ~3 KiB result pushes the follow-up history over it.
@@ -30531,7 +30454,6 @@ mod tests {
         ]);
         let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
         let _project = bare_project(&mut live);
-        live.destructive_ask = false;
         live.apply_policy_rule(PolicyRule::Allow);
         type_line(&mut live, "run it");
         server.join().expect("server drains");
@@ -31196,86 +31118,5 @@ mod tests {
             !eve_plugin_api::approval::descriptor_is_valid(&refused),
             "the fixture really is unrepresentable"
         );
-    }
-
-    /// The comparison names exactly the chords the fullscreen
-    /// surface's first paint names.
-    ///
-    /// The capability comparison is a research document about what a
-    /// person can do, and a chord it attributes to the first paint
-    /// is a claim about a shipped string: the gesture line the
-    /// surface prints on its first frame. The two are compared here,
-    /// so a chord the paint does not name (the comparison once
-    /// claimed `esc` did) fails this test, and a chord the paint
-    /// gains fails it too, because the document would then be out of
-    /// date.
-    #[test]
-    fn the_comparison_names_exactly_the_chords_the_first_paint_names() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("docs")
-            .join("research")
-            .join("cli-capability-comparison.md");
-        let document = std::fs::read_to_string(&path).expect("the comparison is readable");
-
-        let paragraph = document
-            .split("\n\n")
-            .find(|block| block.contains("surface's chords"))
-            .expect("the comparison still enumerates the fullscreen surface's chords");
-        // The list is a parenthetical after the word "chords"; the
-        // wrapping is flattened first so the shape of the prose does
-        // not decide where the list sits.
-        let flat = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
-        let list = flat
-            .split_once("chords (")
-            .and_then(|(_, rest)| rest.split_once(')'))
-            .map(|(list, _)| list)
-            .expect("the chord list is still a parenthetical after 'chords'");
-
-        let claimed: Vec<String> = list
-            .split('`')
-            .skip(1)
-            .step_by(2)
-            .map(|chord| chord.trim().to_lowercase().replace('-', "+"))
-            .collect();
-        assert!(
-            !claimed.is_empty(),
-            "the comparison's chord list names no chords, so the gate \
-             would pass on a document that says nothing"
-        );
-
-        // The paint spells one of its chords with a dash ("Ctrl-D")
-        // where the others use a plus, so both sides are spelled the
-        // same way before they are compared: the chord, not the
-        // punctuation.
-        let gestures = Surface::Fullscreen
-            .gestures()
-            .to_lowercase()
-            .replace('-', "+");
-        for chord in &claimed {
-            assert!(
-                gestures.contains(chord.as_str()),
-                "the comparison says the first paint names {chord:?}, and \
-                 the shipped gesture line does not: {gestures:?}"
-            );
-        }
-
-        // The other direction: a chord the paint names that the
-        // document does not list is a document that is out of date.
-        let mut rest = gestures.as_str();
-        while let Some(at) = rest.find("ctrl+") {
-            let chord: String = rest[at..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '-')
-                .collect();
-            let chord = chord.replace('-', "+");
-            assert!(
-                claimed.contains(&chord),
-                "the first paint names {chord:?} and the comparison does \
-                 not list it: {gestures:?}"
-            );
-            rest = &rest[at + chord.len()..];
-        }
     }
 }

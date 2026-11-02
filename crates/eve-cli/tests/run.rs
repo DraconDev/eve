@@ -42,7 +42,10 @@ fn run_headless_completes_and_replay_matches() {
         "run completes: {stdout}"
     );
     assert!(stdout.contains("settled=1"), "one call settles: {stdout}");
-    assert!(stdout.contains("replayed=5"), "five facts replay: {stdout}");
+    assert!(
+        stdout.contains("replayed=7"),
+        "seven facts replay: {stdout}"
+    );
 
     let replay = Command::new(eve())
         .args(["replay"])
@@ -56,6 +59,6 @@ fn run_headless_completes_and_replay_matches() {
         String::from_utf8_lossy(&replay.stderr)
     );
     let out = String::from_utf8(replay.stdout).expect("replay output is text");
-    assert!(out.contains("high-water=5"), "high-water 5: {out}");
+    assert!(out.contains("high-water=7"), "high-water 7: {out}");
     assert!(out.contains("call-settled"), "settlement visible: {out}");
 }

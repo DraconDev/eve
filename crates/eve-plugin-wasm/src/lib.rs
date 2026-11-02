@@ -438,9 +438,20 @@ impl Canceller {
     /// are never disturbed. Lock-free: one atomic load, so a
     /// supervisor never blocks behind the guest it cancels.
     pub fn cancel(&self) {
+        let _ = self.try_cancel();
+    }
+
+    /// Fires cancellation only if the guest currently has an
+    /// in-flight call, returning whether the epoch was advanced.
+    /// A `true` result confirms the request was sent; the guest
+    /// observes it at its next epoch-checkable point.
+    pub fn try_cancel(&self) -> bool {
         if self.inflight.load(Ordering::SeqCst) {
             self.epoch.fetch_add(1, Ordering::SeqCst);
             self.engine.increment_epoch();
+            true
+        } else {
+            false
         }
     }
 }

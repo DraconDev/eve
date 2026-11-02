@@ -65,7 +65,7 @@ if [ ! -x "$EVE" ]; then
     exit 2
 fi
 
-mkdir -p "$ROOT/home/project" "$OUT"
+mkdir -p "$ROOT/home/project" "$ROOT/raw/project" "$OUT"
 printf 'hello project\n' > "$ROOT/home/project/README.md"
 printf 'use tabs always\n' > "$ROOT/home/project/AGENTS.md"
 : > "$ROOT/credentials.env"
@@ -113,8 +113,16 @@ tmux capture-pane -t "$SESSION" -p > "$OUT/line-restyle-menu.txt"
 # The menu's roles, from a pty stream rather than the pane dump: tmux
 # re-renders the grid with its own SGR, so a pane capture cannot say
 # which role the program used. Same disposable HOME as everything else.
-printf '/mo\r/quit\r' | HOME="$ROOT/home" EVE_CREDENTIALS_FILE="$ROOT/credentials.env" \
-    timeout 20 script -qec "$EVE" /dev/null > "$ROOT/menu-raw.txt" 2>/dev/null || true
+#
+# The run happens in its own scratch project, not in the caller's
+# directory and not in the tmux session's: a session root is created
+# beside the project it runs in, so running in the caller's directory
+# would write a session into the operator's checkout, and running in
+# the tmux session's project would collide with that live session's
+# lock and paint no card at all. A separate project gives every
+# capture its own session root.
+printf '/mo\r/quit\r' | (cd "$ROOT/raw/project" && HOME="$ROOT/home" EVE_CREDENTIALS_FILE="$ROOT/credentials.env" \
+    timeout 20 script -qec "$EVE" /dev/null) > "$ROOT/menu-raw.txt" 2>/dev/null || true
 tmux send-keys -t "$SESSION" C-c
 
 # One settled reply through the echo fallback.
@@ -142,8 +150,8 @@ tmux capture-pane -t "$SESSION" -p > "$OUT/line-restyle-reply.txt"
 # `/quit` on stdin also ends it: the loop is waiting for a prompt, so
 # a bare Ctrl-D on a `/dev/null` stdin is not a quit, and the capture
 # would wait forever for one.
-printf '/quit\r' | HOME="$ROOT/home" EVE_CREDENTIALS_FILE="$ROOT/credentials.env" \
-    timeout 20 script -qec "$EVE" /dev/null > "$ROOT/card-raw.txt" 2>/dev/null || true
+printf '/quit\r' | (cd "$ROOT/raw/project" && HOME="$ROOT/home" EVE_CREDENTIALS_FILE="$ROOT/credentials.env" \
+    timeout 20 script -qec "$EVE" /dev/null) > "$ROOT/card-raw.txt" 2>/dev/null || true
 
 # The roles, read from the card region of the stream only.
 #
@@ -175,7 +183,68 @@ sgr() {
         sed 's/.*\[//;s/m//' |
         grep -v '^0$' |
         sort -u |
-        tr '\n' ' '
+        tr '\n' ' ' |
+        sed 's/ $//'
+}
+# The SGR parameters in effect for one piece of a painted line.
+#
+# A role is the escape that introduced its text, so the role of a
+# piece of card text is read from the SEGMENT that carries the text —
+# not guessed from a pattern over the whole card. The guess was
+# `1;3[0-9]` for the value's role, and a bold title that happened to
+# use a colour in that same range (the teal accent is `1;36`) was
+# counted as a value role too: the value's role came out as two codes,
+# and the menu check that reads it then failed a menu that was painted
+# correctly. Reading the segment says what the program did.
+#
+# The painted line comes in on stdin. $1: the marker whose segment
+# carries the role. $2: `marker` for the marker's own segment, `after`
+# for the segment that follows it (the value, on a fact row).
+segment_codes() {
+    awk -v marker="$1" -v mode="$2" '
+        BEGIN { esc = sprintf("%c", 27) }
+        function flush(codes, text, trimmed) {
+            trimmed = text
+            gsub(/^[ \t]+/, "", trimmed)
+            gsub(/[ \t]+$/, "", trimmed)
+            if (trimmed == "") return
+            if (mode == "marker") {
+                if (trimmed ~ marker) { print codes; done = 1 }
+                return
+            }
+            if (seen_marker) { print codes; done = 1; return }
+            if (trimmed ~ marker) seen_marker = 1
+        }
+        {
+            line = $0
+            codes = ""
+            text = ""
+            n = length(line)
+            i = 1
+            while (i <= n) {
+                c = substr(line, i, 1)
+                if (c == esc) {
+                    j = index(substr(line, i), "m")
+                    if (j > 0) {
+                        flush(codes, text)
+                        if (done) exit
+                        text = ""
+                        # The escape is ESC [ params m: the remainder
+                        # starts at the ESC, so the parameters are the
+                        # characters between the bracket and the `m`,
+                        # and the next character to read is the one
+                        # after that `m`.
+                        codes = substr(line, i + 2, j - 3)
+                        i += j
+                        continue
+                    }
+                }
+                text = text c
+                i++
+            }
+            flush(codes, text)
+        }
+    '
 }
 # The rule row: a side border, then nothing but box-drawing. It is the
 # only interior row with no letters, so filter for that rather than for
@@ -200,15 +269,9 @@ fact_row=$(grep -a -m1 -E 'model +' "$ROOT/card-region.txt" || true)
 }
 title_row=$(grep -a -m1 '╭─ eve' "$ROOT/card-region.txt")
 frame_codes=$(printf '%s' "$rule_row" | sgr)
-title_codes=$(printf '%s' "$title_row" | sgr)
-value_codes=$(grep -ao "$(printf '\033')\[1;3[0-9]m" "$ROOT/card-region.txt" | sed 's/.*\[//;s/m//' | sort -u | tr '\n' ' ')
-label_codes=""
-for code in $(printf '%s' "$fact_row" | sgr); do
-    case " $frame_codes $value_codes " in
-        *" $code "*) : ;;
-        *) label_codes="$label_codes$code " ;;
-    esac
-done
+title_codes=$(printf '%s' "$title_row" | segment_codes "eve" marker)
+label_codes=$(printf '%s' "$fact_row" | segment_codes "model" marker)
+value_codes=$(printf '%s' "$fact_row" | segment_codes "model" after)
 {
     echo "# The card's roles, as the program emits them (card region only):"
     echo "# bold title    : $title_codes"

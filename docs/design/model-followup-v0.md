@@ -94,14 +94,16 @@ driver over the existing adapter, journal, and approval seams.
    same `process_next_model_call` path round 0 uses, so the guarantee
    is structural rather than per-round bookkeeping — a follow-up plan
    for a tool that is *not* yet approved this session stops the chain
-   and prompts again, even though the line opened under Ask
-   (`a_followup_round_plan_asks_again_behind_the_seam`: round 0
-   prompts for `tool/shell` and is granted, round 1 asks for
-   `tool/edit` and must prompt a second time). A tool already granted
-   for the session is admitted as `AllowedBySession` without
-   re-prompting — that is the documented session-grant rule, not a
-   bypass, so the claim is about the seam and not about re-asking for
-   a grant the operator already gave.
+   and prompts again under an explicit Ask default. The unit fixture
+   `a_followup_round_plan_asks_again_behind_the_seam` opens without
+   production hard denies so it can exercise the generic gate on
+   `tool/shell` in round 0 and `tool/edit` in round 1; production
+   `tool/shell` is hard-denied before Ask, and production Ask coverage
+   uses non-hard-denied tools. A tool already granted for the session
+   is admitted as `AllowedBySession` without re-prompting — that is the
+   documented session-grant rule, not a bypass, so the claim is about
+   the seam and not about re-asking for a grant the operator already
+   gave.
 
 ## Wire shapes (OpenAI)
 

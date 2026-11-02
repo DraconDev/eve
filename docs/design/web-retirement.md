@@ -1,5 +1,11 @@
 # Web workbench retirement
 
+> **Later surface update (2026-10-29):** the fullscreen TUI was also
+> retired. The supported human interface is now the line CLI (`eve chat`
+> or bare `eve`), with `eve exec` for one-shot headless turns. Any
+> recommendation below to use `eve tui` is historical; see
+> `docs/design/plain-cli-v0.md` for the current contract.
+
 ## Status and scope
 
 **Status: shipped.** The staged removal this document authorized has
@@ -29,7 +35,7 @@ while the modal owns the input.
 
 - Browser automation as a plugin capability (see the shipped
   web-retirement row in
-  [terminal-platform-boundary.md](terminal-platform-boundary.md)).
+  [the archived terminal-platform-boundary blueprint](../../archive/tui/retirement-20261029/docs/design/terminal-platform-boundary.md)).
   Only the workbench UI went.
 - Plugin protocol v0 ABI. Frozen; no change.
 - Loadout manifest (`dist/loadout/default.json`). Tracked build
@@ -301,7 +307,7 @@ In this single commit:
   workbench references at lines 4, 16, 35. The "Headless host +
   local web host" bullet on line 35 loses the "local web" half;
   the headless-host half survives.
-- `docs/design/terminal-platform-boundary.md`: the **Status and
+- `archive/tui/retirement-20261029/docs/design/terminal-platform-boundary.md`: the **Status and
   scope** paragraph at lines 19-23 and the **Future contract** row
   at line 146 currently defer to a future web retirement. After
   this design lands, they describe a retired feature, not a future
@@ -399,7 +405,7 @@ is involved in any step. Verification is offline, locked, vendored.
   not exist" clause. Default: one commit per step, but step 3
   carries the matching doc updates in the same diff.
 - Browser automation follow-up is out of scope here. The
-  `terminal-platform-boundary.md` "browser automation tools"
+  archived `terminal-platform-boundary.md` "browser automation tools"
   future-contract row refers to a plugin capability, not the
   workbench UI.
 - The `eve-tui` non-TTY guidance keeps applying after retirement

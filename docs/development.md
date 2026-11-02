@@ -100,43 +100,22 @@ or absent timeout tooling fails closed. MSRV checks compilation, not full tests.
   post-1.95 language or library features, no new dependencies without
   vendoring.
 
-## Terminal dependencies
+## Retired fullscreen surface
 
-The retired terminal surface's versions and their MSRV pinning live
-here rather than being restated per design doc
-(`docs/design/tui-chat-v0.md`'s compatibility section defers to this
-file). The fullscreen surface is back
-(`docs/design/tui-revival-v0.md`), so the active `eve-cli` binary
-carries the terminal libraries again — `eve-tui`, `ratatui` and
-`crossterm` — and they are named in exactly one module,
-`crates/eve-cli/src/tui.rs`. The line surface holds the other half of
-the line: it names none of them, because a pipe that received one
-escape sequence would be a broken pipe. The interactive prompt editor
-(completion, history) enters its terminal mode through the `stty`
-subprocess and reads bytes with std, adding no dependency. The
-versions below apply to the `eve-tui` crate and to the active driver
-that uses it.
+The fullscreen renderer is retired and preserved with its CLI driver,
+TUI-only tests and goldens, capture scripts, and screenshots under
+`archive/tui/retirement-20261029/` is archived, not an active workspace package.
+Its `PROVENANCE.md` names the exact pre-cut revision; no tag was created.
+`eve-cli` has no `eve-tui`,
+`ratatui`, or `crossterm` dependency, and those archived sources are not
+compiled by the active gates.
 
-- Versions: `ratatui` is required as `0.29` and resolves to 0.29.0;
-  `crossterm` is required as `0.28.1` and resolves to 0.28.1. Both are
-  declared in `crates/eve-tui/Cargo.toml` and in
-  `crates/eve-cli/Cargo.toml` (the fullscreen driver needs them
-  directly),
-  and the resolution that actually builds is `Cargo.lock` plus the
-  vendored tree — the manifest range is a floor, not the version in use.
-- Declared MSRVs, all below the workspace floor and all expected to be:
-  ratatui declares `rust-version = 1.74.0`, crossterm `1.63.0`, and the
-  transitive `instability` 0.3.1 declares `1.61`. `unicode-segmentation`
-  1.12.0 declares no `rust-version` at all.
-- The pinning rule: a dependency's declared MSRV is a claim about that
-  crate, not this workspace's floor, and it is never what enforces the
-  floor. The `verify.sh` msrv gate compiling on 1.95 is what enforces it,
-  so every crate above — including `unicode-segmentation`, whose bound is
-  whatever that gate proves rather than anything it states — must build
-  on 1.95. A vendored crate that starts needing post-1.95 language or
-  library features fails that gate instead of quietly raising the floor;
-  raising the floor is a deliberate change to `rust-version.workspace`
-  and to this paragraph, not a side effect of a dependency bump.
+The supported human interface is the line-oriented prompt/result CLI.
+`FrontendKind::Tui` remains the frozen v2 compatibility tag for existing
+fixtures; it does not imply an active TUI implementation. The active
+retirement and compatibility assertions live in
+`crates/eve-community/tests/claim_loop.rs`, while the command registry
+and default-surface tests keep `eve tui` as a negative control.
 
 ## Fixture conventions
 
@@ -163,19 +142,14 @@ that uses it.
   fixtures. Domain fake models, clocks, and storage fault seams belong to EVE-05;
   this goal defines conventions and gate fixtures, not those runtime implementations.
 
-## The claim loop
+## Retired-surface documentation gate
 
-`docs/design/tui-claim-loop.md` is the specification the improvement
-loop runs from: its target is the TUI contract claims in
-`docs/design/tui-chat-v0.md` and `docs/design/tui-read-v0.md`, one claim
-per turn, with the metric it has always run unchanged. The open claims
-are a queue in that file; `bash scripts/tui-claim-queue.sh` prints the
-next one, and `crates/eve-community/tests/claim_loop.rs` fails when the
-spec stops naming both contracts, when the metric block drifts from the
-recorded command, when an entry no longer points at the words it is
-about, or when a checked entry neither names a test that exists nor
-closes as a correction that removed its claim and left the words it
-quotes in the doc.
+The former TUI claim-loop gate no longer treats renderer claims as
+active work. `crates/eve-community/tests/claim_loop.rs` now checks that
+source and capture artifacts remain archived with pre-cut provenance,
+active manifests and the lockfile exclude the renderer, current-facing
+docs describe the line CLI, `eve tui` remains refused, and the frozen
+`FrontendKind::Tui` v2 tag is still represented for compatibility.
 
 ## CI and platform coverage
 

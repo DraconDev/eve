@@ -10,8 +10,8 @@ use eve_core::segments::{AdmissionConfig, LockedSegmentWriter, SegmentConfig};
 use eve_core::writer::WriteMode;
 use eve_core::{EventKind, SessionId};
 use eve_loop::{
-    AgentLoop, ExecutorCtx, LoopConfig, Provider, ProviderEvent, RunOutcome, ToolError,
-    ToolExecutor, TURN_MARKER_SCHEMA,
+    AgentLoop, ExecutorCtx, LoopConfig, Provider, ProviderEvent, RunOutcome, SessionPhase,
+    ToolError, ToolExecutor, TURN_MARKER_SCHEMA,
 };
 use eve_plugin_api::approval::{
     ApprovalPolicy, ParamField, ParamKind, ParamSchema, PolicyRule, ToolCatalog, ToolDescriptor,
@@ -313,6 +313,54 @@ fn replay_all(writer: &mut LockedSegmentWriter) -> Vec<(u64, String, Option<Stri
 /// The first marker of a journal is a root, and in a linear journal
 /// every later marker points at the marker before it. A fork's marker
 /// points somewhere else, and that is the fork fixture's business.
+#[test]
+fn session_phase_facts_are_versioned_committed_and_ordered() {
+    let dir = root("session-phase");
+    let set_dir = dir.join("session.segments");
+    let mut agent = open_loop(
+        &set_dir,
+        1 << 20,
+        generous(),
+        allow_all(),
+        ScriptedExecutor::succeed(&[], b"unused"),
+        ScriptedProvider::new(Vec::new()),
+    );
+    let phases = [
+        SessionPhase::Running,
+        SessionPhase::WaitingForHuman,
+        SessionPhase::Done,
+        SessionPhase::Failed,
+    ];
+    for phase in phases {
+        agent
+            .append_session_phase(phase)
+            .expect("the phase commits before returning");
+    }
+    drop(agent);
+
+    let mut writer = reopen(&set_dir, 1 << 20);
+    let records = replay_all(&mut writer);
+    let observed: Vec<(u64, SessionPhase)> = records
+        .iter()
+        .filter_map(|(sequence, kind, _, payload)| {
+            if kind == "custom" {
+                SessionPhase::parse_payload(payload).map(|phase| (*sequence, phase))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        phases
+            .iter()
+            .enumerate()
+            .map(|(index, phase)| (index as u64 + 1, *phase))
+            .collect::<Vec<_>>(),
+        "versioned phase facts keep their durable journal order"
+    );
+}
+
 fn markers_with_parents(records: &[(u64, String, Option<String>, Vec<u8>)]) -> Vec<String> {
     let marker_seqs: Vec<u64> = records
         .iter()

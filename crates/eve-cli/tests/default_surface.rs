@@ -10,10 +10,6 @@
 //! without one, piped stdin is read as prompts and EOF quits cleanly —
 //! never an escape sequence either way.
 //!
-//! The fullscreen surface is `eve tui` by name, and the gates below
-//! drive it that way, so the surface keeps its own coverage while the
-//! default stays the plain one.
-//!
 //! The pty comes from `script(1)`, which allocates one and runs the
 //! command on it. This crate builds with `unsafe_code = "forbid"`, so an
 //! `openpty` fixture would have to ask for an exception to a workspace
@@ -23,12 +19,55 @@
 //! never allocated a terminal proves nothing about the interactive
 //! prompt.
 
+use eve_core::SessionId;
+use eve_frontend::headless::HeadlessRunner;
+use eve_loop::SessionPhase;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 fn eve() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_eve"))
+}
+
+fn session_phases(root: &Path) -> Vec<SessionPhase> {
+    let runner = HeadlessRunner::open(
+        &root.join("segments"),
+        SessionId::new("chat").expect("the default session id is valid"),
+        "eve-phase-test",
+    )
+    .expect("the session opens read-only");
+    runner
+        .replay(None)
+        .expect("the session replays")
+        .events
+        .iter()
+        .filter_map(|event| SessionPhase::parse_payload(&event.payload))
+        .collect()
+}
+
+/// Every subprocess uses a scratch home and config paths: session startup
+/// seeds themes beside the credentials file, so inheriting `$HOME` would
+/// let a test alter the operator's real profile.
+fn isolated_eve(dir: &Path) -> Command {
+    let home = dir.join("test-home");
+    std::fs::create_dir_all(&home).expect("isolated test home");
+    let mut command = Command::new(eve());
+    command
+        .current_dir(dir)
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned()),
+        )
+        .env("HOME", &home)
+        .env("EVE_CREDENTIALS_FILE", home.join("credentials.json"))
+        .env("EVE_CONFIG_FILE", home.join("missing-config"))
+        .env(
+            "EVE_PROJECT_CONFIG_FILE",
+            dir.join("missing-project-config"),
+        );
+    command
 }
 
 /// A scratch directory that removes itself when the test ends, whether
@@ -107,6 +146,8 @@ fn run_on_a_terminal_expecting(
         command.push(' ');
         command.push_str(&shell_quote(Path::new(arg)));
     }
+    let home = dir.join("test-home");
+    std::fs::create_dir_all(&home).expect("isolated test home");
     let mut child = Command::new("script")
         // -q: no "Script started" banner, which would be in the output.
         // -e: exit with the child's status, so a loop that died is
@@ -114,6 +155,18 @@ fn run_on_a_terminal_expecting(
         // -c: the command to run, on the pty script just allocated.
         .args(["-qec", &command, "/dev/null"])
         .current_dir(dir)
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned()),
+        )
+        .env("HOME", &home)
+        .env("EVE_CREDENTIALS_FILE", home.join("credentials.json"))
+        .env("EVE_CONFIG_FILE", home.join("missing-config"))
+        .env(
+            "EVE_PROJECT_CONFIG_FILE",
+            dir.join("missing-project-config"),
+        )
         .envs(env.iter().map(|(key, value)| (key, value.as_str())))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -264,112 +317,8 @@ fn the_line_card_prints_the_sessions_inventory() {
     assert_eq!(code, Some(0), "and Ctrl-D leaves it, cleanly");
 }
 
-/// The fullscreen surface completes what the operator types: the
-/// list appears under the caret with the command in it, and Tab takes
-/// the candidate the pick is on.
-///
-/// This is a process-boundary fixture on purpose. The list is drawn by
-/// the renderer and its state lives in the view, so a unit fixture
-/// could be satisfied by a frame nobody ever sees. Only a real
-/// terminal proves that the keys reach the surface and the surface
-/// answers.
-#[test]
-fn the_fullscreen_surface_completes_what_is_typed() {
-    assert!(
-        have_script(),
-        "default-surface: `script(1)` is unavailable, so the terminal \
-         this gate asserts on was never allocated."
-    );
-    let dir = Scratch::new();
-    // Type `/mo`, take the completion with Tab, clear the line, and
-    // leave. Ctrl-D leaves on an empty line, the way the line editor
-    // has always read end-of-file, so the draft is cleared first.
-    // The surface is `eve tui` by name — the default is the plain
-    // loop — so the fullscreen one is asked for here.
-    let (code, seen) =
-        run_on_a_terminal_expecting(&["tui"], dir.path(), "eve 0.1.0", b"/mo\t\x03\x04", &[]);
-    assert!(
-        seen.contains("completions"),
-        "the list is drawn: {:?}",
-        seen.escape_debug()
-    );
-    assert!(
-        seen.contains("/model"),
-        "and the command it offers is in it: {:?}",
-        seen.escape_debug()
-    );
-    assert_eq!(code, Some(0), "and Ctrl-D leaves it, cleanly");
-}
-
-/// A failed dispatch is a failed run on either surface.
-///
-/// The fullscreen surface is `eve tui` by name, and a rule only the
-/// pipe kept would be a rule that quietly weakened for the path people
-/// use. A command that does not exist is a failed turn: the same line
-/// on the line surface exits non-zero, and so does this one.
-#[test]
-fn a_failed_dispatch_fails_the_run_on_the_fullscreen_surface() {
-    assert!(
-        have_script(),
-        "default-surface: `script(1)` is unavailable, so the terminal \
-         this gate asserts on was never allocated."
-    );
-    let dir = Scratch::new();
-    let (code, seen) = run_on_a_terminal_expecting(
-        &["tui"],
-        dir.path(),
-        "eve 0.1.0",
-        b"/no-such-command\r\x04",
-        &[],
-    );
-    assert_ne!(
-        code,
-        Some(0),
-        "a failed dispatch is not a successful run: {:?}",
-        seen.escape_debug()
-    );
-    assert!(
-        seen.contains("no-such-command"),
-        "and the surface said so: {:?}",
-        seen.escape_debug()
-    );
-}
-
-/// Ctrl-C does not take the session down.
-///
-/// A key that ends the session on its first press is a key an
-/// operator hits by accident, and a draft is worth more than the
-/// session. So Ctrl-C clears the draft and the surface keeps going:
-/// the run that follows it is a clean Ctrl-D exit, not a death by
-/// signal.
-#[test]
-fn a_ctrl_c_does_not_take_the_session_down() {
-    assert!(
-        have_script(),
-        "default-surface: `script(1)` is unavailable, so the terminal \
-         this gate asserts on was never allocated."
-    );
-    let dir = Scratch::new();
-    // Type something, press Ctrl-C, then leave with Ctrl-D. The
-    // fullscreen surface is `eve tui` by name now, so it is asked
-    // for here; the plain default's own Ctrl-D exit is pinned by
-    // `bare_eve_with_a_terminal_runs_the_plain_prompt_loop`.
-    let (code, seen) =
-        run_on_a_terminal_expecting(&["tui"], dir.path(), "eve 0.1.0", b"hello\x03\x04", &[]);
-    // The exit code is the claim: a process killed by a signal has no
-    // exit code at all, and a session that survived the Ctrl-C went
-    // on to leave on the Ctrl-D that followed it.
-    assert_eq!(
-        code,
-        Some(0),
-        "the session left cleanly on Ctrl-D, not by a signal: {:?}",
-        seen.escape_debug()
-    );
-}
-
-/// The plain line loop is still the contract for a pipe: one line in,
-/// one settled result out, and no escape byte either way. The
-/// fullscreen surface never sees a byte of it.
+/// The plain line loop is the contract on a terminal and in a pipe:
+/// one prompt in, one settled result out, and no fullscreen escape bytes.
 #[test]
 fn a_chat_on_a_terminal_runs_the_plain_prompt_loop() {
     assert!(
@@ -400,9 +349,8 @@ fn a_chat_on_a_terminal_runs_the_plain_prompt_loop() {
 #[test]
 fn a_piped_bare_eve_runs_prompts_and_quits_cleanly() {
     let dir = Scratch::new();
-    let output = Command::new(eve())
+    let output = isolated_eve(dir.path())
         .args(["chat", dir.path().join("sess").to_str().expect("path")])
-        .current_dir(dir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -456,8 +404,7 @@ fn a_piped_bare_eve_runs_prompts_and_quits_cleanly() {
 #[test]
 fn a_piped_bare_eve_with_eof_quits_quietly() {
     let dir = Scratch::new();
-    let output = Command::new(eve())
-        .current_dir(dir.path())
+    let output = isolated_eve(dir.path())
         .stdin(Stdio::null())
         .output()
         .expect("eve runs");
@@ -495,9 +442,23 @@ fn run_on_a_terminal_stepping(
         command.push(' ');
         command.push_str(&shell_quote(Path::new(arg)));
     }
+    let home = dir.join("test-home");
+    std::fs::create_dir_all(&home).expect("isolated test home");
     let mut child = Command::new("script")
         .args(["-qec", &command, "/dev/null"])
         .current_dir(dir)
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned()),
+        )
+        .env("HOME", &home)
+        .env("EVE_CREDENTIALS_FILE", home.join("credentials.json"))
+        .env("EVE_CONFIG_FILE", home.join("missing-config"))
+        .env(
+            "EVE_PROJECT_CONFIG_FILE",
+            dir.join("missing-project-config"),
+        )
         .envs(env.iter().map(|(key, value)| (key, value.as_str())))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -544,65 +505,29 @@ fn run_on_a_terminal_stepping(
     (status, out)
 }
 
-/// What the operator types during a turn is not lost on the plain
-/// surface.
-///
-/// The plain loop drops its raw-mode guard before a turn, so the
-/// terminal's own line discipline holds whatever is typed while the
-/// turn runs, and the loop reads that line as the next prompt. That
-/// is a claim the capability comparison makes about Eve, and "the
-/// plain loop has no pump" would otherwise read as "the plain loop
-/// drops what was typed".
-///
-/// The test drives a real terminal. The first line is a shell escape
-/// that takes a few seconds, so the second line is typed while that
-/// turn is still running; the turn after it has to carry the line.
-/// The ordering is the part that bites: a loop that dropped the
-/// pending line would show the typed text after the next prompt
-/// instead of before it, and a loop that never offered the prompt
-/// again would show nothing at all.
+/// The real plain terminal never runs either built-in hard-denied
+/// shell route, even when the operator uses the `!` escape directly.
 #[test]
-fn the_plain_surface_keeps_what_was_typed_during_a_turn() {
+fn the_plain_surface_refuses_a_hard_denied_shell_escape() {
     let dir = Scratch::new();
-    // A shell escape is a destructive tool, so the policy asks before
-    // it runs; the question would take the typed line instead of the
-    // turn. The policy is off here so the escape runs and holds the
-    // turn open.
-    let config = dir.path().join("config.toml");
-    std::fs::write(&config, "policy.destructive_ask = false\n").expect("write config");
+    let marker = dir.path().join("must-not-run");
+    let command = format!("!touch {}\n", marker.display());
     let (status, out) = run_on_a_terminal_stepping(
         &["chat", dir.path().join("sess").to_str().expect("path")],
         dir.path(),
-        &[("EVE_CONFIG_FILE", config.to_string_lossy().into_owned())],
-        &[
-            (
-                "eve> ",
-                "!echo TURN-STARTED > /dev/tty; sleep 2; echo TURN-ENDED > /dev/tty\n",
-            ),
-            // The escape writes to the terminal itself, so its marker
-            // appears while the turn is still running. The command's
-            // own redraw cannot match: the marker is a whole line,
-            // and the redraw carries the command's text.
-            ("\r\nTURN-STARTED\r\n", "second line\n"),
-            ("echo: second line", "/quit\n"),
-        ],
+        &[],
+        &[("eve> ", &command), ("DeniedByHardDeny", "/quit\n")],
     );
-    assert_eq!(status, Some(0), "the loop leaves cleanly: {out:?}");
-    let typed = out.find("second line").expect("the typed line is shown");
-    let turn_ended = out
-        .find("\r\nTURN-ENDED\r\n")
-        .expect("the turn that held the loop open finished");
-    let answered = out
-        .find("echo: second line")
-        .expect("the follow-up turn carries the line");
-    assert!(
-        typed < turn_ended,
-        "the line was typed while the turn was still running: {out:?}"
+    assert_eq!(
+        status,
+        Some(1),
+        "the hard-denied turn fails the run: {out:?}"
     );
     assert!(
-        typed < answered,
-        "the line was typed before the follow-up turn answered it: {out:?}"
+        out.contains("denied tool/shell"),
+        "the host records the exact hard denial: {out:?}"
     );
+    assert!(!marker.exists(), "the command is never executed");
 }
 
 /// Approval answers dispatch only after an explicit `yes` at the
@@ -621,9 +546,8 @@ fn piped_chat_approvals_need_an_explicit_yes() {
             "/policy ask\n/edit {} :: before :: after\n{answer}",
             target.display()
         );
-        let mut child = Command::new(eve())
+        let mut child = isolated_eve(dir.path())
             .args(["chat", session.to_str().expect("path")])
-            .current_dir(dir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -650,6 +574,25 @@ fn piped_chat_approvals_need_an_explicit_yes() {
             stderr.contains("[y/n]"),
             "the question is visible on stderr: {stderr:?}"
         );
+        assert_eq!(
+            session_phases(&session),
+            if expect_changed {
+                vec![
+                    SessionPhase::Running,
+                    SessionPhase::WaitingForHuman,
+                    SessionPhase::Running,
+                    SessionPhase::Done,
+                ]
+            } else {
+                vec![
+                    SessionPhase::Running,
+                    SessionPhase::WaitingForHuman,
+                    SessionPhase::Running,
+                    SessionPhase::Failed,
+                ]
+            },
+            "the interactive approval records the waiting and settled phases"
+        );
     }
 
     // EOF with a question pending refuses without granting anything.
@@ -661,9 +604,8 @@ fn piped_chat_approvals_need_an_explicit_yes() {
         "/policy ask\n/edit {} :: before :: after\n",
         target.display()
     );
-    let mut child = Command::new(eve())
+    let mut child = isolated_eve(dir.path())
         .args(["chat", session.to_str().expect("path")])
-        .current_dir(dir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -686,6 +628,15 @@ fn piped_chat_approvals_need_an_explicit_yes() {
         stderr.contains("not approved"),
         "and the refusal is visible: {stderr:?}"
     );
+    assert_eq!(
+        session_phases(&session),
+        vec![
+            SessionPhase::Running,
+            SessionPhase::WaitingForHuman,
+            SessionPhase::Failed,
+        ],
+        "EOF refuses the pending Ask and records a failed terminal phase"
+    );
     assert!(
         !output.stdout.contains(&0x1b) && !output.stderr.contains(&0x1b),
         "no escape byte reaches a pipe or a log"
@@ -698,9 +649,8 @@ fn piped_chat_approvals_need_an_explicit_yes() {
 #[test]
 fn a_failed_turn_is_actionable_and_fails_the_run() {
     let dir = Scratch::new();
-    let mut child = Command::new(eve())
+    let mut child = isolated_eve(dir.path())
         .args(["chat", dir.path().join("sess").to_str().expect("path")])
-        .current_dir(dir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -750,9 +700,8 @@ fn a_failed_turn_is_actionable_and_fails_the_run() {
 #[test]
 fn sigint_stops_the_loop_without_a_result() {
     let dir = Scratch::new();
-    let mut child = Command::new(eve())
+    let mut child = isolated_eve(dir.path())
         .args(["chat", dir.path().join("sess").to_str().expect("path")])
-        .current_dir(dir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -814,9 +763,8 @@ fn eve_web_exits_non_zero_without_binding_a_listener() {
     let port = port.to_string();
     let root = dir.path().join("sess");
     std::fs::create_dir_all(&root).expect("session root");
-    let output = Command::new(eve())
+    let output = isolated_eve(dir.path())
         .args(["web", root.to_str().expect("path"), "--port", &port])
-        .current_dir(dir.path())
         .env(
             "EVE_CREDENTIALS_FILE",
             dir.path().join("no-credentials.env"),
@@ -864,9 +812,8 @@ fn supported_help_no_longer_advertises_eve_web() {
         spec.usage.contains("retired"),
         "the usage line marks the command retired: {spec:?}"
     );
-    let help = Command::new(eve())
+    let help = isolated_eve(dir.path())
         .arg("--help")
-        .current_dir(dir.path())
         .output()
         .expect("eve --help runs");
     let text = String::from_utf8_lossy(&help.stdout);
@@ -876,41 +823,44 @@ fn supported_help_no_longer_advertises_eve_web() {
     );
 }
 
-/// The names the default used to point at are still reachable:
-/// `eve tui` is a retired-notice exit, and `eve exec` runs the turn
-/// rather than opening a terminal.
+/// `eve tui` has been removed from the active command vocabulary.
+/// The process boundary ensures it is rejected before creating a session
+/// root or entering any terminal mode.
 #[test]
-fn the_tui_surface_and_eve_exec_stay_reachable_by_name() {
+fn eve_tui_is_an_unknown_command() {
     let dir = Scratch::new();
-
-    // `eve tui` is the fullscreen surface by name. Without a
-    // terminal it says what it needs rather than drawing a frame
-    // nobody can see.
-    let tui = Command::new(eve())
-        .arg("tui")
-        .current_dir(dir.path())
+    let root = dir.path().join("should-not-exist");
+    let output = isolated_eve(dir.path())
+        .args(["tui", root.to_str().expect("path")])
         .output()
         .expect("eve runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
-        tui.status.code(),
+        output.status.code(),
         Some(2),
-        "the surface needs a terminal: {}",
-        String::from_utf8_lossy(&tui.stderr)
+        "unknown commands refuse: {stderr}"
     );
     assert!(
-        String::from_utf8_lossy(&tui.stderr).contains("needs a terminal"),
-        "and says so: {}",
-        String::from_utf8_lossy(&tui.stderr)
+        stderr.contains("unknown argv command") && stderr.contains("tui"),
+        "the resolver reports an unknown command, not a retired surface: {stderr}"
     );
+    assert!(
+        !root.exists(),
+        "refusing the name does not create a session root"
+    );
+}
 
-    let exec = Command::new(eve())
+/// `eve exec` remains the pipe-safe one-shot path.
+#[test]
+fn eve_exec_still_runs_a_headless_turn() {
+    let dir = Scratch::new();
+    let exec = isolated_eve(dir.path())
         .args([
             "exec",
             dir.path().join("sess").to_str().expect("path"),
             "--",
             "/status",
         ])
-        .current_dir(dir.path())
         .env(
             "EVE_CREDENTIALS_FILE",
             dir.path().join("no-credentials.env"),
@@ -923,8 +873,8 @@ fn the_tui_surface_and_eve_exec_stay_reachable_by_name() {
         String::from_utf8_lossy(&exec.stderr)
     );
     assert!(
-        !String::from_utf8_lossy(&exec.stderr).contains("needs a terminal"),
-        "and does not answer like the terminal surface"
+        !exec.stdout.contains(&0x1b) && !exec.stderr.contains(&0x1b),
+        "headless output remains free of terminal escape sequences"
     );
 }
 

@@ -69,13 +69,10 @@ drift, and a drifted rule is a rule that lies.
 
 ## Where a command runs
 
-A command runs **between turns**:
-
-- On the fullscreen surface's idle tick (the surface wakes every
-  120 ms, and that is what an idle session has).
-- At the start of the next turn, in any surface — so a command that
-  arrived while the session was idle is not left waiting for an
-  operator who may not type again.
+A command runs **between turns**, when the session reaches its next
+turn boundary. The fullscreen TUI's 120 ms idle poll was retired with
+that surface; the supported line CLI checks the inbox at its command/
+turn boundary rather than promising an independent idle UI tick.
 
 A command does **not** run while a turn is in flight. A turn owns the
 session's live state — a pending approval, a running call — and

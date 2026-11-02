@@ -1,7 +1,8 @@
 //! Public frontend host contract v0 (EVE-20): versioned handshake,
-//! capabilities, and read-only session/resync paths shared by the CLI,
-//! web, RPC, and headless frontends. Transport-independent: no rendering
-//! library, no socket, no bytes on the wire at v0.
+//! capabilities, and read-only session/resync paths for CLI and headless
+//! consumers. RPC and TUI tags remain frozen for compatibility fixtures.
+//! Transport-independent: no rendering library, no socket, no bytes on
+//! the wire at v0.
 //!
 //! Frontends are readers. The host takes no session lock and journals
 //! nothing; reading a session exposes its facts to the frontend
@@ -45,7 +46,8 @@ pub use eve_core::{EventEnvelope, EventKind, Sequence, SessionId, SpineEvent};
 
 /// Host contract version. Handshakes match it exactly.
 ///
-/// Version 2 adds the `tui` frontend kind. The v1 tags (`rpc`,
+/// Version 2 introduced the `tui` frontend kind, which is retained for
+/// compatibility only; no TUI renderer is active. The v1 tags (`rpc`,
 /// `headless`) are unchanged and stay frozen: a v2 host still refuses a
 /// v1 hello as `IncompatibleContract`, and a v1 frontend keeps working
 /// against a v1-capable host. Adding a kind widens what a hello may say
@@ -62,8 +64,8 @@ pub const MAX_REPLAY_EVENTS: usize = 4096;
 pub enum FrontendKind {
     Rpc,
     Headless,
-    /// The terminal surface. Added at contract version 2; the v1 kinds
-    /// above are untouched.
+    /// Retired terminal frontend kind, retained byte-for-byte as a v2
+    /// compatibility tag; no active renderer consumes it.
     Tui,
 }
 
@@ -279,8 +281,8 @@ pub struct CatchUpReport {
 }
 
 /// Read-only session handle. Owns the resync cursor; every consumer —
-/// CLI, web, RPC, headless, test — drives the same `catch_up` / `join_live`
-/// paths through its own reducer.
+/// CLI, headless, and compatibility tests — drives the same `catch_up` /
+/// `join_live` paths through its own reducer.
 #[derive(Debug)]
 pub struct Session {
     dir: PathBuf,
@@ -330,8 +332,8 @@ impl Session {
     }
 
     /// The negotiated frontend kind, for host logs and per-kind
-    /// obligations (viewport discipline for web/RPC, verbatim version
-    /// errors for RPC, no input blocking for headless).
+    /// compatibility obligations (verbatim version errors for RPC, no
+    /// input blocking for headless).
     pub fn kind(&self) -> FrontendKind {
         self.kind
     }

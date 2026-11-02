@@ -6,5 +6,8 @@ rust-version.workspace = true
 publish = false
 license.workspace = true
 
+[dependencies]
+eve-core = { path = "../eve-core" }
+
 [lints]
 workspace = true

@@ -464,6 +464,7 @@ pub enum ApprovalDecision {
     AllowedBySession,
     AllowedByAsk,
     DeniedByPolicy,
+    DeniedByHardDeny,
     DeniedByAsk,
     DeniedHookFailed,
     DeniedHeadless,
@@ -560,6 +561,10 @@ impl std::error::Error for ApprovalError {}
 pub struct ApprovalGate {
     catalog: ToolCatalog,
     policy: ApprovalPolicy,
+    /// Immutable-to-policy hard denies. This set is independent of
+    /// default/per-tool rules and session grants; those controls can
+    /// never widen it.
+    hard_denied: BTreeSet<String>,
     session_approved: BTreeSet<String>,
     log: Vec<ApprovalRecord>,
     approver: Option<Box<dyn Approver>>,
@@ -571,6 +576,7 @@ impl ApprovalGate {
         Self {
             catalog,
             policy,
+            hard_denied: BTreeSet::new(),
             session_approved: BTreeSet::new(),
             log: Vec::new(),
             approver: None,
@@ -613,6 +619,20 @@ impl ApprovalGate {
             });
         };
         let plugin = entry.plugin.clone();
+        if self.hard_denied.contains(tool) {
+            self.record(
+                tool,
+                Some(&plugin),
+                ApprovalDecision::DeniedByHardDeny,
+                "hard-denied exact tool name",
+                &scope,
+            );
+            return Err(ApprovalError::Denied {
+                tool: tool.to_string(),
+                decision: ApprovalDecision::DeniedByHardDeny,
+                reason: "tool is in the hard-deny set".to_string(),
+            });
+        }
         if let Err(reason) = validate_args(entry, args) {
             self.record(
                 tool,
@@ -774,7 +794,17 @@ impl ApprovalGate {
     /// Hosts peek here to decide whether to prompt before dispatch;
     /// the dispatched `check` still records exactly one audit row.
     pub fn rule_for(&self, tool: &str) -> PolicyRule {
-        self.policy.rule_for(tool)
+        if self.hard_denied.contains(tool) {
+            PolicyRule::Deny
+        } else {
+            self.policy.rule_for(tool)
+        }
+    }
+
+    /// Adds exact hard-denied names. Existing names are retained, so
+    /// subsequent policy changes cannot remove a restriction.
+    pub fn add_hard_denies(&mut self, tools: impl IntoIterator<Item = String>) {
+        self.hard_denied.extend(tools);
     }
 
     /// Names currently admitted by this gate's catalog.
@@ -794,9 +824,9 @@ impl ApprovalGate {
         self.policy.destructive_gate = on;
     }
 
-    /// Pins one tool's rule mid-session (the destructive-ask gate).
-    /// Prior records stand; the next dispatch records under the
-    /// pinned rule.
+    /// Pins one tool's rule mid-session. Hard-denied names remain
+    /// denied regardless of this rule. Prior records stand; the next
+    /// dispatch records under the pinned rule.
     pub fn set_tool_rule(&mut self, tool: &str, rule: PolicyRule) {
         self.policy.per_tool.insert(tool.to_string(), rule);
     }

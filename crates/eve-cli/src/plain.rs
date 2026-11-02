@@ -307,6 +307,37 @@ struct Editor {
     /// How many menu rows the auto-suggestion list currently
     /// occupies below the prompt (0 = none) and must clear.
     list_rows: usize,
+    /// The index of the candidate the menu's pick is on, and the
+    /// candidates that pick indexes into.
+    ///
+    /// The menu is not decoration: a list of names under the prompt
+    /// that no key can choose from made the operator read a
+    /// suggestion and then type it out anyway, and Enter on the
+    /// half-typed word submitted text no command answers to. The
+    /// pick is what the down/up arrows move while the menu is open,
+    /// and what Enter accepts instead of submitting the fragment.
+    menu: Vec<String>,
+    /// One line about each menu entry, in the same order as `menu`.
+    ///
+    /// Kept beside the names because the footer shows the *picked*
+    /// entry's line: the completer already computes a provider's login
+    /// state and a command's argument hint, and a menu that threw them
+    /// away was a column of names the operator had to decode.
+    menu_details: Vec<String>,
+    pick: usize,
+    /// The byte offset in the line where the menu's candidates begin.
+    ///
+    /// The menu replaces the token it completes, not the whole line:
+    /// the command menu replaces the command word at the start of the
+    /// line, and the provider menu replaces the provider *argument*
+    /// after `/login`. One offset serves both, and it is the
+    /// completion's own — the same number the completer computed the
+    /// candidates for.
+    menu_start: usize,
+    /// What the menu is listing, for its title: `commands` for the
+    /// command names, `providers` for the provider names a `/login`
+    /// argument completes.
+    label: &'static str,
     /// Terminal width in columns; the suggestion line is truncated
     /// to fit one physical row so the cursor-up that follows it
     /// always lands back on the prompt line.
@@ -339,6 +370,11 @@ impl Editor {
             nav: None,
             draft: Vec::new(),
             list_rows: 0,
+            menu: Vec::new(),
+            menu_details: Vec::new(),
+            pick: 0,
+            menu_start: 0,
+            label: "commands",
             width: 80,
             bytes: 0,
             draft_bytes: 0,
@@ -359,6 +395,10 @@ impl Editor {
         self.nav = None;
         self.draft.clear();
         self.draft_bytes = 0;
+        self.menu.clear();
+        self.menu_details.clear();
+        self.pick = 0;
+        self.menu_start = 0;
     }
 
     /// Replaces the whole buffer, keeping the byte count in step.
@@ -376,6 +416,78 @@ impl Editor {
         }
     }
 
+    /// Removes the characters in `[start, end)`, keeping the byte
+    /// count in step.
+    ///
+    /// The byte count is what the line cap checks, so a removal that
+    /// forgets it leaves the editor believing the line is longer than
+    /// it is — and the cap then refuses a keystroke the operator made
+    /// room for.
+    fn remove_range(&mut self, start: usize, end: usize) {
+        let end = end.min(self.buffer.len());
+        let start = start.min(end);
+        let removed: usize = self.buffer[start..end].iter().map(|ch| ch.len_utf8()).sum();
+        self.buffer.drain(start..end);
+        self.bytes = self.bytes.saturating_sub(removed);
+    }
+
+    /// The start of the word before `at`.
+    ///
+    /// Whitespace first, then the word: readline's rule, and the one
+    /// an operator's fingers already know. "kill the word" means the
+    /// word, not the space in front of it — so `Ctrl-W` on
+    /// "foo bar" leaves "foo " and the caret after the space.
+    fn word_start(&self, at: usize) -> usize {
+        let mut index = at.min(self.buffer.len());
+        while index > 0 && self.buffer[index - 1].is_whitespace() {
+            index -= 1;
+        }
+        while index > 0 && !self.buffer[index - 1].is_whitespace() {
+            index -= 1;
+        }
+        index
+    }
+
+    /// The start of the next word after `at`.
+    ///
+    /// The word first, then the whitespace in front of it, so the
+    /// caret lands *on* the next word rather than on the space before
+    /// it. Two presses therefore cross two words, not one word and a
+    /// gap.
+    fn word_end(&self, at: usize) -> usize {
+        let mut index = at.min(self.buffer.len());
+        while index < self.buffer.len() && !self.buffer[index].is_whitespace() {
+            index += 1;
+        }
+        while index < self.buffer.len() && self.buffer[index].is_whitespace() {
+            index += 1;
+        }
+        index
+    }
+
+    /// Move the caret to the start of the previous word.
+    fn move_word_back(&mut self) {
+        self.cursor = self.word_start(self.cursor);
+    }
+
+    /// Move the caret to the start of the next word.
+    fn move_word_forward(&mut self) {
+        self.cursor = self.word_end(self.cursor);
+    }
+
+    /// Remove the word before the caret.
+    fn kill_word_back(&mut self) {
+        let start = self.word_start(self.cursor);
+        self.remove_range(start, self.cursor);
+        self.cursor = start;
+    }
+
+    /// Remove the word after the caret.
+    fn kill_word_forward(&mut self) {
+        let end = self.word_end(self.cursor);
+        self.remove_range(self.cursor, end);
+    }
+
     /// The suggestion menu for the current buffer, as a titled,
     /// bordered block of aligned columns.
     ///
@@ -387,33 +499,82 @@ impl Editor {
     /// The block is framed and titled because a bare list of names
     /// reads as part of whatever frame is above it — on screen it was
     /// a column of names with no hint that it was a menu, no title,
-    /// and no count. The fullscreen surface's list says all three in
-    /// its border, and this says them the same way. Styling lives in
-    /// `redraw`; this stays plain text so the layout is
-    /// unit-testable.
-    fn suggestion_rows(&self, context: &CompletionContext) -> Vec<String> {
+    /// and no count. This line editor uses the same title, framing,
+    /// and count in plain text so the layout is unit-testable; styling
+    /// remains a separate layer in `redraw`.
+    ///
+    /// Recomputing the menu also refreshes the pick: the candidate
+    /// list is what the down/up arrows walk and what Enter accepts,
+    /// so it has to be the list that is on screen.
+    fn suggestion_rows(&mut self, context: &CompletionContext) -> Vec<String> {
         if self.mask {
             return Vec::new();
         }
         let line = self.text();
-        if !line.starts_with('/') {
-            return Vec::new();
-        }
         let cursor_byte: usize = self.buffer[..self.cursor]
             .iter()
             .map(|ch| ch.len_utf8())
             .sum();
         let Some(completion) = candidates(context, &line, cursor_byte) else {
+            self.menu.clear();
+            self.menu_details.clear();
+            self.pick = 0;
+            self.menu_start = 0;
             return Vec::new();
         };
+        // Only the choices belong in the menu. A path or a model id is
+        // an argument: a prompt that happens to contain a path-shaped
+        // word is an ordinary prompt, and Tab still completes it.
+        if !completion.in_menu {
+            self.menu.clear();
+            self.menu_details.clear();
+            self.pick = 0;
+            self.menu_start = 0;
+            return Vec::new();
+        }
         let all: Vec<String> = completion
             .candidates
             .iter()
             .map(|candidate| candidate.text.clone())
             .collect();
         if all.is_empty() {
+            self.menu.clear();
+            self.menu_details.clear();
+            self.pick = 0;
+            self.menu_start = 0;
             return Vec::new();
         }
+        self.label = completion.label;
+        self.menu_start = completion.start;
+        // What each candidate is, in the same order as the names, so
+        // the footer can say one line about the pick. The completer
+        // already pays for these strings — a provider's login state, a
+        // command's argument hint — and dropping them here left the
+        // list a column of names the operator had to decode.
+        self.menu_details = completion
+            .candidates
+            .iter()
+            .map(
+                |candidate| match (candidate.detail.as_str(), candidate.argument_hint.as_str()) {
+                    // A command with a summary and an argument hint gives
+                    // both: the summary says what it does, the hint says
+                    // what it takes, and a footer that showed only one of
+                    // them made the operator press Enter to learn the rest.
+                    ("", "") => String::new(),
+                    ("", hint) => format!("takes {hint}"),
+                    (detail, "") => detail.to_string(),
+                    (detail, hint) => format!("takes {hint} — {detail}"),
+                },
+            )
+            .collect();
+        // The pick is clamped rather than reset: typing narrows the
+        // list under it, and a pick that survived as far as it could
+        // is less surprising than one that jumped back to the top on
+        // every keystroke. A cleared list resets it to the first row.
+        if self.menu != all {
+            self.pick = self.pick.min(all.len().saturating_sub(1));
+        }
+        self.menu = all.clone();
         const MAX_ROWS: usize = 4;
         // Columns, not characters: a candidate holding a wide glyph
         // occupies two cells, so a char count would leave the
@@ -432,40 +593,109 @@ impl Editor {
         // rule this comment describes was never implemented.
         const FRAME: usize = 3;
         let budget = self.width.saturating_sub(FRAME).max(1);
-        let column = (widest + 2).min(budget);
+        // Each cell spends two columns on its marker and gap, so the
+        // candidate column is wide enough for the longest name plus
+        // that prefix — otherwise the marker would eat the name.
+        let column = (widest + 2 + 2).min(budget);
         let columns = (budget / column.max(1)).max(1);
         let shown = (columns * MAX_ROWS).min(all.len());
-        let mut content: Vec<String> = all[..shown]
+        // The window follows the pick. A list longer than the block
+        // used to show only its first `shown` candidates, so walking
+        // the pick with the arrows moved a highlight nobody could
+        // see — the operator was choosing blind between rows that
+        // were not on screen. The window is one page and it scrolls
+        // by pages, so the pick is always the visible one.
+        let first = if self.pick >= shown {
+            // The last page ends at the pick, so a pick on the final
+            // candidate still has a full window above it when there
+            // is one.
+            (self.pick + 1).saturating_sub(shown).min(all.len() - shown)
+        } else {
+            0
+        };
+        let window = &all[first..first + shown];
+        let mut content: Vec<String> = window
             .chunks(columns)
-            .map(|chunk| {
+            .enumerate()
+            .map(|(row_index, chunk)| {
                 let mut row = String::new();
-                for candidate in chunk {
+                for (cell_index, candidate) in chunk.iter().enumerate() {
+                    // The pick is drawn as a marker column rather than
+                    // a colour, so it survives a monochrome theme, a
+                    // pipe capture, and a screenshot: the operator has
+                    // to be able to see which row Enter would take.
+                    // Marker and its gap are two columns of the cell
+                    // budget, so the columns stay aligned whatever is
+                    // picked.
+                    let candidate_index = first + row_index * columns + cell_index;
+                    row.push(if candidate_index == self.pick {
+                        '▸'
+                    } else {
+                        ' '
+                    });
+                    row.push(' ');
                     // A candidate wider than its column is clipped to
                     // it rather than allowed to widen the block; the
                     // menu is a chooser, and the operator can read the
                     // rest in the composer once it is inserted.
+                    let room = column.saturating_sub(2);
                     let mut used = 0;
                     for ch in candidate.chars() {
                         let width = display_width(&ch.to_string());
-                        if used + width > column.saturating_sub(0) {
+                        if used + width > room {
                             break;
                         }
                         used += width;
                         row.push(ch);
                     }
-                    for _ in used..column {
+                    for _ in used..room {
                         row.push(' ');
                     }
                 }
                 row.trim_end().to_string()
             })
             .collect();
-        if all.len() > shown {
-            content.push(format!("… +{} more", all.len() - shown));
+        // The pick's own line, under the grid: what the candidate is,
+        // not just what it is called. A list of provider names is a
+        // list the operator has to decode; "minimax needs login" makes
+        // the same list a decision. It is clipped to the same budget as
+        // every other row so it can never widen the block, and it names
+        // the pick by position so the line always describes the row the
+        // marker is on rather than the first one.
+        if let Some(detail) = self
+            .menu_details
+            .get(self.pick)
+            .map(String::as_str)
+            .filter(|detail| !detail.is_empty())
+        {
+            let room = budget.saturating_sub(1);
+            let mut row = String::new();
+            let mut used = 0;
+            for ch in detail.chars() {
+                let width = display_width(&ch.to_string());
+                if used + width > room {
+                    break;
+                }
+                used += width;
+                row.push(ch);
+            }
+            content.push(row.trim_end().to_string());
+        }
+        // The footer says how much is out of view, and on which side,
+        // so a scrolled window is never mistaken for the whole list.
+        let below = all.len() - (first + shown);
+        if first > 0 && below > 0 {
+            content.push(format!("… {first} above · +{below} below"));
+        } else if below > 0 {
+            content.push(format!("… +{below} more"));
+        } else if first > 0 {
+            content.push(format!("… {first} above"));
         }
         // The title names the menu and says how many candidates there
-        // are; the border says the block is a block.
-        let title = format!("commands · {shown} of {}", all.len());
+        // are; the border says the block is a block. The label says
+        // what is being listed: the menu is the provider list for a
+        // `/login` argument and the command list everywhere else.
+        let title = format!("{} · {shown} of {}", self.label, all.len());
         // The title always has a rule between it and the corner: a
         // title that touches the frame reads as a border that ran out.
         // The title names the count and can outrun every candidate
@@ -732,6 +962,30 @@ impl Editor {
             };
             match byte {
                 b'\r' | b'\n' => {
+                    // Enter accepts the menu's pick when the line is a
+                    // bare name the menu is still offering. Typing
+                    // `/mo`, reading `/model` in the list, and pressing
+                    // Enter used to submit the fragment `/mo` — a name
+                    // no command answers to — and the surface then
+                    // suggested three unrelated commands. The menu was
+                    // on screen, so its pick is the operator's answer.
+                    //
+                    // Only a *whole-line* pick is taken: once the line
+                    // has arguments (`/mo openai`) or stops being a
+                    // bare name, Enter submits what was typed.
+                    // A pick that walks into a directory is a move,
+                    // not an answer: the operator chose `@src/` to see
+                    // what is inside it, and submitting that would be
+                    // the resolver's "is a directory" refusal for a
+                    // name the surface just recommended. So the pick
+                    // lands in the line and the line stays open.
+                    if self.accept_menu_pick() {
+                        write!(diagnostics, "\r\u{1b}[K")
+                            .and_then(|_| diagnostics.flush())
+                            .map_err(|e| format!("write prompt: {e}"))?;
+                        self.redraw(diagnostics, context)?;
+                        continue;
+                    }
                     self.park_list(diagnostics)?;
                     write!(diagnostics, "\r\n")
                         .and_then(|_| diagnostics.flush())
@@ -740,7 +994,7 @@ impl Editor {
                 }
                 0x03 => {
                     self.park_list(diagnostics)?;
-                    write!(diagnostics, "^C\r\n")
+                    write!(diagnostics, "\r\u{1b}[2K^C\r\n")
                         .and_then(|_| diagnostics.flush())
                         .map_err(|e| format!("write prompt: {e}"))?;
                     self.reset();
@@ -782,6 +1036,15 @@ impl Editor {
                     self.cursor = 0;
                     self.redraw(diagnostics, context)?;
                 }
+                // Ctrl-W: kill the word before the caret. The one
+                // word-wise kill every operator reaches for, and the
+                // one the editor had no answer for — the key arrived,
+                // did nothing, and left the operator with no way to
+                // fix a long word except backspace per character.
+                0x17 => {
+                    self.kill_word_back();
+                    self.redraw(diagnostics, context)?;
+                }
                 0x1b => {
                     self.escape(input, diagnostics, context)?;
                 }
@@ -820,6 +1083,84 @@ impl Editor {
         }
     }
 
+    /// Accept the menu's pick when the whole line is one bare command
+    /// word.
+    ///
+    /// The menu is the answer to "which command did you mean": the
+    /// operator typed a fragment, the surface offered names, and Enter
+    /// on that fragment used to submit text no command answers to and
+    /// then suggest three unrelated ones. Once there is whitespace the
+    /// line is a *sentence* — `/model gpt`, a path — and the pick is
+    /// only a completion of its first word, so what was typed stands.
+    /// Returns whether the pick was a *move* rather than an answer: a
+    /// directory is walked into and the line stays open, so Enter on
+    /// `@src/` does not submit a name the resolver refuses.
+    fn accept_menu_pick(&mut self) -> bool {
+        let Some(picked) = self.menu.get(self.pick).cloned() else {
+            return false;
+        };
+        if picked.contains(' ') {
+            return false;
+        }
+        let typed = self.text();
+        // The caret has to be at the end of the line: a caret inside a
+        // word means the operator is editing rather than choosing.
+        if self.cursor != self.buffer.len() {
+            return false;
+        }
+        // The pick replaces the token the menu completes, which is the
+        // whole line for a command word and the argument after
+        // `/login` for a provider. The offset is the completer's own,
+        // so the two cannot drift apart.
+        let start = self.menu_start.min(typed.len());
+        let head = &typed[..start];
+        let tail = &typed[start..];
+        // A command name is a whole word: the menu's candidates carry
+        // their slash, so a pick that does not is not a command. A
+        // mention pick carries its `@` for the same reason — it is
+        // the marker that says what the word is.
+        if head.is_empty() && !picked.starts_with('/') && !picked.starts_with('@') {
+            return false;
+        }
+        // An exact name is already the answer; taking the pick would
+        // only rewrite it into itself.
+        if tail == picked {
+            return false;
+        }
+        // A directory pick is a *move*: it lands in the line, with no
+        // trailing space, so the operator keeps walking into it. Every
+        // other pick is an answer, and Enter submits it.
+        let walk_into = picked.ends_with('/');
+        let mut next = String::with_capacity(head.len() + picked.len());
+        next.push_str(head);
+        next.push_str(&picked);
+        self.set_buffer(next.chars().collect());
+        self.cursor = self.buffer.len();
+        self.menu.clear();
+        self.menu_details.clear();
+        self.pick = 0;
+        self.menu_start = 0;
+        walk_into
+    }
+
+    /// Move the menu's pick, wrapping at both ends.
+    ///
+    /// Down past the last row is the first row and up past the first
+    /// is the last, the way the completion popup already behaves: a
+    /// list is short, and a pick that stops at an end is one the
+    /// operator has to hunt for.
+    fn move_pick(&mut self, down: bool) {
+        if self.menu.is_empty() {
+            return;
+        }
+        let count = self.menu.len();
+        self.pick = if down {
+            (self.pick + 1) % count
+        } else {
+            (self.pick + count - 1) % count
+        };
+    }
+
     fn escape(
         &mut self,
         input: &mut dyn BufRead,
@@ -828,16 +1169,50 @@ impl Editor {
     ) -> Result<(), String> {
         // CSI (`ESC [`) and SS3 (`ESC O`) both carry cursor keys;
         // which one arrives depends on the terminal's cursor mode.
-        if !matches!(next_byte(input)?, Some(b'[' | b'O')) {
-            return Ok(());
+        //
+        // A bare `ESC <letter>` is the Meta form: `ESC b` is Alt-B,
+        // and it is how a terminal spells the word motions when the
+        // operator has no separate Meta key. The editor used to
+        // swallow every one of them, so Alt-B did nothing at all.
+        match next_byte(input)? {
+            Some(b'b') => {
+                self.move_word_back();
+                return self.redraw(diagnostics, context);
+            }
+            Some(b'f') => {
+                self.move_word_forward();
+                return self.redraw(diagnostics, context);
+            }
+            Some(b'd') => {
+                self.kill_word_forward();
+                return self.redraw(diagnostics, context);
+            }
+            Some(0x7f | 0x08) => {
+                // Alt-Backspace: kill the word before the caret.
+                self.kill_word_back();
+                return self.redraw(diagnostics, context);
+            }
+            Some(b'[' | b'O') => {}
+            _ => return Ok(()),
         }
         match next_byte(input)? {
             Some(b'A') => {
-                self.history_up();
+                // Up moves the menu's pick while the menu is open, and
+                // recalls history when it is not: a menu on screen is
+                // what the arrow keys are pointing at.
+                if self.menu.is_empty() {
+                    self.history_up();
+                } else {
+                    self.move_pick(false);
+                }
                 self.redraw(diagnostics, context)
             }
             Some(b'B') => {
-                self.history_down();
+                if self.menu.is_empty() {
+                    self.history_down();
+                } else {
+                    self.move_pick(true);
+                }
                 self.redraw(diagnostics, context)
             }
             Some(b'C') => {
@@ -889,9 +1264,15 @@ impl Editor {
                     if (0x40..=0x7e).contains(&byte) {
                         if byte != b'~' {
                             // A final letter: `ESC [ 1 ; 5 C` and the
-                            // like. Nothing here is bound to a modified
-                            // key, and guessing at one is worse than
-                            // doing nothing.
+                            // like. The modified arrows are bound:
+                            // Ctrl-Left and Ctrl-Right move by word,
+                            // and so do their Alt spellings. Every
+                            // other modified key is unbound, and
+                            // guessing at one is worse than doing
+                            // nothing.
+                            if self.apply_modified_arrow(&params, byte) {
+                                return self.redraw(diagnostics, context);
+                            }
                             return Ok(());
                         }
                         self.apply_csi(&params);
@@ -902,6 +1283,27 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// Apply a modified arrow key's parameters, returning whether the
+    /// sequence was bound.
+    ///
+    /// The word motions are what a modified arrow is for: `Ctrl-Left`
+    /// and `Ctrl-Right` move by word, and so do their `Alt` spellings
+    /// (`ESC [ 1 ; 3 D` and `ESC [ 3 D`). The terminals disagree on
+    /// the spelling, so the forms that mean "by word" are named
+    /// rather than the exact bytes one of them sends.
+    fn apply_modified_arrow(&mut self, params: &str, final_byte: u8) -> bool {
+        let by_word = matches!(params, "1;5" | "1;3" | "5" | "3");
+        if !by_word {
+            return false;
+        }
+        match final_byte {
+            b'C' => self.move_word_forward(),
+            b'D' => self.move_word_back(),
+            _ => return false,
+        }
+        true
     }
 
     /// Apply a `~`-terminated CSI sequence's parameters to the line.
@@ -995,6 +1397,10 @@ fn read_char(input: &mut dyn BufRead, lead: u8) -> Result<Option<char>, String> 
 /// into the journal, the history, or the view.
 enum LoginArgs {
     NotLogin,
+    /// The provider list, for a bare `/login`: the operator asked to
+    /// log in and did not say to whom, which is a request for the
+    /// choices, not a usage error.
+    List,
     Bad(String),
     Ready(String, Option<String>),
 }
@@ -1006,10 +1412,38 @@ fn parse_login(text: &str) -> LoginArgs {
     }
     let args: Vec<&str> = words.collect();
     match args.as_slice() {
+        [] => LoginArgs::List,
         [provider] => LoginArgs::Ready(provider.to_string(), None),
         [provider, base_url] => LoginArgs::Ready(provider.to_string(), Some(base_url.to_string())),
         _ => LoginArgs::Bad("usage: /login <provider> [base-url]".to_string()),
     }
+}
+
+/// The providers a bare `/login` offers, with their login state.
+///
+/// A provider the store already holds is marked, so the list answers
+/// "what can I log in to" and "what is already set up" in one line
+/// each rather than sending the operator to `eve models` to find out.
+fn login_choices() -> Vec<String> {
+    let stored = eve_config::credentials::default_path()
+        .and_then(|path| eve_config::credentials::load_file(&path))
+        .map(|entries| {
+            entries
+                .names()
+                .cloned()
+                .collect::<std::collections::BTreeSet<String>>()
+        })
+        .unwrap_or_default();
+    eve_provider::known_providers()
+        .into_iter()
+        .map(|(name, _)| {
+            if stored.contains(name) {
+                format!("/login {name}   (stored)")
+            } else {
+                format!("/login {name}")
+            }
+        })
+        .collect()
 }
 
 /// Store the key (0600 credential store, as shell login does) and
@@ -1125,6 +1559,14 @@ pub(crate) fn run_interactive(
                     continue;
                 }
                 match parse_login(&text) {
+                    LoginArgs::List => {
+                        drop(guard);
+                        for line in login_choices() {
+                            writeln!(diagnostics, "{}", editor.paint.system.wrap(&line))
+                                .map_err(|e| format!("write error: {e}"))?;
+                        }
+                        continue;
+                    }
                     LoginArgs::Bad(usage) => {
                         // The guard goes first: the answer is written
                         // with a bare newline, which only lands
@@ -1418,6 +1860,50 @@ mod tests {
         );
     }
 
+    /// The menu says one line about the row the marker is on.
+    ///
+    /// The completer pays for these strings — a provider's login state,
+    /// a command's argument hint — and the menu used to drop them, so
+    /// the list was a column of names the operator had to decode: a
+    /// provider list said nothing about which ones were ready. The line
+    /// follows the pick, so it always describes the row Enter would
+    /// take rather than the first one.
+    #[test]
+    fn the_menu_footer_describes_the_picked_row() {
+        let context = CompletionContext {
+            commands: vec![
+                crate::complete::Candidate::sourced("help", "show the command reference", "", ""),
+                crate::complete::Candidate::sourced("model", "switch the live model", "[id]", ""),
+            ],
+            ..CompletionContext::default()
+        };
+        let mut editor = Editor::new(History::load(None));
+        editor.width = 80;
+        editor.buffer = "/".chars().collect();
+        editor.cursor = editor.buffer.len();
+        let rows = editor.suggestion_rows(&context);
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains("show the command reference"),
+            "the picked row's own line is shown:\n{joined}"
+        );
+        // The second row's line names its argument hint, because a
+        // command's hint is what it takes and that is what the operator
+        // needs before pressing Enter.
+        assert!(
+            !joined.contains("switch the live model"),
+            "only the picked row's line is shown, not every row's:\n{joined}"
+        );
+        // Moving the pick moves the line with it.
+        editor.move_pick(true);
+        let rows = editor.suggestion_rows(&context);
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains("switch the live model") && joined.contains("[id]"),
+            "the footer follows the pick and says what it takes:\n{joined}"
+        );
+    }
+
     /// The suggestion block never exceeds the terminal width.
     ///
     /// `column = widest + 2` had no cap, so one long candidate — a
@@ -1467,6 +1953,194 @@ mod tests {
             ],
             ..CompletionContext::default()
         }
+    }
+
+    /// The word motions cross one word at a time.
+    ///
+    /// The editor had no word motion at all: every word-wise move
+    /// was a repeated arrow, and a long argument was one keypress per
+    /// character. The rule is readline's — the whitespace goes first
+    /// going back, and the caret lands *on* the next word going
+    /// forward, so two presses cross two words.
+    #[test]
+    fn the_word_motions_cross_one_word_at_a_time() {
+        let mut editor = Editor::new(History::load(None));
+        editor.buffer = "alpha beta gamma".chars().collect();
+        editor.bytes = editor.buffer.iter().map(|ch| ch.len_utf8()).sum();
+        editor.cursor = editor.buffer.len();
+
+        editor.move_word_back();
+        assert_eq!(editor.cursor, 11, "the caret lands on the last word");
+        editor.move_word_back();
+        assert_eq!(editor.cursor, 6, "then on the one before it");
+        editor.move_word_back();
+        assert_eq!(editor.cursor, 0, "then on the first");
+
+        editor.move_word_forward();
+        assert_eq!(editor.cursor, 6, "forward lands on the next word");
+        editor.move_word_forward();
+        assert_eq!(editor.cursor, 11, "and on the one after it");
+        editor.move_word_forward();
+        assert_eq!(editor.cursor, 16, "and on the end of the line");
+    }
+
+    /// The word kills remove a word and leave the space before it.
+    ///
+    /// `Ctrl-W` on "alpha beta" leaves "alpha " — the word goes, the
+    /// gap stays — which is what makes a second press kill the next
+    /// word rather than the same one again.
+    #[test]
+    fn the_word_kills_remove_one_word_each() {
+        let mut editor = Editor::new(History::load(None));
+        editor.buffer = "alpha beta gamma".chars().collect();
+        editor.bytes = editor.buffer.iter().map(|ch| ch.len_utf8()).sum();
+        editor.cursor = editor.buffer.len();
+
+        editor.kill_word_back();
+        assert_eq!(editor.text(), "alpha beta ");
+        assert_eq!(editor.cursor, 11, "the caret sits where the word was");
+
+        editor.kill_word_back();
+        assert_eq!(editor.text(), "alpha ");
+        assert_eq!(editor.cursor, 6);
+
+        // The forward kill takes the word after the caret and the gap
+        // in front of it, because the caret lands on the *start* of
+        // the next word: the two kills are mirrors, each removing the
+        // word and the space on the side it moves toward.
+        let mut editor = Editor::new(History::load(None));
+        editor.buffer = "alpha beta gamma".chars().collect();
+        editor.bytes = editor.buffer.iter().map(|ch| ch.len_utf8()).sum();
+        editor.cursor = 0;
+        editor.kill_word_forward();
+        assert_eq!(editor.text(), "beta gamma");
+        assert_eq!(editor.cursor, 0, "the caret does not move");
+    }
+
+    /// A word kill keeps the byte count in step.
+    ///
+    /// The byte count is what the line cap checks. A kill that
+    /// forgets it leaves the editor believing the line is longer than
+    /// it is, and the cap then refuses a keystroke the operator made
+    /// room for — on a line with wide glyphs the drift is a whole
+    /// character per kill.
+    #[test]
+    fn a_word_kill_keeps_the_byte_count_in_step() {
+        let mut editor = Editor::new(History::load(None));
+        editor.buffer = "héllo wörld".chars().collect();
+        editor.bytes = editor.buffer.iter().map(|ch| ch.len_utf8()).sum();
+        let before = editor.bytes;
+        editor.cursor = editor.buffer.len();
+        editor.kill_word_back();
+        assert_eq!(editor.text(), "héllo ");
+        assert_eq!(
+            editor.bytes,
+            editor.buffer.iter().map(|ch| ch.len_utf8()).sum::<usize>(),
+            "the byte count matches the buffer"
+        );
+        assert!(editor.bytes < before, "the kill removed bytes");
+    }
+
+    /// Ctrl-Left and Ctrl-Right move by word.
+    ///
+    /// The editor consumed `ESC [ 1 ; 5 C` and did nothing with it,
+    /// so Ctrl-Right was a key that arrived and went nowhere. The
+    /// terminals disagree on the spelling, so the modifier that means
+    /// "by word" is what the binding names.
+    #[test]
+    fn the_modified_arrows_move_by_word() {
+        for params in ["1;5", "1;3", "5", "3"] {
+            let mut editor = Editor::new(History::load(None));
+            editor.buffer = "alpha beta".chars().collect();
+            editor.bytes = editor.buffer.iter().map(|ch| ch.len_utf8()).sum();
+            editor.cursor = editor.buffer.len();
+            assert!(
+                editor.apply_modified_arrow(params, b'D'),
+                "{params} is bound to a word motion"
+            );
+            assert_eq!(editor.cursor, 6, "{params} moves back one word");
+            assert!(
+                editor.apply_modified_arrow(params, b'C'),
+                "{params} is bound to a word motion"
+            );
+            assert_eq!(editor.cursor, 10, "{params} moves forward one word");
+        }
+        // An unmodified arrow is not a word motion, and an unknown
+        // modifier is not bound at all.
+        let mut editor = Editor::new(History::load(None));
+        assert!(!editor.apply_modified_arrow("1;2", b'C'), "unbound");
+        assert!(!editor.apply_modified_arrow("", b'C'), "unbound");
+    }
+
+    /// Enter on a directory pick walks into it instead of submitting.
+    ///
+    /// The resolver refuses `@src/` as a directory, so Enter taking
+    /// that pick *and* submitting it handed the operator an error for
+    /// the very name the surface had just recommended. A directory is
+    /// a move: it lands in the line and the line stays open, so the
+    /// next menu is the directory's contents.
+    #[test]
+    fn a_directory_pick_walks_instead_of_submitting() {
+        let root = eve_test_support::scratch::scratch("eve-mention-walk");
+        let path = root.as_path().to_path_buf();
+        std::fs::create_dir_all(path.join("src")).expect("scratch directory");
+        std::fs::write(path.join("src/main.rs"), "fn main() {}\n").expect("scratch file");
+        let context = CompletionContext {
+            cwd: path,
+            ..CompletionContext::default()
+        };
+        let mut editor = Editor::new(History::load(None));
+        editor.width = 80;
+        editor.buffer = "@sr".chars().collect();
+        editor.cursor = editor.buffer.len();
+        editor.bytes = editor.buffer.iter().map(|ch| ch.len_utf8()).sum();
+        editor.suggestion_rows(&context);
+        assert!(
+            editor.accept_menu_pick(),
+            "a directory pick is a move, not an answer"
+        );
+        assert_eq!(editor.text(), "@src/", "the line stands in the directory");
+
+        // A file pick is an answer, and Enter submits it.
+        editor.buffer = "@src/ma".chars().collect();
+        editor.cursor = editor.buffer.len();
+        editor.bytes = editor.buffer.iter().map(|ch| ch.len_utf8()).sum();
+        editor.suggestion_rows(&context);
+        assert!(!editor.accept_menu_pick(), "a file pick is an answer");
+        assert_eq!(editor.text(), "@src/main.rs");
+    }
+
+    /// A mention pick is taken on Enter.
+    ///
+    /// The pick carries its `@`, and the guard that says "a pick that
+    /// does not start with a slash is not a command" would have
+    /// rejected it — so the mention menu was a menu the operator
+    /// could look at and not use.
+    #[test]
+    fn a_mention_pick_is_taken_on_enter() {
+        let root = eve_test_support::scratch::scratch("eve-mention-pick");
+        let path = root.as_path().to_path_buf();
+        let src = path.join("src");
+        std::fs::create_dir_all(&src).expect("scratch src directory");
+        std::fs::write(src.join("main.rs"), "fn main() {}\n").expect("scratch file");
+        let context = CompletionContext {
+            cwd: path,
+            ..CompletionContext::default()
+        };
+        let mut editor = Editor::new(History::load(None));
+        editor.width = 80;
+        editor.buffer = "@src/ma".chars().collect();
+        editor.cursor = editor.buffer.len();
+        editor.bytes = editor.buffer.iter().map(|ch| ch.len_utf8()).sum();
+        // The menu the operator is looking at.
+        let rows = editor.suggestion_rows(&context);
+        assert!(!rows.is_empty(), "the mention menu opened: {rows:?}");
+        editor.accept_menu_pick();
+        assert_eq!(
+            editor.text(),
+            "@src/main.rs",
+            "the pick was taken and keeps its mention marker"
+        );
     }
 
     /// The caret is placed by terminal columns, not by character
@@ -1531,7 +2205,7 @@ mod tests {
     fn login_lines_parse_without_a_key_argument() {
         assert!(matches!(parse_login("/model"), LoginArgs::NotLogin));
         assert!(matches!(parse_login("/loginx"), LoginArgs::NotLogin));
-        assert!(matches!(parse_login("/login"), LoginArgs::Bad(_)));
+        assert!(matches!(parse_login("/login"), LoginArgs::List));
         assert!(matches!(
             parse_login("/login minimax"),
             LoginArgs::Ready(ref provider, None) if provider == "minimax"
@@ -1578,7 +2252,10 @@ mod tests {
         let line = editor
             .read_line(&mut Cursor::new(b"/mo\r"), &mut diagnostics, &editor_ctx())
             .expect("edited line reads");
-        assert_eq!(line, EditedLine::Line("/mo".into()));
+        // Enter took the menu's pick: the list was the operator's
+        // answer, so submitting the bare fragment would have been a
+        // name no command answers to.
+        assert_eq!(line, EditedLine::Line("/model".into()));
         let shown = String::from_utf8(diagnostics).unwrap();
         assert!(
             shown.contains("/model") && shown.contains("/models"),
@@ -1594,6 +2271,74 @@ mod tests {
                 && shown.contains('└'),
             "the menu is a titled block: {shown:?}"
         );
+    }
+
+    /// The menu's pick is what Enter accepts, and the arrows move it.
+    ///
+    /// Typing `/mo` used to show `/model` and then submit `/mo` — a
+    /// name no command answers to, answered with three unrelated
+    /// suggestions. The menu was on screen, so its pick is the
+    /// operator's answer; this pins that the first row is picked by
+    /// default, that Down moves the pick, and that Enter takes it.
+    #[test]
+    fn the_menu_pick_is_moved_by_the_arrows_and_taken_by_enter() {
+        // Down once: the second candidate (`/models`) is picked, and
+        // Enter submits it.
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"/mo\x1b[B\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("/models".into()));
+
+        // The pick wraps: Up from the first row is the last one.
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"/mo\x1b[A\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("/models".into()));
+
+        // The pick is marked on screen, so the operator can see what
+        // Enter would take.
+        let mut editor = Editor::new(History::load(None));
+        let mut diagnostics = Vec::new();
+        let _ = editor
+            .read_line(
+                &mut Cursor::new(b"/mo\x1b[B\r"),
+                &mut diagnostics,
+                &editor_ctx(),
+            )
+            .expect("edited line reads");
+        let shown = String::from_utf8(diagnostics).unwrap();
+        assert!(
+            shown.contains("▸ /models"),
+            "the pick is drawn on the row Enter would take: {shown:?}"
+        );
+    }
+
+    /// A line that is not a bare name keeps what was typed.
+    ///
+    /// The pick completes a *name*, not a sentence: once the operator
+    /// has arguments or a path, Enter submits the line rather than
+    /// rewriting it into the first menu row.
+    #[test]
+    fn enter_submits_a_line_with_arguments_unchanged() {
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"/model gpt\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("/model gpt".into()));
     }
 
     #[test]
@@ -1710,15 +2455,21 @@ mod tests {
     #[test]
     fn editor_ctrl_c_cancels_and_ctrl_d_on_empty_is_eof() {
         let mut editor = Editor::new(History::load(None));
+        let mut diagnostics = Vec::new();
         let line = editor
             .read_line(
                 &mut Cursor::new(b"typed\x03"),
-                &mut Vec::new(),
+                &mut diagnostics,
                 &editor_ctx(),
             )
             .expect("cancel reads");
         assert_eq!(line, EditedLine::Cancelled);
         assert!(editor.buffer.is_empty(), "cancel clears the line");
+        let output = String::from_utf8(diagnostics).expect("terminal output is UTF-8");
+        assert!(
+            output.contains("typed") && output.ends_with("\r\u{1b}[2K^C\r\n"),
+            "cancellation erases the visible draft before showing ^C: {output:?}"
+        );
 
         let mut editor = Editor::new(History::load(None));
         let line = editor

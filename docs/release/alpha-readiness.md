@@ -23,6 +23,14 @@ pre-installed toolchains they invoke.
 - Lockfile v4, hash recorded in each bundle `manifest.json`.
 - Notices cover 200 vendored crates (`THIRD-PARTY-NOTICES`, generated offline).
 
+## Surface update (2026-10-29)
+
+This EVE-51 report predates the fullscreen-TUI retirement. The supported
+human surface is now the line-oriented `eve chat`/bare `eve` loop; `eve exec`
+remains the pipe-safe one-shot path, and `eve tui` is unknown. The terminal
+surface note under Known limits records the earlier run, not the current CLI.
+See `docs/design/plain-cli-v0.md` for the active contract.
+
 ## Gate results (this run)
 
 | Gate | Result |
@@ -67,11 +75,9 @@ any other triple as validated.
   (see `wasm-substrate-v0.md`); the alpha ships the current floor.
 - Debug and release package/smoke channels are both exercised by the
   Linux runner; only the build-machine target is validated.
-- The fullscreen terminal surface needs a terminal on stdin and
-  stdout. A pipe, a redirect, or an explicit `eve chat` keeps the plain
-  line loop, and the frames never reach a redirected stream: the
-  boundary fixture holds that the terminal lives in one module and
-  that the line surface names no terminal crate at all.
+- At the time of this report, the fullscreen terminal surface needed a
+  terminal on stdin and stdout. That surface has since been retired; see
+  the dated surface update above for the current line-CLI contract.
 
 ## Blocking issues
 

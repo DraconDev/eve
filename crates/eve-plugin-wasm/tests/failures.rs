@@ -149,6 +149,8 @@ fn memory_cap_enforced() {
 fn cancel_without_inflight_call_is_noop() {
     let host = open(&["echo"], WasmLimits::default());
     let guest = host.spawn().expect("instantiates");
+    let canceller = guest.canceller();
+    assert!(!canceller.try_cancel(), "idle cancellation is not fired");
     guest.cancel();
     guest.cancel();
     guest.cancel();
@@ -159,6 +161,7 @@ fn cancel_without_inflight_call_is_noop() {
             .expect("post-cancel call works"),
         b"fresh".to_vec()
     );
+    assert!(!canceller.try_cancel(), "a completed call is not in flight");
     guest.cancel();
     assert_eq!(
         guest
@@ -166,6 +169,7 @@ fn cancel_without_inflight_call_is_noop() {
             .expect("call after cancel works"),
         b"again".to_vec()
     );
+    assert!(!canceller.try_cancel(), "the next completed call is idle");
 }
 
 /// Cancellation broadcast: a supervisor hammering `cancel_all`
@@ -195,38 +199,48 @@ fn cancel_all_broadcast_traps_inflight() {
     });
 }
 
-/// Regression guard for the default-limits cancellation contract.
+/// Regression guard for the default epoch-cancellation contract.
 ///
-/// The previous shipped default was `epoch_ticks: 1 << 20`, while
-/// the only thing that advances the engine epoch is
-/// `cancel`/`cancel_all`, each bumping by exactly one. A single
-/// cancel therefore could not reach a deadline `1 << 20` ticks
-/// away, and the only thing that ever trapped an infinite-loop
-/// guest was the fuel budget. The default is now `epoch_ticks: 1`,
-/// so a single bump crosses the deadline at the next epoch
-/// checkable point (a wasm function-call boundary or loop
-/// back-edge) and the call returns `WasmError::Cancelled`.
-///
-/// The worker loops the cancel to absorb the pre-entry race (a
-/// cancel that fires before `call` arms the deadline leaves the
-/// call one bump away from trapping; the next cancel closes it).
-/// With `epoch_ticks: 1` the loop runs at most a handful of
-/// times — the regression it guards against is the previous
-/// `1 << 20`, where the loop would never converge and the call
-/// would block until `fuel_per_call` was exhausted.
+/// The default epoch deadline is one tick, so one cancellation
+/// accepted while the call is in flight must interrupt it. The
+/// previous test hammered cancellation from a worker while also
+/// relying on the default finite fuel budget; under scheduler
+/// contention the worker could miss the whole budget and report
+/// `FuelExhausted` instead. `try_cancel` makes the test wait for an
+/// accepted in-flight request, and a larger finite fuel budget keeps
+/// a broken deadline bounded without racing normal scheduling.
 #[test]
-fn cancel_all_traps_inflight_at_default_limits() {
-    let host = open(&["block"], WasmLimits::default());
-    let mut guest = host.spawn().expect("instantiates");
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+fn one_cancel_traps_inflight_with_default_epoch() {
+    let defaults = WasmLimits::default();
+    assert_eq!(defaults.epoch_ticks, 1, "the default is one cancel away");
+    let limits = WasmLimits {
+        fuel_per_call: 1 << 30,
+        ..defaults
+    };
+    let host = open(&["block"], limits);
+    let guest = host.spawn().expect("instantiates");
+    let canceller = guest.canceller();
+    assert!(!canceller.try_cancel(), "the idle guest is not cancelled");
+
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                host.cancel_all();
-            }
+        let call = scope.spawn(move || {
+            let mut guest = guest;
+            guest.call("block", b"")
         });
-        let outcome = guest.call("block", b"");
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let sent = loop {
+            if canceller.try_cancel() {
+                break true;
+            }
+            if call.is_finished() {
+                break false;
+            }
+            std::thread::yield_now();
+        };
+        let outcome = call.join().expect("guest call thread does not panic");
+        assert!(
+            sent,
+            "the call ended before a cancellation was accepted: {outcome:?}"
+        );
         assert_eq!(outcome.unwrap_err(), WasmError::Cancelled);
     });
 }

@@ -1,12 +1,11 @@
 # Eve implementation backlog
 
-> **Current implementation note:** rows that mention the terminal surface
-> are historical planning records. That surface is supported and is what
-> `eve tui` opens; current frontend acceptance is
-> terminal/headless projection and durable replay. (Rows that name a
-> web/RPC surface below are historical: the workbench was retired on
-> 2026-Q? per `docs/design/web-retirement.md`; the headless/terminal
-> half of each gate survives.)
+> **Current implementation note:** this backlog is a historical planning
+> record. The fullscreen TUI and web workbench are retired; `eve chat` and
+> bare `eve` use the line CLI, and `eve exec` is the one-shot headless path.
+> Old terminal/web acceptance rows are not active gates. See
+> `docs/design/plain-cli-v0.md` and `docs/development.md` for current
+> behavior and verification.
 
 Status: execution roadmap for the 51 queued EVE items, 2026-09-17. This document is planning, not evidence that the implementation gates have passed. EVE-01 changes documentation only.
 
@@ -64,7 +63,7 @@ Every dependency is an EVE identifier. Milestone labels describe where the item'
 | EVE-18 | Public tool registry and approval policy | EVE-17 | M0 | Denial and unavailable approval prevent dispatch |
 | EVE-19 | Fake-provider core agent loop | EVE-18 | M0 | Deterministic turn/tool/cancel/restart behaviors |
 | EVE-20 | Library-independent frontend host contract | EVE-19 | M0 | Headless reference consumer and capabilities |
-| EVE-21 | Terminal interface (shipped; historical planning row) | EVE-20 | M0 (shipped) | Superseded by terminal/headless projection gates (the "web" half retired with the workbench) |
+| EVE-21 | Fullscreen terminal interface (shipped, then retired) | EVE-20 | M0 (historical) | Source archived; the frontend-v2 `tui` tag remains compatibility-only, and the line CLI contract is in `plain-cli-v0.md` |
 | EVE-22 | M0 integrated exit gate | EVE-21 | M0 exit | All M0 (a–l) and quality gates pass |
 | EVE-23 | Filesystem subprocess plugin | EVE-22 | M1 | Temporary-workspace edits, conflicts, paths and limits |
 | EVE-24 | Shell subprocess plugin | EVE-23 | M1 | Harmless command, exit, saturation and cancellation tests |

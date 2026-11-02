@@ -831,10 +831,8 @@ fn run_status_follow(plan: &Plan) -> i32 {
 /// wrote, so the table updates where it is instead of scrolling past.
 ///
 /// The sequences are written out rather than taken from a terminal
-/// crate: the terminal *crate* belongs to the fullscreen driver, and a
-/// shell view is not that driver. The line surface paints the
-/// completion menu the same way, for the same reason — a surface that
-/// owns a few rows of the terminal owns those two sequences.
+/// crate: the dependency belonged to the retired fullscreen driver, and
+/// the active shell/line views need only these two cursor operations.
 fn paint_viewport(view: &str, terminal: bool, painted: &mut usize) {
     if !terminal {
         println!("{view}");

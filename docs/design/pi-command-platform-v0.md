@@ -1,22 +1,23 @@
 # CLI + web command platform v0
 
-Status: partially retired 2026-Q?. The local web workbench it described
-was removed per `docs/design/web-retirement.md`; this document remains as
-the historical record of the command vocabulary it specified. The CLI/
-terminal portions survive; the web-specific sections are historical.
+Status: historical design snapshot. Both the local web workbench and
+fullscreen terminal client are retired. The supported interaction is the
+line CLI (`eve chat` or bare `eve`) plus pipe-safe `eve exec`; use
+`docs/design/plain-cli-v0.md` for its contract and active tests for
+registry behavior. Terminal and web/RPC interaction language below is
+historical, not a claim of a shipped surface.
 
 ## Status and scope
 
-This document is the contract for Eve's command-first local harness.
-Eve supported a plain CLI, a localhost web workbench, and the terminal
-surface. The workbench is retired (see `docs/design/web-retirement.md`);
-the CLI and terminal surfaces survive. `eve tui` opens
-the terminal one; a bare `eve` is the plain CLI. The shared runtime is the existing typed command
-registry, `ChatSession`,
-durable `AgentLoop`, journal/replay path, approval policy, ABI-v0 plugin
-catalog, supervisor, and executor. It does not introduce a second agent
-runtime, a second plugin protocol, a frontend-owned dispatcher, or a
-hosted plugin service.
+This document recorded the command-first local harness design. Eve's
+current human surface is the line CLI; the web workbench and fullscreen
+terminal surface it originally described are retired. `eve chat` and a
+bare `eve` run the same prompt loop, while `eve exec` is pipe-safe and
+one-shot. The shared runtime remains the existing typed command
+registry, `ChatSession`, durable `AgentLoop`, journal/replay path,
+approval policy, ABI-v0 plugin catalog, supervisor, and executor. The
+runtime has not forked into a second agent, plugin protocol, or
+frontend-owned dispatcher.
 
 The implementation is original and offline-first. Interaction patterns
 from Pi, DeepSeek Harness, Codex, and xAI/Grok are conceptual references
@@ -142,29 +143,15 @@ the code remains the final syntax authority.
 | `model` | provider | session | — | `[id]` | builtin | no |
 | `skills` | loadout | argv | — | `<list|install|run>` | builtin | no |
 
-**The surface column was wrong for `chat`, and the table still omits
-built-ins.** It listed `chat` as resolving on both surfaces; the registry
-marks it argv-only — `chat` is no longer a surface of its own and
-survives only as an argv compatibility shim, refusing and naming the
-surfaces that replaced it (`eve chat` points at `eve tui` and
-`eve exec`; the retired `eve web` is no longer reachable) — so a chat typed
-inside a session has nothing to run. More
-importantly the *direction* that
-costs an operator a command was silent: both resolvers filter on the
-surface, so marking `/resume` or `/exec` session-only would remove them
-from the shell with no existing test turning red, while the reverse
-(everything marked session-only) would fail loudly in the in-session
-fixtures. All three buckets are now pinned from the registry —
-`exec`, `fanout`, `help` and `resume` on both; seventeen argv-only; the
-rest session-only
-(`the_surface_column_splits_the_way_the_registry_says`; the buckets are
-read from the registry rather than the rendered listing, because the
-listing groups and wraps text and a rendering change should not break a
-claim about which commands exist where). Six built-ins the registry
-carries still have no row here: `eval`, `goals`, `queue`, `web` and
-`worker`, plus `chat` itself being a shell-only remnant — recorded rather
-than papered over, because enumerating them is a table edit this
-fixture does not need.
+**Historical surface analysis (not current behavior).** This table and
+its test names record the earlier CLI/web/TUI taxonomy. At that point,
+`chat` was treated as an argv compatibility shim and `eve chat` pointed
+to the then-shipped fullscreen `eve tui`; both claims are superseded by
+the line-first cut. Today, `eve chat` and bare `eve` enter the same line
+prompt loop, and `eve tui` is refused as an unknown command. The active
+contract and negative controls are documented in
+`docs/design/plain-cli-v0.md` and `crates/eve-cli/tests/`. The registry's
+current count is gated separately against the comparison document.
 
 The trust column is equally load-bearing and was pinned the same way:
 the listing fixture checked only that every entry carries a `trust=`

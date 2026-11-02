@@ -1431,3 +1431,37 @@ fn destructive_gate_pins_classified_names_under_allow() {
     let policy = ApprovalPolicy::new(PolicyRule::Ask).with_destructive_gate(true);
     assert_eq!(policy.rule_for("git/push"), PolicyRule::Ask);
 }
+
+#[test]
+fn exact_hard_denies_outrank_per_tool_allow_and_session_grants() {
+    let mut gate = ApprovalGate::new(
+        catalog(),
+        ApprovalPolicy::new(PolicyRule::Allow)
+            .with_rule("tool/write".to_string(), PolicyRule::Allow),
+    );
+    gate.add_hard_denies(vec!["tool/write".to_string()]);
+    gate.restore_session_approvals(vec!["tool/write".to_string()]);
+
+    assert_eq!(gate.rule_for("tool/write"), PolicyRule::Deny);
+    assert_eq!(
+        gate.check("tool/write", br#"{"path":"file"}"#),
+        Err(ApprovalError::Denied {
+            tool: "tool/write".to_string(),
+            decision: ApprovalDecision::DeniedByHardDeny,
+            reason: "tool is in the hard-deny set".to_string(),
+        })
+    );
+    assert_eq!(
+        decisions(&gate),
+        vec![ApprovalDecision::DeniedByHardDeny],
+        "the hard denial is recorded before any session approval can grant"
+    );
+
+    let mut literal = ApprovalGate::new(catalog(), ApprovalPolicy::new(PolicyRule::Allow));
+    literal.add_hard_denies(vec!["tool/*".to_string()]);
+    assert_eq!(literal.rule_for("tool/write"), PolicyRule::Allow);
+    assert!(
+        literal.check("tool/write", br#"{"path":"file"}"#).is_ok(),
+        "glob characters are matched literally, not expanded"
+    );
+}
