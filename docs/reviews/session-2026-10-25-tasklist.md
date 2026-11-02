@@ -21,13 +21,12 @@ Work products: `/tmp/session-audit-01a19a36/` (`full.txt`, `chunks/`,
 
 ## P0 — genuinely remaining work
 
-- [ ] Land the 187-file uncommitted state: review the staged TUI cut
-  (`crates/eve-tui` → `archive/tui/retirement-20261029/`) plus the
-  unstaged remainder, then commit as one or a few coherent commits.
-- [ ] Re-run `bash scripts/verify.sh` and `bash scripts/test-gates.sh`
-  green on the landed state within the 600 s cap (last session state:
-  7 gates PASS + 21 negative cases; suite margin was tight at ~569 s
-  warm under load — needs headroom).
+- [x] Land the 187-file uncommitted state — done as `d158be8a`
+  (193 files; TUI cut + remainder in one landing commit).
+- [x] `bash scripts/verify.sh` and `bash scripts/test-gates.sh` green
+  on the landed state (7 gates PASS + 21 negative cases; first run
+  hit the known eve-fanout handoff-lock flake, clean on retry).
+  Suite margin under load stays tight — headroom still wanted.
 - [ ] Defect 7: compaction's own provider call is not journalled as
   usage (see `docs/reviews/kilo-free-model-extensive.md:407`).
   Recorded with repro, needs an interface-level fix.
