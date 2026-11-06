@@ -227,6 +227,40 @@ The runtime does not silently retry work, execute plugin
 files, or write a second journal: hosts remain responsible for durable task
 records if they need replay beyond the session hook observation.
 
+## Host dispatch (shipped)
+
+The CLI subscribes hooks from the user config: `hooks.<name> =
+permission|advisory|observer`, one key per subscription, file order is
+chain order. The project layer never subscribes — a repo config can
+neither arm a veto over the operator's session nor attach an observer
+to it — though its `hooks.*` keys still validate as known so strictness
+is kept. A registry-invalid name is an unknown key at load (loud, with
+the line named); a bad class is an invalid value naming the value
+(`hooks_parse_from_the_user_layer_in_file_order`,
+`hooks_reject_bad_classes`,
+`hooks_reject_registry_invalid_names_at_load`,
+`hooks_ignore_the_project_layer`).
+
+Every loop open preflights the subscriptions against the loadout's
+committed registry: each name must hold a contribution of the declared
+class, or the open refuses with the registry's own reason before the
+first turn. Each tool call then builds a per-call chain through the
+loadout's supervisor — the lock drops before the dispatch arms run, so
+a plugin tool call never deadlocks on the hook's own lock — and
+`pre_tool` answers before any arm: allow runs the effect with a
+fail-open `post_tool` after, deny fails the call with `hook denied:
+<reason>`, journalled verbatim into the settle. The hook's verdict text
+is the settle's authorship, durable in the export
+(`a_configured_hook_answers_a_tool_call`: an installed gatekeeper
+plugin denies `fs/read`, the run fails the turn like any refused call,
+and the `CallSettled` payload carries `veto-by-gate-hook`). Advisory
+notes used to drain nowhere — `Allow { .. }` discarded them and
+`post_tool`'s return went unread — so a hook's note reached
+nobody. They now print as one-line stderr notices at the executor
+boundary; they still are not journaled and still never change
+admission. `eve-tasks` stays library-only: no CLI
+surface dispatches background tasks.
+
 ## Failure and non-goals
 
 - Hook lifecycle delivery is fail-open for advisory hooks and best-effort for

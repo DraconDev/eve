@@ -180,6 +180,11 @@ fn parse_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
                     Some(b'u') => {
                         *pos += 1;
                         out.push(parse_unit(bytes, pos)?);
+                        // parse_unit already advanced past the four
+                        // hex digits (twice for a surrogate pair), so
+                        // the shared `*pos += 1` below must not run:
+                        // it ate the character after every \u escape.
+                        *pos -= 1;
                     }
                     _ => return Err("malformed hook frame: escape".to_string()),
                 };
@@ -581,6 +586,35 @@ pub fn parse_calls(input: &[u8]) -> Result<(u64, u64, u64), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `\u` escape must not eat the character after it.
+    ///
+    /// The escape arm used to advance once more than the hex digits
+    /// consumed: `parse_unit` moved past the four digits, and the
+    /// shared increment then skipped a fifth byte. `\u0041B` read as
+    /// `A` (the `B` vanished), and a surrogate pair ate the char
+    /// after its second unit. Both now round-trip exactly.
+    #[test]
+    fn unicode_escapes_do_not_eat_the_next_character() {
+        assert_eq!(
+            parse_pre_reply(b"{\"verdict\":\"allow\",\"note\":\"a\\u0041b\"}"),
+            Ok(PreVerdict::Allow {
+                note: Some("aAb".to_string())
+            })
+        );
+        assert_eq!(
+            parse_pre_reply(b"{\"verdict\":\"allow\",\"note\":\"\\u00e9xy\"}"),
+            Ok(PreVerdict::Allow {
+                note: Some("\u{e9}xy".to_string())
+            })
+        );
+        assert_eq!(
+            parse_pre_reply(b"{\"verdict\":\"allow\",\"note\":\"\\ud83d\\ude00z\"}"),
+            Ok(PreVerdict::Allow {
+                note: Some("\u{1f600}z".to_string())
+            })
+        );
+    }
 
     #[test]
     fn pre_reply_shapes() {

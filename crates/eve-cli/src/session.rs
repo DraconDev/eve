@@ -14,7 +14,8 @@ use eve_frontend::view::{
     StartBlock, StatusSnapshot, StripState, ToolStatus,
 };
 use eve_loop::{
-    AgentLoop, CallUsage, LoopConfig, ProviderEvent, RunOutcome, SessionPhase, USER_NOTE_SCHEMA,
+    AgentLoop, CallUsage, CompactPolicy, LoopConfig, ProviderEvent, RunOutcome, SessionPhase,
+    TurnMarker, USER_NOTE_SCHEMA,
 };
 use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
 use eve_plugin_api::registry::{Activator, Disposable};
@@ -154,6 +155,9 @@ const PROJECT_DOC_TOTAL_MAX: usize = eve_config::discover::DOC_TOTAL_MAX;
 /// into "parked nothing" and the first's cleanup deletes the second's
 /// live park underneath it.
 static RESTORE_PARK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// UI-outbox request ids: unique per request on this machine, so a
+/// supervisor watching the outbox can answer a question by id.
+static UI_REQUEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// One loaded project doc: bytes plus the freshness key
 /// (`len` + `mtime`) the per-submit reload compares. Read through
 /// the canonical `eve_config::discover` reader so the session can
@@ -502,6 +506,10 @@ pub(crate) struct ChatExecutor {
     loadout: Option<ActiveLoadout>,
     mcp: SharedMcp,
     share: SharedShare,
+    /// Hook subscriptions in chain order, preflighted at loop open.
+    /// Empty is the off state: admission falls through to the
+    /// dispatch arms with no chain built and no lock taken.
+    hooks: Vec<(String, eve_hooks::HookClass)>,
 }
 
 impl eve_loop::ToolExecutor for ChatExecutor {
@@ -588,8 +596,98 @@ impl ChatExecutor {
         outcome
     }
 
-    /// The call's own work: every arm, and no record of it.
+    /// The call's own work: hook admission, every dispatch arm, hook
+    /// post — and no record of it (the caller journals the settle).
     fn run_call_inner(
+        &mut self,
+        name: &str,
+        args: &[u8],
+        live: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<u8>, eve_loop::ToolError> {
+        if !self.hooks.is_empty() {
+            self.hook_pre_tool(name, args)?;
+        }
+        let outcome = self.run_call_effect(name, args, live);
+        if !self.hooks.is_empty() {
+            self.hook_post_tool(name, &outcome);
+        }
+        outcome
+    }
+
+    /// Permission interposition before the dispatch arms: a deny
+    /// fails the call with the hook's own verdict text, which the
+    /// loop settles into the journal verbatim — the hook's
+    /// authorship, durable. A chain that no longer builds (or a
+    /// supervisor that no longer answers) fails closed with its own
+    /// named reason: preflight passed at open, so this arm is a
+    /// backstop, not a path.
+    fn hook_pre_tool(&mut self, name: &str, args: &[u8]) -> Result<(), eve_loop::ToolError> {
+        let Some(active) = self.loadout.as_ref() else {
+            return Err(eve_loop::ToolError::Failed(
+                b"hooks configured but no loadout is active".to_vec(),
+            ));
+        };
+        let handle = active.supervisor_handle();
+        let mut supervisor = handle
+            .lock()
+            .map_err(|_| eve_loop::ToolError::Failed(b"hook supervisor lock poisoned".to_vec()))?;
+        let mut chain = eve_hooks::HookChain::build(
+            &mut supervisor,
+            active.registry(),
+            &self.hooks,
+            eve_hooks::HookConfig::default(),
+        )
+        .map_err(|error| {
+            eve_loop::ToolError::Failed(format!("hook chain refused: {error}").into_bytes())
+        })?;
+        // The lock drops with the chain, before the dispatch arms
+        // run: a plugin tool call takes the same lock, and holding
+        // it across the effect would deadlock.
+        match chain.pre_tool(name, args) {
+            eve_hooks::PreDecision::Allow { notes } => {
+                // Advisory notes are operator text: surface them as
+                // one-line stderr notices (bounded to the hook text
+                // cap) instead of draining them nowhere. Admission
+                // is untouched — the call runs exactly as before.
+                for note in notes {
+                    eprintln!("hook note from {}: {}", note.hook, note.note);
+                }
+                Ok(())
+            }
+            eve_hooks::PreDecision::Deny { reason } => Err(eve_loop::ToolError::Failed(
+                format!("hook denied: {reason}").into_bytes(),
+            )),
+        }
+    }
+
+    /// Advisory post after the dispatch arms: fail-open, result
+    /// untouched. Post-tool advisory notes surface as one-line
+    /// stderr notices, like pre-tool notes: they are operator
+    /// text, and silence would lose them.
+    fn hook_post_tool(&mut self, name: &str, outcome: &Result<Vec<u8>, eve_loop::ToolError>) {
+        let Some(active) = self.loadout.as_ref() else {
+            return;
+        };
+        let handle = active.supervisor_handle();
+        let Ok(mut supervisor) = handle.lock() else {
+            return;
+        };
+        let Ok(mut chain) = eve_hooks::HookChain::build(
+            &mut supervisor,
+            active.registry(),
+            &self.hooks,
+            eve_hooks::HookConfig::default(),
+        ) else {
+            return;
+        };
+        let output = outcome.as_ref().map(Vec::as_slice).unwrap_or(&[]);
+        for note in chain.post_tool(name, outcome.is_ok(), output) {
+            eprintln!("hook note from {}: {}", note.hook, note.note);
+        }
+    }
+
+    /// The call's own work: every arm, and no record of it.
+    fn run_call_effect(
         &mut self,
         name: &str,
         args: &[u8],
@@ -855,6 +953,7 @@ fn share_catalog_for(
         let contributions: Vec<eve_plugin_api::registry::Contribution> = group
             .iter()
             .map(|entry| eve_plugin_api::registry::Contribution {
+                models: Vec::new(),
                 kind: eve_plugin_api::registry::ContributionKind::Tool,
                 name: entry.descriptor.name.clone(),
             })
@@ -919,10 +1018,12 @@ fn chat_catalog() -> eve_plugin_api::approval::ToolCatalog {
             id,
             vec![
                 Contribution {
+                    models: Vec::new(),
                     kind: ContributionKind::Tool,
                     name: SHELL_TOOL.to_string(),
                 },
                 Contribution {
+                    models: Vec::new(),
                     kind: ContributionKind::Tool,
                     name: EDIT_TOOL.to_string(),
                 },
@@ -1295,6 +1396,10 @@ pub(crate) enum LiveSource {
     /// A provider plugin: the request goes to the plugin, which
     /// writes it in its own shape and puts it on its own wire.
     Plugin(crate::plugin_provider::PluginProvider),
+    /// A virtual selection awaiting routing. Never streamed: the
+    /// turn sites resolve it to a physical source first, and the
+    /// stream arm fails closed if one ever forgets.
+    Virtual,
 }
 
 impl TurnSource for LiveSource {
@@ -1307,6 +1412,10 @@ impl TurnSource for LiveSource {
         match self {
             LiveSource::Http(adapter) => adapter.stream(request, cancel, on_event),
             LiveSource::Plugin(provider) => provider.stream(request, cancel, on_event),
+            LiveSource::Virtual => Err(eve_provider::ProviderError::Transport(
+                "a virtual selection reached the stream unresolved (internal error: route first)"
+                    .to_string(),
+            )),
         }
     }
 }
@@ -1420,6 +1529,20 @@ pub(crate) struct FollowupChain {
     provider: String,
     /// Model id as sent (one line never switches models).
     model: String,
+    /// Virtual selection that routed round 0, when routed: the
+    /// chain stays on the seeded landing while the selection
+    /// still names it, and ends when the selection moves.
+    via: Option<String>,
+}
+
+/// The last `/find` search: its hits in journal order and the
+/// stepping caret. Session memory only. The query itself is not
+/// kept — the report already printed it, and stepping walks hits,
+/// never re-searches.
+#[derive(Debug, Clone)]
+struct FindState {
+    hits: Vec<crate::find::FindHit>,
+    index: usize,
 }
 
 /// View-vs-journal divergence over assistant text, in order, as
@@ -1479,6 +1602,134 @@ fn snapshot_journals(root: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>, S
         files.extend(snapshot_journal(root, dir)?);
     }
     Ok(files)
+}
+
+/// Copies the journals plus the assets store into a fresh directory,
+/// returning the file count. `*.lock` sidecars and subdirectories
+/// stay behind; so does everything else in the root (inboxes,
+/// checkpoints, scratch). On any failure the partial target is
+/// removed, so the caller never keeps a torn copy.
+fn clone_session_root(root: &std::path::Path, target: &std::path::Path) -> Result<usize, String> {
+    let cloned = (|| -> Result<usize, std::io::Error> {
+        std::fs::create_dir_all(target)?;
+        let mut files = 0;
+        for dir in JOURNAL_DIRS.into_iter().chain(["assets"]) {
+            files += copy_flat_dir(&root.join(dir), &target.join(dir))?;
+        }
+        Ok(files)
+    })();
+    match cloned {
+        Ok(files) => Ok(files),
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(target);
+            Err(format!("clone failed: {error}"))
+        }
+    }
+}
+
+/// Copies one directory's files into a fresh directory, returning
+/// the file count. A missing source is an empty copy, not an
+/// error; subdirectories and `*.lock` sidecars stay behind.
+fn copy_flat_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<usize, std::io::Error> {
+    let entries = match std::fs::read_dir(src) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    std::fs::create_dir_all(dst)?;
+    let mut files = 0;
+    for entry in entries {
+        let path = entry?.path();
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if path.is_dir() {
+            continue;
+        }
+        if name.to_string_lossy().ends_with(".lock") {
+            continue;
+        }
+        std::fs::copy(&path, dst.join(name))?;
+        files += 1;
+    }
+    Ok(files)
+}
+
+/// Extracts the session path up to `upto` into a fresh root:
+/// every journal frame at or before the marker, replayed
+/// lock-free from the live source and appended verbatim into a
+/// fresh writer, plus the assets store. The goal ledger stays
+/// behind — it claims work the extracted transcript no longer
+/// holds. `None` carries the whole journal. On any failure the
+/// partial target is removed, so the caller never keeps a torn
+/// copy. Returns the frame count carried.
+fn fork_session_path(
+    root: &std::path::Path,
+    target: &std::path::Path,
+    session: &eve_core::SessionId,
+    upto: Option<eve_core::Sequence>,
+) -> Result<usize, String> {
+    let forked = (|| -> Result<usize, String> {
+        std::fs::create_dir_all(target).map_err(|error| format!("fork-to failed: {error}"))?;
+        let segdir = target.join("segments");
+        std::fs::create_dir_all(&segdir).map_err(|error| format!("fork-to failed: {error}"))?;
+        let (mut writer, _notice) =
+            eve_core::segments::LockedSegmentWriter::create_or_recover_with_quota(
+                &segdir,
+                session.clone(),
+                eve_core::writer::WriteMode::Strict,
+                eve_core::segments::SegmentConfig {
+                    max_segment_bytes: 1 << 20,
+                },
+                eve_core::quota::QuotaConfig {
+                    budget_bytes: 1 << 26,
+                },
+            )
+            .map_err(|error| format!("fork-to failed: {error:?}"))?;
+        let mut frames = 0usize;
+        let mut append_error: Option<eve_core::writer::WriterError> = None;
+        // Dense journal order: the first frame past the marker ends
+        // the walk, so the copy holds exactly the path prefix. An
+        // append failure stops the walk too, and fails the fork
+        // after it — a silent truncation would be a torn copy.
+        eve_core::segments::replay_session_dir(&root.join("segments"), session, |item| {
+            let eve_core::journal::ReplayItem::Record(record) = item else {
+                return true;
+            };
+            let sequence = record.event().sequence;
+            if upto.is_some_and(|marker| sequence > marker) {
+                return false;
+            }
+            match writer.append(record.raw_bytes()) {
+                Ok(_) => {
+                    frames += 1;
+                    true
+                }
+                Err(error) => {
+                    append_error = Some(error);
+                    false
+                }
+            }
+        })
+        .map_err(|error| format!("fork-to failed: {error:?}"))?;
+        if let Some(error) = append_error {
+            return Err(format!("fork-to failed: {error:?}"));
+        }
+        writer
+            .commit()
+            .map_err(|error| format!("fork-to failed: {error:?}"))?;
+        drop(writer);
+        copy_flat_dir(&root.join("assets"), &target.join("assets"))
+            .map_err(|error| format!("fork-to failed: {error}"))?;
+        Ok(frames)
+    })();
+    match forked {
+        Ok(frames) => Ok(frames),
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(target);
+            Err(error)
+        }
+    }
 }
 
 fn snapshot_journal(root: &std::path::Path, dir: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -2378,6 +2629,11 @@ impl ChatSession {
         &self.root
     }
 
+    /// The live session's id, for addressing supervisor channels.
+    pub(crate) fn session_id(&self) -> eve_core::SessionId {
+        self.agent_loop.session_id().clone()
+    }
+
     /// Snapshot everything one Tab press in the interactive prompt
     /// loop may offer. Built per press rather than cached at open:
     /// a `/model` switch, a new `/checkpoint`, or a trust change on
@@ -2393,7 +2649,7 @@ impl ChatSession {
 
     pub(crate) fn completion_context(&mut self) -> crate::complete::CompletionContext {
         // Every candidate carries one line about itself, because a
-        // popup that lists nineteen providers with no word about them
+        // popup that lists twenty providers with no word about them
         // is a list the operator has to decode. The registry's
         // summary says what a command does; the login state says
         // which provider is ready; the provider name says which
@@ -3045,6 +3301,7 @@ impl ChatSession {
             self.view.show_error(line);
         }
         for command in poll.taken {
+            let before = self.view.lines().len();
             let outcome = self.run_one_command(&command.line, draw, pump);
             if let Err(error) =
                 self.agent_loop
@@ -3053,6 +3310,7 @@ impl ChatSession {
                 self.view
                     .show_error(&format!("command receipt not journaled: {error}"));
             }
+            self.append_command_reply(&command.token, outcome, before);
         }
     }
 
@@ -3067,6 +3325,25 @@ impl ChatSession {
         draw: &mut dyn FnMut(&ChatView),
         pump: &mut dyn TurnPump,
     ) -> &'static str {
+        // The one line outside the registry: the `!` shell escape.
+        // It runs through the same gate a typed escape goes
+        // through — sandbox first, then the approval policy, wall
+        // clock and output capped — because it *is* a typed
+        // escape, sent from another shell. Under an Ask policy the
+        // prompt parks with nobody to answer it, exactly as a
+        // typed escape parks when the operator walks away.
+        if let Some(command) = command_line(line).strip_prefix('!') {
+            if command.trim().is_empty() {
+                self.view
+                    .show_error("empty escape: `!command` runs a shell command");
+                return "refused";
+            }
+            if !self.journal_turn_prompt(line) {
+                return "refused";
+            }
+            self.submit_shell(line, command, draw, pump);
+            return "ran";
+        }
         let invocation = match self.commands.resolve_session(line) {
             Ok(invocation) => invocation,
             Err(error) => {
@@ -3095,6 +3372,94 @@ impl ChatSession {
         }
         self.run_slash_with_pump(line, draw, pump);
         "ran"
+    }
+
+    /// Answers one command for its supervisor: appends the outcome
+    /// plus what the command painted (the view lines it added, the
+    /// call results those rows settled, and the banner it set, if
+    /// any) to the reply file under the command's token. The journal
+    /// stays the receipt of what ran; the reply is what the
+    /// supervisor reads back. A report that would overflow the
+    /// channel is truncated with its marker — the outcome line is
+    /// never cut.
+    fn append_command_reply(&mut self, token: &str, outcome: &str, before: usize) {
+        let mut report = String::new();
+        if let Some(banner) = self.view.banner() {
+            let text = match banner {
+                Banner::Error(text) | Banner::Cancelled(text) => text,
+            };
+            report.push_str(text);
+        }
+        let rows = self.view.lines().len();
+        for line in self.view.lines().iter().skip(before) {
+            if !report.is_empty() {
+                report.push('\n');
+            }
+            report.push_str(&line.text);
+        }
+        // Call output lives in the row, not the line: a `!` escape
+        // whose stdout never reached the report would answer
+        // nothing.
+        for row in before..rows {
+            if let Some(result) = self.view.result_text_at(row) {
+                if !report.is_empty() {
+                    report.push('\n');
+                }
+                report.push_str(result);
+            }
+        }
+        let mut text = format!("{outcome}\n{report}");
+        if text.len() > eve_core::inbox::MAX_MESSAGE_BYTES {
+            const MARKER: &str = "\n…[truncated]";
+            let mut end = eve_core::inbox::MAX_MESSAGE_BYTES - MARKER.len();
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str(MARKER);
+        }
+        let path = self.root.join(eve_core::inbox::REPLY_FILE);
+        let session = self.agent_loop.session_id().as_str().to_string();
+        if let Err(error) = eve_core::inbox::append_reply(
+            &path,
+            &eve_core::inbox::InboxMessage {
+                token: token.to_string(),
+                session,
+                text,
+            },
+        ) {
+            self.view
+                .show_error(&format!("command reply not written: {error}"));
+        }
+    }
+
+    /// Publishes one UI request — a parked question or a tapped
+    /// notice — to the outbox for the watching supervisor, and
+    /// returns its id. A write failure is said out loud and yields
+    /// no id: a question the supervisor cannot see is a question
+    /// that was never asked.
+    fn publish_ui(&mut self, method: &str, body: &str) -> Option<String> {
+        let id = format!(
+            "q-{}-{}-{}",
+            now_ms(),
+            std::process::id(),
+            UI_REQUEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let path = self.root.join(eve_core::inbox::UI_FILE);
+        let session = self.agent_loop.session_id().as_str().to_string();
+        if let Err(error) = eve_core::inbox::append_ui(
+            &path,
+            &eve_core::inbox::InboxMessage {
+                token: id.clone(),
+                session,
+                text: format!("{method}\n{body}"),
+            },
+        ) {
+            self.view
+                .show_error(&format!("ui request not published: {error}"));
+            return None;
+        }
+        Some(id)
     }
 
     /// Hands the queued messages to the running turn.
@@ -3144,6 +3509,7 @@ impl ChatSession {
                     content: text.clone(),
                     tool_call_id: None,
                     tool_calls: Vec::new(),
+                    images: Vec::new(),
                 });
             }
             self.view.push_user(text);
@@ -3178,6 +3544,7 @@ impl ChatSession {
                     content: message.text.clone(),
                     tool_call_id: None,
                     tool_calls: Vec::new(),
+                    images: Vec::new(),
                 });
             }
             self.view.push_user(&message.text);
@@ -3343,6 +3710,17 @@ impl ChatSession {
             .as_ref()
             .map(|live| (live.name.clone(), live.model.clone()))
             .unwrap_or_else(|| ("echo".to_string(), "local".to_string()));
+        // A routed landing reads beside the selection, Pi-footer
+        // style (`virtual/auto → ra/ma`); direct turns cleared
+        // `routed` at resolve, so only a virtual selection lands
+        // here.
+        let (provider, model) = match (provider.as_str(), &self.routed) {
+            ("virtual", Some((landed_provider, landed_model))) => (
+                "virtual".to_string(),
+                format!("{model} → {landed_provider}/{landed_model}"),
+            ),
+            _ => (provider, model),
+        };
         let trust = match self.trust {
             Some(eve_config::trust::Trust::Always) => "trusted",
             Some(eve_config::trust::Trust::Never) => "untrusted",
@@ -3365,6 +3743,11 @@ impl ChatSession {
             ),
             provider,
             model,
+            thinking: if self.thinking == eve_provider::ThinkingLevel::Off {
+                String::new()
+            } else {
+                self.thinking.to_string()
+            },
             trust: trust.to_string(),
             policy: policy.to_string(),
             phase: phase.to_string(),
@@ -3667,13 +4050,14 @@ impl CommandChannel {
             if !self.seen.insert(message.token.clone()) {
                 continue;
             }
-            // A command is the session's own command language. A line
-            // that is not one is a prompt that found the wrong door:
-            // the prompt belongs in the steer inbox, and a command
+            // A command is the session's own command language: a
+            // slash command or the `!` shell escape. A line that is
+            // neither is a prompt that found the wrong door: the
+            // prompt belongs in the steer inbox, and a command
             // channel that ran prompts would run words as control.
-            if !message.text.starts_with('/') {
+            if !message.text.starts_with('/') && !message.text.starts_with('!') {
                 poll.refused.push(format!(
-                    "command ignored (a command starts with /; a prompt belongs in the steer inbox): {}",
+                    "command ignored (a command starts with / or !; a prompt belongs in the steer inbox): {}",
                     message.text.lines().next().unwrap_or_default()
                 ));
                 continue;
@@ -3864,6 +4248,15 @@ pub(crate) struct ChatSession {
     /// host denies plus names added by user/project config; the set is
     /// carried across every loop reopen.
     hard_deny_tools: BTreeSet<String>,
+    /// Hook subscriptions from the user config, in chain order,
+    /// carried across every loop reopen like the hard denies. Empty
+    /// is the normal off state: the executor's dispatch arms run
+    /// exactly as before.
+    hooks: Vec<(String, eve_hooks::HookClass)>,
+    /// The resolved chord map the line editor reads with. Loaded
+    /// from `keybindings.json` at open, replaced by `/reload`;
+    /// the editor borrows it fresh for every line.
+    keybindings: crate::keybindings::Keybindings,
     /// Project-trust decision for `project_dir` (`/trust`): `None`
     /// is undecided — docs still load YOLO-style, and the host says
     /// so instead of inventing an answer.
@@ -3895,6 +4288,27 @@ pub(crate) struct ChatSession {
     /// says nothing — so this is `None` until the registry publishes
     /// one for the live model.
     context_window: Option<u64>,
+    /// Thinking level for the live model's turns.
+    ///
+    /// Session-only like the model choice itself: a level the live
+    /// model does not take is refused at `/thinking`, and a model
+    /// switch the level does not survive drops it to off with a
+    /// notice rather than sending a parameter the model rejects.
+    thinking: eve_provider::ThinkingLevel,
+    /// Round-robin counter for virtual routing. Session memory
+    /// only: the journal records each landing, so replay stays
+    /// truthful without persisting it.
+    route_counter: u64,
+    /// The last virtual landing (provider, model), for the status
+    /// line. Set at each route, cleared by direct turns: the
+    /// readout names the landing beside the selection until the
+    /// next turn routes again, Pi-footer-like.
+    routed: Option<(String, String)>,
+    /// The last `/find` search: query, hits, and the stepping
+    /// caret. Session memory only — `/find --next` and `/find
+    /// --prev` move the caret, a new search replaces the whole
+    /// state, and nothing about it journals.
+    find: Option<FindState>,
     /// Provider-facing schemas derived from the same merged catalog
     /// passed to the durable approval gate.
     tool_defs: Vec<eve_provider::ToolDef>,
@@ -4030,6 +4444,15 @@ impl ChatSession {
         });
         let (completion_rows, completion_rows_notice) = Self::read_completion_rows();
         let (local_plugins, local_plugin_notice) = Self::read_local_plugin_config();
+        // Unit tests read no host files: defaults, like the
+        // host-only catalog. Production loads the operator's table;
+        // a broken file keeps defaults with one notice, never a
+        // session that cannot read a line.
+        let (keybindings, keybindings_notice) = if cfg!(test) {
+            (crate::keybindings::Keybindings::defaults(), None)
+        } else {
+            Self::read_keybindings()
+        };
         let project_docs = load_project_docs(&project_dir);
         let sandbox: Rc<RefCell<Sandbox>> = Rc::new(RefCell::new(Sandbox {
             level: SandboxLevel::Off,
@@ -4089,6 +4512,14 @@ impl ChatSession {
             .as_ref()
             .map(|active| active.shared_providers())
             .unwrap_or_default();
+        // Unit tests run without the host config, like the host-only
+        // catalog above: no subscriptions, so the executor's dispatch
+        // arms run exactly as before.
+        let hooks = if cfg!(test) {
+            Vec::new()
+        } else {
+            Self::read_hook_subscriptions()?
+        };
         let agent_loop = Self::open_loop(
             root,
             &Self::initial_session_id(),
@@ -4101,6 +4532,7 @@ impl ChatSession {
             &applied_edits,
             &sandbox,
             &hard_deny_tools,
+            &hooks,
             active_loadout,
             &mcp,
             &share,
@@ -4185,6 +4617,8 @@ impl ChatSession {
             goals,
             policy_rule: PolicyRule::Allow,
             hard_deny_tools,
+            hooks,
+            keybindings,
             trust: None,
             commands,
             contrib,
@@ -4193,6 +4627,10 @@ impl ChatSession {
             usage: SessionUsage::default(),
             branch,
             context_window,
+            thinking: eve_provider::ThinkingLevel::Off,
+            route_counter: 0,
+            routed: None,
+            find: None,
             tool_defs,
             mcp,
             share,
@@ -4220,6 +4658,9 @@ impl ChatSession {
             session.view.push_system(&notice);
         }
         if let Some(notice) = local_plugin_notice {
+            session.view.push_system(&notice);
+        }
+        if let Some(notice) = keybindings_notice {
             session.view.push_system(&notice);
         }
         for notice in checkpoint_notices {
@@ -4443,6 +4884,62 @@ impl ChatSession {
         Ok((names, legacy_notice))
     }
 
+    fn read_hook_subscriptions() -> Result<Vec<(String, eve_hooks::HookClass)>, String> {
+        Self::hook_subscriptions_from_files(
+            &eve_config::default_config_path(),
+            &eve_config::default_project_config_path(),
+        )
+    }
+
+    fn hook_subscriptions_from_files(
+        user_path: &Path,
+        project_path: &Path,
+    ) -> Result<Vec<(String, eve_hooks::HookClass)>, String> {
+        let mut config = eve_config::Config::default();
+        config
+            .load(user_path, eve_config::LayerKind::User)
+            .map_err(|error| format!("user hook config: {error}"))?;
+        config
+            .load(project_path, eve_config::LayerKind::Project)
+            .map_err(|error| format!("project hook config: {error}"))?;
+        // The accessor reads the user snapshot only: a project
+        // `hooks.*` key still validates as known (strictness kept)
+        // but never subscribes.
+        config
+            .hooks()
+            .map_err(|error| format!("hook config: {error}"))
+    }
+
+    /// Refuses a loop open whose hook subscriptions do not resolve:
+    /// every name must hold a committed contribution of the declared
+    /// class, and a permission hook needs its nonzero deadline. The
+    /// chain is thrown away — per-call chains rebuild from the same
+    /// registry — but the refusal happens here, before the first
+    /// turn, with the registry's own reason.
+    fn preflight_hooks(
+        loadout: &Option<ActiveLoadout>,
+        hooks: &[(String, eve_hooks::HookClass)],
+    ) -> Result<(), String> {
+        // No loadout means a parked loop, which never dispatches a
+        // turn; a call through one would fail closed in
+        // `hook_pre_tool` instead.
+        let Some(active) = loadout else {
+            return Ok(());
+        };
+        let handle = active.supervisor_handle();
+        let mut supervisor = handle
+            .lock()
+            .map_err(|_| "hook preflight: loadout supervisor lock poisoned".to_string())?;
+        eve_hooks::HookChain::build(
+            &mut supervisor,
+            active.registry(),
+            hooks,
+            eve_hooks::HookConfig::default(),
+        )
+        .map_err(|error| format!("hook preflight refused: {error}"))?;
+        Ok(())
+    }
+
     /// Best-effort completion-list height from the user config: a
     /// missing file means the default; anything unreadable or malformed
     /// falls back to the default with a one-line notice.
@@ -4509,6 +5006,26 @@ impl ChatSession {
             Ok(config) => (config, None),
             Err(error) => (None, Some(format!("local plugins disabled ({error})"))),
         }
+    }
+
+    /// The operator's chord table, or defaults with a notice. A
+    /// missing file is the normal silent case; a broken one says so
+    /// and keeps defaults, because a session that cannot read a
+    /// line is worse than a session that reads with stock chords.
+    fn read_keybindings() -> (crate::keybindings::Keybindings, Option<String>) {
+        let path = crate::keybindings::default_path();
+        match crate::keybindings::Keybindings::load(&path) {
+            Ok(bindings) => (bindings, None),
+            Err(error) => (
+                crate::keybindings::Keybindings::defaults(),
+                Some(format!("keybindings ignored ({error})")),
+            ),
+        }
+    }
+
+    /// The resolved chord map the line editor reads with.
+    pub(crate) fn keybindings(&self) -> &crate::keybindings::Keybindings {
+        &self.keybindings
     }
 
     /// Whether contributed prompt-asset commands may load: the EVE-83
@@ -4837,7 +5354,7 @@ impl ChatSession {
         &mut self,
         text: &str,
         pump: &mut dyn TurnPump,
-        answer: &mut dyn FnMut(&str) -> Result<bool, String>,
+        answer: &mut dyn FnMut(&str, &str) -> Result<bool, String>,
     ) -> Result<Option<String>, String> {
         let mut track_phase = !command_line(text).starts_with('/');
         if track_phase {
@@ -4864,7 +5381,7 @@ impl ChatSession {
         &mut self,
         text: &str,
         pump: &mut dyn TurnPump,
-        answer: &mut dyn FnMut(&str) -> Result<bool, String>,
+        answer: &mut dyn FnMut(&str, &str) -> Result<bool, String>,
         track_phase: &mut bool,
     ) -> Result<Option<String>, String> {
         let first_line = self.view.lines().len();
@@ -4898,7 +5415,15 @@ impl ChatSession {
                 .permission()
                 .map(|prompt| prompt.ask())
                 .ok_or_else(|| "pending question has no permission detail".to_string())?;
-            let allowed = match answer(&question) {
+            // The park is public before the answer is sought: a
+            // supervisor watching the outbox sees what the session
+            // is waiting on while it is still waiting. The id
+            // rides into the answer callback so a supervised
+            // session can match the supervisor's answer to this
+            // exact park; an unpublished park answers by stdin
+            // alone.
+            let qid = self.publish_ui("confirm", &question).unwrap_or_default();
+            let allowed = match answer(&qid, &question) {
                 Ok(allowed) => {
                     if let Err(error) = self.journal_session_phase(SessionPhase::Running) {
                         self.handle_input_with_pump(InputKey::Char('n'), &mut draw, pump);
@@ -5161,12 +5686,22 @@ impl ChatSession {
             Some(live) => (live.model.clone(), live.name.clone()),
             None => (String::new(), String::new()),
         };
+        // A refused routed call still charged the landing on the
+        // selection's behalf: the selection is on `live`, so the
+        // via rides with the refused answer's record.
+        let via = match self.live.as_ref() {
+            Some(live) if live.name == "virtual" => Some(format!("{}/{}", live.name, live.model)),
+            _ => None,
+        };
         let (cost_usd_micro, pricing_version) = round_cost_micro(&provider_name, &model, usage);
         let record = eve_loop::CallUsage {
+            via,
             model,
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
             total_tokens: usage.total_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
             cost_usd_micro,
             // No wall time or attempts are attributable to a round that
             // was refused before it completed; zero is the honest value
@@ -5455,6 +5990,7 @@ impl ChatSession {
         applied_edits: &AppliedEdits,
         sandbox: &Rc<RefCell<Sandbox>>,
         hard_deny_tools: &BTreeSet<String>,
+        hooks: &[(String, eve_hooks::HookClass)],
         loadout: Option<ActiveLoadout>,
         mcp: &SharedMcp,
         share: &SharedShare,
@@ -5472,6 +6008,7 @@ impl ChatSession {
             applied_edits,
             sandbox,
             hard_deny_tools,
+            hooks,
             loadout,
             mcp,
             share,
@@ -5522,6 +6059,7 @@ impl ChatSession {
             &self.applied_edits,
             &self.sandbox,
             &self.hard_deny_tools,
+            &self.hooks,
             None,
             &self.mcp,
             &self.share,
@@ -5548,6 +6086,7 @@ impl ChatSession {
             &self.applied_edits,
             &self.sandbox,
             &self.hard_deny_tools,
+            &self.hooks,
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
@@ -5583,6 +6122,7 @@ impl ChatSession {
         applied_edits: &AppliedEdits,
         sandbox: &Rc<RefCell<Sandbox>>,
         hard_deny_tools: &BTreeSet<String>,
+        hooks: &[(String, eve_hooks::HookClass)],
         loadout_root: Option<&Path>,
         mcp: &SharedMcp,
         share: &SharedShare,
@@ -5621,6 +6161,7 @@ impl ChatSession {
                 applied_edits,
                 sandbox,
                 hard_deny_tools,
+                hooks,
                 loadout,
                 mcp,
                 share,
@@ -5660,6 +6201,7 @@ impl ChatSession {
             &self.applied_edits,
             &self.sandbox,
             &self.hard_deny_tools,
+            &self.hooks,
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
@@ -5815,6 +6357,7 @@ impl ChatSession {
             &self.applied_edits,
             &self.sandbox,
             &self.hard_deny_tools,
+            &self.hooks,
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
@@ -5841,6 +6384,7 @@ impl ChatSession {
         applied_edits: &AppliedEdits,
         sandbox: &Rc<RefCell<Sandbox>>,
         hard_deny_tools: &BTreeSet<String>,
+        hooks: &[(String, eve_hooks::HookClass)],
         loadout: Option<ActiveLoadout>,
         mcp: &SharedMcp,
         share: &SharedShare,
@@ -5879,6 +6423,14 @@ impl ChatSession {
         // it with a named reason until the owning plugin exists).
         let share_catalog = share_catalog_for(&share.borrow())
             .map_err(|error| format!("share catalog: {error}"))?;
+        // Hook preflight is the single choke point every loop open
+        // passes through: each configured subscription must resolve
+        // through the loadout's committed registry before the first
+        // turn, so a typo'd hook name refuses at startup instead of
+        // denying every tool call mid-run.
+        if !hooks.is_empty() {
+            Self::preflight_hooks(&loadout, hooks)?;
+        }
         // YOLO is the mutable default. The exact hard-deny list is
         // attached below, separately from mutable policy controls.
         let policy = eve_plugin_api::approval::ApprovalPolicy::new(
@@ -5927,6 +6479,7 @@ impl ChatSession {
                 loadout,
                 mcp: Rc::clone(mcp),
                 share: Rc::clone(share),
+                hooks: hooks.to_vec(),
             },
             QueueProvider {
                 queue: Rc::clone(queue),
@@ -6513,6 +7066,7 @@ impl ChatSession {
             content: context.to_string(),
             tool_call_id: None,
             tool_calls: Vec::new(),
+            images: Vec::new(),
         };
         super::turn::history_budget(
             super::turn::context_budget(&provider.model),
@@ -6684,8 +7238,90 @@ impl ChatSession {
             }
             _ => Vec::new(),
         };
-        let (reply, billed, tool_calls) = match &mut self.live {
-            Some(provider) => {
+        // Resolved before the live borrow: a virtual selection
+        // routes to a physical pair per turn, and the turn streams
+        // against the owned provider — sources are turn-stateless,
+        // so a resolved copy streams exactly like the live slot.
+        let mut turn_provider: Option<(LiveProvider, Option<String>)> = match self.live.as_ref() {
+            Some(_) => match self.resolve_turn_provider() {
+                Ok(resolved) => Some(resolved),
+                Err(error) => {
+                    self.view.show_error(&error);
+                    self.update_status("provider", "failed");
+                    self.clear_activity();
+                    self.persist_ui_state();
+                    return false;
+                }
+            },
+            None => None,
+        };
+        // The level clamps to the landing (Pi's rule: the level is
+        // an input, the routed pair decides). Direct turns
+        // validated at selection, so a clamp that bites is a routed
+        // turn — said once, here, never silently.
+        let thinking = match turn_provider.as_ref() {
+            Some((provider, _)) => {
+                let clamped = clamp_thinking_for_landing(
+                    &provider.source,
+                    &provider.name,
+                    &provider.model,
+                    self.thinking,
+                );
+                if clamped != self.thinking {
+                    self.view.push_system(&format!(
+                        "thinking {} unsupported by {}/{}; this turn runs off",
+                        self.thinking, provider.name, provider.model
+                    ));
+                }
+                clamped
+            }
+            None => self.thinking,
+        };
+        // Image mentions ride this turn's user message as parts —
+        // but only past a landing that can see them, and only when
+        // a turn streams at all. The check runs before the store,
+        // so a refusal leaves no orphan file under the root.
+        let mut turn_images: Vec<eve_provider::ChatImage> = Vec::new();
+        if !expanded.images.is_empty() && turn_provider.is_some() {
+            let proceed = match turn_provider.as_ref() {
+                Some((provider, _)) => {
+                    check_images_for_landing(&provider.source, &provider.name, &provider.model)
+                }
+                None => Ok(()),
+            };
+            if let Err(error) = proceed {
+                self.view.show_error(&error);
+                self.update_status("provider", "failed");
+                self.clear_activity();
+                self.persist_ui_state();
+                return false;
+            }
+            match store_attached_images(&self.root, &expanded.images) {
+                Ok(stored) => {
+                    for (image, path) in expanded.images.iter().zip(stored.iter()) {
+                        self.view.push_system(&format!(
+                            "included @{} as image ({} byte(s) → {})",
+                            image.path,
+                            image.bytes.len(),
+                            path.display()
+                        ));
+                        turn_images.push(eve_provider::ChatImage {
+                            media_type: image.media_type.to_string(),
+                            data_base64: eve_core::copy_seam::encode_base64(&image.bytes),
+                        });
+                    }
+                }
+                Err(error) => {
+                    self.view.show_error(&error);
+                    self.update_status("provider", "failed");
+                    self.clear_activity();
+                    self.persist_ui_state();
+                    return false;
+                }
+            }
+        }
+        let (reply, billed, tool_calls) = match &mut turn_provider {
+            Some((provider, via)) => {
                 self.view.begin_assistant();
                 let mut messages = earlier.clone();
                 messages.push(eve_provider::ChatMessage {
@@ -6693,6 +7329,7 @@ impl ChatSession {
                     content: context.clone(),
                     tool_call_id: None,
                     tool_calls: Vec::new(),
+                    images: std::mem::take(&mut turn_images),
                 });
                 match super::turn::stream_turn_with_history(
                     &mut provider.source,
@@ -6700,6 +7337,7 @@ impl ChatSession {
                     messages,
                     super::turn::context_budget(&provider.model),
                     &self.tool_defs,
+                    thinking,
                     self.turn_cancel.as_ref(),
                     &mut |event| match event {
                         super::turn::TurnEvent::Fragment(fragment) => {
@@ -6768,10 +7406,13 @@ impl ChatSession {
                         let (cost_usd_micro, pricing_version) =
                             round_cost_micro(&provider.name, &provider.model, &outcome.usage);
                         let billed = CallUsage {
+                            via: via.clone(),
                             model: provider.model.clone(),
                             prompt_tokens: outcome.usage.prompt_tokens,
                             completion_tokens: outcome.usage.completion_tokens,
                             total_tokens: outcome.usage.total_tokens,
+                            cache_read_tokens: outcome.usage.cache_read_tokens,
+                            cache_write_tokens: outcome.usage.cache_write_tokens,
                             cost_usd_micro,
                             latency_ms: outcome.elapsed_ms,
                             attempts: outcome.attempts,
@@ -6876,10 +7517,20 @@ impl ChatSession {
         // plans, so a crash between rounds cannot lose the tokens spent.
         let mut chain_started = false;
         if live_selected && !tool_calls.is_empty() {
-            if let Some(provider) = self.live.as_ref() {
+            // The chain seeds with the streamed pair — the landing
+            // for a routed turn — so continuations stay where round
+            // 0 landed (Pi's sticky rule) and price under it.
+            if let Some((provider, via)) = turn_provider.as_ref() {
                 let (name, model) = (provider.name.clone(), provider.model.clone());
-                chain_started =
-                    self.seed_followup(&name, &context, &reply, &tool_calls, &model, earlier);
+                chain_started = self.seed_followup(
+                    &name,
+                    &context,
+                    &reply,
+                    &tool_calls,
+                    &model,
+                    via.clone(),
+                    earlier,
+                );
             }
         }
         // One journaled turn per submitted line.
@@ -7769,6 +8420,7 @@ impl ChatSession {
     /// is the sum of its rounds. A nested submit during a paused chain
     /// never re-seeds (its plans join the queue; history stays whole)
     /// and bills as its own turn. Reports whether the chain seeded.
+    #[allow(clippy::too_many_arguments)]
     fn seed_followup(
         &mut self,
         provider: &str,
@@ -7776,6 +8428,7 @@ impl ChatSession {
         text: &str,
         plans: &[super::turn::ToolCallPlan],
         model: &str,
+        via: Option<String>,
         earlier: Vec<eve_provider::ChatMessage>,
     ) -> bool {
         if self.followup.is_some() {
@@ -7799,18 +8452,21 @@ impl ChatSession {
             content: context.to_string(),
             tool_call_id: None,
             tool_calls: Vec::new(),
+            images: Vec::new(),
         });
         history.push(eve_provider::ChatMessage {
             role: eve_provider::ChatRole::Assistant,
             content: text.to_string(),
             tool_call_id: None,
             tool_calls: calls,
+            images: Vec::new(),
         });
         self.followup = Some(FollowupChain {
             rounds: 0,
             history,
             provider: provider.to_string(),
             model: model.to_string(),
+            via,
         });
         true
     }
@@ -7827,6 +8483,7 @@ impl ChatSession {
             content: result.output,
             tool_call_id: Some(result.call_id),
             tool_calls: Vec::new(),
+            images: Vec::new(),
         });
     }
 
@@ -7960,6 +8617,7 @@ impl ChatSession {
             let history = chain.history.clone();
             let model = chain.model.clone();
             let provider = chain.provider.clone();
+            let via = chain.via.clone();
             if rounds >= MAX_FOLLOWUP_ROUNDS {
                 self.view.show_error(&format!(
                     "follow-up bound reached ({MAX_FOLLOWUP_ROUNDS} rounds); partial history journaled"
@@ -7973,19 +8631,75 @@ impl ChatSession {
                 self.end_chain();
                 return;
             }
+            // A virtual chain streams its seeded landing, not the
+            // live slot: continuations stay where round 0 landed
+            // (Pi's sticky rule). The source rebuilds from the chain
+            // pair — sources are turn-stateless — while the
+            // selection must still name the chain: a switch that
+            // lands mid-chain ends it, the way a model change ends a
+            // direct chain below.
+            let mut landed: Option<LiveProvider> = None;
+            if let Some(selection) = via.as_ref() {
+                let live = self.live.as_ref().expect("provider checked");
+                if live.name != "virtual" || live.model != *selection {
+                    self.view.show_error(&format!(
+                        "follow-up ended: selection changed from virtual {selection} mid-chain"
+                    ));
+                    self.end_chain();
+                    return;
+                }
+                match Self::source_for(&self.providers, &provider) {
+                    Ok(source) => {
+                        landed = Some(LiveProvider {
+                            name: provider.clone(),
+                            model: model.clone(),
+                            source,
+                        });
+                    }
+                    Err(error) => {
+                        self.view.show_error(&format!(
+                            "follow-up ended: {provider} unavailable mid-chain: {error}"
+                        ));
+                        self.end_chain();
+                        return;
+                    }
+                }
+            }
             self.update_status("provider", "streaming");
             self.view.begin_assistant();
             // The chain's model is the live one — the check below proves
             // it — and naming it here keeps the border title's subject from
             // borrowing the provider the streaming call holds.
             self.publish_activity(ActivityPhase::Streaming, Some(model.clone()));
+            // The level clamps to the streaming pair (Pi's rule), said
+            // once when it bites; direct rounds validated at
+            // selection, so only a landing clamps.
+            let thinking = match landed.as_ref() {
+                Some(physical) => {
+                    let clamped = clamp_thinking_for_landing(
+                        &physical.source,
+                        &physical.name,
+                        &physical.model,
+                        self.thinking,
+                    );
+                    if clamped != self.thinking {
+                        self.view.push_system(&format!(
+                            "thinking {} unsupported by {}/{}; this turn runs off",
+                            self.thinking, physical.name, physical.model
+                        ));
+                    }
+                    clamped
+                }
+                None => self.thinking,
+            };
             let live = self.live.as_mut().expect("provider checked");
             // The chain is priced and journaled under the model it seeded
             // with, so it must also be *streamed* by that model: a `/model`
             // that lands while the chain is paused (reachable through the
             // web surface) used to send the next round to the new model and
-            // bill the line at the old one's rate.
-            if live.model != model {
+            // bill the line at the old one's rate. (Virtual chains check
+            // the selection above and stream the landing below.)
+            if via.is_none() && live.model != model {
                 self.view.show_error(&format!(
                     "follow-up ended: model changed from {model} to {} mid-chain",
                     live.model
@@ -7993,12 +8707,17 @@ impl ChatSession {
                 self.end_chain();
                 return;
             }
+            let (source, wire_model) = match landed.as_mut() {
+                Some(physical) => (&mut physical.source, physical.model.clone()),
+                None => (&mut live.source, live.model.clone()),
+            };
             let outcome = super::turn::stream_turn_with_history(
-                &mut live.source,
-                &live.model,
+                source,
+                &wire_model,
                 history,
-                super::turn::context_budget(&live.model),
+                super::turn::context_budget(&wire_model),
                 &self.tool_defs,
+                thinking,
                 self.turn_cancel.as_ref(),
                 &mut |event| match event {
                     super::turn::TurnEvent::Fragment(fragment) => {
@@ -8070,10 +8789,13 @@ impl ChatSession {
             // turn, so the tokens are durable before any plan dispatches.
             let (round_cost, pricing_version) = round_cost_micro(&provider, &model, &outcome.usage);
             let round_usage = CallUsage {
+                via: via.clone(),
                 model: model.clone(),
                 prompt_tokens: outcome.usage.prompt_tokens,
                 completion_tokens: outcome.usage.completion_tokens,
                 total_tokens: outcome.usage.total_tokens,
+                cache_read_tokens: outcome.usage.cache_read_tokens,
+                cache_write_tokens: outcome.usage.cache_write_tokens,
                 cost_usd_micro: round_cost,
                 latency_ms: outcome.elapsed_ms,
                 attempts: outcome.attempts,
@@ -8140,6 +8862,7 @@ impl ChatSession {
                     content: outcome.text.clone(),
                     tool_call_id: None,
                     tool_calls: calls,
+                    images: Vec::new(),
                 });
             }
             if outcome.tool_calls.is_empty() {
@@ -8424,6 +9147,14 @@ impl ChatSession {
                     .collect();
                 self.cmd_model(args);
             }
+            CommandId::Thinking => {
+                let args: Vec<&str> = line
+                    .strip_prefix("/thinking")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .collect();
+                self.cmd_thinking(args);
+            }
             CommandId::Docs => self.cmd_docs(),
             CommandId::Policy => self.cmd_policy(invocation.args.first().map(String::as_str)),
             CommandId::Trust => self.cmd_trust(invocation.args.first().map(String::as_str)),
@@ -8455,15 +9186,23 @@ impl ChatSession {
             CommandId::Restore => self.cmd_restore(invocation.args.first().map(String::as_str)),
             CommandId::Tree => self.cmd_tree(),
             CommandId::Fork => self.cmd_fork(invocation.args.first().map(String::as_str)),
+            CommandId::Clone => self.cmd_clone(invocation.args.first().map(String::as_str)),
+            CommandId::ForkTo => self.cmd_fork_to(
+                invocation.args.first().map(String::as_str),
+                invocation.args.get(1).map(String::as_str),
+            ),
             CommandId::Compact => self.cmd_compact(),
             CommandId::Resume => self.cmd_resume(invocation.raw_tail.as_deref()),
             CommandId::Diff => self.cmd_diff(),
+            CommandId::Find => self.cmd_find(invocation.raw_tail.as_deref()),
             CommandId::Undo => self.cmd_undo(),
             CommandId::Loadout => self.cmd_loadout(invocation.args.first().map(String::as_str)),
             CommandId::Tools => self.cmd_tools(),
             CommandId::Status => self.cmd_status(),
+            CommandId::State => self.cmd_state(),
             CommandId::Report => self.cmd_report(&invocation.args),
             CommandId::Styles => self.cmd_styles(invocation.args.first().map(String::as_str)),
+            CommandId::Settings => self.cmd_settings(&invocation.args),
             // Leaving is a session-level answer, not a view answer:
             // the driver owns the terminal guard and restores it on
             // the way out, so all this arm can do is set the flag the
@@ -8474,6 +9213,8 @@ impl ChatSession {
             CommandId::Copy => self.cmd_copy(),
             CommandId::Export => self.cmd_export(invocation.args.first().map(String::as_str)),
             CommandId::Import => self.cmd_import(invocation.args.first().map(String::as_str)),
+            CommandId::Image => self.cmd_image(invocation.raw_tail.as_deref()),
+            CommandId::Notify => self.cmd_notify(invocation.raw_tail.as_deref()),
             CommandId::Reload => self.cmd_reload(),
             CommandId::Hotkeys => self.cmd_hotkeys(),
             CommandId::Session => self.cmd_session(),
@@ -8525,10 +9266,23 @@ impl ChatSession {
             // inside the session it would drive is a category error: the
             // session cannot command itself from the inside.
             | CommandId::Cmd
+            // An answer settles a question parked in *another*
+            // session's run. Typing `/answer` inside a live session
+            // is a category error: the park it would settle is the
+            // one the operator is looking at.
+            | CommandId::Answer
+            // The outbox shows what *another* session is waiting on.
+            // Typing `/ui` inside a live session is a category
+            // error: the session already knows its own parks.
+            | CommandId::Ui
             // A worktree is made *for* a session, before it starts.
             // Typing `/worktree` inside a live session is a category
             // error: the session it would prepare is the one running.
             | CommandId::Worktree
+            // A completion script is installed in the login shell;
+            // printing one into the transcript would dump a hundred
+            // lines where a session command belongs.
+            | CommandId::Completion
             | CommandId::Version => {
                 self.view
                     .show_error("command is not available in an interactive session");
@@ -8675,6 +9429,42 @@ impl ChatSession {
         }
     }
 
+    /// `/settings [theme [<name>]|policy|trust]`: the effective
+    /// settings in one place. Bare shows all three; a section name
+    /// shows one. Every show delegates to the owning command, so the
+    /// facts cannot drift from what `/styles`, `/policy`, and
+    /// `/trust` themselves say. The theme is the only setting
+    /// changed here, through `cmd_styles` itself, so the switch
+    /// writes the same file `/styles` writes by construction. Policy
+    /// and trust are read-only: this surface must not launder a
+    /// trust decision, so writes refuse and name the owning command.
+    fn cmd_settings(&mut self, args: &[String]) {
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        match words.as_slice() {
+            [] => {
+                self.cmd_styles(None);
+                self.cmd_policy(None);
+                self.cmd_trust(None);
+                self.view.push_system(
+                    "/settings: `/settings theme <name>` switches the theme; policy and trust are read-only here (use /policy, /trust)",
+                );
+            }
+            ["theme"] => self.cmd_styles(None),
+            ["theme", name] => self.cmd_styles(Some(name)),
+            ["policy"] => self.cmd_policy(None),
+            ["trust"] => self.cmd_trust(None),
+            ["policy", _] => self
+                .view
+                .push_system("/settings: policy is read-only here — use /policy allow|ask|deny"),
+            ["trust", _] => self
+                .view
+                .push_system("/settings: trust is read-only here — use /trust always|never|forget"),
+            _ => self
+                .view
+                .show_error("/settings takes theme [<name>], policy, or trust"),
+        }
+    }
+
     /// `/reload` — re-project the palette rows from the registry
     /// plus the contrib index, and report what changed in a single
     /// system line. The session does the work itself and posts the
@@ -8693,6 +9483,34 @@ impl ChatSession {
             if let Some(line) = self.refresh_palette_commands() {
                 self.view.push_system(&line);
             }
+        }
+        let path = crate::keybindings::default_path();
+        let line = self.reload_keybindings_from(&path);
+        self.view.push_system(&line);
+    }
+
+    /// Re-reads the chord table: a good file replaces the session's
+    /// (the next line reads with it), a broken one keeps the
+    /// previous table and says why. Returns the reload line.
+    fn reload_keybindings_from(&mut self, path: &Path) -> String {
+        match crate::keybindings::Keybindings::load(path) {
+            Ok(bindings) => {
+                let entries = bindings.entries();
+                self.keybindings = bindings;
+                if entries == 0 {
+                    format!(
+                        "keybindings: no overrides in {}, defaults stand",
+                        path.display()
+                    )
+                } else {
+                    format!(
+                        "keybindings: {entries} override{} from {}",
+                        if entries == 1 { "" } else { "s" },
+                        path.display()
+                    )
+                }
+            }
+            Err(error) => format!("keybindings: kept previous ({error})"),
         }
     }
 
@@ -8758,14 +9576,33 @@ impl ChatSession {
             "input (line session):".to_string(),
             "  type a line, Enter — submit one prompt; blank lines are skipped".to_string(),
             "  /quit, or Ctrl-D on an empty line — leave the loop (status 0)".to_string(),
-            "  Tab — complete the slash command or argument being typed (interactive terminal only)".to_string(),
-            "  ↑/↓ — move the menu pick while it is open, otherwise recall earlier prompts (interactive terminal only)".to_string(),
             "  Enter — take the menu's picked command when the line is one bare name, otherwise submit the line".to_string(),
             "  Ctrl-C — cancel the current draft (interactive terminal only)".to_string(),
-            "  Alt-B / Alt-F, or Ctrl-Left / Ctrl-Right — move by word (interactive terminal only)".to_string(),
-            "  Ctrl-W, or Alt-Backspace — kill the word before the caret; Alt-D kills the word after it (interactive terminal only)".to_string(),
-            "  Ctrl-A / Ctrl-E — jump to the start or the end of the line; Ctrl-K kills to the end; Ctrl-U clears the line".to_string(),
         ];
+        // The resolved map: every named action to the keys that fire
+        // it now — the file's answer, not the prose's memory of the
+        // defaults. Unbound actions say so instead of vanishing: a
+        // disabled chord the listing hid would be undiscoverable.
+        for action in crate::keybindings::Action::ALL {
+            let keys = self
+                .keybindings
+                .keys_for(action)
+                .iter()
+                .map(|key| key.spell())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let keys = if keys.is_empty() {
+                "unbound".to_string()
+            } else {
+                keys
+            };
+            lines.push(format!(
+                "  {} — {} — {}",
+                action.name(),
+                keys,
+                action.describe()
+            ));
+        }
         let tool_marker = if tool_open { " [PENDING]" } else { "" };
         lines.push(format!(
             "  tool approval{tool_marker} — answer `y` to allow, `n` to deny; anything else re-asks, EOF refuses"
@@ -9050,6 +9887,7 @@ impl ChatSession {
             &self.applied_edits,
             &self.sandbox,
             &self.hard_deny_tools,
+            &self.hooks,
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
@@ -9325,6 +10163,22 @@ impl ChatSession {
                 return;
             }
         };
+        // The format follows the extension: `.md` renders the
+        // transcript as Markdown, `.html` as a standalone document,
+        // anything else stays the JSONL record dump — including no
+        // extension, which keeps the default the journal's own
+        // bytes.
+        match out_path.extension().and_then(|ext| ext.to_str()) {
+            Some("md" | "markdown") => {
+                self.cmd_export_markdown(&out_path);
+                return;
+            }
+            Some("html" | "htm") => {
+                self.cmd_export_html(&out_path);
+                return;
+            }
+            _ => {}
+        }
         let session = self.agent_loop.session_id();
         // The journal lives under `<root>/segments/`. Every other
         // call site that walks the session uses this join; the
@@ -9339,6 +10193,87 @@ impl ChatSession {
                     "export: wrote {} record(s) to {}",
                     report.records_written,
                     report.path.display()
+                ));
+            }
+            Err(eve_core::export::ExportError::TargetExists(p)) => {
+                self.view.show_error(&format!(
+                    "export: target already exists, refusing to overwrite: {}",
+                    p.display()
+                ));
+            }
+            Err(error) => {
+                self.view.show_error(&format!("export: {error}"));
+            }
+        }
+    }
+
+    /// Renders the journal as Markdown and publishes it: the same
+    /// atomic path as the JSONL export, over the rebuilt transcript
+    /// rather than the raw records. The rebuild runs into a fresh
+    /// view, so the export never disturbs the session's own
+    /// transcript — and a session whose live view has diverged
+    /// still exports what the journal holds.
+    fn cmd_export_markdown(&mut self, out_path: &std::path::Path) {
+        let session = self.agent_loop.session_id().clone();
+        let mut view = ChatView::new();
+        if let Err(error) = rebuild_view_from_journal(&mut view, &self.root, &session) {
+            self.view.show_error(&format!("export: {error}"));
+            return;
+        }
+        let document = crate::export_md::render_markdown(&view, session.as_str());
+        let lines = document.lines().count();
+        match eve_core::export::publish_export(out_path, |writer, temp_path| {
+            writer.write_all(document.as_bytes()).map_err(|error| {
+                eve_core::export::ExportError::Io {
+                    path: temp_path.to_path_buf(),
+                    message: error.to_string(),
+                }
+            })
+        }) {
+            Ok(path) => {
+                self.view.push_system(&format!(
+                    "export: wrote markdown ({} line(s)) to {}",
+                    lines,
+                    path.display()
+                ));
+            }
+            Err(eve_core::export::ExportError::TargetExists(p)) => {
+                self.view.show_error(&format!(
+                    "export: target already exists, refusing to overwrite: {}",
+                    p.display()
+                ));
+            }
+            Err(error) => {
+                self.view.show_error(&format!("export: {error}"));
+            }
+        }
+    }
+
+    /// Renders the journal as a standalone HTML document and
+    /// publishes it: the same atomic path as the Markdown export,
+    /// over the rebuilt transcript rather than the raw records.
+    fn cmd_export_html(&mut self, out_path: &std::path::Path) {
+        let session = self.agent_loop.session_id().clone();
+        let mut view = ChatView::new();
+        if let Err(error) = rebuild_view_from_journal(&mut view, &self.root, &session) {
+            self.view.show_error(&format!("export: {error}"));
+            return;
+        }
+        let document = crate::export_html::render_html(&view, session.as_str());
+        let lines = document.lines().count();
+        match eve_core::export::publish_export(out_path, |writer, temp_path| {
+            writer.write_all(document.as_bytes()).map_err(|error| {
+                eve_core::export::ExportError::Io {
+                    path: temp_path.to_path_buf(),
+                    message: error.to_string(),
+                }
+            })
+        }) {
+            Ok(path) => {
+                self.view.push_system(&format!(
+                    "export: wrote html ({} line(s)) to {}",
+                    lines,
+                    path.display()
                 ));
             }
             Err(eve_core::export::ExportError::TargetExists(p)) => {
@@ -9533,6 +10468,97 @@ impl ChatSession {
         }
     }
 
+    /// `/image <model> <prompt...>`: generate an image through the
+    /// live HTTP provider and store the decoded bytes under
+    /// `<root>/assets/`, one atomic temp+rename write per image.
+    ///
+    /// The model is always explicit: the session's chat model is
+    /// not an image model, and guessing would bill a call the
+    /// endpoint cannot run. Anything but a live HTTP source
+    /// refuses — contributed providers speak a frozen protocol
+    /// with no image field, and a virtual selection has no wire
+    /// of its own — as does a model outside the image family
+    /// table, before any byte is sent.
+    fn cmd_image(&mut self, tail: Option<&str>) {
+        const USAGE: &str = "usage: /image <model> <prompt...>";
+        let Some(words) = tail.map(str::trim).filter(|tail| !tail.is_empty()) else {
+            self.view.show_error(USAGE);
+            return;
+        };
+        let Some((model, prompt)) = words.split_once(char::is_whitespace) else {
+            self.view.show_error(USAGE);
+            return;
+        };
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            self.view.show_error(USAGE);
+            return;
+        }
+        let live = match self.resolve_turn_provider() {
+            Ok((live, _)) => live,
+            Err(error) => {
+                self.view.show_error(&format!("image: {error}"));
+                return;
+            }
+        };
+        let LiveSource::Http(adapter) = &live.source else {
+            self.view.show_error(
+                "image: needs a live HTTP provider — contributed and virtual providers cannot generate images",
+            );
+            return;
+        };
+        if !eve_provider::image_gen_supported(adapter.shape(), model) {
+            self.view.show_error(&format!(
+                "{model} is not an image model — /image needs an image model (gpt-image-*, dall-e-*) on an OpenAI-compatible endpoint"
+            ));
+            return;
+        };
+        let request = eve_provider::ImageGenRequest {
+            model: model.to_string(),
+            prompt: prompt.to_string(),
+        };
+        let images = match adapter.generate_images(&request) {
+            Ok(images) => images,
+            Err(error) => {
+                self.view.show_error(&format!("image: {error}"));
+                return;
+            }
+        };
+        let mut stored = Vec::with_capacity(images.len());
+        for image in &images {
+            let Some(bytes) = eve_core::envelope::b64_decode(&image.data_base64) else {
+                self.view
+                    .show_error("image: the provider returned a payload that is not base64");
+                return;
+            };
+            match store_generated_image(&self.root, &bytes, &stored) {
+                Ok(path) => stored.push(path),
+                Err(error) => {
+                    self.view.show_error(&error);
+                    return;
+                }
+            }
+        }
+        for path in &stored {
+            self.view.push_system(&format!(
+                "image: wrote {}",
+                path.strip_prefix(&self.root).unwrap_or(path).display()
+            ));
+        }
+    }
+
+    /// `/notify <text...>`: publish a notice to the UI outbox — the
+    /// session's one-way tap on the watching supervisor's shoulder.
+    fn cmd_notify(&mut self, tail: Option<&str>) {
+        let Some(text) = tail.map(str::trim).filter(|text| !text.is_empty()) else {
+            self.view.show_error("usage: /notify <text...>");
+            return;
+        };
+        if self.publish_ui("notify", text).is_some() {
+            self.view.push_system("notified");
+        }
+    }
+
     /// `/copy`: hand the last assistant answer to the copy seam.
     ///
     /// The seam is the single point that decides whether to emit
@@ -9660,10 +10686,40 @@ impl ChatSession {
         let root = self.root.clone();
         match crate::summarize_usage(&root) {
             Ok(ledger) => {
+                // The prompt count sits beside the cache counts, not
+                // above them: prompt is fresh input only since the
+                // cache split, and a reader who adds the three gets
+                // what the model was handed.
                 self.view.push_system(&format!(
-                    "billed turns: {} (prompt {}, completion {}, total {})",
-                    ledger.turns, ledger.prompt, ledger.completion, ledger.total
+                    "billed turns: {} (prompt {}, cache read {}, cache write {}, completion {}, total {})",
+                    ledger.turns,
+                    ledger.prompt,
+                    ledger.cache_read,
+                    ledger.cache_write,
+                    ledger.completion,
+                    ledger.total
                 ));
+                // The context's fill against the live window, with
+                // Pi's thresholds in words: the line surface has no
+                // gauge to recolour, so the warning is text, which
+                // survives the monochrome theme by construction. No
+                // window is a missing fact, not a guess — nothing
+                // prints rather than a percentage against nothing.
+                if let Some(window) = self.context_window.filter(|window| *window > 0) {
+                    let used = ledger.context_used;
+                    let tenths = (used.saturating_mul(1000) + window / 2) / window;
+                    self.view
+                        .push_system(&format_context_fill(ledger.context_used, window));
+                    if tenths > 900 {
+                        self.view.push_system(
+                            "critical: context is past 90% of the window; new turns may refuse until /compact runs",
+                        );
+                    } else if tenths > 700 {
+                        self.view.push_system(
+                            "warning: context is past 70% of the window; /compact frees space",
+                        );
+                    }
+                }
                 self.view.push_system(&format!(
                     "estimated cost: ${:.6}",
                     ledger.cost_micro as f64 / 1_000_000.0
@@ -9707,6 +10763,47 @@ impl ChatSession {
             }
         }
         self.view.push_system(&self.posture_line());
+    }
+
+    /// `/state`: this session's snapshot — the id, the live pair,
+    /// the spend, the context fill. The shell twin (`eve state`)
+    /// reads any root's settled facts; this reads the live run the
+    /// operator is looking at, so the pair and window come from the
+    /// session itself rather than recalled files.
+    fn cmd_state(&mut self) {
+        let root = self.root.clone();
+        match crate::summarize_usage(&root) {
+            Ok(ledger) => {
+                self.view.push_system(&format!(
+                    "session: {}",
+                    self.agent_loop.session_id().as_str()
+                ));
+                match self.live.as_ref() {
+                    Some(live) => self
+                        .view
+                        .push_system(&format!("live: {}/{}", live.name, live.model)),
+                    None => self.view.push_system("live: none"),
+                }
+                self.view.push_system(&format!(
+                    "billed turns: {} (prompt {}, cache read {}, cache write {}, completion {}, total {})",
+                    ledger.turns,
+                    ledger.prompt,
+                    ledger.cache_read,
+                    ledger.cache_write,
+                    ledger.completion,
+                    ledger.total
+                ));
+                self.view.push_system(&format!(
+                    "estimated cost: ${:.6}",
+                    ledger.cost_micro as f64 / 1_000_000.0
+                ));
+                if let Some(window) = self.context_window.filter(|window| *window > 0) {
+                    self.view
+                        .push_system(&format_context_fill(ledger.context_used, window));
+                }
+            }
+            Err(error) => self.view.show_error(&format!("state: {error}")),
+        }
     }
 
     /// `/report`: deliver a static report of the settled run.
@@ -10533,6 +11630,80 @@ impl ChatSession {
         }
     }
 
+    /// The provider this turn streams against: the live pair
+    /// directly, or the physical pair a virtual selection routes to.
+    /// Owned, so the turn holds no borrow on the live slot while
+    /// streaming — sources are turn-stateless (the adapter streams
+    /// through `&self`, the plugin driver is rebuilt per stream
+    /// against the shared supervisor), so a resolved copy streams
+    /// exactly like the slot. Returns the provider plus the virtual
+    /// selection name when routed (`via` for the usage record).
+    ///
+    /// Resolution runs once per user turn, before any socket opens.
+    /// Fallback takes the first route whose source builds;
+    /// round-robin starts at the counter slot and advances past
+    /// unbuildable routes one full scan, then parks the counter
+    /// past the landing. When no route builds, the turn fails here
+    /// naming every route's reason — nothing is sent. The landing
+    /// also points the context window at the physical pair, so the
+    /// gauge and compaction read physical limits.
+    fn resolve_turn_provider(&mut self) -> Result<(LiveProvider, Option<String>), String> {
+        let live = self
+            .live
+            .as_ref()
+            .ok_or_else(|| "no live provider".to_string())?;
+        if live.name != "virtual" {
+            self.routed = None;
+            return Ok((live.clone(), None));
+        }
+        let selection = live.model.clone();
+        let models = load_virtual_models()?;
+        let virtual_model = models.get(&selection).ok_or_else(|| {
+            format!("virtual model {selection:?} is not declared (check the user config)")
+        })?;
+        let routes = &virtual_model.routes;
+        let order: Vec<usize> = match virtual_model.policy {
+            eve_config::VirtualPolicy::Fallback => (0..routes.len()).collect(),
+            eve_config::VirtualPolicy::RoundRobin => {
+                let start = (self.route_counter % routes.len() as u64) as usize;
+                (0..routes.len())
+                    .map(|offset| (start + offset) % routes.len())
+                    .collect()
+            }
+        };
+        let mut failures = Vec::new();
+        for index in order {
+            let route = &routes[index];
+            let provider = eve_config::credentials::normalize_provider(&route.provider)
+                .ok_or_else(|| {
+                    format!(
+                        "route {}/{} names an invalid provider",
+                        route.provider, route.model
+                    )
+                })?;
+            match Self::source_for(&self.providers, &provider) {
+                Ok(source) => {
+                    if virtual_model.policy == eve_config::VirtualPolicy::RoundRobin {
+                        self.route_counter = index as u64 + 1;
+                    }
+                    let physical = LiveProvider {
+                        name: provider,
+                        model: route.model.clone(),
+                        source,
+                    };
+                    self.context_window = model_context_window(&physical.name, &physical.model);
+                    self.routed = Some((physical.name.clone(), physical.model.clone()));
+                    return Ok((physical, Some(selection)));
+                }
+                Err(error) => failures.push(format!("{}/{}: {error}", route.provider, route.model)),
+            }
+        }
+        Err(format!(
+            "virtual model {selection:?} has no routable pair: {}",
+            failures.join("; ")
+        ))
+    }
+
     /// The contributed provider for a name, if a plugin contributes it.
     fn contributed_provider(
         providers: &SharedProviders,
@@ -10571,8 +11742,11 @@ impl ChatSession {
             // A contributed provider has no catalog of its own: the
             // model id is the plugin's business. The provider's name
             // is the one id it is certain to understand, and
-            // `/model <provider> <id>` picks another.
-            LiveSource::Plugin(_) => recall_model(&self.root)
+            // `/model <provider> <id>` picks another. (The builder
+            // never returns a virtual marker, so that arm shares
+            // this shape defensively: remembered-or-name is the
+            // safe answer for anything without a catalog.)
+            LiveSource::Plugin(_) | LiveSource::Virtual => recall_model(&self.root)
                 .filter(|(name, _)| name == provider)
                 .map(|(_, model)| model)
                 .unwrap_or_else(|| provider.to_string()),
@@ -10715,8 +11889,31 @@ impl ChatSession {
                 return;
             }
         };
+        // `virtual` is a reserved provider name: `/model virtual
+        // <name>` selects a virtual model from the user config. The
+        // live slot holds the selection — routing happens per turn,
+        // so no source builds here — and the thinking level stays as
+        // set, clamping to each landing (Pi's rule).
+        if provider == "virtual" {
+            self.cmd_model_virtual(id);
+            return;
+        }
         let cached = read_catalog(&provider);
-        if !cached.is_empty() && !cached.iter().any(|known| known == id) {
+        if self.providers.owner(&provider).is_some() {
+            // A contributed provider's declared catalog is
+            // authoritative: an id it does not declare is refused
+            // with the set named. No declared catalog means the
+            // model id is the plugin's business and any non-empty id
+            // passes, as before.
+            let declared = self.providers.models(&provider);
+            if !declared.is_empty() && !declared.iter().any(|known| known == id) {
+                self.view.show_error(&format!(
+                    "/model {id} is not one of the models {provider} declares ({})",
+                    declared.join(", ")
+                ));
+                return;
+            }
+        } else if !cached.is_empty() && !cached.iter().any(|known| known == id) {
             self.view.show_error(&format!(
                 "/model {id} is not in the cached catalog for {provider} ({})",
                 cached.join(", ")
@@ -10797,6 +11994,21 @@ impl ChatSession {
                 ""
             }
         ));
+        // A level the new model does not take is dropped, loudly:
+        // the next turn must never send a parameter the model
+        // rejects. A contributed provider drops every level: the
+        // table covers endpoint families only, so the check is the
+        // same one `/thinking` runs.
+        let level = self.thinking;
+        if level != eve_provider::ThinkingLevel::Off {
+            let shape = eve_provider::shape_for_provider(&provider);
+            if !eve_provider::thinking_supported(shape, id) {
+                self.thinking = eve_provider::ThinkingLevel::Off;
+                self.view.push_system(&format!(
+                    "thinking level {level} dropped: {provider}/{id} takes no thinking level"
+                ));
+            }
+        }
         // A new model is a new window: the gauge fills against that
         // model's context window, not the one it replaced.
         self.refresh_context_window();
@@ -10810,6 +12022,88 @@ impl ChatSession {
     /// session-only, which is what keeps an experiment from
     /// following the operator home. Reports the pair it wrote, so
     /// the confirmation is the proof, not a silent file.
+    /// `/model virtual <name>`: select a virtual model.
+    ///
+    /// The name must be declared in the user config; the error lists
+    /// what is. The live slot holds the selection with an
+    /// unroutable marker source — streaming it directly fails
+    /// closed, and every turn site resolves first.
+    fn cmd_model_virtual(&mut self, name: &str) {
+        let models = match load_virtual_models() {
+            Ok(models) => models,
+            Err(error) => {
+                self.view.show_error(&error);
+                return;
+            }
+        };
+        let Some(virtual_model) = models.get(name) else {
+            let hint = if models.is_empty() {
+                "no virtual models are declared (see virtual.<name>.routes in the user config)"
+                    .to_string()
+            } else {
+                format!(
+                    "declared: {}",
+                    models.keys().cloned().collect::<Vec<_>>().join(", ")
+                )
+            };
+            self.view.show_error(&format!(
+                "/model virtual {name}: unknown virtual model ({hint})"
+            ));
+            return;
+        };
+        if let Some(live) = self.live.as_ref() {
+            if live.name == "virtual" && live.model == name {
+                self.view
+                    .push_system(&format!("model virtual/{name} already active"));
+                return;
+            }
+        }
+        let from = match self.live.as_ref() {
+            Some(live) => format!("{}/{}", live.name, live.model),
+            None => "none".to_string(),
+        };
+        self.set_live(Some(LiveProvider {
+            name: "virtual".to_string(),
+            model: name.to_string(),
+            source: LiveSource::Virtual,
+        }));
+        // The window is unknown until the first landing points it at
+        // a physical pair (resolution sets it per turn).
+        self.context_window = None;
+        self.routed = None;
+        let policy = match virtual_model.policy {
+            eve_config::VirtualPolicy::Fallback => "fallback",
+            eve_config::VirtualPolicy::RoundRobin => "round-robin",
+        };
+        let line = format!(
+            "switched model {from} -> virtual/{name} ({} route{}, {policy})",
+            virtual_model.routes.len(),
+            if virtual_model.routes.len() == 1 {
+                ""
+            } else {
+                "s"
+            },
+        );
+        // Journals as its own turn, shown back verbatim: view and
+        // journal converge on when the selection moved.
+        self.queue.borrow_mut().extend(
+            vec![ProviderEvent::TextChunk(line.as_bytes().to_vec())]
+                .into_iter()
+                .chain([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]),
+        );
+        match self.agent_loop.run(now_ms()) {
+            Ok(_) => {
+                self.view.begin_assistant();
+                self.view.append_chunk(&line);
+            }
+            Err(error) => self.view.show_error(&format!("turn failed: {error}")),
+        }
+        self.view
+            .push_system(&format!("model switched to virtual/{name} (session only)"));
+        self.update_status("session", "ready");
+        self.persist_ui_state();
+    }
+
     fn cmd_model_save(&mut self) {
         let Some(live) = self.live.as_ref() else {
             self.view
@@ -10822,6 +12116,107 @@ impl ChatSession {
             live.name, live.model
         ));
         self.update_status("session", "ready");
+    }
+
+    /// `/thinking [level]`: show or set the thinking level for the
+    /// live model's turns.
+    ///
+    /// A bare `/thinking` advances to the next of the seven levels;
+    /// `/thinking <level>` sets one by name. The level rides the
+    /// next turn's provider request (an effort name on the OpenAI
+    /// shape, a thinking budget on Anthropic and Gemini), so a level
+    /// the live model does not take is refused here with the reason
+    /// — the request is never sent to 400. A contributed provider
+    /// refuses every level but off: the frozen provider protocol
+    /// carries no thinking field, so a level would be silently
+    /// dropped.
+    ///
+    /// A change journals as its own turn, the way a model switch
+    /// does: the record shows when the level moved, and the readout
+    /// names the level until it is off again.
+    fn cmd_thinking(&mut self, args: Vec<&str>) {
+        let Some(live) = self.live.as_ref() else {
+            self.view
+                .push_system("/thinking needs a live provider (`eve login` first)");
+            return;
+        };
+        let contributed = matches!(live.source, LiveSource::Plugin(_));
+        let (provider, model) = (live.name.clone(), live.model.clone());
+        let bare = args.is_empty();
+        let target = match args.as_slice() {
+            [] => self.thinking.next(),
+            [name] => match eve_provider::ThinkingLevel::parse(name) {
+                Some(level) => level,
+                None => {
+                    self.view.show_error(
+                        "/thinking takes off, minimal, low, medium, high, xhigh or max",
+                    );
+                    return;
+                }
+            },
+            _ => {
+                self.view.show_error("/thinking takes one level");
+                return;
+            }
+        };
+        // A virtual selection takes any level: the level is an
+        // input, and resolution clamps it to each landing per turn
+        // (Pi's rule).
+        if target != eve_provider::ThinkingLevel::Off && provider != "virtual" {
+            let shape = eve_provider::shape_for_provider(&provider);
+            let supported = !contributed && eve_provider::thinking_supported(shape, &model);
+            if !supported {
+                if bare {
+                    // A bare cycle that lands nowhere is a notice,
+                    // not an error: there is nothing to fix.
+                    let reason = if contributed {
+                        "contributed providers take no thinking level".to_string()
+                    } else {
+                        format!("{provider}/{model} takes no thinking level")
+                    };
+                    self.view
+                        .push_system(&format!("/thinking: {reason} (staying off)"));
+                    return;
+                }
+                if contributed {
+                    self.view.show_error(&format!(
+                        "/thinking {target}: contributed providers take no thinking level"
+                    ));
+                    return;
+                }
+                self.view.show_error(&format!(
+                    "/thinking {target}: {provider}/{model} takes no thinking level"
+                ));
+                return;
+            }
+        }
+        if target == self.thinking {
+            self.view.push_system(&format!(
+                "thinking level {target} already active for {provider}/{model}"
+            ));
+            return;
+        }
+        self.thinking = target;
+        // Journals as its own turn, shown back verbatim: view and
+        // journal converge on when the level moved.
+        let line = format!("thinking level {target} for {provider}/{model}");
+        self.queue.borrow_mut().extend(
+            vec![ProviderEvent::TextChunk(line.as_bytes().to_vec())]
+                .into_iter()
+                .chain([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]),
+        );
+        match self.agent_loop.run(now_ms()) {
+            Ok(_) => {
+                self.view.begin_assistant();
+                self.view.append_chunk(&line);
+            }
+            Err(error) => self.view.show_error(&format!("turn failed: {error}")),
+        }
+        self.view.push_system(&format!(
+            "thinking level {target} for {provider}/{model} (session only)"
+        ));
+        self.update_status("session", "ready");
+        self.persist_ui_state();
     }
 
     /// Opens the help overlay: the registry's own command metadata,
@@ -10895,7 +12290,7 @@ impl ChatSession {
     /// entries plus process env — the same rule the model picker uses
     /// to decide which catalogs to offer).
     fn provider_logged_in(&self, name: &str) -> bool {
-        // Local servers (ollama, lmstudio, loopback) need no credential:
+        // Local servers (ollama, lmstudio, llamacpp, loopback) need no credential:
         // they count as logged in so the picker fetches from them
         // directly instead of demanding a login that can never succeed.
         if eve_provider::key_optional(name) {
@@ -10983,8 +12378,23 @@ impl ChatSession {
     /// something the operator can do. `open_model_picker` stays the
     /// raw builder for callers that already know what they want
     /// (post-fetch display, direct tests).
+    /// Contributed providers' declared catalogs: one entry per
+    /// loadout plugin that declared a non-empty model list, in
+    /// loadout index order with manifest-order ids. The picker
+    /// merges these rows beside the endpoint catalogs; nothing is
+    /// spawned to offer them.
+    fn contributed_catalogs(&self) -> Vec<(String, Vec<String>)> {
+        self.providers
+            .contributed()
+            .into_iter()
+            .filter(|(_, _, models)| !models.is_empty())
+            .map(|(name, _, models)| (name, models))
+            .collect()
+    }
+
     fn open_model_or_providers(&mut self) -> KeyResult {
-        let catalogs = self.authed_catalogs();
+        let mut catalogs = self.authed_catalogs();
+        catalogs.extend(self.contributed_catalogs());
         let live = match self.live.as_ref() {
             Some(live) => live,
             // No live provider: the model picker has nothing to mark
@@ -11019,15 +12429,16 @@ impl ChatSession {
 
     fn open_model_picker(&mut self) -> KeyResult {
         let catalogs = self.authed_catalogs();
+        let contributed = self.contributed_catalogs();
         let Some(live) = self.live.as_ref() else {
             self.view
                 .push_system("/model needs a live provider (`eve login` first)");
             return KeyResult::redraw();
         };
-        if catalogs.is_empty() {
-            // Nothing cached to pick from: browse providers first,
-            // pi-like. The provider picker fetches into this same
-            // model picker once a login lands.
+        if catalogs.is_empty() && contributed.is_empty() {
+            // Nothing cached or declared to pick from: browse
+            // providers first, pi-like. The provider picker fetches
+            // into this same model picker once a login lands.
             return self.open_provider_picker();
         }
         // Current pair first, then provider-sorted catalogs with each
@@ -11077,6 +12488,38 @@ impl ChatSession {
                         "model",
                         "cached",
                         is_destructive,
+                    ));
+                }
+            }
+        }
+        // Contributed providers declare their models in their
+        // manifests: one row per declared id, marked contributed so
+        // the source reads beside the endpoint rows' cached.
+        for (provider, ids) in &contributed {
+            for id in ids {
+                let current = *provider == live.name && *id == live.model;
+                if current {
+                    entries.insert(
+                        0,
+                        PaletteCommand::new(
+                            id,
+                            current_hint.clone(),
+                            provider,
+                            provider,
+                            "model",
+                            "contributed",
+                            false,
+                        ),
+                    );
+                } else {
+                    entries.push(PaletteCommand::new(
+                        id,
+                        "",
+                        provider,
+                        provider,
+                        "model",
+                        "contributed",
+                        false,
                     ));
                 }
             }
@@ -11371,8 +12814,9 @@ impl ChatSession {
                 return;
             }
         };
-        let summary = crate::branch::summarise(&digests);
+        let ledger = crate::branch::summarise(&digests);
         let header = crate::branch::header(&digests);
+        let summary = self.summarise_abandoned_branch(&abandoned, &digests, &ledger);
         if let Err(error) = self
             .agent_loop
             .append_abandoned_summary(&header, summary.as_bytes())
@@ -11406,6 +12850,175 @@ impl ChatSession {
             for line in summary.lines() {
                 self.view.push_system(&format!("  {line}"));
             }
+        }
+    }
+
+    /// Narrates the abandoned branch with the live model, falling
+    /// back to the ledger when there is no model to ask or the call
+    /// fails. The fork is the operator's act; the summary is a
+    /// courtesy, and a failed courtesy must not refuse the fork —
+    /// the ledger says what the journal holds, which is always
+    /// worth journaling.
+    ///
+    /// The narrative replaces the ledger body; the header and the
+    /// frame stay as they are (`docs/design/session-branch-v0.md`).
+    /// The summary call bills like any round, so its usage is
+    /// journaled too — a billed call that vanished from the ledger
+    /// would be a billing hole.
+    fn summarise_abandoned_branch(
+        &mut self,
+        abandoned: &[&TurnMarker],
+        digests: &[crate::branch::TurnDigest],
+        ledger: &str,
+    ) -> String {
+        if abandoned.is_empty() || digests.is_empty() || self.live_handle.borrow().is_none() {
+            return ledger.to_string();
+        }
+        // One event per digest, carrying the turn's own lines: the
+        // policy's prompt splits the detail back into the events it
+        // was made of, so each block's byte count must be exact. The
+        // branch id is the session's own (`"b"` at both open sites);
+        // only the byte counts steer the prompt.
+        let branch = eve_core::BranchId::new("b").expect("static branch");
+        let mut detail = Vec::new();
+        let mut events = Vec::with_capacity(digests.len());
+        for digest in digests {
+            let block = format!("{}\n", digest.summary());
+            events.push(eve_core::context::ContextEvent {
+                sequence: abandoned
+                    .iter()
+                    .find(|node| node.turn == digest.turn)
+                    .map(|node| node.at)
+                    .unwrap_or_else(|| eve_core::Sequence::new(1).expect("static sequence")),
+                branch: branch.clone(),
+                bytes: block.len() as u64,
+                protected: false,
+            });
+            detail.extend_from_slice(block.as_bytes());
+        }
+        let mut policy = crate::summary::ModelPolicy::new(std::rc::Rc::clone(&self.live_handle));
+        match policy.summarize(&events, &detail, &[]) {
+            Ok(outcome) => {
+                if let Some(usage) = outcome.usage.as_ref() {
+                    if let Err(error) = self.agent_loop.append_usage(usage) {
+                        self.view.push_system(&format!(
+                            "branch summary billed but unjournalled: {error}"
+                        ));
+                    }
+                }
+                String::from_utf8_lossy(&outcome.summary).into_owned()
+            }
+            Err(failure) => {
+                if let Some(usage) = failure.usage.as_deref() {
+                    if let Err(error) = self.agent_loop.append_usage(usage) {
+                        self.view.push_system(&format!(
+                            "branch summary billed but unjournalled: {error}"
+                        ));
+                    }
+                }
+                self.view.push_system(&format!(
+                    "branch summary by the ledger; the model wrote none ({})",
+                    failure.reason
+                ));
+                ledger.to_string()
+            }
+        }
+    }
+
+    /// Duplicates the session root into a fresh directory: segments,
+    /// goals, and assets travel, while the supervisor channels, the
+    /// lock, and the checkpoints stay behind. A pending command must
+    /// never run twice, a lock must never be inherited, and
+    /// checkpoints are rollback state for *this* session, not state
+    /// the copy rolls back to. The target must not exist — the clone
+    /// never merges into anything — and on any failure the partial
+    /// copy is removed, so a torn clone is never kept.
+    ///
+    /// The source journal is live: a mid-turn clone can copy a torn
+    /// tail. That is the same torn tail a crash would leave, and the
+    /// copy's `create_or_recover` open heals it the same way — the
+    /// clone loses the torn tail rather than failing to open.
+    fn cmd_clone(&mut self, arg: Option<&str>) {
+        let Some(arg) = arg.map(str::trim).filter(|text| !text.is_empty()) else {
+            self.view
+                .show_error("/clone needs a path; usage: /clone <path>");
+            return;
+        };
+        let target = std::path::PathBuf::from(arg);
+        if target.exists() {
+            self.view.show_error(&format!(
+                "clone refused: {} already exists; the target must be fresh",
+                target.display()
+            ));
+            return;
+        }
+        match clone_session_root(&self.root, &target) {
+            Ok(files) => {
+                self.view
+                    .push_system(&format!("cloned {} file(s) to {}", files, target.display()))
+            }
+            Err(reason) => self.view.show_error(&reason),
+        }
+    }
+
+    /// Extracts the session path up to a turn into a fresh root:
+    /// the copy opens with that prefix and continues from there,
+    /// while this session keeps every turn. A bare path carries
+    /// the whole journal. The goal ledger stays behind either
+    /// way — it claims work the extracted transcript may no
+    /// longer hold — and the target must not exist.
+    fn cmd_fork_to(&mut self, path: Option<&str>, turn: Option<&str>) {
+        let Some(path) = path.map(str::trim).filter(|text| !text.is_empty()) else {
+            self.view
+                .show_error("/fork-to needs a path; usage: /fork-to <path> [turn]");
+            return;
+        };
+        let upto = match turn.map(str::trim).filter(|text| !text.is_empty()) {
+            None => None,
+            Some(arg) => {
+                let Ok(number) = arg.parse::<u32>() else {
+                    self.view
+                        .show_error(&format!("{arg:?} is not a turn number; /tree shows them"));
+                    return;
+                };
+                let markers = match self.agent_loop.turn_markers() {
+                    Ok(markers) => markers,
+                    Err(error) => {
+                        self.view.show_error(&format!("tree unavailable: {error}"));
+                        return;
+                    }
+                };
+                let tree = eve_loop::TurnTree::build(markers);
+                let Some(fork_at) = tree.turn(number).map(|node| node.at) else {
+                    self.view
+                        .show_error(&format!("no turn {number}; /tree shows them"));
+                    return;
+                };
+                Some((number, fork_at))
+            }
+        };
+        let target = std::path::PathBuf::from(path);
+        if target.exists() {
+            self.view.show_error(&format!(
+                "fork-to refused: {} already exists; the target must be fresh",
+                target.display()
+            ));
+            return;
+        }
+        let session = self.agent_loop.session_id().clone();
+        match fork_session_path(&self.root, &target, &session, upto.map(|(_, at)| at)) {
+            Ok(frames) => {
+                let through = upto
+                    .map(|(number, _)| format!(" through turn {number}"))
+                    .unwrap_or_default();
+                self.view.push_system(&format!(
+                    "forked {} frame(s){} to {}",
+                    frames,
+                    through,
+                    target.display()
+                ));
+            }
+            Err(reason) => self.view.show_error(&reason),
         }
     }
 
@@ -11529,6 +13142,7 @@ impl ChatSession {
             &self.applied_edits,
             &self.sandbox,
             &self.hard_deny_tools,
+            &self.hooks,
             None,
             &self.mcp,
             &self.share,
@@ -11814,6 +13428,7 @@ impl ChatSession {
             &self.applied_edits,
             &self.sandbox,
             &self.hard_deny_tools,
+            &self.hooks,
             Some(&self.project_dir),
             &self.mcp,
             &self.share,
@@ -12008,6 +13623,171 @@ impl ChatSession {
     }
 
     /// The view-versus-journal consistency check `/diff` used to be.
+    /// `/find <phrase> [--regex]` — search the journal transcript.
+    ///
+    /// The transcript is the journal's own text (user notes,
+    /// assistant text, tool outputs); each hit prints with its
+    /// journal position `#<sequence>/<line>`. Matching is a
+    /// case-sensitive literal, or the documented subset engine
+    /// with `--regex` (see `crate::find`). `/find --next` and
+    /// `/find --prev` step the caret through the last search with
+    /// wraparound; stepping spells are flags so `/find next`
+    /// still searches for the phrase "next". A bare `/find`
+    /// reprints the caret, or the usage when no search ran. No
+    /// match reports cleanly and clears the state; nothing about
+    /// a search journals.
+    fn cmd_find(&mut self, tail: Option<&str>) {
+        let tail = tail.unwrap_or("").trim();
+        let words: Vec<&str> = tail.split_whitespace().collect();
+        if words == ["--next"] {
+            self.find_step(true);
+            return;
+        }
+        if words == ["--prev"] {
+            self.find_step(false);
+            return;
+        }
+        if tail.is_empty() {
+            if self.find.is_some() {
+                self.find_print_current();
+            } else {
+                self.view.push_system(
+                    "find: /find <phrase> [--regex] — search the journal transcript; \
+                     /find --next | --prev steps through the hits",
+                );
+            }
+            return;
+        }
+        if let Some(flag) = words.first().filter(|word| word.starts_with("--")) {
+            if *flag != "--regex" {
+                self.view.show_error(&format!(
+                    "find: unknown flag {flag} (want --regex, --next, or --prev)"
+                ));
+                return;
+            }
+        }
+        // `--regex` reads as a leading or trailing word; a
+        // mid-phrase `--regex` stays literal, and the phrase keeps
+        // its interior spacing either way.
+        let mut phrase = tail;
+        let mut regex = false;
+        loop {
+            let (stripped, changed) = crate::find::strip_flag(phrase, "--regex");
+            phrase = stripped;
+            if !changed {
+                break;
+            }
+            regex = true;
+        }
+        let phrase = phrase.trim();
+        if phrase.is_empty() {
+            self.view.show_error("find: nothing to search for");
+            return;
+        }
+        let session = self.agent_loop.session_id().clone();
+        let transcript = match crate::find::collect_transcript(&self.root, &session) {
+            Ok(transcript) => transcript,
+            Err(error) => {
+                self.view.show_error(&error);
+                return;
+            }
+        };
+        let report = match crate::find::search(&transcript, phrase, regex) {
+            Ok(report) => report,
+            Err(error) => {
+                self.view.show_error(&format!("find: {error}"));
+                return;
+            }
+        };
+        if report.hits.is_empty() {
+            self.find = None;
+            self.view.push_system(&format!(
+                "find: no hits for \"{phrase}\" in {} transcript line(s)",
+                report.searched
+            ));
+            return;
+        }
+        let total = report.hits.len();
+        self.view.push_system(&format!(
+            "find: {total} hit(s) for \"{phrase}\" — 1/{total}{}",
+            if report.skipped > 0 {
+                format!(
+                    " ({} line(s) skipped: pattern too costly there)",
+                    report.skipped
+                )
+            } else {
+                String::new()
+            }
+        ));
+        // The list answers at a glance; the caret answers by
+        // stepping. Fifty lines is the page: beyond it the count
+        // stands and `--next` walks the rest.
+        for hit in report.hits.iter().take(50) {
+            self.view.push_system(&format!(
+                "  #{}/{} {}: {}",
+                hit.seq,
+                hit.line,
+                hit.role,
+                crate::find::excerpt(&hit.text, hit.start, hit.end)
+            ));
+        }
+        if total > 50 {
+            self.view.push_system(&format!(
+                "  … and {} more (step with /find --next)",
+                total - 50
+            ));
+        }
+        self.find = Some(FindState {
+            hits: report.hits,
+            index: 0,
+        });
+    }
+
+    /// Steps the `/find` caret with wraparound and prints the hit
+    /// it lands on. Without a search there is no caret.
+    fn find_step(&mut self, forward: bool) {
+        let Some(state) = self.find.as_mut() else {
+            self.view
+                .push_system("find: no search yet — /find <phrase> first");
+            return;
+        };
+        if state.hits.is_empty() {
+            self.view
+                .push_system("find: no search yet — /find <phrase> first");
+            return;
+        }
+        let total = state.hits.len();
+        state.index = if forward {
+            (state.index + 1) % total
+        } else {
+            (state.index + total - 1) % total
+        };
+        self.find_print_current();
+    }
+
+    /// Prints the `/find` caret: counter, position, role, excerpt.
+    fn find_print_current(&mut self) {
+        let Some(state) = self.find.as_ref() else {
+            self.view
+                .push_system("find: no search yet — /find <phrase> first");
+            return;
+        };
+        let Some(hit) = state.hits.get(state.index) else {
+            self.view
+                .push_system("find: no search yet — /find <phrase> first");
+            return;
+        };
+        self.view.push_system(&format!(
+            "  [{}/{}] #{}/{} {}: {}",
+            state.index + 1,
+            state.hits.len(),
+            hit.seq,
+            hit.line,
+            hit.role,
+            crate::find::excerpt(&hit.text, hit.start, hit.end)
+        ));
+    }
+
     fn cmd_diff(&mut self) {
         self.cmd_show_diff();
         let report = match self.diff_report() {
@@ -12104,7 +13884,13 @@ impl SessionUsage {
             Some(micro) => self.cost_micro = self.cost_micro.saturating_add(micro),
             None => self.unpriced = self.unpriced.saturating_add(1),
         }
-        self.context_used = billed.prompt_tokens;
+        // The context is what the model was handed: fresh prompt
+        // plus cache. Reading only the fresh side would understate a
+        // cached turn's fill against the window.
+        self.context_used = billed
+            .prompt_tokens
+            .saturating_add(billed.cache_read_tokens)
+            .saturating_add(billed.cache_write_tokens);
     }
 }
 
@@ -12638,7 +14424,7 @@ pub(crate) fn read_pricing_overlay(provider: &str) -> eve_provider::PricingOverl
 /// second, unpriced when the model matches neither. Submit and
 /// every follow-up round share this seam so the line's one
 /// billing record accumulates comparably.
-fn round_cost_micro(
+pub(crate) fn round_cost_micro(
     provider: &str,
     model: &str,
     usage: &eve_provider::Usage,
@@ -12659,9 +14445,100 @@ fn round_cost_micro(
 /// window is a missing fact, never a guess. The gauge needs both
 /// halves, so the strip says nothing about the context until the
 /// catalog knows the window.
-fn model_context_window(provider: &str, model: &str) -> Option<u64> {
+/// The context fill line `/usage`, `/state`, and `eve state`
+/// print: tenths of a percent, halves rounded up, against the live
+/// window. One function so the three surfaces can never disagree
+/// about what 80% means.
+pub(crate) fn format_context_fill(used: u64, window: u64) -> String {
+    let tenths = (used.saturating_mul(1000) + window / 2) / window;
+    format!(
+        "context: {}.{}% of {} window ({} tokens)",
+        tenths / 10,
+        tenths % 10,
+        window,
+        used
+    )
+}
+
+pub(crate) fn model_context_window(provider: &str, model: &str) -> Option<u64> {
     let overlay = read_pricing_overlay(provider);
     eve_provider::overlay_window(model, &overlay)
+}
+
+/// Virtual models from the user config, read fresh on every call:
+/// an operator edit applies to the next turn without a reopen.
+/// User layer only — a project config can never reroute turns.
+/// A malformed block fails the turn that needs it, naming the
+/// file and line; turns that route nowhere never read this.
+fn load_virtual_models(
+) -> Result<std::collections::BTreeMap<String, eve_config::VirtualModel>, String> {
+    let mut config = eve_config::Config::default();
+    config
+        .load(
+            &eve_config::default_config_path(),
+            eve_config::LayerKind::User,
+        )
+        .map_err(|error| format!("virtual models unavailable: {error}"))?;
+    config
+        .virtual_models()
+        .map_err(|error| format!("virtual models unavailable: {error}"))
+}
+
+/// The thinking level a turn actually sends: the session level
+/// when the streaming pair takes it, off otherwise. Direct turns
+/// validated their level at selection, so the clamp only ever
+/// bites on virtual landings — Pi's rule (the level clamps to the
+/// routed model), with the notice said by the caller.
+fn clamp_thinking_for_landing(
+    source: &LiveSource,
+    provider: &str,
+    model: &str,
+    level: eve_provider::ThinkingLevel,
+) -> eve_provider::ThinkingLevel {
+    if level == eve_provider::ThinkingLevel::Off {
+        return level;
+    }
+    if matches!(source, LiveSource::Plugin(_) | LiveSource::Virtual) {
+        return eve_provider::ThinkingLevel::Off;
+    }
+    let shape = eve_provider::shape_for_provider(provider);
+    if eve_provider::thinking_supported(shape, model) {
+        level
+    } else {
+        eve_provider::ThinkingLevel::Off
+    }
+}
+
+/// Refuses image mentions for a landing that cannot see them. A
+/// thinking level clamps down to off; an image is content the
+/// operator attached, so dropping it would answer a different
+/// question — the turn refuses instead, before anything is stored,
+/// so a refusal leaves no orphan file behind.
+fn check_images_for_landing(
+    source: &LiveSource,
+    provider: &str,
+    model: &str,
+) -> Result<(), String> {
+    if matches!(source, LiveSource::Plugin(_)) {
+        return Err(
+            "images need a built-in provider: contributed providers take text only (the provider protocol is frozen)"
+                .to_string(),
+        );
+    }
+    if matches!(source, LiveSource::Virtual) {
+        return Err(
+            "images need a direct model: a virtual route may land on text-only — /model to the pair first"
+                .to_string(),
+        );
+    }
+    let shape = eve_provider::shape_for_provider(provider);
+    if eve_provider::image_supported(shape, model) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{model} does not take image parts — attach to a model that does"
+        ))
+    }
 }
 
 /// Catalog freshness record: when a registry fetch last wrote
@@ -13112,6 +14989,130 @@ const MAX_MENTION_FILE_BYTES: usize = 32 << 10;
 /// Total mention budget per submitted line: exceeding it refuses
 /// the turn before any provider call (never bill half-context).
 const MAX_MENTION_TOTAL_BYTES: usize = 64 << 10;
+/// Per-image cap for `@picture.png` mentions: bigger files refuse
+/// rather than truncate, because a cropped image is a different
+/// picture, not a shorter file.
+const MAX_IMAGE_BYTES: usize = 8 << 20;
+
+/// The media type for an image file name, by extension. `None`
+/// means "not an image mention": the token stays on the text path,
+/// where binary content is refused as before.
+fn image_media_type(token: &str) -> Option<&'static str> {
+    // `rsplit_once`, not `rsplit`: a file with no dot is not an
+    // image, and the whole name must never read as an extension.
+    let (_, ext) = token.rsplit_once('.')?;
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Stores attached images under `<root>/assets/`, one file per
+/// mention, and returns the stored paths in mention order. Each
+/// write is temp + rename under the journal's atomic-write rules:
+/// the temp is `create_new` in the assets directory, fsynced, then
+/// renamed onto its name. A leaf name already taken gains a
+/// `-2`/`-3` suffix — `@a.png` from two directories are two files,
+/// never an overwrite. The assets directory lives inside the
+/// session root, so removing the session removes its images with
+/// it; nothing is ever written to the system temp.
+fn store_attached_images(
+    root: &std::path::Path,
+    images: &[ImageMention],
+) -> Result<Vec<std::path::PathBuf>, String> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let assets = root.join("assets");
+    std::fs::create_dir_all(&assets)
+        .map_err(|error| format!("images: cannot create {}: {error}", assets.display()))?;
+    let mut stored = Vec::with_capacity(images.len());
+    for image in images {
+        let leaf = std::path::Path::new(&image.path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("image");
+        stored.push(store_asset_file(&assets, leaf, &image.bytes, &stored)?);
+    }
+    Ok(stored)
+}
+
+/// Stores one generated image's bytes under `<root>/assets/` as
+/// `image.png` — suffixed on collision — via the same temp +
+/// rename write the attaches use, and returns the stored path.
+/// `taken` holds same-batch paths so two images from one
+/// response never share a name.
+fn store_generated_image(
+    root: &std::path::Path,
+    bytes: &[u8],
+    taken: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    let assets = root.join("assets");
+    std::fs::create_dir_all(&assets)
+        .map_err(|error| format!("images: cannot create {}: {error}", assets.display()))?;
+    store_asset_file(&assets, "image.png", bytes, taken)
+}
+
+/// Writes one file into an assets directory: the first free name
+/// (the leaf, then `-2`, `-3`, …), staged through a `create_new`
+/// temp that is fsynced and renamed onto its name. One session
+/// owns its root and stores sequentially, so the exists-check
+/// cannot race a sibling writer; `taken` covers same-batch names
+/// the filesystem has not seen yet.
+fn store_asset_file(
+    assets: &std::path::Path,
+    leaf: &str,
+    bytes: &[u8],
+    taken: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    let (stem, ext) = match leaf.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (leaf, String::new()),
+    };
+    let mut candidate = assets.join(leaf);
+    let mut serial = 2u32;
+    while candidate.exists() || taken.iter().any(|taken| taken == &candidate) {
+        candidate = assets.join(format!("{stem}-{serial}{ext}"));
+        serial = serial.saturating_add(1);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp = assets.join(format!(
+        ".{}.tmp.{nanos}",
+        candidate
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("image")
+    ));
+    let mut temp_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|error| format!("images: cannot stage {}: {error}", temp.display()))?;
+    use std::io::Write as _;
+    if let Err(error) = temp_file
+        .write_all(bytes)
+        .and_then(|_| temp_file.sync_all())
+    {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("images: cannot stage {}: {error}", temp.display()));
+    }
+    drop(temp_file);
+    if let Err(error) = std::fs::rename(&temp, &candidate) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!(
+            "images: cannot store {}: {error}",
+            candidate.display()
+        ));
+    }
+    Ok(candidate)
+}
 
 /// One expanded `@path` mention: display name plus the bytes that
 /// entered context.
@@ -13121,11 +15122,21 @@ struct Mention {
     truncated: bool,
 }
 
+/// One image mention: the `@path` token, the file's bytes, and the
+/// wire media type. Kept apart from text mentions because images
+/// are never inlined as text — they ride the turn as parts.
+struct ImageMention {
+    path: String,
+    bytes: Vec<u8>,
+    media_type: &'static str,
+}
+
 /// Expansion of a submitted line: the provider-bound text plus the
 /// mentions that produced it.
 struct Expanded {
     text: String,
     mentions: Vec<Mention>,
+    images: Vec<ImageMention>,
 }
 
 /// Expands `@path` mentions (start-of-line or after whitespace) by
@@ -13135,6 +15146,10 @@ struct Expanded {
 /// when inlined bytes would pass [`MAX_MENTION_TOTAL_BYTES`].
 /// Missing paths, directories, and binary (NUL-bearing) files
 /// refuse the whole turn — a loud error, never silent half-context.
+/// Image files (`.png`/`.jpg`/`.gif`/`.webp`) leave the text path:
+/// their bytes ride the turn as parts, with a marker line naming
+/// the token, and the submit path stores a copy under the session
+/// root before the turn streams.
 ///
 /// Scope: relative tokens resolve against the project `root` (the
 /// launch directory the session captured at open); absolute tokens
@@ -13151,11 +15166,13 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
         return Ok(Expanded {
             text: line.to_string(),
             mentions: Vec::new(),
+            images: Vec::new(),
         });
     }
     let root = std::fs::canonicalize(root)
         .map_err(|error| format!("mentions: project root unavailable: {error}"))?;
     let mut mentions: Vec<Mention> = Vec::new();
+    let mut images: Vec<ImageMention> = Vec::new();
     let mut total: usize = 0;
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for token in tokens {
@@ -13204,6 +15221,29 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
             }
             Ok(_) => {}
         }
+        // An image mention leaves the text path here: its bytes
+        // ride the turn as parts, never as inlined text (images
+        // are NUL-bearing, so the binary refusal below would take
+        // them otherwise). The media allowlist is the provider
+        // crate's, matched by extension; anything else stays a
+        // text mention and binary stays refused.
+        if let Some(media_type) = image_media_type(&token) {
+            let bytes =
+                std::fs::read(&target).map_err(|_| format!("@{token}: cannot read file"))?;
+            if bytes.len() > MAX_IMAGE_BYTES {
+                return Err(format!(
+                    "@{token}: image is {} bytes, over the {MAX_IMAGE_BYTES}-byte cap",
+                    bytes.len()
+                ));
+            }
+            seen.insert(token.clone(), mentions.len());
+            images.push(ImageMention {
+                path: token,
+                bytes,
+                media_type,
+            });
+            continue;
+        }
         let bytes = std::fs::read(&target).map_err(|_| format!("@{token}: cannot read file"))?;
         if bytes.contains(&0) {
             return Err(format!("@{token}: binary file, not inlined"));
@@ -13232,7 +15272,22 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
         }
         text.push_str("\n</file>");
     }
-    Ok(Expanded { text, mentions })
+    // The marker is what the transcript and the journal keep: the
+    // bytes ride the turn as parts, and the stored file (under the
+    // session root, written by the submit path) outlives the turn
+    // for re-reads. The model sees the marker beside the parts, so
+    // with several images it can tell which is which.
+    for image in &images {
+        text.push_str(&format!(
+            "\n<image path=\"@{}\" media=\"{}\">",
+            image.path, image.media_type
+        ));
+    }
+    Ok(Expanded {
+        text,
+        mentions,
+        images,
+    })
 }
 
 /// Basenames that `@mention` never inlines: bearer and private-key
@@ -13868,7 +15923,7 @@ mod tests {
         let dir = scratch();
         let mut chat = session(&dir, None);
         let mut pump = NullPump;
-        let mut answer_question = |_question: &str| Ok(false);
+        let mut answer_question = |_: &str, _: &str| Ok(false);
         // A line the journal does NOT hold: `/help` prints many system
         // lines that the replay will not rebuild, so the rebuilt view is
         // shorter than the one the baseline was captured from. That is
@@ -13921,7 +15976,7 @@ mod tests {
         let typed_dir = scratch();
         let mut typed = session(&typed_dir, None);
         let mut pump = NullPump;
-        let mut answer_question = |_question: &str| Ok(false);
+        let mut answer_question = |_: &str, _: &str| Ok(false);
         let typed_answer = typed
             .prompt_turn("hello", &mut pump, &mut answer_question)
             .expect("the line-prompt turn answers");
@@ -15904,7 +17959,15 @@ mod tests {
         // A turn that is still running: the chain is alive and waits
         // for its next round.
         assert!(
-            chat.seed_followup("m1", "the context", "the reply", &[], "m1", Vec::new()),
+            chat.seed_followup(
+                "m1",
+                "the context",
+                "the reply",
+                &[],
+                "m1",
+                None,
+                Vec::new()
+            ),
             "the chain seeds"
         );
         chat.pending_messages.push("do it differently".to_string());
@@ -15955,17 +18018,27 @@ mod tests {
     }
 
     /// A fork moves the session's tip and leaves the branch it left
-    /// summarised.
+    /// summarised — by the model, not the ledger.
     ///
     /// The journal is not rewritten: the turns the session left keep
     /// their own markers, the turn after the fork descends from the
     /// fork point, and the summary says what the abandoned branch was
     /// doing. The original path stays reachable — a branch keeps the
-    /// abandoned path rather than replacing it.
+    /// abandoned path rather than replacing it. The mock answers the
+    /// summary request with a narrative naming the branch's work, and
+    /// the journaled summary is that narrative: the shape the ledger
+    /// would have written (`turn 3 completed; …`) is nowhere in it.
     #[test]
     fn a_fork_leaves_the_branch_it_left_summarised() {
         let dir = scratch();
-        let (url, bodies, server) = capture_server(4);
+        let narrative = "the branch asked for a third line and the answer came back";
+        let (url, bodies, server) = answer_capture_server(vec![
+            "ok".to_string(),
+            "ok".to_string(),
+            "ok".to_string(),
+            narrative.to_string(),
+            "ok".to_string(),
+        ]);
         let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
         chat.submit_with_pump("first line", &mut |_| {}, &mut NullPump);
         chat.submit_with_pump("second line", &mut |_| {}, &mut NullPump);
@@ -16005,20 +18078,36 @@ mod tests {
             tree.path_to(after[2].at)
         );
 
-        // And the summary says what that branch was doing.
+        // And the summary says what that branch was doing — in the
+        // model's own words, not the ledger's one-line shape.
         let summaries = abandoned_summaries(&chat);
         assert_eq!(summaries.len(), 1, "one summary: {summaries:?}");
         assert!(
-            summaries[0].contains("third line"),
-            "the summary names what the branch was doing: {summaries:?}"
+            summaries[0].contains(narrative),
+            "the summary is the model's narrative: {summaries:?}"
+        );
+        assert!(
+            !summaries[0].contains("turn 3 completed"),
+            "the ledger shape is nowhere in it: {summaries:?}"
         );
 
         // The turn after the fork carries the summary, so the model
         // knows what the session walked away from.
         let seen = bodies.lock().expect("records");
+        assert_eq!(
+            seen.len(),
+            5,
+            "three turns, a summary, a turn: {}",
+            seen.len()
+        );
+        assert!(
+            seen[3].contains("Summarise the conversation"),
+            "the fourth request is the summary call: {}",
+            &seen[3][..seen[3].len().min(300)]
+        );
         let last = seen.last().expect("a request");
         assert!(
-            last.contains("third line"),
+            last.contains(narrative),
             "the turn carries the branch's summary: {last}"
         );
 
@@ -16048,9 +18137,144 @@ mod tests {
             "the tree says what the branch was doing: {rows:?}"
         );
         assert!(
-            rows.iter().any(|row| row.contains("third line")),
+            rows.iter().any(|row| row.contains(narrative)),
             "the summary is in the tree: {rows:?}"
         );
+    }
+
+    /// A fork whose summary call cannot be answered still forks:
+    /// the ledger stands in for the narrative. The server drains
+    /// after the three turns, so the summary request meets a closed
+    /// port — connection refused, not a hang — and the fork lands
+    /// with the journal's own facts instead of the model's words.
+    #[test]
+    fn a_fork_without_an_answerable_model_falls_back_to_the_ledger() {
+        let dir = scratch();
+        let (url, _bodies, server) = capture_server(3);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        chat.submit_with_pump("first line", &mut |_| {}, &mut NullPump);
+        chat.submit_with_pump("second line", &mut |_| {}, &mut NullPump);
+        chat.submit_with_pump("third line", &mut |_| {}, &mut NullPump);
+        server.join().expect("the server drains");
+
+        type_line(&mut chat, "/fork 2");
+        let summaries = abandoned_summaries(&chat);
+        assert_eq!(summaries.len(), 1, "one summary: {summaries:?}");
+        assert!(
+            summaries[0].contains("turn 3 completed"),
+            "the ledger stands in: {summaries:?}"
+        );
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            systems.contains("forked from turn 2"),
+            "the fork itself landed: {systems:?}"
+        );
+    }
+
+    /// `/clone` duplicates the session root: the copy opens with the
+    /// same turns and continues from the same tip, and the original
+    /// is untouched by whatever the copy does next. The supervisor
+    /// channels stay behind — a pending command must not run twice.
+    #[test]
+    fn clone_duplicates_the_branch_and_the_copy_continues_independently() {
+        let dir = scratch();
+        let (url, _bodies, server) = capture_server(3);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        chat.submit_with_pump("first line", &mut |_| {}, &mut NullPump);
+        chat.submit_with_pump("second line", &mut |_| {}, &mut NullPump);
+
+        let target = outside_the_root(&dir).join("clone");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash(&format!("/clone {}", target.display()), &mut noop);
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            systems.contains("cloned") && systems.contains("clone"),
+            "the clone reports itself: {systems:?}"
+        );
+
+        // The copy continues from the shared tip while the original
+        // sits untouched.
+        let mut copy = session(&target, Some(mock_live_on("m1", &url)));
+        copy.submit_with_pump("third line, in the copy", &mut |_| {}, &mut NullPump);
+        server.join().expect("the server drains");
+
+        let before = chat.agent_loop.turn_markers().expect("markers read");
+        assert_eq!(before.len(), 2, "the original kept its two turns");
+        let after = copy.agent_loop.turn_markers().expect("markers read");
+        assert_eq!(after.len(), 3, "the copy continues: {after:?}");
+        assert_eq!(
+            after[2].parent,
+            Some(after[1].at),
+            "the copy's turn descends from the shared tip: {after:?}"
+        );
+        assert!(
+            !target.join("command.inbox").exists() && !target.join("steer.inbox").exists(),
+            "the supervisor channels stay behind"
+        );
+    }
+
+    /// `/fork-to <path> <turn>` extracts the session path up to a
+    /// turn into a fresh root: the copy opens with that prefix and
+    /// continues from there, the original keeps every turn, and the
+    /// goal ledger stays behind — it claims work the extracted
+    /// transcript no longer holds.
+    #[test]
+    fn fork_to_extracts_the_path_into_a_fresh_root() {
+        let dir = scratch();
+        let (url, _bodies, server) = capture_server(2);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        chat.submit_with_pump("first line", &mut |_| {}, &mut NullPump);
+        chat.submit_with_pump("second line", &mut |_| {}, &mut NullPump);
+        server.join().expect("the server drains");
+
+        let target = outside_the_root(&dir).join("forked");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash(&format!("/fork-to {} 1", target.display()), &mut noop);
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            systems.contains("forked") && systems.contains("turn 1"),
+            "the fork reports itself: {systems:?}"
+        );
+
+        // The goal ledger stays behind: asserted before the copy
+        // opens, because opening mints a fresh ledger.
+        assert!(
+            !target.join("goals").exists(),
+            "the fork carries no goal ledger"
+        );
+        let mut forked = session(&target, None);
+        let prefix = forked.agent_loop.turn_markers().expect("markers read");
+        assert_eq!(prefix.len(), 1, "the copy holds one turn: {prefix:?}");
+        assert_eq!(prefix[0].turn, 1, "the copy holds turn one: {prefix:?}");
+        let kept = chat.agent_loop.turn_markers().expect("markers read");
+        assert_eq!(kept.len(), 2, "the original kept both turns");
+    }
+
+    /// `/fork-to` refuses a target that already exists rather than
+    /// merging into it, and a turn number the tree never held.
+    #[test]
+    fn fork_to_refuses_an_existing_target_and_an_unknown_turn() {
+        let dir = scratch();
+        let (url, _bodies, server) = capture_server(1);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        chat.submit_with_pump("first line", &mut |_| {}, &mut NullPump);
+        server.join().expect("the server drains");
+
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/fork-to . 1", &mut noop);
+        assert!(
+            banner_text(&chat).contains("already exists"),
+            "an existing target refuses: {:?}",
+            chat.view.banner()
+        );
+        let target = outside_the_root(&dir).join("forked");
+        chat.run_slash(&format!("/fork-to {} 9", target.display()), &mut noop);
+        assert!(
+            banner_text(&chat).contains("no turn 9"),
+            "an unknown turn refuses: {:?}",
+            chat.view.banner()
+        );
+        assert!(!target.exists(), "a refused fork mints no directory");
     }
 
     /// A supervisor's command reaches a running session.
@@ -16119,6 +18343,86 @@ mod tests {
         assert_eq!(notes[0].1, "refused", "the receipt says it was refused");
     }
 
+    /// A command that ran leaves a reply the supervisor can read:
+    /// the command's token, its outcome, and what the command put
+    /// in the view. A refused command leaves a refused reply that
+    /// carries the reason.
+    #[test]
+    fn a_command_leaves_a_reply_the_supervisor_can_read() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        write_command(&chat, "c-reply-1", "/tree");
+        write_command(&chat, "c-reply-2", "/restore manual");
+        chat.poll_commands(&mut |_| {}, &mut NullPump);
+
+        let path = dir.join(eve_core::inbox::REPLY_FILE);
+        let (replies, _) = eve_core::inbox::read_replies_from(&path, 0).expect("the replies read");
+        assert_eq!(replies.len(), 2, "one reply per command: {replies:?}");
+        assert_eq!(replies[0].token, "c-reply-1");
+        let (outcome, report) = replies[0]
+            .text
+            .split_once('\n')
+            .expect("the reply carries outcome and report");
+        assert_eq!(outcome, "ran");
+        assert!(
+            !report.trim().is_empty(),
+            "the reply carries what /tree showed: {report:?}"
+        );
+        assert_eq!(replies[1].token, "c-reply-2");
+        let (outcome, report) = replies[1]
+            .text
+            .split_once('\n')
+            .expect("the refusal carries outcome and reason");
+        assert_eq!(outcome, "refused");
+        assert!(
+            report.contains("command refused"),
+            "the reply carries the reason: {report:?}"
+        );
+    }
+
+    /// A supervisor's `!` escape runs through the same gate a typed
+    /// line goes through — sandbox first, then the approval policy —
+    /// and the reply carries the bounded output. An escape under a
+    /// read-only sandbox refuses without running.
+    #[test]
+    fn a_supervisors_shell_escape_runs_and_replies() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        write_command(&chat, "c-sh-1", "!echo hi");
+        chat.poll_commands(&mut |_| {}, &mut NullPump);
+
+        let path = dir.join(eve_core::inbox::REPLY_FILE);
+        let (replies, _) = eve_core::inbox::read_replies_from(&path, 0).expect("the replies read");
+        assert_eq!(replies.len(), 1, "one reply: {replies:?}");
+        let (outcome, report) = replies[0]
+            .text
+            .split_once('\n')
+            .expect("the reply carries outcome and report");
+        assert_eq!(outcome, "ran");
+        assert!(
+            report.contains("hi"),
+            "the reply carries the output: {report:?}"
+        );
+
+        let gated = scratch();
+        let mut denied = session(&gated, None);
+        denied.set_sandbox(SandboxLevel::ReadOnly);
+        write_command(&denied, "c-sh-2", "!echo hi");
+        denied.poll_commands(&mut |_| {}, &mut NullPump);
+        let (replies, _) =
+            eve_core::inbox::read_replies_from(&gated.join(eve_core::inbox::REPLY_FILE), 0)
+                .expect("the replies read");
+        let (outcome, report) = replies[0]
+            .text
+            .split_once('\n')
+            .expect("the refusal carries outcome and reason");
+        assert_eq!(outcome, "ran", "the escape dispatched: {report:?}");
+        assert!(
+            report.contains("sandbox read-only"),
+            "the sandbox refusal is the report: {report:?}"
+        );
+    }
+
     /// A restart does not run the same command again.
     ///
     /// The inbox is a queue and the journal is the receipt, so the
@@ -16140,6 +18444,57 @@ mod tests {
             1,
             "the receipt in the journal is what stops a second run"
         );
+    }
+
+    /// A parked approval publishes its question to the UI outbox
+    /// before the answer is sought: a supervisor watching the
+    /// outbox sees what the session is waiting on.
+    #[test]
+    fn a_parked_approval_publishes_its_question_to_the_outbox() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/policy ask", &mut noop);
+        let mut seen = Vec::new();
+        let mut pump = NullPump;
+        // The answer is no, so the turn settles refused — the park
+        // and its publication are what this covers, not the grant.
+        let _ = chat.prompt_turn("!echo hi", &mut pump, &mut |_: &str, question: &str| {
+            seen.push(question.to_string());
+            Ok(false)
+        });
+        assert_eq!(seen.len(), 1, "one question parked");
+        let (requests, _) = eve_core::inbox::read_ui_from(&dir.join(eve_core::inbox::UI_FILE), 0)
+            .expect("the outbox reads");
+        assert_eq!(requests.len(), 1, "one question published: {requests:?}");
+        let (method, body) = requests[0]
+            .text
+            .split_once('\n')
+            .expect("the request carries method plus body");
+        assert_eq!(method, "confirm");
+        assert!(
+            body.contains("echo hi"),
+            "the question names the call: {body:?}"
+        );
+    }
+
+    /// `/notify <text>` publishes a notice to the UI outbox: the
+    /// session's one-way tap on the supervisor's shoulder.
+    #[test]
+    fn slash_notify_publishes_a_notice_to_the_outbox() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/notify hello supervisor", &mut noop);
+        let (requests, _) = eve_core::inbox::read_ui_from(&dir.join(eve_core::inbox::UI_FILE), 0)
+            .expect("the outbox reads");
+        assert_eq!(requests.len(), 1, "one notice published: {requests:?}");
+        let (method, body) = requests[0]
+            .text
+            .split_once('\n')
+            .expect("the request carries method plus body");
+        assert_eq!(method, "notify");
+        assert_eq!(body, "hello supervisor");
     }
 
     /// Writes one command into the session's command inbox.
@@ -16225,7 +18580,15 @@ mod tests {
         // A turn that is still running: the chain is alive and waits
         // for its next round.
         assert!(
-            chat.seed_followup("m1", "the context", "the reply", &[], "m1", Vec::new()),
+            chat.seed_followup(
+                "m1",
+                "the context",
+                "the reply",
+                &[],
+                "m1",
+                None,
+                Vec::new()
+            ),
             "the chain seeds"
         );
         // The supervisor writes into the inbox, from outside.
@@ -16463,6 +18826,59 @@ mod tests {
         );
     }
 
+    /// The compaction's own provider call journals its usage.
+    ///
+    /// Turns journal what they billed; the summary call between them
+    /// billed too, and dropping it silently under-reports spend. Each
+    /// scripted turn carries distinctive counters, so the compaction's
+    /// usage frame is identified by its own numbers: the summary call
+    /// is the third request the server sees.
+    #[test]
+    fn the_compaction_journals_its_own_provider_calls_usage() {
+        let dir = scratch();
+        let (url, bodies, server) = script_server(vec![
+            sse_text_turn_with_usage("the first answer", 11001, 12),
+            sse_text_turn_with_usage("the second answer", 21001, 22),
+            sse_text_turn_with_usage(
+                "## Goal\nship the thing\n\n## Key Decisions\nthe journal is the record",
+                101001,
+                102,
+            ),
+            sse_text_turn_with_usage("the third answer", 31001, 32),
+        ]);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        let provider = chat.live.clone().expect("the session has a provider");
+        let room = chat.conversation_room(&provider, "a question");
+        let big = room * 2 / 5;
+        let first = "a".repeat(big);
+        let second = "b".repeat(big);
+        let third = "c".repeat(big);
+        chat.submit_with_pump(&first, &mut |_| {}, &mut NullPump);
+        chat.submit_with_pump(&second, &mut |_| {}, &mut NullPump);
+        chat.submit_with_pump(&third, &mut |_| {}, &mut NullPump);
+        server.join().expect("the server drains");
+
+        let seen = bodies.lock().expect("records");
+        assert_eq!(
+            seen.len(),
+            4,
+            "two turns, the account, and the turn that carries it: {seen:?}"
+        );
+        drop(seen);
+        assert_eq!(
+            journaled_usage_count(&dir),
+            4,
+            "three turns plus the compaction each journal their usage"
+        );
+        // The compaction's frame is identified by its own counters:
+        // the summary call is the third request the server sees.
+        let prompts = journaled_usage_prompts(&dir, chat.agent_loop.session_id());
+        assert!(
+            prompts.contains(&101001),
+            "the compaction's own counters reach the journal: {prompts:?}"
+        );
+    }
+
     /// The journal is the receipt: a message the journal already
     /// carries is not delivered twice.
     ///
@@ -16475,7 +18891,15 @@ mod tests {
         let (url, _bodies, server) = capture_server(1);
         let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
         assert!(
-            chat.seed_followup("m1", "the context", "the reply", &[], "m1", Vec::new()),
+            chat.seed_followup(
+                "m1",
+                "the context",
+                "the reply",
+                &[],
+                "m1",
+                None,
+                Vec::new()
+            ),
             "the chain seeds"
         );
         let session_id = chat.agent_loop.session_id().as_str().to_string();
@@ -17351,6 +19775,143 @@ mod tests {
         (base_url, bodies, handle)
     }
 
+    /// A capture server that answers each turn with its own text:
+    /// `answers[i]` is the assistant's reply to turn `i`. Drafts
+    /// stay plain words — the helper escapes the two JSON bytes a
+    /// reply needs, nothing more.
+    fn answer_server(answers: Vec<String>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base_url = format!("http://{}/", listener.local_addr().expect("addr"));
+        let handle = std::thread::spawn(move || {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = stream.read(&mut buf).expect("reads");
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..count]);
+                }
+                let head_end = raw
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .expect("headers")
+                    + 4;
+                let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length:")
+                            .and_then(|value| value.trim().parse().ok())
+                    })
+                    .expect("content length");
+                while raw.len() < head_end + content_len {
+                    let count = stream.read(&mut buf).expect("reads body");
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..count]);
+                }
+                let content = answer.replace('\\', "\\\\").replace('"', "\\\"");
+                let sse = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{content}\"}},\"finish_reason\":null}}]}}\n\n\
+                     data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                     data: [DONE]\n\n"
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                stream.write_all(response.as_bytes()).expect("responds");
+            }
+        });
+        (base_url, handle)
+    }
+
+    /// A capture server that answers each request with its own
+    /// text: `answers[i]` is the assistant's reply to request `i`,
+    /// and every request body is recorded. The fork-summary fixture
+    /// needs both halves — the summary request answered with a
+    /// narrative, and the next turn's body carrying it.
+    fn answer_capture_server(
+        answers: Vec<String>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base_url = format!("http://{}/", listener.local_addr().expect("addr"));
+        let bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&bodies);
+        let handle = std::thread::spawn(move || {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = stream.read(&mut buf).expect("reads");
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..count]);
+                }
+                let head_end = raw
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .expect("headers")
+                    + 4;
+                let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length:")
+                            .and_then(|value| value.trim().parse().ok())
+                    })
+                    .expect("content length");
+                while raw.len() < head_end + content_len {
+                    let count = stream.read(&mut buf).expect("reads body");
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..count]);
+                }
+                seen.lock().expect("records").push(
+                    String::from_utf8_lossy(&raw[head_end..head_end + content_len]).into_owned(),
+                );
+                let content = answer.replace('\\', "\\\\").replace('"', "\\\"");
+                let sse = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{content}\"}},\"finish_reason\":null}}]}}\n\n\
+                     data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                     data: [DONE]\n\n"
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                stream.write_all(response.as_bytes()).expect("responds");
+            }
+        });
+        (base_url, bodies, handle)
+    }
+
+    /// System lines as one text: the surface `/find` reports on.
+    fn system_text(session: &ChatSession) -> String {
+        session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::System)
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Unknown slash commands fail loudly in the banner, never as a turn.
     #[test]
     fn unknown_slash_errors_without_journaling() {
@@ -18101,15 +20662,36 @@ mod tests {
         session_only.sort();
         assert_eq!(
             both,
-            vec!["fanout", "help", "login", "mcp", "report", "resume", "share", "usage",],
+            vec!["fanout", "help", "login", "mcp", "report", "resume", "share", "state", "usage",],
             "exactly these resolve from a shell and inside a session"
         );
         assert_eq!(
             argv_only,
             vec![
-                "auth", "chat", "cmd", "eval", "events", "exec", "fleet", "goals", "list",
-                "logout", "models", "plugin", "queue", "replay", "run", "skills", "steer",
-                "version", "web", "worker", "worktree"
+                "answer",
+                "auth",
+                "chat",
+                "cmd",
+                "completion",
+                "eval",
+                "events",
+                "exec",
+                "fleet",
+                "goals",
+                "list",
+                "logout",
+                "models",
+                "plugin",
+                "queue",
+                "replay",
+                "run",
+                "skills",
+                "steer",
+                "ui",
+                "version",
+                "web",
+                "worker",
+                "worktree"
             ],
             "`chat` is here, not in both: it is the default line-loop alias \
              command and exists to be typed at a shell, and `exec` is here \
@@ -18121,27 +20703,34 @@ mod tests {
             vec![
                 "cancel",
                 "checkpoint",
+                "clone",
                 "compact",
                 "copy",
                 "diff",
                 "docs",
                 "edit",
                 "export",
+                "find",
                 "fork",
+                "fork-to",
                 "goal",
                 "hotkeys",
+                "image",
                 "import",
                 "loadout",
                 "model",
                 "name",
                 "new",
+                "notify",
                 "policy",
                 "quit",
                 "reload",
                 "restore",
                 "session",
+                "settings",
                 "status",
                 "styles",
+                "thinking",
                 "tools",
                 "tree",
                 "trust",
@@ -18182,6 +20771,67 @@ mod tests {
                 system_lines(&chat)
             );
         }
+    }
+
+    /// `/settings` shows the effective settings in one place — the
+    /// active theme, the approval policy, the project trust — and
+    /// changes only the theme, through the same file `/styles`
+    /// writes. Policy and trust are read-only here: a settings
+    /// surface must not launder a trust decision, so writes refuse
+    /// and name the owning command.
+    #[test]
+    fn settings_shows_theme_policy_and_trust_and_switches_theme_only() {
+        let home = scratch();
+        let _store = ScopedEnv::scratch_store(&home);
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        type_line(&mut chat, "/settings");
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            systems.contains("/styles:"),
+            "the active theme shows: {systems:?}"
+        );
+        assert!(
+            systems.contains("tool approval default:"),
+            "the approval policy shows: {systems:?}"
+        );
+        assert!(
+            systems.contains("project trust:"),
+            "the project trust shows: {systems:?}"
+        );
+
+        // The theme switch writes the same file `/styles` writes.
+        type_line(&mut chat, "/settings theme mono");
+        let styles = eve_cli::themes::styles_path().expect("styles path resolves");
+        let text = std::fs::read_to_string(&styles).expect("styles.toml written");
+        assert_eq!(
+            eve_cli::themes::detect_theme_name(&text),
+            "mono",
+            "the switch landed in styles.toml"
+        );
+
+        // Policy and trust writes refuse and change nothing.
+        let policy_before = chat.policy_rule;
+        type_line(&mut chat, "/settings policy allow");
+        assert_eq!(
+            chat.policy_rule, policy_before,
+            "a settings policy write changes nothing"
+        );
+        let trust_before = chat.trust;
+        type_line(&mut chat, "/settings trust always");
+        assert_eq!(
+            chat.trust, trust_before,
+            "a settings trust write changes nothing"
+        );
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            systems.contains("/settings: policy is read-only here — use /policy"),
+            "the policy refusal names its owner: {systems:?}"
+        );
+        assert!(
+            systems.contains("/settings: trust is read-only here — use /trust"),
+            "the trust refusal names its owner: {systems:?}"
+        );
     }
 
     /// A fresh session's completion list already knows the shipped
@@ -19501,6 +22151,185 @@ mod tests {
         assert!(target.exists(), "the explicit path was created");
     }
 
+    /// `/export session.md` renders the journal as Markdown: every
+    /// turn, every tool call with its result, and every approval, in
+    /// the order they happened. The format follows the extension —
+    /// `.md` renders, anything else stays the JSONL record dump —
+    /// and the write keeps the exporter's atomicity (temp +
+    /// publish, refused rather than overwritten).
+    #[test]
+    fn export_markdown_carries_turns_calls_and_approvals_in_order() {
+        use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+        let dir = scratch();
+        let segdir = dir.join("segments");
+        std::fs::create_dir_all(&segdir).expect("segments dir");
+        let session_id = eve_core::SessionId::new("chat").expect("static session id");
+        let branch = eve_core::BranchId::new("b").expect("static branch");
+        let frame = |sequence: u64,
+                     parent: Option<u64>,
+                     kind: eve_core::EventKind,
+                     call: Option<&str>,
+                     plugin: Option<&str>,
+                     payload: Vec<u8>| {
+            eve_core::encode_envelope(&eve_core::EventEnvelope {
+                session: session_id.clone(),
+                branch: branch.clone(),
+                sequence: eve_core::Sequence::new(sequence).expect("valid seq"),
+                parent: parent.map(|p| eve_core::Sequence::new(p).expect("valid seq")),
+                kind,
+                call: call.map(|name| eve_core::CallId::new(name).expect("valid call")),
+                plugin: plugin.map(|name| eve_core::PluginId::new(name).expect("valid plugin")),
+                schema: eve_core::SchemaVersion::V0,
+                payload,
+            })
+            .into_bytes()
+        };
+        let mut payloads: Vec<(eve_core::EventKind, Option<&str>, Vec<u8>)> = Vec::new();
+        let mut note = eve_loop::USER_NOTE_SCHEMA.as_bytes().to_vec();
+        note.extend_from_slice(b"\nrun the tests");
+        payloads.push((eve_core::EventKind::Custom, None, note));
+        payloads.push((
+            eve_core::EventKind::Message,
+            None,
+            b"running them now".to_vec(),
+        ));
+        payloads.push((
+            eve_core::EventKind::CallAdmitted,
+            Some("call-1"),
+            b"tool=bash/run".to_vec(),
+        ));
+        payloads.push((
+            eve_core::EventKind::Message,
+            Some("call-1"),
+            b"ok\n".to_vec(),
+        ));
+        payloads.push((
+            eve_core::EventKind::CallSettled,
+            Some("call-1"),
+            vec![0, 0, 0, 0],
+        ));
+        let call_fact = eve_loop::RunFact::Call {
+            call: "call-1".to_string(),
+            tool: "bash/run".to_string(),
+            subject: "cargo test".to_string(),
+            arguments: "cargo test".to_string(),
+            status: "done".to_string(),
+            took_ms: 4200,
+            reason: String::new(),
+        };
+        let mut tagged = eve_loop::RUN_FACT_SCHEMA.as_bytes().to_vec();
+        tagged.push(b'\n');
+        tagged.extend_from_slice(call_fact.encode().expect("call fact encodes").as_bytes());
+        payloads.push((eve_core::EventKind::Custom, Some("call-1"), tagged));
+        let approval_fact = eve_loop::RunFact::Approval {
+            tool: "bash/run".to_string(),
+            scope: "cargo test".to_string(),
+            decision: "AllowedByAsk".to_string(),
+            detail: "approver allowed".to_string(),
+        };
+        let mut tagged = eve_loop::RUN_FACT_SCHEMA.as_bytes().to_vec();
+        tagged.push(b'\n');
+        tagged.extend_from_slice(
+            approval_fact
+                .encode()
+                .expect("approval fact encodes")
+                .as_bytes(),
+        );
+        payloads.push((eve_core::EventKind::Custom, None, tagged));
+        {
+            let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
+                &segdir,
+                session_id.clone(),
+                eve_core::writer::WriteMode::Strict,
+                SegmentConfig {
+                    max_segment_bytes: 1 << 20,
+                },
+                eve_core::quota::QuotaConfig {
+                    budget_bytes: 1 << 26,
+                },
+            )
+            .expect("writer opens");
+            for (index, (kind, call, payload)) in payloads.into_iter().enumerate() {
+                let sequence = (index as u64) + 1;
+                let parent = if sequence == 1 {
+                    None
+                } else {
+                    Some(sequence - 1)
+                };
+                let plugin = matches!(kind, eve_core::EventKind::Custom).then_some("eve-loop");
+                let raw = frame(sequence, parent, kind, call, plugin, payload);
+                writer.append(&raw).expect("frame appends");
+            }
+            writer.commit().expect("frames commit");
+        }
+        let mut chat = session(&dir, None);
+        let target = outside_the_root(&dir).join("session.md");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash(&format!("/export {}", target.display()), &mut noop);
+        let body = std::fs::read_to_string(&target).expect("markdown written");
+        // Completeness: the turn, the call with its result, and the
+        // approval all survived the rendering.
+        for needle in [
+            "run the tests",
+            "running them now",
+            "bash/run",
+            "cargo test",
+            "AllowedByAsk",
+        ] {
+            assert!(
+                body.contains(needle),
+                "the export carries {needle:?}: {body:?}"
+            );
+        }
+        // Order: the turn first, then the call, then the approval —
+        // the order the journal holds them in.
+        let position = |needle: &str| body.find(needle).expect("present above");
+        assert!(
+            position("run the tests") < position("running them now"),
+            "the question precedes the answer: {body:?}"
+        );
+        assert!(
+            position("running them now") < position("bash/run"),
+            "the answer precedes the call: {body:?}"
+        );
+        assert!(
+            position("bash/run") < position("AllowedByAsk"),
+            "the call precedes the approval: {body:?}"
+        );
+    }
+
+    /// `/export session.html` renders the journal as a standalone
+    /// HTML document: the format follows the extension, and the
+    /// write keeps the exporter's atomicity (temp + publish,
+    /// refused rather than overwritten).
+    #[test]
+    fn export_html_writes_a_standalone_document_for_the_html_extension() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let session_id = chat.agent_loop.session_id().clone();
+        let target = outside_the_root(&dir).join("session.html");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash(&format!("/export {}", target.display()), &mut noop);
+        let body = std::fs::read_to_string(&target).expect("html written");
+        let heading = format!("Session {}", session_id.as_str());
+        for needle in ["<!DOCTYPE html>", "</html>"] {
+            assert!(
+                body.contains(needle),
+                "the export carries {needle:?}: {body:?}"
+            );
+        }
+        assert!(
+            body.contains(&format!("<title>{heading}</title>"))
+                && body.contains(&format!("<h1>{heading}</h1>")),
+            "the document is headed by the session: {body:?}"
+        );
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("wrote html") && text.contains(&format!("{}", target.display())),
+            "the report names the format and path: {text}"
+        );
+    }
+
     /// A target that resolves inside the session root is refused
     /// before any write, and the session still opens afterwards.
     ///
@@ -20262,17 +23091,22 @@ mod tests {
         );
         // The word motions are the editor's own, so the listing has to
         // name them: a binding the operator cannot discover is a
-        // binding they never press.
-        for binding in [
-            "Alt-B / Alt-F",
-            "Ctrl-Left / Ctrl-Right",
-            "Ctrl-W",
-            "Alt-Backspace",
-            "Alt-D",
+        // binding they never press. Each row names its action, its
+        // resolved keys, and what it does.
+        for row in [
+            "line.word-back — Alt-B, Ctrl-Left, Alt-Left — move by word",
+            "line.word-forward — Alt-F, Ctrl-Right, Alt-Right — move by word",
+            "line.kill-word-back — Ctrl-W, Alt-Backspace — kill the word before the caret",
+            "line.kill-word-forward — Alt-D — kill the word after the caret",
+            "line.external-edit — Ctrl-G — edit the draft in $VISUAL/$EDITOR and read it back",
+            "line.newline — Ctrl-J, Alt-Enter — newline; the draft goes multiline and Enter submits it whole",
+            "line.yank — Ctrl-Y — yank the last kill",
+            "line.yank-pop — Alt-Y — cycle the ring after a yank",
+            "line.undo — Ctrl-- — undo the last edit",
         ] {
             assert!(
-                joined.contains(binding),
-                "the word bindings are named: {binding:?} missing from {joined}"
+                joined.contains(row),
+                "the resolved row is printed: {row:?} missing from {joined}"
             );
         }
         for retired in [
@@ -20288,6 +23122,51 @@ mod tests {
                 "no retired key binding leaks into the listing: {retired:?} in {joined}"
             );
         }
+    }
+
+    /// `/reload` re-reads the chord table and `/hotkeys` prints
+    /// the resolved map: the rebound action shows its new key, the
+    /// disabled action shows unbound, and a broken file keeps the
+    /// previous table with the reason named.
+    #[test]
+    fn reload_rereads_keybindings_and_hotkeys_prints_the_resolved_map() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let path = dir.join("keybindings.json");
+        std::fs::write(&path, r#"{"line.yank": "ctrl+n", "line.undo": []}"#)
+            .expect("write keybindings");
+        let line = chat.reload_keybindings_from(&path);
+        assert!(
+            line.contains("2 overrides"),
+            "the reload line counts the file: {line:?}"
+        );
+        let joined = chat.hotkeys().join("\n");
+        assert!(
+            joined.contains("line.yank — Ctrl-N — yank the last kill"),
+            "the rebound row shows its new key: {joined}"
+        );
+        assert!(
+            joined.contains("line.undo — unbound — undo the last edit"),
+            "the disabled row says unbound: {joined}"
+        );
+        assert!(
+            joined.contains("line.kill-to-end — Ctrl-K — kill to the end of the row"),
+            "untouched rows keep their defaults: {joined}"
+        );
+
+        // A broken file keeps the previous table and says why: the
+        // session still reads lines, with the map it had.
+        std::fs::write(&path, r#"{"line.yank": "ctrl+c"}"#).expect("break keybindings");
+        let line = chat.reload_keybindings_from(&path);
+        assert!(
+            line.contains("kept previous") && line.contains("fixed"),
+            "the reload line names the refusal: {line:?}"
+        );
+        let joined = chat.hotkeys().join("\n");
+        assert!(
+            joined.contains("line.yank — Ctrl-N — yank the last kill"),
+            "the previous map stands: {joined}"
+        );
     }
 
     /// The `/reload` help line names the subprocess ABI v0
@@ -20719,9 +23598,10 @@ mod tests {
     /// An Anthropic refusal journals prompt/cache usage emitted before
     /// the refusal event, plus the refusal event's running completion
     /// total. This exercises the provider stream, turn accumulator, and
-    /// durable usage journal as one path; the prompt total is 5 input +
-    /// 3 cache-creation + 2 cache-read tokens, while completion remains
-    /// the running total of 2 rather than being counted again as 1 + 2.
+    /// durable usage journal as one path; the prompt count is 5 fresh
+    /// input tokens with 3 cache-write and 2 cache-read beside it,
+    /// while completion remains the running total of 2 rather than
+    /// being counted again as 1 + 2.
     #[test]
     fn an_anthropic_refusal_journals_message_start_prompt_usage() {
         let home = scratch();
@@ -20776,8 +23656,16 @@ mod tests {
         assert_eq!(journaled_usage_count(&dir), 1, "one refusal is journaled");
         let usage = crate::summarize_usage(&dir).expect("usage ledger replays");
         assert_eq!(
-            usage.prompt, 10,
-            "message_start input and cache tokens are retained"
+            usage.prompt, 5,
+            "message_start input tokens are retained apart from cache"
+        );
+        assert_eq!(
+            usage.cache_read, 2,
+            "message_start cache-read tokens land in the read counter"
+        );
+        assert_eq!(
+            usage.cache_write, 3,
+            "message_start cache-creation tokens land in the write counter"
         );
         assert_eq!(
             usage.completion, 2,
@@ -20787,6 +23675,270 @@ mod tests {
         assert!(
             banner_text(&chat).contains("blocked this answer"),
             "the content refusal remains visible"
+        );
+    }
+
+    /// An `@picture.png` mention attaches the file to the turn as an
+    /// image part: the provider receives the bytes as base64 in its
+    /// own part vocabulary, and a copy lands under the session root
+    /// — never in the system temp — with the turn's transcript
+    /// naming the stored file.
+    #[test]
+    fn an_image_mention_reaches_the_provider_as_a_part_and_lands_under_the_root() {
+        let home = scratch();
+        let _store = ScopedEnv::scratch_store(&home);
+        let (base_url, bodies, server) = capture_server(1);
+        let dir = scratch();
+        // A minimal PNG: the signature plus one chunk header is
+        // enough bytes to be unmistakable on the wire. Eve matches
+        // images by extension, so the content is opaque here by
+        // design — the provider validates what it was given.
+        let png: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        ];
+        // The picture lives in the project, not the session root:
+        // the root holds the journal only, and a foreign file there
+        // refuses to open.
+        let project = scratch();
+        std::fs::write(project.join("pic.png"), &png).expect("png writes");
+        let mut chat = session(
+            &dir,
+            Some(mock_live_shaped(
+                "gpt-4o",
+                &base_url,
+                eve_provider::ApiShape::OpenAi,
+            )),
+        );
+        chat.project_dir = project.to_path_buf();
+        type_line(&mut chat, "@pic.png what is in this picture");
+        server.join().expect("server drains");
+        let bodies = bodies.lock().expect("bodies read");
+        assert_eq!(bodies.len(), 1, "one turn streamed");
+        let expected = eve_core::copy_seam::encode_base64(&png);
+        assert!(
+            bodies[0].contains(r#""type":"image_url""#)
+                && bodies[0].contains(&format!("data:image/png;base64,{expected}")),
+            "the wire carries the file as a data-URL part: {}",
+            &bodies[0][..bodies[0].len().min(400)]
+        );
+        let stored = dir.join("assets").join("pic.png");
+        assert!(stored.exists(), "the copy lands under the session root");
+        assert_eq!(
+            std::fs::read(&stored).expect("stored reads"),
+            png,
+            "the stored copy is the file's bytes"
+        );
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            systems.contains("included @pic.png as image"),
+            "the transcript names the attach: {systems:?}"
+        );
+    }
+
+    /// A model that cannot see images refuses the turn before
+    /// anything streams or stores: no request leaves, no file lands
+    /// under the root, and the refusal names the model.
+    #[test]
+    fn an_image_mention_to_a_text_only_model_refuses_with_nothing_stored() {
+        let home = scratch();
+        let _store = ScopedEnv::scratch_store(&home);
+        // Zero turns: the server thread exits at once, so the join
+        // below cannot hang — and any request the refused turn
+        // somehow sent would fail the bodies assert.
+        let (base_url, bodies, server) = capture_server(0);
+        let dir = scratch();
+        let project = scratch();
+        std::fs::write(project.join("pic.png"), [0x89, b'P', b'N', b'G']).expect("png writes");
+        let mut chat = session(
+            &dir,
+            Some(mock_live_shaped(
+                "gpt-4",
+                &base_url,
+                eve_provider::ApiShape::OpenAi,
+            )),
+        );
+        chat.project_dir = project.to_path_buf();
+        type_line(&mut chat, "@pic.png what is in this picture");
+        server.join().expect("server exits");
+        let banner = banner_text(&chat);
+        assert!(
+            banner.contains("gpt-4 does not take image parts"),
+            "the refusal names the model: {banner:?}"
+        );
+        assert!(
+            bodies.lock().expect("bodies read").is_empty(),
+            "no request streamed"
+        );
+        assert!(
+            !dir.join("assets").exists(),
+            "a refusal stores nothing under the root"
+        );
+    }
+
+    /// Attached images store one file per mention under
+    /// `<root>/assets/`: the second `@a.png` from another directory
+    /// gains a suffix instead of overwriting, no temp file is left
+    /// behind, and removing the session root removes the images with
+    /// it — the lifecycle is the directory's.
+    #[test]
+    fn attached_images_store_atomically_and_leave_with_the_root() {
+        let dir = scratch();
+        let images = vec![
+            ImageMention {
+                path: "a/pic.png".to_string(),
+                bytes: b"first".to_vec(),
+                media_type: "image/png",
+            },
+            ImageMention {
+                path: "b/pic.png".to_string(),
+                bytes: b"second".to_vec(),
+                media_type: "image/png",
+            },
+        ];
+        let stored = store_attached_images(&dir, &images).expect("stores");
+        assert_eq!(stored.len(), 2, "one file per mention");
+        assert!(
+            stored
+                .iter()
+                .all(|path| path.starts_with(dir.join("assets"))),
+            "every file lands inside the root: {stored:?}"
+        );
+        assert_eq!(
+            std::fs::read(&stored[0]).expect("first reads"),
+            b"first",
+            "content survives the store"
+        );
+        assert_eq!(
+            std::fs::read(&stored[1]).expect("second reads"),
+            b"second",
+            "the suffixed copy is its own bytes"
+        );
+        assert_ne!(stored[0], stored[1], "the collision gained a suffix");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.join("assets"))
+            .expect("assets reads")
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .filter(|name| name.to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no temp file is left behind: {leftovers:?}"
+        );
+        let remembered = stored.clone();
+        drop(stored);
+        std::fs::remove_dir_all(&dir).expect("root removes");
+        assert!(
+            remembered.iter().all(|path| !path.exists()),
+            "removing the root removes the images"
+        );
+    }
+
+    /// `/image <model> <prompt>` generates through the live HTTP
+    /// provider and stores the decoded bytes under `<root>/assets/`,
+    /// one atomic temp+rename write, and the report names the file.
+    #[test]
+    fn slash_image_generates_and_stores_under_assets() {
+        let home = scratch();
+        let _store = ScopedEnv::scratch_store(&home);
+        let png = [0x89, b'P', b'N', b'G'];
+        let payload = eve_core::copy_seam::encode_base64(&png);
+        let doc = format!(r#"{{"created":1,"data":[{{"b64_json":"{payload}"}}]}}"#);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        listener
+            .set_nonblocking(true)
+            .expect("accept polls with a deadline");
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            // Nonblocking accept with a deadline: a regression that
+            // sends no request must fail the asserts below, never
+            // hang the suite on `join`.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() > deadline {
+                            panic!("no image request arrived before the deadline");
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+                .expect("reads bounded");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).expect("reads head");
+                assert!(n > 0, "client closed before sending head");
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{doc}",
+                doc.len()
+            );
+            stream.write_all(reply.as_bytes()).expect("replies");
+        });
+        let dir = scratch();
+        let mut chat = session(
+            &dir,
+            Some(mock_live_shaped(
+                "gpt-image-1",
+                &base_url,
+                eve_provider::ApiShape::OpenAi,
+            )),
+        );
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/image gpt-image-1 a red circle", &mut noop);
+        server.join().expect("server exits");
+        let stored = dir.join("assets").join("image.png");
+        assert!(stored.exists(), "the generation lands under assets");
+        assert_eq!(
+            std::fs::read(&stored).expect("stored reads"),
+            png,
+            "the stored file is the decoded bytes"
+        );
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("image.png"),
+            "the report names the file: {text}"
+        );
+    }
+
+    /// `/image` with a chat model refuses before anything streams
+    /// or stores: the refusal names the model and no file lands.
+    #[test]
+    fn slash_image_with_a_chat_model_refuses_with_nothing_stored() {
+        let home = scratch();
+        let _store = ScopedEnv::scratch_store(&home);
+        let (base_url, bodies, server) = capture_server(0);
+        let dir = scratch();
+        let mut chat = session(
+            &dir,
+            Some(mock_live_shaped(
+                "gpt-4o",
+                &base_url,
+                eve_provider::ApiShape::OpenAi,
+            )),
+        );
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/image gpt-4o a red circle", &mut noop);
+        server.join().expect("server exits");
+        let banner = banner_text(&chat);
+        assert!(
+            banner.contains("gpt-4o")
+                && (banner.contains("not an image model") || banner.contains("image model")),
+            "the refusal names the model: {banner:?}"
+        );
+        assert!(
+            bodies.lock().expect("bodies read").is_empty(),
+            "no request streamed"
+        );
+        assert!(
+            !dir.join("assets").exists(),
+            "a refusal stores nothing under the root"
         );
     }
 
@@ -20874,6 +24026,8 @@ mod tests {
             prompt_tokens: 1_000_000,
             completion_tokens: 1_000_000,
             total_tokens: 2_000_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
         };
 
         // A model the overlay covers AND the static table covers: the
@@ -21311,6 +24465,164 @@ mod tests {
         );
     }
 
+    /// Journals one usage frame with the real envelope encoding and
+    /// returns the root: the ledger `/usage` reads, without a live
+    /// turn behind it.
+    fn journaled_usage_root(
+        prompt: u64,
+        cache_read: u64,
+        cache_write: u64,
+    ) -> eve_test_support::scratch::Scratch {
+        use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+        let dir = scratch();
+        let segdir = dir.join("segments");
+        std::fs::create_dir_all(&segdir).expect("segments dir");
+        let session_id = eve_core::SessionId::new("chat").expect("static session id");
+        let branch = eve_core::BranchId::new("b").expect("static branch");
+        let billed = eve_loop::CallUsage {
+            via: None,
+            model: "mock-model".to_string(),
+            prompt_tokens: prompt,
+            completion_tokens: 10,
+            total_tokens: prompt + 10,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: cache_write,
+            cost_usd_micro: Some(1),
+            latency_ms: 5,
+            attempts: 1,
+            pricing_version: 1,
+        };
+        let raw = eve_core::encode_envelope(&eve_core::EventEnvelope {
+            session: session_id.clone(),
+            branch,
+            sequence: eve_core::Sequence::new(1).expect("valid seq"),
+            parent: None,
+            kind: eve_core::EventKind::Usage,
+            call: None,
+            plugin: None,
+            schema: eve_core::SchemaVersion::V0,
+            payload: billed.encode().into_bytes(),
+        })
+        .into_bytes();
+        {
+            let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
+                &segdir,
+                session_id,
+                eve_core::writer::WriteMode::Strict,
+                SegmentConfig {
+                    max_segment_bytes: 1 << 20,
+                },
+                eve_core::quota::QuotaConfig {
+                    budget_bytes: 1 << 26,
+                },
+            )
+            .expect("writer opens");
+            writer.append(&raw).expect("frame appends");
+            writer.commit().expect("frames commit");
+        }
+        dir
+    }
+
+    /// `/usage` splits cache out of the prompt count and warns past
+    /// the thresholds: 80% warns, 95% is critical, exactly 70% stays
+    /// silent (the thresholds are strictly above, like Pi's gauge),
+    /// and no window prints no percentage rather than a guess.
+    #[test]
+    fn usage_splits_cache_and_warns_past_seventy_and_ninety() {
+        // 100 fresh + 600 read + 100 written = 800 of 1000: the
+        // split shows all three, and 80% warns but is not critical.
+        let dir = journaled_usage_root(100, 600, 100);
+        let mut chat = session(&dir, None);
+        chat.context_window = Some(1000);
+        type_line(&mut chat, "/usage");
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            systems.contains("prompt 100, cache read 600, cache write 100"),
+            "the split shows all three input sides: {systems:?}"
+        );
+        assert!(
+            systems.contains("context: 80.0% of 1000 window (800 tokens)"),
+            "the context line names the fill: {systems:?}"
+        );
+        assert!(
+            systems.contains("warning: context is past 70%"),
+            "80% warns: {systems:?}"
+        );
+        assert!(
+            !systems.contains("critical"),
+            "80% is not critical: {systems:?}"
+        );
+
+        // 950 of 1000: critical, and the warning does not double up.
+        let dir = journaled_usage_root(900, 50, 0);
+        let mut chat = session(&dir, None);
+        chat.context_window = Some(1000);
+        type_line(&mut chat, "/usage");
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            systems.contains("critical: context is past 90%"),
+            "95% is critical: {systems:?}"
+        );
+        assert!(
+            !systems.contains("warning: context"),
+            "critical does not also warn: {systems:?}"
+        );
+
+        // Exactly 70.0%: silent, because the threshold is strictly
+        // above — "past 70%" means past it.
+        let dir = journaled_usage_root(700, 0, 0);
+        let mut chat = session(&dir, None);
+        chat.context_window = Some(1000);
+        type_line(&mut chat, "/usage");
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            systems.contains("context: 70.0% of 1000 window"),
+            "the line still prints at the boundary: {systems:?}"
+        );
+        assert!(
+            !systems.contains("warning: context") && !systems.contains("critical"),
+            "exactly 70% warns about nothing: {systems:?}"
+        );
+
+        // No window: no percentage, no warning — a missing fact,
+        // not a guess.
+        let dir = journaled_usage_root(900, 50, 0);
+        let mut chat = session(&dir, None);
+        chat.context_window = None;
+        type_line(&mut chat, "/usage");
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            !systems.contains("context:"),
+            "no window prints no percentage: {systems:?}"
+        );
+    }
+
+    /// `/state` is the session's own snapshot: the id, the live
+    /// pair (or `none`), the spend, and the context fill against
+    /// the live window. The shell twin reads recalled files; this
+    /// reads the live run, so the pair here is the session's own.
+    #[test]
+    fn session_state_reports_the_live_run() {
+        let dir = journaled_usage_root(100, 600, 100);
+        let mut chat = session(&dir, Some(mock_live("glm-5")));
+        chat.context_window = Some(1000);
+        type_line(&mut chat, "/state");
+        let systems = system_lines(&chat).join("\n");
+        assert!(systems.contains("session: chat"), "{systems:?}");
+        assert!(
+            systems.contains("live: mock/glm-5"),
+            "the live pair shows: {systems:?}"
+        );
+        assert!(
+            systems.contains("billed turns: 1 (prompt 100, cache read 600, cache write 100"),
+            "the spend shows: {systems:?}"
+        );
+        assert!(
+            systems.contains("context: 80.0% of 1000 window (800 tokens)"),
+            "the fill matches /usage exactly: {systems:?}"
+        );
+    }
+
     /// A credentials file staged by a fixture: `0600` before it is
     /// written to, because the loader refuses a group- or
     /// world-readable secret file outright.
@@ -21424,6 +24736,482 @@ mod tests {
             (live.name.as_str(), live.model.as_str()),
             ("mock_a", "m1"),
             "a bare typed id stays the live provider's"
+        );
+    }
+
+    /// `/thinking` sets a level on a capable model, cycles bare,
+    /// and names the level in the status line.
+    ///
+    /// The level is session state the next turn's request carries:
+    /// setting it confirms with the pair it applies to, a bare
+    /// `/thinking` advances to the next level, and the readout names
+    /// the level until it is off again — off renders no field, so a
+    /// session that never thought reads exactly as before.
+    #[test]
+    fn thinking_level_sets_cycles_and_names_itself_in_status() {
+        let dir = scratch();
+        let mut chat = session(&dir, Some(live_named("openai", "gpt-5-mini")));
+        assert_eq!(chat.thinking, eve_provider::ThinkingLevel::Off);
+        type_line(&mut chat, "/thinking medium");
+        assert_eq!(chat.thinking, eve_provider::ThinkingLevel::Medium);
+        let status = chat.view.status().expect("a status line").line();
+        assert!(
+            status.contains("thinking medium"),
+            "the readout names the level: {status:?}"
+        );
+        type_line(&mut chat, "/thinking");
+        assert_eq!(
+            chat.thinking,
+            eve_provider::ThinkingLevel::High,
+            "a bare /thinking advances to the next level"
+        );
+        type_line(&mut chat, "/thinking off");
+        assert_eq!(chat.thinking, eve_provider::ThinkingLevel::Off);
+        let status = chat.view.status().expect("a status line").line();
+        assert!(
+            !status.contains("thinking"),
+            "off renders no thinking field: {status:?}"
+        );
+    }
+
+    /// A level for a model without the capability is refused with the
+    /// reason — the request is never sent to 400.
+    ///
+    /// The refusal names the model and the level, the session keeps
+    /// its old level, and nothing journals: a refused change is not
+    /// a turn. An unknown level name refuses with the seven names,
+    /// never a guess.
+    #[test]
+    fn thinking_level_refuses_models_without_the_capability() {
+        let dir = scratch();
+        let mut chat = session(&dir, Some(live_named("openai", "gpt-4o")));
+        type_line(&mut chat, "/thinking medium");
+        assert_eq!(
+            chat.thinking,
+            eve_provider::ThinkingLevel::Off,
+            "the refused level takes nothing"
+        );
+        let banner = banner_text(&chat);
+        assert!(
+            banner.contains("gpt-4o") && banner.contains("medium"),
+            "the refusal names the model and the level: {banner:?}"
+        );
+        let journaled: String = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.clone())
+            .collect();
+        assert!(
+            !journaled.contains("thinking level"),
+            "a refused change journals no turn: {journaled:?}"
+        );
+        type_line(&mut chat, "/thinking extreme");
+        let banner = banner_text(&chat);
+        assert!(
+            banner.contains("off") && banner.contains("minimal") && banner.contains("max"),
+            "an unknown name refuses with the level names: {banner:?}"
+        );
+        // A bare cycle that lands nowhere is a notice, not an error.
+        type_line(&mut chat, "/thinking");
+        assert_eq!(
+            chat.thinking,
+            eve_provider::ThinkingLevel::Off,
+            "a bare cycle on an incapable model stays off"
+        );
+        let said: String = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::System)
+            .map(|line| line.text.clone())
+            .collect();
+        assert!(
+            said.contains("staying off"),
+            "the notice says the level stays off: {said:?}"
+        );
+    }
+
+    /// A model switch the level does not survive drops it to off with
+    /// a notice, instead of sending a parameter the new model
+    /// rejects.
+    #[test]
+    fn thinking_level_drops_to_off_when_the_switch_loses_it() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        stage_credentials(
+            &home.join("credentials.env"),
+            "EVE_PROVIDER_OPENAI_API_KEY=key-a\nEVE_PROVIDER_OPENAI_BASE_URL=http://127.0.0.1:9/\n",
+        );
+        std::fs::write(
+            home.join("catalog-openai.json"),
+            r#"{"ids":["gpt-5-mini","gpt-4o"]}"#,
+        )
+        .expect("catalog");
+        let mut chat = session(&dir, Some(live_named("openai", "gpt-5-mini")));
+        type_line(&mut chat, "/thinking medium");
+        assert_eq!(chat.thinking, eve_provider::ThinkingLevel::Medium);
+        type_line(&mut chat, "/model openai gpt-4o");
+        assert_eq!(
+            chat.thinking,
+            eve_provider::ThinkingLevel::Off,
+            "the switch the level does not survive drops it"
+        );
+        let said: String = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::System)
+            .map(|line| line.text.clone())
+            .collect();
+        assert!(
+            said.contains("thinking") && said.contains("gpt-4o"),
+            "the drop is noticed with the new model named: {said:?}"
+        );
+    }
+
+    /// Contributed providers refuse every level but off: the frozen
+    /// provider protocol carries no thinking field, so a level would
+    /// be silently dropped — a refusal instead.
+    #[test]
+    fn thinking_level_is_refused_on_contributed_providers() {
+        let dir = scratch();
+        let supervisor = eve_supervise::Supervisor::new(eve_supervise::SuperviseConfig {
+            handshake_deadline: std::time::Duration::from_secs(5),
+            shutdown_grace: std::time::Duration::from_millis(200),
+            stderr_cap_bytes: 4096,
+            max_restarts: 0,
+            restart_base: std::time::Duration::from_millis(10),
+            restart_max: std::time::Duration::from_millis(50),
+        });
+        let plugin = eve_core::ids::PluginId::new("fixture-provider").expect("a valid plugin id");
+        let live = LiveProvider {
+            name: "fixture_provider".to_string(),
+            model: "fixture-model".to_string(),
+            source: LiveSource::Plugin(crate::plugin_provider::PluginProvider::new(
+                std::sync::Arc::new(std::sync::Mutex::new(supervisor)),
+                plugin,
+                "fixture_provider".to_string(),
+            )),
+        };
+        let mut chat = session(&dir, Some(live));
+        type_line(&mut chat, "/thinking medium");
+        assert_eq!(
+            chat.thinking,
+            eve_provider::ThinkingLevel::Off,
+            "the contributed provider takes no level"
+        );
+        let banner = banner_text(&chat);
+        assert!(
+            banner.contains("contributed"),
+            "the refusal says why: {banner:?}"
+        );
+        type_line(&mut chat, "/thinking off");
+        assert_eq!(chat.thinking, eve_provider::ThinkingLevel::Off);
+    }
+
+    /// The model picker offers contributed models with their
+    /// provenance: one row per declared id, marked contributed.
+    ///
+    /// The rows come from the loadout's static manifests — no plugin
+    /// is spawned to offer them — and the marker is the trust field,
+    /// the same column that says `cached` for endpoint rows.
+    #[test]
+    fn model_picker_offers_contributed_models_with_provenance() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        stage_credentials(&home.join("credentials.env"), "");
+        let mut chat = session(&dir, Some(mock_live("m0")));
+        let supervisor = eve_supervise::Supervisor::new(eve_supervise::SuperviseConfig {
+            handshake_deadline: std::time::Duration::from_secs(5),
+            shutdown_grace: std::time::Duration::from_millis(200),
+            stderr_cap_bytes: 4096,
+            max_restarts: 0,
+            restart_base: std::time::Duration::from_millis(10),
+            restart_max: std::time::Duration::from_millis(50),
+        });
+        let mut owners = std::collections::BTreeMap::new();
+        owners.insert(
+            "fixture_provider".to_string(),
+            eve_core::ids::PluginId::new("fixture-provider").expect("a valid plugin id"),
+        );
+        let mut models = std::collections::BTreeMap::new();
+        models.insert(
+            "fixture_provider".to_string(),
+            vec!["fm-a".to_string(), "fm-b".to_string()],
+        );
+        chat.providers = SharedProviders::new(
+            owners,
+            models,
+            std::sync::Arc::new(std::sync::Mutex::new(supervisor)),
+        );
+        type_line(&mut chat, "/model");
+        let rows: Vec<(String, String, String)> = chat
+            .view
+            .palette()
+            .commands()
+            .iter()
+            .map(|row| (row.category.clone(), row.name.clone(), row.trust.clone()))
+            .collect();
+        assert!(
+            rows.contains(&(
+                "fixture_provider".to_string(),
+                "fm-a".to_string(),
+                "contributed".to_string()
+            )),
+            "the picker offers the first declared id as contributed: {rows:?}"
+        );
+        assert!(
+            rows.contains(&(
+                "fixture_provider".to_string(),
+                "fm-b".to_string(),
+                "contributed".to_string()
+            )),
+            "the picker offers the second declared id as contributed: {rows:?}"
+        );
+    }
+
+    /// `/model` validates a contributed id against the declared
+    /// catalog: a declared id switches, anything else refuses with
+    /// the declared set named.
+    #[test]
+    fn model_switch_validates_against_declared_contributed_models() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        stage_credentials(&home.join("credentials.env"), "");
+        let mut chat = session(&dir, Some(mock_live("m0")));
+        let supervisor = eve_supervise::Supervisor::new(eve_supervise::SuperviseConfig {
+            handshake_deadline: std::time::Duration::from_secs(5),
+            shutdown_grace: std::time::Duration::from_millis(200),
+            stderr_cap_bytes: 4096,
+            max_restarts: 0,
+            restart_base: std::time::Duration::from_millis(10),
+            restart_max: std::time::Duration::from_millis(50),
+        });
+        let mut owners = std::collections::BTreeMap::new();
+        owners.insert(
+            "fixture_provider".to_string(),
+            eve_core::ids::PluginId::new("fixture-provider").expect("a valid plugin id"),
+        );
+        let mut models = std::collections::BTreeMap::new();
+        models.insert(
+            "fixture_provider".to_string(),
+            vec!["fm-a".to_string(), "fm-b".to_string()],
+        );
+        chat.providers = SharedProviders::new(
+            owners,
+            models,
+            std::sync::Arc::new(std::sync::Mutex::new(supervisor)),
+        );
+        type_line(&mut chat, "/model fixture_provider fm-z");
+        let live = chat.live.as_ref().expect("live");
+        assert_eq!(
+            (live.name.as_str(), live.model.as_str()),
+            ("mock", "m0"),
+            "an undeclared id switches nothing"
+        );
+        let banner = banner_text(&chat);
+        assert!(
+            banner.contains("fm-a") && banner.contains("fm-b"),
+            "the refusal names the declared set: {banner:?}"
+        );
+        type_line(&mut chat, "/model fixture_provider fm-a");
+        let live = chat.live.as_ref().expect("live");
+        assert_eq!(
+            (live.name.as_str(), live.model.as_str()),
+            ("fixture_provider", "fm-a"),
+            "a declared id switches to the contributed provider"
+        );
+    }
+
+    /// A virtual model routes each turn to a physical pair, and
+    /// both landings journal with the selection in `via`.
+    ///
+    /// Round-robin over two mock endpoints: the first turn lands on
+    /// the first route, the second on the next, each server sees its
+    /// own model id on the wire, and the journal carries the
+    /// physical id in `model` with the selection in `via` — the
+    /// selection/dispatch split Pi's transcript keeps.
+    #[test]
+    fn virtual_round_robin_routes_two_turns_and_journals_both_landings() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let home = scratch();
+        let (url_a, bodies_a, server_a) = capture_server(1);
+        let (url_b, bodies_b, server_b) = capture_server(1);
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        stage_credentials(
+            &home.join("credentials.env"),
+            &format!(
+                "EVE_PROVIDER_RA_API_KEY=k\nEVE_PROVIDER_RA_BASE_URL={url_a}\n\
+                 EVE_PROVIDER_RB_API_KEY=k\nEVE_PROVIDER_RB_BASE_URL={url_b}\n"
+            ),
+        );
+        // The virtual comes from a real user config: resolution
+        // reads the user layer fresh, so this is the shape
+        // production turns route through.
+        std::env::set_var(eve_config::CONFIG_FILE_ENV, home.join("config"));
+        stage_credentials(
+            &home.join("config"),
+            "virtual.auto.routes = ra/ma, rb/mb\nvirtual.auto.policy = round-robin\n",
+        );
+        let mut chat = session(&dir, Some(mock_live("m0")));
+        type_line(&mut chat, "/model virtual auto");
+        let live = chat.live.as_ref().expect("live");
+        assert_eq!(
+            (live.name.as_str(), live.model.as_str()),
+            ("virtual", "auto"),
+            "the virtual selection holds the live slot"
+        );
+        type_line(&mut chat, "first");
+        type_line(&mut chat, "second");
+        server_a.join().expect("server a served its turn");
+        server_b.join().expect("server b served its turn");
+        let bodies_a = bodies_a.lock().expect("bodies a read");
+        let bodies_b = bodies_b.lock().expect("bodies b read");
+        assert_eq!(bodies_a.len(), 1, "one turn landed on the first route");
+        assert_eq!(bodies_b.len(), 1, "one turn landed on the second route");
+        assert!(
+            bodies_a[0].contains("\"model\":\"ma\""),
+            "the first route sent its own model id: {}",
+            bodies_a[0]
+        );
+        assert!(
+            bodies_b[0].contains("\"model\":\"mb\""),
+            "the second route sent its own model id: {}",
+            bodies_b[0]
+        );
+        assert_eq!(
+            journaled_usage_landings(&dir, &live_session_id(&dir)),
+            vec![
+                ("ma".to_string(), Some("auto".to_string())),
+                ("mb".to_string(), Some("auto".to_string())),
+            ],
+            "both landings journal the physical id with the selection in via"
+        );
+    }
+
+    /// `/find` reports every hit with its journal position, and
+    /// `--next`/`--prev` step the caret through them.
+    ///
+    /// Two turns journal four transcript rows; the phrase sits in
+    /// all four. The report names the count, each hit carries
+    /// `#<sequence>/<line>` with its role, sequences ascend in
+    /// journal order, and stepping walks the caret forward and
+    /// back with its counter.
+    #[test]
+    fn find_reports_both_hits_with_positions_and_steps_through_them() {
+        let dir = scratch();
+        let (base, server) = answer_server(vec![
+            "boreal noted first".to_string(),
+            "boreal noted second".to_string(),
+        ]);
+        let mut chat = session(&dir, Some(mock_live_on("m0", &base)));
+        type_line(&mut chat, "tell me about boreal forests");
+        type_line(&mut chat, "and boreal seas");
+        server.join().expect("server answered both turns");
+        type_line(&mut chat, "/find boreal");
+        let text = system_text(&chat);
+        assert!(text.contains("4 hit(s)"), "all four rows report: {text:?}");
+        let hits: Vec<(u64, String)> = text
+            .lines()
+            .filter(|line| line.trim_start().starts_with('#'))
+            .filter_map(|line| {
+                let rest = line.trim_start().strip_prefix('#')?;
+                let (seq, role) = rest.split_once('/')?;
+                let (_, role) = role.split_once(' ')?;
+                Some((seq.parse::<u64>().ok()?, role.to_string()))
+            })
+            .collect();
+        assert_eq!(
+            hits.len(),
+            4,
+            "four positioned hits, not bare excerpts: {text:?}"
+        );
+        let seqs: Vec<u64> = hits.iter().map(|hit| hit.0).collect();
+        let mut ordered = seqs.clone();
+        ordered.sort();
+        ordered.dedup();
+        assert_eq!(seqs, ordered, "positions ascend in journal order: {text:?}");
+        assert_eq!(ordered.len(), 4, "each hit is its own frame: {text:?}");
+        let roles: Vec<&str> = hits
+            .iter()
+            .map(|hit| hit.1.split(':').next().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            roles,
+            vec!["user", "assistant", "user", "assistant"],
+            "roles alternate across the turns: {text:?}"
+        );
+
+        let before = system_text(&chat).len();
+        type_line(&mut chat, "/find --next");
+        let tail = system_text(&chat)[before..].to_string();
+        assert!(
+            tail.contains("[2/4]") && tail.contains("noted first"),
+            "next lands on the second hit with its counter: {tail:?}"
+        );
+        let before = system_text(&chat).len();
+        type_line(&mut chat, "/find --next");
+        let tail = system_text(&chat)[before..].to_string();
+        assert!(
+            tail.contains("[3/4]") && tail.contains("boreal seas"),
+            "next again lands on the third hit: {tail:?}"
+        );
+        let before = system_text(&chat).len();
+        type_line(&mut chat, "/find --prev");
+        let tail = system_text(&chat)[before..].to_string();
+        assert!(
+            tail.contains("[2/4]") && tail.contains("noted first"),
+            "prev walks back to the second hit: {tail:?}"
+        );
+    }
+
+    /// A miss reports cleanly, `--regex` searches the subset, and
+    /// an alternation refuses with the construct named.
+    #[test]
+    fn find_no_match_reports_cleanly_and_regex_refuses_alternation() {
+        let dir = scratch();
+        let (base, server) = answer_server(vec!["boreal noted".to_string()]);
+        let mut chat = session(&dir, Some(mock_live_on("m0", &base)));
+        type_line(&mut chat, "tell me about boreal forests");
+        server.join().expect("server answered the turn");
+        type_line(&mut chat, "/find zzzabsent");
+        let text = system_text(&chat);
+        assert!(
+            text.contains("no hits for \"zzzabsent\""),
+            "the miss is clean, not an error: {text:?}"
+        );
+        type_line(&mut chat, "/find bor.al --regex");
+        let text = system_text(&chat);
+        assert!(
+            text.contains("2 hit(s)"),
+            "the subset engine matches across rows: {text:?}"
+        );
+        type_line(&mut chat, "/find a|b --regex");
+        let complaint = banner_text(&chat) + "\n" + &system_text(&chat);
+        assert!(
+            complaint.contains("alternation"),
+            "the refusal names the construct: {complaint:?}"
         );
     }
 
@@ -22843,7 +26631,9 @@ mod tests {
         let gestures: &[(&str, &[&str])] = &[
             ("/ commands", &["/"]),
             ("Tab/Enter picks", &["Tab", "Enter"]),
-            ("↑/↓ picks", &["↑/↓"]),
+            // The card draws arrows as glyphs; the resolved map
+            // spells them as words, matching the file notation.
+            ("↑/↓ picks", &["Up", "Down"]),
             ("/quit", &["/quit"]),
             ("`y`", &["`y`"]),
             ("`n`", &["`n`"]),
@@ -23340,7 +27130,11 @@ mod tests {
             .expect("the provider spawns");
         let mut owners = BTreeMap::new();
         owners.insert("fixture-provider".to_string(), plugin);
-        chat.providers = SharedProviders::new(owners, std::sync::Arc::new(Mutex::new(supervisor)));
+        chat.providers = SharedProviders::new(
+            owners,
+            BTreeMap::new(),
+            std::sync::Arc::new(Mutex::new(supervisor)),
+        );
         type_line(&mut chat, "/model fixture-provider fixture-model");
         let live = chat.live.as_ref().expect("a live provider");
         assert_eq!(
@@ -24356,6 +28150,7 @@ mod tests {
             loadout: None,
             mcp: Rc::new(RefCell::new(BTreeMap::new())),
             share: Rc::new(RefCell::new(BTreeMap::new())),
+            hooks: Vec::new(),
         };
         let ctx = eve_loop::ExecutorCtx::for_tests();
         for method in eve_goals::METHODS {
@@ -25272,10 +29067,13 @@ mod tests {
         payloads.push((eve_core::EventKind::Custom, None, tagged));
         // The billed turn, as the loop journals it.
         let billed = eve_loop::CallUsage {
+            via: None,
             model: "mock-model".to_string(),
             prompt_tokens: 412,
             completion_tokens: 88,
             total_tokens: 500,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
             cost_usd_micro: Some(12_000),
             latency_ms: 4200,
             attempts: 1,
@@ -29628,6 +33426,31 @@ mod tests {
         out
     }
 
+    /// A `stop` finish with zero content chunks, then `[DONE]`:
+    /// the shape a follow-up round takes when the model answers a
+    /// tool result with silence.
+    fn sse_silent_turn() -> String {
+        let mut out = sse_json("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}");
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
+    /// One text fragment, a `stop` finish carrying provider-reported
+    /// usage, then `[DONE]` — the shape an OpenAI-compatible stream
+    /// reports its counters in.
+    fn sse_text_turn_with_usage(text: &str, prompt_tokens: u64, completion_tokens: u64) -> String {
+        let mut out = sse_json(&format!(
+            "{{\"choices\":[{{\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}",
+            eve_provider::esc(text)
+        ));
+        out.push_str(&sse_json(&format!(
+            "{{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{}}}}}",
+            prompt_tokens + completion_tokens
+        )));
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
     /// One Anthropic text turn: typed events ending in
     /// `message_stop`, usage on `message_delta` (no total — the
     /// adapter maps it 0, never recomputed).
@@ -29739,6 +33562,57 @@ mod tests {
         count
     }
 
+    /// The prompt counters of every journaled usage frame, oldest
+    /// first, so a test can match a frame by its own numbers rather
+    /// than by counting. Replays through the journal reader: payloads
+    /// are base64 on the wire, so raw segment bytes cannot match them.
+    fn journaled_usage_prompts(dir: &std::path::Path, session: &eve_core::SessionId) -> Vec<u64> {
+        use eve_core::journal::ReplayItem;
+        let mut prompts = Vec::new();
+        eve_core::segments::replay_session_dir(&dir.join("segments"), session, |item| {
+            if let ReplayItem::Record(record) = item {
+                let event = record.event();
+                if event.kind == eve_core::EventKind::Usage {
+                    if let Some(usage) =
+                        eve_loop::CallUsage::parse(&String::from_utf8_lossy(&event.payload))
+                    {
+                        prompts.push(usage.prompt_tokens);
+                    }
+                }
+            }
+            true
+        })
+        .expect("the journal replays");
+        prompts
+    }
+
+    /// The (model, via) of every journaled usage frame, oldest
+    /// first. Replays through the journal reader like
+    /// `journaled_usage_prompts`: payloads are base64 on the wire,
+    /// so raw segment bytes cannot match them.
+    fn journaled_usage_landings(
+        dir: &std::path::Path,
+        session: &eve_core::SessionId,
+    ) -> Vec<(String, Option<String>)> {
+        use eve_core::journal::ReplayItem;
+        let mut landed = Vec::new();
+        eve_core::segments::replay_session_dir(&dir.join("segments"), session, |item| {
+            if let ReplayItem::Record(record) = item {
+                let event = record.event();
+                if event.kind == eve_core::EventKind::Usage {
+                    if let Some(usage) =
+                        eve_loop::CallUsage::parse(&String::from_utf8_lossy(&event.payload))
+                    {
+                        landed.push((usage.model, usage.via));
+                    }
+                }
+            }
+            true
+        })
+        .expect("the journal replays");
+        landed
+    }
+
     fn assistant_lines(session: &ChatSession) -> Vec<&str> {
         session
             .view
@@ -29810,6 +33684,38 @@ mod tests {
             journaled_usage_count(&dir),
             2,
             "one usage record per round (the line and its follow-up)"
+        );
+    }
+
+    /// A follow-up round the model answers with silence does not
+    /// blank the settled reply.
+    ///
+    /// The chain's second round opens its own assistant line; when it
+    /// streams nothing, that line stays empty while the journal holds
+    /// round 0's text. The settled reply is the last thing said —
+    /// round 0's text — not the empty trailing line. (The free-model
+    /// harness recorded this as its blank-line symptom: stdout empty
+    /// where the journal holds the answer.)
+    #[test]
+    fn a_silent_follow_up_round_does_not_blank_the_settled_reply() {
+        let dir = scratch();
+        let (base_url, bodies, server) = script_server(vec![
+            sse_tool_turn("on it", "call_1", SHELL_TOOL, "{\"command\":\"printf hi\"}"),
+            sse_silent_turn(),
+        ]);
+        let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut session);
+        session.apply_policy_rule(PolicyRule::Allow);
+        let reply = session
+            .prompt_turn("run it", &mut NullPump, &mut |_: &str, _: &str| Ok(true))
+            .expect("the turn settles");
+        server.join().expect("server drains");
+        let bodies = bodies.lock().expect("reads");
+        assert_eq!(bodies.len(), 2, "initial plus one follow-up: {bodies:?}");
+        assert_eq!(
+            reply.as_deref(),
+            Some("on it"),
+            "round 0's text answers, not the silent round: {reply:?}"
         );
     }
 
