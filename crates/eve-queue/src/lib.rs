@@ -371,9 +371,11 @@ impl Queue {
 
 /// Whether a queue name journals under it: 1..=64 bytes of
 /// `[A-Za-z0-9._+-]`, the shared store-name rule, so a name the shell
-/// can type is always a name the store accepts.
+/// can type is always a name the store accepts. The two dot-names are
+/// refused: `.` and `..` satisfy the byte rule but name the queues
+/// directory itself and its parent, so they escape it.
 pub fn valid_queue_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 64 && name.bytes().all(is_name_byte)
+    !name.is_empty() && name.len() <= 64 && name.bytes().all(is_name_byte) && name != "." && name != ".."
 }
 
 /// A queue name journals under, validated as a store name.

@@ -45,6 +45,19 @@ fn journal(root: &Path, name: &str) -> PathBuf {
     root.join("queues").join(name)
 }
 
+/// A queue name that satisfies the byte rule but names the queues
+/// directory itself or its parent must refuse: the name is joined
+/// under `<root>/queues`, so `.` and `..` would journal outside it.
+#[test]
+fn dot_names_are_not_queue_names() {
+    assert!(!eve_queue::valid_queue_name("."));
+    assert!(!eve_queue::valid_queue_name(".."));
+    assert!(eve_queue::valid_queue_name("..."));
+    assert!(eve_queue::valid_queue_name("fix.queue"));
+    assert!(Queue::parse(".", b"a\ttask\n").is_err());
+    assert!(Queue::parse("..", b"a\ttask\n").is_err());
+}
+
 fn queue_of(bytes: &[u8]) -> Queue {
     Queue::parse("probe", bytes).expect("the fixture queue parses")
 }
