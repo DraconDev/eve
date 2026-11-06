@@ -66,10 +66,13 @@ fn root(name: &str) -> PathBuf {
 
 fn billed(model: &str, prompt: u64, completion: u64, cost: Option<u64>) -> CallUsage {
     CallUsage {
+        via: None,
         model: model.to_string(),
         prompt_tokens: prompt,
         completion_tokens: completion,
         total_tokens: prompt + completion,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
         cost_usd_micro: cost,
         latency_ms: 12,
         attempts: 1,
@@ -338,7 +341,9 @@ fn codec_refuses_garbage_and_drift() {
     // Truncated mid-model.
     assert!(CallUsage::parse(&encoded[..20]).is_none());
     // Wrong schema version.
-    assert!(CallUsage::parse(&encoded.replacen("\"v\":1", "\"v\":2", 1)).is_none());
+    let tag = format!("\"v\":{USAGE_SCHEMA_VERSION}");
+    let drifted = encoded.replacen(&tag, &format!("\"v\":{}", USAGE_SCHEMA_VERSION + 1), 1);
+    assert!(CallUsage::parse(&drifted).is_none());
     // Counter overflowing u32 must not truncate into a record.
     assert!(
         CallUsage::parse(&encoded.replacen("\"attempts\":1", "\"attempts\":99999999999", 1))
@@ -348,6 +353,45 @@ fn codec_refuses_garbage_and_drift() {
     assert!(CallUsage::parse(&encoded.replacen(",\"cost_usd_micro\":1", "", 1)).is_none());
     // Schema version constant matches the encoded tag.
     assert!(encoded.starts_with(&format!("{{\"v\":{USAGE_SCHEMA_VERSION}")));
+}
+
+/// v1 lines (before `via`) still parse, with `via: None`: old
+/// journals keep their usage. v2 round-trips a routed call.
+#[test]
+fn codec_reads_v1_and_roundtrips_via() {
+    let v1 = "{\"v\":1,\"model\":\"gpt-4o\",\"prompt\":1,\"completion\":1,\"total\":2,\"cost_usd_micro\":1,\"latency_ms\":12,\"attempts\":1,\"pricing_v\":1}";
+    let parsed = CallUsage::parse(v1).expect("v1 parses");
+    assert_eq!(parsed.model, "gpt-4o");
+    assert_eq!(parsed.via, None, "v1 predates via");
+    let mut routed = billed("claude-haiku-4-5", 3, 4, Some(9));
+    routed.via = Some("auto".to_string());
+    let encoded = routed.encode();
+    assert!(
+        encoded.contains("\"via\":\"auto\""),
+        "via encodes: {encoded}"
+    );
+    assert_eq!(CallUsage::parse(&encoded).expect("v2 round-trips"), routed);
+}
+
+/// v3 round-trips the cache split, and v1/v2 lines (before the
+/// split) parse with zero cache: old journals keep their usage,
+/// and their folded prompt counts stay untouched.
+#[test]
+fn codec_roundtrips_cache_and_reads_pre_split_lines_as_zero() {
+    let mut cached = billed("claude-sonnet-4-5", 10, 4, Some(9));
+    cached.cache_read_tokens = 30;
+    cached.cache_write_tokens = 20;
+    let encoded = cached.encode();
+    assert_eq!(CallUsage::parse(&encoded).expect("v3 round-trips"), cached);
+    let v2 = "{\"v\":2,\"model\":\"claude-sonnet-4-5\",\"via\":null,\"prompt\":60,\"completion\":4,\"total\":64,\"cost_usd_micro\":9,\"latency_ms\":12,\"attempts\":1,\"pricing_v\":1}";
+    let parsed = CallUsage::parse(v2).expect("v2 parses");
+    assert_eq!(parsed.prompt_tokens, 60, "the folded count stays as-is");
+    assert_eq!(parsed.cache_read_tokens, 0, "v2 predates the split");
+    assert_eq!(parsed.cache_write_tokens, 0, "v2 predates the split");
+    let v1 = "{\"v\":1,\"model\":\"gpt-4o\",\"prompt\":1,\"completion\":1,\"total\":2,\"cost_usd_micro\":1,\"latency_ms\":12,\"attempts\":1,\"pricing_v\":1}";
+    let parsed = CallUsage::parse(v1).expect("v1 parses");
+    assert_eq!(parsed.cache_read_tokens, 0, "v1 predates the split");
+    assert_eq!(parsed.cache_write_tokens, 0, "v1 predates the split");
 }
 
 /// A run that ends at `RunEnd` without an explicit `TurnEnd` still
@@ -429,4 +473,58 @@ fn a_run_ending_at_run_end_commits_its_usage_without_an_explicit_turn_end() {
         durable[0].prompt_tokens, 11,
         "with the tokens the report claimed: {durable:?}"
     );
+}
+
+/// The hand-rolled field readers must fail a frame that is not
+/// exactly the encoder's object: a torn tail (no closing brace),
+/// trailing bytes after the object, and a number with junk after
+/// its digits all used to parse, taking a torn or tampered value
+/// as billed truth. The round-trip of a model that itself
+/// contains a field needle stays exact (esc defeats the needle).
+#[test]
+fn usage_and_run_fact_parsers_fail_torn_or_junky_frames() {
+    use eve_loop::{CallUsage, RunFact};
+    let base = CallUsage {
+        model: "m".to_string(),
+        via: None,
+        prompt_tokens: 10,
+        completion_tokens: 20,
+        total_tokens: 30,
+        cache_read_tokens: 1,
+        cache_write_tokens: 2,
+        cost_usd_micro: None,
+        latency_ms: 5,
+        attempts: 1,
+        pricing_version: 7,
+    };
+    let enc = base.encode();
+    assert!(CallUsage::parse(&enc).is_some(), "the encoder's own line parses");
+    let torn = enc.trim_end_matches('}');
+    assert!(CallUsage::parse(torn).is_none(), "a torn tail is not usage");
+    assert!(CallUsage::parse(&format!("{enc} junk")).is_none(), "trailing bytes fail");
+    let junknum = enc.replace("\"prompt\":10", "\"prompt\":10x");
+    assert!(CallUsage::parse(&junknum).is_none(), "a junk suffix fails the number");
+    let nuljunk = enc.replace("\"via\":null", "\"via\":nullx");
+    assert!(CallUsage::parse(&nuljunk).is_none(), "nullx is not null");
+    let mut evil = base.clone();
+    evil.model = "x\",\"prompt\":999,".to_string();
+    let back = CallUsage::parse(&evil.encode()).expect("the evil model round-trips");
+    assert_eq!(back.model, evil.model);
+    assert_eq!(back.prompt_tokens, 10, "the needle inside the model is inert");
+
+    let fact = RunFact::Call {
+        call: "c1".to_string(),
+        tool: "t".to_string(),
+        subject: "s".to_string(),
+        arguments: "a".to_string(),
+        status: "done".to_string(),
+        took_ms: 3,
+        reason: "r".to_string(),
+    };
+    let enc = fact.encode().expect("encodes");
+    assert!(RunFact::parse(&enc).is_some());
+    assert!(RunFact::parse(enc.trim_end_matches('}')).is_none(), "a torn fact fails");
+    assert!(RunFact::parse(&format!("{enc} junk")).is_none(), "a junky fact fails");
+    let junknum = enc.replace("\"took_ms\":3", "\"took_ms\":3x");
+    assert!(RunFact::parse(&junknum).is_none(), "a junky took_ms fails");
 }

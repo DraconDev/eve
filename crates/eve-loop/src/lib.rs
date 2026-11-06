@@ -234,7 +234,7 @@ pub enum ProviderEvent {
 }
 
 /// Ledger schema version for [`CallUsage`] payloads.
-pub const USAGE_SCHEMA_VERSION: u32 = 1;
+pub const USAGE_SCHEMA_VERSION: u32 = 3;
 
 /// One provider call's billed usage (EVE-55 ledger). Tokens are
 /// exact provider-reported facts; `cost_usd_micro` is a labeled
@@ -242,14 +242,27 @@ pub const USAGE_SCHEMA_VERSION: u32 = 1;
 /// is wall time for the turn including retry backoff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallUsage {
-    /// Model id as sent to the provider.
+    /// Model id as sent to the provider. For a routed (virtual)
+    /// turn this is the physical id — pricing and every existing
+    /// consumer key on it untouched — and `via` names the
+    /// selection that routed here.
     pub model: String,
-    /// Prompt tokens consumed.
+    /// Virtual selection that routed this call, when routed.
+    /// `None` for direct turns. v1 lines predate the field and
+    /// parse as `None`.
+    pub via: Option<String>,
+    /// Fresh prompt tokens consumed, excluding cache below.
     pub prompt_tokens: u64,
     /// Completion tokens generated.
     pub completion_tokens: u64,
     /// Provider-reported total (not recomputed).
     pub total_tokens: u64,
+    /// Prompt tokens served from the provider's cache. v1/v2
+    /// lines predate the field and parse as zero.
+    pub cache_read_tokens: u64,
+    /// Prompt tokens written to the provider's cache. v1/v2
+    /// lines predate the field and parse as zero.
+    pub cache_write_tokens: u64,
     /// Estimated cost in micro-USD, or `None` when unpriced.
     pub cost_usd_micro: Option<u64>,
     /// Turn wall time in ms.
@@ -269,13 +282,19 @@ impl CallUsage {
             Some(micro) => micro.to_string(),
             None => "null".to_string(),
         };
+        let via = match &self.via {
+            Some(name) => format!("\"{}\"", esc(name)),
+            None => "null".to_string(),
+        };
         format!(
-            "{{\"v\":{v},\"model\":\"{model}\",\"prompt\":{prompt},\"completion\":{completion},\"total\":{total},\"cost_usd_micro\":{cost},\"latency_ms\":{latency},\"attempts\":{attempts},\"pricing_v\":{pricing}}}",
+            "{{\"v\":{v},\"model\":\"{model}\",\"via\":{via},\"prompt\":{prompt},\"completion\":{completion},\"total\":{total},\"cache_read\":{cache_read},\"cache_write\":{cache_write},\"cost_usd_micro\":{cost},\"latency_ms\":{latency},\"attempts\":{attempts},\"pricing_v\":{pricing}}}",
             v = USAGE_SCHEMA_VERSION,
             model = esc(&self.model),
             prompt = self.prompt_tokens,
             completion = self.completion_tokens,
             total = self.total_tokens,
+            cache_read = self.cache_read_tokens,
+            cache_write = self.cache_write_tokens,
             latency = self.latency_ms,
             attempts = self.attempts,
             pricing = self.pricing_version,
@@ -285,18 +304,40 @@ impl CallUsage {
     /// Parses exactly what [`CallUsage::encode`] emits: version
     /// pinned, required fields present, unknown fields ignored.
     /// Anything else is `None` — a corrupt usage line must never
-    /// poison the summary, it is skipped and counted.
+    /// poison the summary, it is skipped and counted. v1 lines
+    /// (before `via`) still parse, with `via: None`, and v1/v2
+    /// lines (before the cache split) parse with zero cache, so
+    /// old journals keep their usage.
     pub fn parse(payload: &str) -> Option<CallUsage> {
         let body = payload.trim();
-        let version = field_number(body, "\"v\":")?;
-        if version != u64::from(USAGE_SCHEMA_VERSION) {
+        if !is_object_frame(body) {
             return None;
         }
+        let version = field_number(body, "\"v\":")?;
+        if version != 1 && version != 2 && version != u64::from(USAGE_SCHEMA_VERSION) {
+            return None;
+        }
+        let via = if version == 1 {
+            None
+        } else {
+            field_string_or_null(body, "\"via\":")?
+        };
+        let (cache_read_tokens, cache_write_tokens) = if version < 3 {
+            (0, 0)
+        } else {
+            (
+                field_number(body, "\"cache_read\":")?,
+                field_number(body, "\"cache_write\":")?,
+            )
+        };
         Some(CallUsage {
             model: field_string(body, "\"model\":\"")?,
+            via,
             prompt_tokens: field_number(body, "\"prompt\":")?,
             completion_tokens: field_number(body, "\"completion\":")?,
             total_tokens: field_number(body, "\"total\":")?,
+            cache_read_tokens,
+            cache_write_tokens,
             cost_usd_micro: field_number_or_null(body, "\"cost_usd_micro\":")?,
             latency_ms: field_number(body, "\"latency_ms\":")?,
             attempts: u32::try_from(field_number(body, "\"attempts\":")?).ok()?,
@@ -406,6 +447,9 @@ impl RunFact {
     /// rather than with a wrong one.
     pub fn parse(payload: &str) -> Option<RunFact> {
         let body = payload.trim();
+        if !is_object_frame(body) {
+            return None;
+        }
         if field_number(body, "\"v\":")? != u64::from(RUN_FACT_SCHEMA_VERSION) {
             return None;
         }
@@ -450,23 +494,60 @@ fn esc(raw: &str) -> String {
 }
 
 /// Number following the first occurrence of `key`, or `None`.
+/// Frame check for the hand-rolled field readers below: the payload
+/// must be exactly one JSON object line. A torn tail (no closing
+/// brace) or trailing bytes after the object are not "what the
+/// encoder emits" and must fail the record rather than parse.
+fn is_object_frame(body: &str) -> bool {
+    body.starts_with('{') && body.ends_with('}')
+}
+
 fn field_number(body: &str, key: &str) -> Option<u64> {
     let rest = body.split_once(key)?.1;
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     if digits.is_empty() {
-        None
-    } else {
-        digits.parse().ok()
+        return None;
     }
+    // The number must end the field: `"prompt":10x` is not the
+    // encoder's integer, and accepting its prefix would take a
+    // torn or tampered value as billed truth.
+    let after = &rest[digits.len()..];
+    if !after.starts_with(',') && !after.starts_with('}') {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Number or literal `null` following the first `key`.
 fn field_number_or_null(body: &str, key: &str) -> Option<Option<u64>> {
     let rest = body.split_once(key)?.1;
     if rest.starts_with("null") {
-        return Some(None);
+        // `null` must also end the field: `nullx` is not null.
+        let after = &rest["null".len()..];
+        return if after.starts_with(',') || after.starts_with('}') {
+            Some(None)
+        } else {
+            None
+        };
     }
     field_number(body, key).map(Some)
+}
+
+/// Quoted string or literal `null` following the first `key`.
+/// `key` excludes the opening quote (unlike [`field_string`]'s
+/// keys): `null` has no quote to include.
+fn field_string_or_null(body: &str, key: &str) -> Option<Option<String>> {
+    let rest = body.split_once(key)?.1;
+    if rest.starts_with("null") {
+        let after = &rest["null".len()..];
+        return if after.starts_with(',') || after.starts_with('}') {
+            Some(None)
+        } else {
+            None
+        };
+    }
+    let quoted = format!("{key}\"");
+    field_string(body, &quoted).map(Some)
 }
 
 /// Quoted string (with backslash escapes) following `key`.
@@ -896,6 +977,41 @@ impl SummaryKind {
     }
 }
 
+/// What `CompactPolicy::summarize` returns: the summary bytes plus
+/// the usage the summary call billed, if the policy made one. A ledger
+/// policy made no call, so its usage is `None` and the loop journals
+/// no usage frame for the pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryOutcome {
+    /// The summary that stands for the covered range.
+    pub summary: Vec<u8>,
+    /// The summary call's billed usage, when the policy made a call.
+    pub usage: Option<CallUsage>,
+}
+
+/// What `CompactPolicy::summarize` fails with: the reason plus the
+/// failed call's billed usage, when the provider reported any. A
+/// refused call still billed its prompt; the loop journals that
+/// usage without inventing the coverage the call never produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryFailure {
+    /// Why no summary stands for the covered range.
+    pub reason: String,
+    /// The failed call's billed usage, when the provider reported any.
+    /// Boxed: the struct is a `Result` error variant, and an inline
+    /// `CallUsage` pushes it over clippy's large-error bar.
+    pub usage: Option<Box<CallUsage>>,
+}
+
+impl From<String> for SummaryFailure {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            usage: None,
+        }
+    }
+}
+
 /// Host-owned compaction policy (EVE-36). The host names the range of
 /// history the model is losing, and the policy writes the summary that
 /// stands for it. `covered` is the events inside that range, oldest
@@ -933,7 +1049,7 @@ pub trait CompactPolicy: core::fmt::Debug {
         covered: &[ContextEvent],
         detail: &[u8],
         previous: &[u8],
-    ) -> Result<Vec<u8>, String>;
+    ) -> Result<SummaryOutcome, SummaryFailure>;
 }
 
 /// Live compaction state: the host policy, the highest covered
@@ -1201,16 +1317,37 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             .expect("attached above")
             .last_summary
             .clone();
-        let summary = match self
+        let outcome = match self
             .compactor
             .as_mut()
             .expect("attached above")
             .policy
             .summarize(&candidates, &detail, &previous)
         {
-            Ok(summary) => summary,
-            Err(_) => return Ok(CompactReport { done: 0, failed: 1 }),
+            Ok(outcome) => outcome,
+            Err(failure) => {
+                // A failed summary call journals its billed usage, if
+                // the provider reported any, and never its coverage:
+                // the spend happened, the summary did not.
+                if let Some(usage) = failure.usage {
+                    let payload = usage.encode().into_bytes();
+                    let _ = self.append_frame(EventKind::Usage, None, payload);
+                }
+                return Ok(CompactReport { done: 0, failed: 1 });
+            }
         };
+        // The summary call billed before its compaction record exists,
+        // so its usage is journalled first: a compaction write that
+        // fails after this leaves an honest cost record, and the retry
+        // re-summarizes — a new call with its own usage — rather than
+        // duplicating one coverage record.
+        if let Some(usage) = outcome.usage {
+            let payload = usage.encode().into_bytes();
+            if self.append_frame(EventKind::Usage, None, payload).is_err() {
+                return Ok(CompactReport { done: 0, failed: 1 });
+            }
+        }
+        let summary = outcome.summary;
         if summary.len() as u64 > self.config.admission.max_output_bytes {
             // Oversize summaries fail closed through the hook error path:
             // never a truncated provenance claim.
@@ -1843,6 +1980,14 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
     /// `EventKind::Usage` frame and nothing else, so the run's health,
     /// its turn accounting, and its outcome are unchanged.
     pub fn append_refused_usage(&mut self, record: &CallUsage) -> Result<(), WriterError> {
+        self.append_usage(record)
+    }
+
+    /// Journals one billed usage record outside any turn: a refusal's
+    /// prompt, a fork summary's call. One `EventKind::Usage` frame
+    /// and nothing else, so the run's health, its turn accounting,
+    /// and its outcome are unchanged — but the spend is not lost.
+    pub fn append_usage(&mut self, record: &CallUsage) -> Result<(), WriterError> {
         let payload = record.encode().into_bytes();
         self.append_frame(EventKind::Usage, None, payload)
     }
