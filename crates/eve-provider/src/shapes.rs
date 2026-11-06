@@ -8,7 +8,7 @@
 //!
 //! Shapes: `OpenAi` (OpenAI, DeepSeek, xAI Grok, Groq, Mistral,
 //! Cerebras, Fireworks, Together, OpenRouter, Moonshot/Kimi, MiniMax,
-//! Qwen, ZAI, NVIDIA NIM, Ollama, LM Studio, and any other
+//! Qwen, ZAI, NVIDIA NIM, Ollama, LM Studio, llama.cpp, and any other
 //! OpenAI-compatible endpoint), `Anthropic` (Messages API),
 //! `Gemini` (`streamGenerateContent` with `alt=sse`).
 //!
@@ -21,12 +21,14 @@
 //! arguments). Malformed or uncorrelated history is a loud
 //! `Protocol` error at render time, never a silent text downgrade.
 
+use crate::images::{image_supported, is_base64_text, IMAGE_MEDIA_TYPES};
 use crate::json::{self, JVal};
 use crate::provider::{
-    CancelFlag, ChatRequest, ChatRole, Chunk, FinishReason, ProviderError, Usage, WireToolCall,
-    MAX_MODELS_LISTED, MAX_WIRE_TOOL_ARGUMENT_BYTES, MAX_WIRE_TOOL_ID_BYTES,
+    CancelFlag, ChatMessage, ChatRequest, ChatRole, Chunk, FinishReason, ProviderError, Usage,
+    WireToolCall, MAX_MODELS_LISTED, MAX_WIRE_TOOL_ARGUMENT_BYTES, MAX_WIRE_TOOL_ID_BYTES,
     MAX_WIRE_TOOL_NAME_BYTES,
 };
+use crate::thinking::{effort_name, thinking_supported, ThinkingLevel};
 
 /// Default cap for Anthropic turns: the Messages API requires an
 /// explicit `max_tokens`, so v0 sends this documented constant.
@@ -99,16 +101,27 @@ pub fn default_base_url(provider: &str) -> Option<&'static str> {
         "nvidia" | "nim" => Some("https://integrate.api.nvidia.com/v1"),
         "ollama" => Some("http://localhost:11434/v1"),
         "lmstudio" => Some("http://localhost:1234/v1"),
+        "llamacpp" | "llama" | "llamaserver" => Some("http://localhost:8080/v1"),
         _ => None,
     }
 }
 
 /// Whether a provider connects with no stored key: local
-/// endpoints that need no credential (`ollama`, `lmstudio`)
-/// and the offline smoke provider (`loopback`). `/login`
-/// connects these directly instead of demanding a paste.
+/// endpoints that need no credential (`ollama`, `lmstudio`,
+/// `llamacpp`) and the offline smoke provider (`loopback`).
+/// `/login` connects these directly instead of demanding a paste.
+/// Names flatten the way the URL table's do, so every spelling of
+/// a keyless server is keyless.
 pub fn key_optional(provider: &str) -> bool {
-    matches!(provider, "ollama" | "lmstudio" | "loopback")
+    let flat: String = provider
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    matches!(
+        flat.as_str(),
+        "ollama" | "lmstudio" | "loopback" | "llamacpp" | "llama" | "llamaserver"
+    )
 }
 
 /// Every provider the picker can offer, in display order: canonical
@@ -141,6 +154,7 @@ pub fn known_providers() -> Vec<(&'static str, Option<&'static str>)> {
         ("nvidia", Some("https://integrate.api.nvidia.com/v1")),
         ("ollama", Some("http://localhost:11434/v1")),
         ("lmstudio", Some("http://localhost:1234/v1")),
+        ("llamacpp", Some("http://localhost:8080/v1")),
         ("loopback", None),
     ]
 }
@@ -207,15 +221,33 @@ pub struct SseStreamState {
 impl ApiShape {
     /// Auth header lines for one request (the key is embedded here
     /// and nowhere else; no logging path may print the result).
-    pub fn auth_headers(&self, api_key: &str, host: &str) -> String {
+    /// Empty without a key: keyless local endpoints send no auth
+    /// header at all, and callers omit the line rather than
+    /// leaving a blank one that would truncate the head.
+    ///
+    /// A key is an opaque printable token, so any whitespace or
+    /// control byte is refused: a CR or LF in the key would turn
+    /// the credential into an arbitrary-header injection.
+    pub fn auth_headers(&self, api_key: &str, host: &str) -> Result<String, ProviderError> {
         let _ = host;
-        match self {
+        if api_key.is_empty() {
+            return Ok(String::new());
+        }
+        if !api_key
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte))
+        {
+            return Err(ProviderError::Transport(
+                "API key must be printable ASCII without whitespace".to_string(),
+            ));
+        }
+        Ok(match self {
             ApiShape::OpenAi => format!("Authorization: Bearer {api_key}"),
             ApiShape::Anthropic => {
                 format!("x-api-key: {api_key}\r\nanthropic-version: 2023-06-01")
             }
             ApiShape::Gemini => format!("x-goog-api-key: {api_key}"),
-        }
+        })
     }
 
     /// Chat request path (prefix + endpoint; Gemini embeds the
@@ -252,6 +284,24 @@ impl ApiShape {
     /// rendered per-vendor (see the module doc) with the same
     /// placement/correlation rules the OpenAI shape enforces.
     pub fn chat_body(&self, model: &str, request: &ChatRequest) -> Result<String, ProviderError> {
+        // Fail closed at the wire: a thinking level for a model that
+        // does not take one is refused here, not sent to 400. The
+        // session refuses earlier with a better message; this is the
+        // backstop for direct callers.
+        if request.thinking != ThinkingLevel::Off && !thinking_supported(*self, model) {
+            return Err(ProviderError::Protocol(format!(
+                "thinking level {} is not supported by {model:?} on this shape",
+                request.thinking
+            )));
+        }
+        // Fail closed at the wire, like thinking: the session
+        // refuses earlier with a better message; this is the
+        // backstop for direct callers.
+        if request.messages.iter().any(|m| !m.images.is_empty()) && !image_supported(*self, model) {
+            return Err(ProviderError::Protocol(format!(
+                "{model:?} does not take image parts on this shape"
+            )));
+        }
         match self {
             ApiShape::OpenAi => openai_body(model, request),
             ApiShape::Anthropic => anthropic_body(model, request),
@@ -407,24 +457,28 @@ impl ApiShape {
                     // sends `input_tokens` on `message_delta`.
                     if let Some(usage) = value.get("message").and_then(|m| m.get("usage")) {
                         if !matches!(usage, JVal::Null) {
-                            let cache_creation = usage
-                                .get("cache_creation_input_tokens")
-                                .and_then(|n| n.as_u64())
-                                .unwrap_or(0);
-                            let cache_read = usage
-                                .get("cache_read_input_tokens")
-                                .and_then(|n| n.as_u64())
-                                .unwrap_or(0);
-                            let prompt = usage
-                                .get("input_tokens")
-                                .and_then(|n| n.as_u64())
-                                .unwrap_or(0)
-                                .saturating_add(cache_creation)
-                                .saturating_add(cache_read);
+                            // The cache fields stay apart from the
+                            // prompt count: a cache read is not fresh
+                            // input, and reporting it as prompt hid
+                            // the split the footer and `/usage` show.
+                            // Billing still charges for all three —
+                            // `apply_rate` prices cache at the prompt
+                            // rate — so the cost is unchanged.
                             let report = Usage {
-                                prompt_tokens: prompt,
+                                prompt_tokens: usage
+                                    .get("input_tokens")
+                                    .and_then(|n| n.as_u64())
+                                    .unwrap_or(0),
                                 completion_tokens: 0,
                                 total_tokens: 0,
+                                cache_read_tokens: usage
+                                    .get("cache_read_input_tokens")
+                                    .and_then(|n| n.as_u64())
+                                    .unwrap_or(0),
+                                cache_write_tokens: usage
+                                    .get("cache_creation_input_tokens")
+                                    .and_then(|n| n.as_u64())
+                                    .unwrap_or(0),
                             };
                             state.anthropic_usage = Some(report);
                             chunks.push(Chunk::Usage(report));
@@ -533,6 +587,8 @@ impl ApiShape {
                                     prompt_tokens: 0,
                                     completion_tokens: increment,
                                     total_tokens: 0,
+                                    cache_read_tokens: 0,
+                                    cache_write_tokens: 0,
                                 }));
                             }
                         }
@@ -595,6 +651,11 @@ impl ApiShape {
                             .get("totalTokenCount")
                             .and_then(|n| n.as_u64())
                             .unwrap_or(0),
+                        // Gemini's cached count stays inside the
+                        // prompt total until its inclusion semantics
+                        // get conformance coverage (see `Usage`).
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
                     })
                 });
                 if let Some(candidate) = value.get("candidates").and_then(|c| c.nth(0)) {
@@ -896,6 +957,39 @@ fn write_json_value(out: &mut String, value: &JVal) {
 /// run of consecutive tool results renders as one user turn of
 /// `tool_result` blocks (Anthropic requires alternating roles, so
 /// parallel results share the turn that answers them).
+/// Validates one message's image parts: user role only, an
+/// allowlisted media type, base64 text. Every shape calls this
+/// before rendering, so a caller bug is loud in one wording
+/// however the request was built — and never silently dropped,
+/// which is what an unchecked arm would do to parts it does not
+/// render.
+fn check_message_images(message: &ChatMessage, shape: &str) -> Result<(), ProviderError> {
+    if message.images.is_empty() {
+        return Ok(());
+    }
+    if message.role != ChatRole::User {
+        return Err(ProviderError::Protocol(format!(
+            "{shape} {} message must not carry images",
+            message.role.as_str()
+        )));
+    }
+    for image in &message.images {
+        if !IMAGE_MEDIA_TYPES.contains(&image.media_type.as_str()) {
+            return Err(ProviderError::Protocol(format!(
+                "{shape} image media type {:?} is not one of {}",
+                image.media_type,
+                IMAGE_MEDIA_TYPES.join(", ")
+            )));
+        }
+        if !is_base64_text(&image.data_base64) {
+            return Err(ProviderError::Protocol(format!(
+                "{shape} image data is not base64 text"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn anthropic_body(model: &str, request: &ChatRequest) -> Result<String, ProviderError> {
     validate_tool_history(request, "anthropic")?;
     let mut system = String::new();
@@ -907,6 +1001,7 @@ fn anthropic_body(model: &str, request: &ChatRequest) -> Result<String, Provider
         let message = &request.messages[i];
         match message.role {
             ChatRole::System => {
+                check_message_images(message, "anthropic")?;
                 if !system.is_empty() {
                     system.push('\n');
                 }
@@ -914,17 +1009,38 @@ fn anthropic_body(model: &str, request: &ChatRequest) -> Result<String, Provider
                 i += 1;
             }
             ChatRole::User => {
+                check_message_images(message, "anthropic")?;
                 if !first {
                     messages.push(',');
                 }
                 first = false;
                 turns += 1;
                 messages.push_str("{\"role\":\"user\",\"content\":");
-                messages.push_str(&json::esc(&message.content));
+                if message.images.is_empty() {
+                    messages.push_str(&json::esc(&message.content));
+                } else {
+                    messages.push_str("[{\"type\":\"text\",\"text\":");
+                    messages.push_str(&json::esc(&message.content));
+                    messages.push('}');
+                    for image in &message.images {
+                        messages.push_str(
+                            ",{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":",
+                        );
+                        messages.push_str(&json::esc(&image.media_type));
+                        // Validated base64: the alphabet is
+                        // JSON-safe, so no escaping layer sits
+                        // between here and the body.
+                        messages.push_str(",\"data\":\"");
+                        messages.push_str(&image.data_base64);
+                        messages.push_str("\"}}");
+                    }
+                    messages.push(']');
+                }
                 messages.push('}');
                 i += 1;
             }
             ChatRole::Assistant => {
+                check_message_images(message, "anthropic")?;
                 if !first {
                     messages.push(',');
                 }
@@ -970,6 +1086,7 @@ fn anthropic_body(model: &str, request: &ChatRequest) -> Result<String, Provider
                 let mut block_first = true;
                 while i < request.messages.len() && request.messages[i].role == ChatRole::Tool {
                     let result = &request.messages[i];
+                    check_message_images(result, "anthropic")?;
                     if !block_first {
                         messages.push(',');
                     }
@@ -1020,6 +1137,14 @@ fn anthropic_body(model: &str, request: &ChatRequest) -> Result<String, Provider
         }
         out.push(']');
     }
+    if let Some(budget) = request.thinking.budget_tokens() {
+        // The budget must stay below max_tokens; the clamp leaves
+        // 1024 tokens of headroom for the answer.
+        let budget = budget.min(ANTHROPIC_DEFAULT_MAX_TOKENS.saturating_sub(1024));
+        out.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":");
+        out.push_str(&budget.to_string());
+        out.push('}');
+    }
     out.push('}');
     Ok(out)
 }
@@ -1039,6 +1164,7 @@ fn gemini_body(request: &ChatRequest) -> Result<String, ProviderError> {
         let message = &request.messages[i];
         match message.role {
             ChatRole::System => {
+                check_message_images(message, "gemini")?;
                 if !system.is_empty() {
                     system.push('\n');
                 }
@@ -1046,6 +1172,7 @@ fn gemini_body(request: &ChatRequest) -> Result<String, ProviderError> {
                 i += 1;
             }
             ChatRole::User => {
+                check_message_images(message, "gemini")?;
                 if !first {
                     contents.push(',');
                 }
@@ -1053,10 +1180,22 @@ fn gemini_body(request: &ChatRequest) -> Result<String, ProviderError> {
                 turns += 1;
                 contents.push_str("{\"role\":\"user\",\"parts\":[{\"text\":");
                 contents.push_str(&json::esc(&message.content));
-                contents.push_str("}]}");
+                contents.push('}');
+                for image in &message.images {
+                    contents.push_str(",{\"inline_data\":{\"mime_type\":");
+                    contents.push_str(&json::esc(&image.media_type));
+                    // Validated base64: the alphabet is
+                    // JSON-safe, so no escaping layer sits
+                    // between here and the body.
+                    contents.push_str(",\"data\":\"");
+                    contents.push_str(&image.data_base64);
+                    contents.push_str("\"}}");
+                }
+                contents.push_str("]}");
                 i += 1;
             }
             ChatRole::Assistant => {
+                check_message_images(message, "gemini")?;
                 if !first {
                     contents.push(',');
                 }
@@ -1094,6 +1233,7 @@ fn gemini_body(request: &ChatRequest) -> Result<String, ProviderError> {
                 let mut part_first = true;
                 while i < request.messages.len() && request.messages[i].role == ChatRole::Tool {
                     let result = &request.messages[i];
+                    check_message_images(result, "gemini")?;
                     if !part_first {
                         contents.push(',');
                     }
@@ -1142,6 +1282,11 @@ fn gemini_body(request: &ChatRequest) -> Result<String, ProviderError> {
             out.push('}');
         }
         out.push_str("]}]");
+    }
+    if let Some(budget) = request.thinking.budget_tokens() {
+        out.push_str(",\"generationConfig\":{\"thinkingConfig\":{\"thinkingBudget\":");
+        out.push_str(&budget.to_string());
+        out.push_str("}}}");
     }
     out.push('}');
     Ok(out)
@@ -1212,7 +1357,26 @@ fn openai_body(model: &str, request: &ChatRequest) -> Result<String, ProviderErr
         out.push_str("{\"role\":");
         out.push_str(&json::esc(message.role.as_str()));
         out.push_str(",\"content\":");
-        out.push_str(&json::esc(&message.content));
+        check_message_images(message, "openai")?;
+        if message.images.is_empty() {
+            out.push_str(&json::esc(&message.content));
+        } else {
+            out.push_str("[{\"type\":\"text\",\"text\":");
+            out.push_str(&json::esc(&message.content));
+            out.push('}');
+            for image in &message.images {
+                // Both halves are validated before this loop:
+                // the allowlisted media type and base64 text
+                // are JSON-safe alphabets, so no escaping
+                // layer sits between here and the body.
+                out.push_str(",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:");
+                out.push_str(&image.media_type);
+                out.push_str(";base64,");
+                out.push_str(&image.data_base64);
+                out.push_str("\"}}");
+            }
+            out.push(']');
+        }
         if let Some(call_id) = message.tool_call_id.as_deref() {
             out.push_str(",\"tool_call_id\":");
             out.push_str(&json::esc(call_id));
@@ -1252,6 +1416,10 @@ fn openai_body(model: &str, request: &ChatRequest) -> Result<String, ProviderErr
         out.push_str(",\"parameters\":");
         out.push_str(&tool.parameters_json);
         out.push_str("}}");
+    }
+    if let Some(effort) = effort_name(model, request.thinking) {
+        out.push_str(",\"reasoning_effort\":");
+        out.push_str(&json::esc(effort));
     }
     out.push_str("]}");
     Ok(out)
@@ -1380,6 +1548,11 @@ fn openai_chunks(line: &[u8]) -> Result<Vec<Chunk>, ProviderError> {
                             .get("total_tokens")
                             .and_then(|n| n.as_u64())
                             .unwrap_or(0),
+                        // OpenAI's cached count stays inside the
+                        // prompt total until its inclusion semantics
+                        // get conformance coverage (see `Usage`).
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
                     })
                 });
                 chunks.push(Chunk::Finish(match reason {
@@ -1410,6 +1583,11 @@ fn openai_chunks(line: &[u8]) -> Result<Vec<Chunk>, ProviderError> {
                     .get("total_tokens")
                     .and_then(|n| n.as_u64())
                     .unwrap_or(0),
+                // OpenAI's cached count stays inside the prompt
+                // total until its inclusion semantics get
+                // conformance coverage (see `Usage`).
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
             }));
         }
     }

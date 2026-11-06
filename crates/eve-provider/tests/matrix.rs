@@ -12,9 +12,10 @@ use std::thread;
 use std::time::Duration;
 
 use eve_provider::{
-    default_base_url, key_optional, shape_for_provider, ApiShape, CancelFlag, ChatMessage,
-    ChatRequest, ChatRole, Chunk, FinishReason, OpenAiAdapter, ProviderConfig, ProviderError,
-    SseStreamState, Usage,
+    default_base_url, key_optional, known_providers, shape_for_provider, thinking_supported,
+    ApiShape, CancelFlag, ChatImage, ChatMessage, ChatRequest, ChatRole, Chunk, FinishReason,
+    ImageGenRequest, OpenAiAdapter, ProviderConfig, ProviderError, SseStreamState, ThinkingLevel,
+    Usage,
 };
 
 const API_KEY: &str = "test-key-that-must-never-leak";
@@ -88,6 +89,7 @@ fn content_length(head: &str) -> usize {
 
 fn request() -> ChatRequest {
     ChatRequest {
+        thinking: ThinkingLevel::Off,
         model: String::new(), // config model applies
         messages: vec![
             ChatMessage {
@@ -95,12 +97,14 @@ fn request() -> ChatRequest {
                 content: "be brief".to_string(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             },
             ChatMessage {
                 role: ChatRole::User,
                 content: "hi".to_string(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             },
         ],
         tools: Vec::new(),
@@ -142,6 +146,12 @@ fn total_usage(chunks: &[Chunk]) -> Usage {
                 .completion_tokens
                 .saturating_add(usage.completion_tokens);
             total.total_tokens = total.total_tokens.saturating_add(usage.total_tokens);
+            total.cache_read_tokens = total
+                .cache_read_tokens
+                .saturating_add(usage.cache_read_tokens);
+            total.cache_write_tokens = total
+                .cache_write_tokens
+                .saturating_add(usage.cache_write_tokens);
         }
     }
     total
@@ -191,7 +201,7 @@ fn provider_names_map_to_shapes() {
 #[test]
 fn default_base_urls_are_documented_https() {
     // The full known-provider table, pinned: hosted vendors are
-    // `https`, the two local servers are loopback `http`, and an
+    // `https`, the three local servers are loopback `http`, and an
     // unknown name (or a vendor with no single default, like Azure
     // OpenAI or GitHub Copilot) is `None` so login asks for a URL.
     let table: &[(&str, Option<&str>)] = &[
@@ -222,6 +232,9 @@ fn default_base_urls_are_documented_https() {
         ("ollama", Some("http://localhost:11434/v1")),
         ("lmstudio", Some("http://localhost:1234/v1")),
         ("LM-Studio", Some("http://localhost:1234/v1")),
+        ("llamacpp", Some("http://localhost:8080/v1")),
+        ("llama", Some("http://localhost:8080/v1")),
+        ("llama-server", Some("http://localhost:8080/v1")),
         ("azure", None),
         ("copilot", None),
         ("my-proxy", None),
@@ -240,12 +253,34 @@ fn default_base_urls_are_documented_https() {
 fn key_optional_covers_only_local_providers() {
     // The picker and adapter rely on this to connect to local servers
     // with no stored key; hosted vendors must still demand a login.
-    for provider in ["ollama", "lmstudio", "loopback"] {
+    for provider in ["ollama", "lmstudio", "loopback", "llamacpp", "llama"] {
         assert!(key_optional(provider), "{provider} needs no key");
     }
-    for provider in ["openai", "anthropic", "gemini", "my-proxy"] {
+    for provider in ["openai", "anthropic", "gemini", "azure", "my-proxy"] {
         assert!(!key_optional(provider), "{provider} needs a key");
     }
+}
+
+#[test]
+fn known_providers_advertises_the_local_llama_server() {
+    // Pi bundles a llama.cpp extension; Eve's answer is the server's
+    // own OpenAI-compatible endpoint, keyless like the other local
+    // servers. The picker reads this table, so a row here is what
+    // makes `llamacpp` offerable.
+    let table = known_providers();
+    assert!(
+        table.contains(&("llamacpp", Some("http://localhost:8080/v1"))),
+        "the picker offers llamacpp at the server's default: {table:?}"
+    );
+    // One row per arm: the canonical name advertises, aliases resolve.
+    assert_eq!(
+        table
+            .iter()
+            .filter(|(name, _)| name.starts_with("llama"))
+            .count(),
+        1,
+        "aliases resolve without their own rows: {table:?}"
+    );
 }
 
 #[test]
@@ -288,6 +323,59 @@ fn openai_shape_chat_and_models() {
     assert!(
         raw.starts_with("GET /v1/models HTTP/1.1\r\n"),
         "got {raw:?}"
+    );
+}
+
+/// A keyless local endpoint sends no auth header at all: an empty
+/// `Authorization: Bearer ` line is a garbage credential some
+/// servers reject, and a blank line where the header was would
+/// truncate the head. Both requests stay well-formed.
+#[test]
+fn empty_key_sends_no_auth_header() {
+    for shape in [ApiShape::OpenAi, ApiShape::Anthropic, ApiShape::Gemini] {
+        assert!(
+            shape
+                .auth_headers("", "127.0.0.1")
+                .expect("empty key is a valid header absence")
+                .is_empty(),
+            "{shape:?} omits auth without a key"
+        );
+    }
+    let sse = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let url = format!("{}{}", mock.base_url, "/v1");
+    let adapter = OpenAiAdapter::with_shape(
+        &ProviderConfig::new(&url, "", "mock-model"),
+        ApiShape::OpenAi,
+    )
+    .expect("keyless config binds");
+    let (_, outcome) = collect(&adapter, &request());
+    assert_eq!(outcome, Ok(FinishReason::Stop));
+    let raw = mock.request.recv_timeout(RECV_BOUND).expect("request sent");
+    assert!(!raw.contains("Authorization"), "got {raw:?}");
+    assert!(
+        raw.contains("Content-Type: application/json\r\n"),
+        "head stays whole without auth: {raw:?}"
+    );
+
+    let doc = r#"{"data":[]}"#;
+    let mock = serve(move |_, stream| {
+        stream.write_all(&json_response(doc)).unwrap();
+        stream.flush().unwrap();
+    });
+    let url = format!("{}{}", mock.base_url, "/v1");
+    let adapter =
+        OpenAiAdapter::with_shape(&ProviderConfig::new(&url, "", "models"), ApiShape::OpenAi)
+            .expect("keyless config binds");
+    adapter.list_models().expect("lists");
+    let raw = mock.request.recv_timeout(RECV_BOUND).expect("request sent");
+    assert!(!raw.contains("Authorization"), "got {raw:?}");
+    assert!(
+        raw.contains("Accept: application/json\r\n"),
+        "head stays whole without auth: {raw:?}"
     );
 }
 
@@ -613,14 +701,102 @@ fn anthropic_drops_input_tokens_on_message_delta_to_avoid_double_counting() {
     );
 }
 
+/// Image parts render in each shape's own vocabulary, and a model
+/// that does not take them is refused before any byte is sent.
+/// Unknown models refuse too: support is a static family table,
+/// and a false positive here is a provider 400, not a wrong
+/// number. A request without images renders byte-identical bodies
+/// to before — the content-array form appears only when a part
+/// rides along.
+#[test]
+fn image_parts_render_per_shape_and_incapable_models_refuse() {
+    let image = ChatImage {
+        media_type: "image/png".to_string(),
+        data_base64: "iVBORw0KGgo=".to_string(),
+    };
+    let req = |role: ChatRole, images: Vec<ChatImage>| ChatRequest {
+        thinking: ThinkingLevel::Off,
+        model: "m".to_string(),
+        messages: vec![ChatMessage {
+            role,
+            content: "look".to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            images,
+        }],
+        tools: Vec::new(),
+    };
+    let why = |result: Result<String, ProviderError>| match result {
+        Ok(body) => panic!("expected a refusal, got a body: {body}"),
+        Err(ProviderError::Protocol(why)) => why,
+        Err(other) => panic!("expected a Protocol refusal, got {other:?}"),
+    };
+
+    let body = shape_for_provider("openai")
+        .chat_body("gpt-4o", &req(ChatRole::User, vec![image.clone()]))
+        .expect("a capable OpenAI model renders");
+    assert!(
+        body.contains(r#""type":"image_url""#)
+            && body.contains(r#""url":"data:image/png;base64,iVBORw0KGgo=""#),
+        "OpenAI carries a data-URL part: {body}"
+    );
+    let body = shape_for_provider("anthropic")
+        .chat_body(
+            "claude-sonnet-4-5",
+            &req(ChatRole::User, vec![image.clone()]),
+        )
+        .expect("a capable Anthropic model renders");
+    assert!(
+        body.contains(r#""type":"image""#)
+            && body.contains(r#""media_type":"image/png""#)
+            && body.contains(r#""data":"iVBORw0KGgo=""#),
+        "Anthropic carries a base64 source part: {body}"
+    );
+    let body = shape_for_provider("gemini")
+        .chat_body(
+            "gemini-2.5-flash",
+            &req(ChatRole::User, vec![image.clone()]),
+        )
+        .expect("a capable Gemini model renders");
+    assert!(
+        body.contains(r#""inline_data":{"mime_type":"image/png","data":"iVBORw0KGgo=""#),
+        "Gemini carries an inline_data part: {body}"
+    );
+
+    let openai = shape_for_provider("openai");
+    let imaged = req(ChatRole::User, vec![image.clone()]);
+    assert!(
+        why(openai.chat_body("gpt-4", &imaged)).contains("does not take image parts"),
+        "a text-only model refuses its own name"
+    );
+    assert!(
+        why(openai.chat_body("mystery-model", &imaged)).contains("does not take image parts"),
+        "an unknown model refuses rather than 400s"
+    );
+    assert!(
+        why(openai.chat_body("gpt-4o", &req(ChatRole::Assistant, vec![image.clone()])))
+            .contains("must not carry images"),
+        "images ride user turns only"
+    );
+    let plain = openai
+        .chat_body("gpt-4o", &req(ChatRole::User, Vec::new()))
+        .expect("imageless renders");
+    assert!(
+        !plain.contains("image_url") && plain.contains(r#""content":"look""#),
+        "no images keeps the string content form: {plain}"
+    );
+}
+
 /// Anthropic prompt-caching fields arrive alongside `input_tokens`
-/// on `message_start.message.usage` and must be folded into
-/// `prompt_tokens` so the billing code in
-/// `cost_estimate_usd_micro` charges for the cached input. The
+/// on `message_start.message.usage` and stay apart from
+/// `prompt_tokens`: a cache read is not fresh input, and the
+/// footer and `/usage` report the two separately. Billing still
+/// charges for all three — `cost_estimate_usd_micro` prices cache
+/// at the prompt rate — so the billed total is unchanged. The
 /// `message_delta` arm never reports cache fields on the real
 /// wire, so the cache read lives entirely on `message_start`.
 #[test]
-fn anthropic_prompt_caching_fields_fold_into_prompt_tokens() {
+fn anthropic_prompt_caching_fields_stay_apart_from_prompt_tokens() {
     let anthropic_sse = concat!(
         "event: message_start\n",
         "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":20,\"cache_read_input_tokens\":30}}}\n\n",
@@ -640,8 +816,16 @@ fn anthropic_prompt_caching_fields_fold_into_prompt_tokens() {
     assert_eq!(outcome, Ok(FinishReason::Stop));
     let usage = total_usage(&chunks);
     assert_eq!(
-        usage.prompt_tokens, 60,
-        "10 input + 20 cache_creation + 30 cache_read = 60 prompt tokens, all from message_start"
+        usage.prompt_tokens, 10,
+        "input_tokens alone is the prompt count; cache stays apart"
+    );
+    assert_eq!(
+        usage.cache_read_tokens, 30,
+        "cache_read_input_tokens lands in the read counter"
+    );
+    assert_eq!(
+        usage.cache_write_tokens, 20,
+        "cache_creation_input_tokens lands in the write counter"
     );
     assert_eq!(
         usage.completion_tokens, 4,
@@ -774,8 +958,10 @@ fn anthropic_tool_history_is_correlated_not_mapped_to_user() {
         content: content.to_string(),
         tool_call_id: tool_call_id.map(str::to_string),
         tool_calls: Vec::new(),
+        images: Vec::new(),
     };
     let req = |messages: Vec<ChatMessage>| ChatRequest {
+        thinking: ThinkingLevel::Off,
         model: "m".to_string(),
         messages,
         tools: Vec::new(),
@@ -1092,12 +1278,14 @@ fn gemini_two_calls_in_one_sse_line_get_distinct_indices() {
 fn matrix_shapes_render_tools_and_reject_bad_ids_loudly() {
     use eve_provider::{ChatRequest, ChatRole, ToolDef};
     let with_tools = ChatRequest {
+        thinking: ThinkingLevel::Off,
         model: "m".to_string(),
         messages: vec![eve_provider::ChatMessage {
             role: ChatRole::User,
             content: "hi".to_string(),
             tool_call_id: None,
             tool_calls: Vec::new(),
+            images: Vec::new(),
         }],
         tools: vec![ToolDef {
             name: "t".to_string(),
@@ -1125,6 +1313,7 @@ fn matrix_shapes_render_tools_and_reject_bad_ids_loudly() {
     assert!(shape.chat_path("", "ok-model_1.2").is_ok());
     // Empty turns are refused before any socket opens.
     let empty = ChatRequest {
+        thinking: ThinkingLevel::Off,
         model: "m".to_string(),
         messages: Vec::new(),
         tools: Vec::new(),
@@ -1428,6 +1617,7 @@ fn serve_tls_on(host: &str, response: Vec<u8>) -> (String, mpsc::Receiver<String
 fn openai_followup_history_renders_byte_for_byte() {
     use eve_provider::WireToolCall;
     let request = ChatRequest {
+        thinking: ThinkingLevel::Off,
         model: "m".to_string(),
         messages: vec![
             ChatMessage {
@@ -1435,6 +1625,7 @@ fn openai_followup_history_renders_byte_for_byte() {
                 content: "run pwd".to_string(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             },
             ChatMessage {
                 role: ChatRole::Assistant,
@@ -1445,12 +1636,14 @@ fn openai_followup_history_renders_byte_for_byte() {
                     name: "tool/shell".to_string(),
                     arguments: "{\"command\":\"pwd\"}".to_string(),
                 }],
+                images: Vec::new(),
             },
             ChatMessage {
                 role: ChatRole::Tool,
                 content: "/home/u".to_string(),
                 tool_call_id: Some("call_1".to_string()),
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             },
         ],
         tools: Vec::new(),
@@ -1482,6 +1675,7 @@ fn openai_followup_history_renders_byte_for_byte() {
 fn openai_orphan_tool_result_is_refused_at_render_time() {
     use eve_provider::WireToolCall;
     let orphan = ChatRequest {
+        thinking: ThinkingLevel::Off,
         model: "m".to_string(),
         messages: vec![
             ChatMessage {
@@ -1489,6 +1683,7 @@ fn openai_orphan_tool_result_is_refused_at_render_time() {
                 content: "do two things".to_string(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             },
             ChatMessage {
                 role: ChatRole::Assistant,
@@ -1499,6 +1694,7 @@ fn openai_orphan_tool_result_is_refused_at_render_time() {
                     name: "tool/shell".to_string(),
                     arguments: "{}".to_string(),
                 }],
+                images: Vec::new(),
             },
             // A result for a call nobody announced.
             ChatMessage {
@@ -1506,6 +1702,7 @@ fn openai_orphan_tool_result_is_refused_at_render_time() {
                 content: "done".to_string(),
                 tool_call_id: Some("call_2".to_string()),
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             },
         ],
         tools: Vec::new(),
@@ -1520,6 +1717,7 @@ fn openai_orphan_tool_result_is_refused_at_render_time() {
 
     // A result that does answer the announced call still renders.
     let correlated = ChatRequest {
+        thinking: ThinkingLevel::Off,
         model: "m".to_string(),
         messages: vec![
             ChatMessage {
@@ -1527,6 +1725,7 @@ fn openai_orphan_tool_result_is_refused_at_render_time() {
                 content: "do one thing".to_string(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             },
             ChatMessage {
                 role: ChatRole::Assistant,
@@ -1537,12 +1736,14 @@ fn openai_orphan_tool_result_is_refused_at_render_time() {
                     name: "tool/shell".to_string(),
                     arguments: "{}".to_string(),
                 }],
+                images: Vec::new(),
             },
             ChatMessage {
                 role: ChatRole::Tool,
                 content: "done".to_string(),
                 tool_call_id: Some("call_1".to_string()),
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             },
         ],
         tools: Vec::new(),
@@ -1565,36 +1766,42 @@ fn openai_misplaced_tool_history_errors_loudly() {
     let shape = shape_for_provider("openai");
     // Tool message without correlation.
     let missing_id = ChatRequest {
+        thinking: ThinkingLevel::Off,
         model: "m".to_string(),
         messages: vec![ChatMessage {
             role: ChatRole::Tool,
             content: "x".to_string(),
             tool_call_id: None,
             tool_calls: Vec::new(),
+            images: Vec::new(),
         }],
         tools: Vec::new(),
     };
     assert!(shape.chat_body("m", &missing_id).is_err());
     // Correlation on a user message.
     let stray_id = ChatRequest {
+        thinking: ThinkingLevel::Off,
         model: "m".to_string(),
         messages: vec![ChatMessage {
             role: ChatRole::User,
             content: "x".to_string(),
             tool_call_id: Some("call_1".to_string()),
             tool_calls: Vec::new(),
+            images: Vec::new(),
         }],
         tools: Vec::new(),
     };
     assert!(shape.chat_body("m", &stray_id).is_err());
     // Echoed calls on a tool message.
     let stray_calls = ChatRequest {
+        thinking: ThinkingLevel::Off,
         model: "m".to_string(),
         messages: vec![ChatMessage {
             role: ChatRole::Tool,
             content: "x".to_string(),
             tool_call_id: Some("call_1".to_string()),
             tool_calls: vec![call()],
+            images: Vec::new(),
         }],
         tools: Vec::new(),
     };
@@ -1615,12 +1822,14 @@ fn openai_misplaced_tool_history_errors_loudly() {
         },
     ] {
         let request = ChatRequest {
+            thinking: ThinkingLevel::Off,
             model: "m".to_string(),
             messages: vec![ChatMessage {
                 role: ChatRole::Assistant,
                 content: String::new(),
                 tool_call_id: None,
                 tool_calls: vec![bad],
+                images: Vec::new(),
             }],
             tools: Vec::new(),
         };
@@ -1637,6 +1846,7 @@ fn openai_misplaced_tool_history_errors_loudly() {
 fn non_openai_shapes_render_correlated_tool_history() {
     use eve_provider::WireToolCall;
     let history = ChatRequest {
+        thinking: ThinkingLevel::Off,
         model: "m".to_string(),
         messages: vec![
             ChatMessage {
@@ -1644,6 +1854,7 @@ fn non_openai_shapes_render_correlated_tool_history() {
                 content: "hi".to_string(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             },
             ChatMessage {
                 role: ChatRole::Assistant,
@@ -1654,12 +1865,14 @@ fn non_openai_shapes_render_correlated_tool_history() {
                     name: "t".to_string(),
                     arguments: "{}".to_string(),
                 }],
+                images: Vec::new(),
             },
             ChatMessage {
                 role: ChatRole::Tool,
                 content: "ok".to_string(),
                 tool_call_id: Some("call_1".to_string()),
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             },
         ],
         tools: Vec::new(),
@@ -2135,9 +2348,11 @@ fn an_anthropic_refusal_carries_cumulative_usage() {
     assert_eq!(
         total_usage(&chunks),
         Usage {
-            prompt_tokens: 10,
+            prompt_tokens: 5,
             completion_tokens: 1,
             total_tokens: 0,
+            cache_read_tokens: 2,
+            cache_write_tokens: 3,
         },
         "the stream reports prompt/cache and the first completion increment"
     );
@@ -2147,9 +2362,11 @@ fn an_anthropic_refusal_carries_cumulative_usage() {
             assert_eq!(
                 usage,
                 Some(Usage {
-                    prompt_tokens: 10,
+                    prompt_tokens: 5,
                     completion_tokens: 2,
                     total_tokens: 0,
+                    cache_read_tokens: 2,
+                    cache_write_tokens: 3,
                 }),
                 "the refusal carries cumulative prompt/cache and running completion usage"
             );
@@ -2188,4 +2405,243 @@ fn a_refusal_without_usage_reports_none_not_zero() {
         }
         other => panic!("expected a refusal, got {other:?}"),
     }
+}
+
+#[test]
+fn thinking_levels_parse_cycle_and_display() {
+    let names = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    for name in names {
+        let level = ThinkingLevel::parse(name).expect("every level name parses");
+        assert_eq!(level.to_string(), name, "display round-trips the name");
+    }
+    assert!(
+        ThinkingLevel::parse("extreme").is_none(),
+        "an unknown name is refused, never a guess"
+    );
+    assert!(
+        ThinkingLevel::parse("").is_none(),
+        "an empty name is refused"
+    );
+    // The cycle is the names in order, then back to off.
+    let mut level = ThinkingLevel::Off;
+    for name in names.iter().skip(1).chain(names.iter().take(1)) {
+        level = level.next();
+        assert_eq!(
+            &level.to_string(),
+            name,
+            "the cycle follows the level order"
+        );
+    }
+    assert_eq!(ThinkingLevel::default(), ThinkingLevel::Off);
+}
+
+#[test]
+fn thinking_support_is_a_precise_family_match() {
+    use ApiShape::{Anthropic, Gemini, OpenAi};
+    // Supported: one family per shape, with dated and suffixed ids.
+    for (shape, model) in [
+        (OpenAi, "gpt-5-mini"),
+        (OpenAi, "gpt-5-2025-08-07"),
+        (OpenAi, "o3-mini"),
+        (OpenAi, "o1-2024-12-17"),
+        (OpenAi, "o4-mini"),
+        (Anthropic, "claude-sonnet-4-5-20250929"),
+        (Anthropic, "claude-opus-4-1"),
+        (Anthropic, "claude-3-7-sonnet-20250219"),
+        (Gemini, "gemini-2.5-flash"),
+        (Gemini, "gemini-2.5-pro"),
+    ] {
+        assert!(
+            thinking_supported(shape, model),
+            "{model} on {shape:?} takes a thinking control"
+        );
+    }
+    // Refused: capable-looking ids on the wrong shape, non-reasoning
+    // families, and near-misses a substring match would admit.
+    for (shape, model) in [
+        (OpenAi, "gpt-4o"),
+        (OpenAi, "gpt-4o-mini"),
+        (OpenAi, "deepseek-reasoner"),
+        (OpenAi, "grok-4"),
+        (OpenAi, "claude-sonnet-4-5"),
+        (Anthropic, "claude-3-5-sonnet-20241022"),
+        (Anthropic, "gpt-5-mini"),
+        (Gemini, "gemini-2.0-flash"),
+        (Gemini, "gpt-5-mini"),
+        (OpenAi, ""),
+    ] {
+        assert!(
+            !thinking_supported(shape, model),
+            "{model:?} on {shape:?} is refused the level rather than sent it"
+        );
+    }
+}
+
+#[test]
+fn a_thinking_level_renders_on_all_three_wire_shapes() {
+    let mut req = request();
+    req.thinking = ThinkingLevel::Medium;
+    let openai = ApiShape::OpenAi
+        .chat_body("gpt-5-mini", &req)
+        .expect("openai renders");
+    assert!(
+        openai.contains("\"reasoning_effort\":\"medium\""),
+        "medium rides the OpenAI body as an effort name: {openai}"
+    );
+    let anthropic = ApiShape::Anthropic
+        .chat_body("claude-sonnet-4-5", &req)
+        .expect("anthropic renders");
+    assert!(
+        anthropic.contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048}"),
+        "medium rides the Anthropic body as a thinking budget: {anthropic}"
+    );
+    let gemini = ApiShape::Gemini
+        .chat_body("gemini-2.5-flash", &req)
+        .expect("gemini renders");
+    assert!(
+        gemini.contains("\"thinkingBudget\":2048"),
+        "medium rides the Gemini body as a thinking budget: {gemini}"
+    );
+}
+
+#[test]
+fn an_off_level_sends_byte_identical_bodies() {
+    let plain = request();
+    let mut off = request();
+    off.thinking = ThinkingLevel::Off;
+    for (shape, model) in [
+        (ApiShape::OpenAi, "gpt-5-mini"),
+        (ApiShape::Anthropic, "claude-sonnet-4-5"),
+        (ApiShape::Gemini, "gemini-2.5-flash"),
+    ] {
+        let before = shape
+            .chat_body(model, &plain)
+            .expect("the plain body renders");
+        let after = shape.chat_body(model, &off).expect("the off body renders");
+        assert_eq!(
+            before, after,
+            "off sends exactly the bytes a request without thinking sends on {shape:?}"
+        );
+        assert!(
+            !after.contains("reasoning_effort")
+                && !after.contains("thinkingBudget")
+                && !after.contains("\"thinking\""),
+            "off carries no thinking parameter on {shape:?}: {after}"
+        );
+    }
+}
+
+#[test]
+fn effort_names_clamp_to_what_each_family_accepts() {
+    // The o-series takes low/medium/high only: out-of-range levels
+    // clamp to the nearest supported name instead of 400ing.
+    let mut req = request();
+    req.thinking = ThinkingLevel::Minimal;
+    let body = ApiShape::OpenAi
+        .chat_body("o3-mini", &req)
+        .expect("o3 renders");
+    assert!(
+        body.contains("\"reasoning_effort\":\"low\""),
+        "minimal clamps to low on the o-series: {body}"
+    );
+    req.thinking = ThinkingLevel::Max;
+    let body = ApiShape::OpenAi
+        .chat_body("o3-mini", &req)
+        .expect("o3 renders");
+    assert!(
+        body.contains("\"reasoning_effort\":\"high\""),
+        "max clamps to high on the o-series: {body}"
+    );
+    // gpt-5 keeps the full range; max is the strongest effort on offer.
+    req.thinking = ThinkingLevel::Minimal;
+    let body = ApiShape::OpenAi
+        .chat_body("gpt-5", &req)
+        .expect("gpt-5 renders");
+    assert!(
+        body.contains("\"reasoning_effort\":\"minimal\""),
+        "gpt-5 keeps minimal: {body}"
+    );
+    req.thinking = ThinkingLevel::Max;
+    let body = ApiShape::OpenAi
+        .chat_body("gpt-5", &req)
+        .expect("gpt-5 renders");
+    assert!(
+        body.contains("\"reasoning_effort\":\"xhigh\""),
+        "max is xhigh on gpt-5: {body}"
+    );
+}
+
+#[test]
+fn image_gen_round_trip() {
+    // A base64 stub, not a real PNG: the provider returns text,
+    // the CLI decodes and stores bytes.
+    let payload = "iVBORw0KGgo=";
+    let doc = format!(r#"{{"created":1,"data":[{{"b64_json":"{payload}"}}]}}"#);
+    let mock = serve(move |_head, stream| {
+        stream
+            .write_all(&json_response(&doc))
+            .expect("mock replies");
+    });
+    let adapter = OpenAiAdapter::new(&ProviderConfig::new(&mock.base_url, API_KEY, "gpt-image-1"))
+        .expect("mock config binds");
+    let request = ImageGenRequest {
+        model: "gpt-image-1".to_string(),
+        prompt: "a red circle".to_string(),
+    };
+    let images = adapter
+        .generate_images(&request)
+        .expect("generation parses");
+    assert_eq!(images.len(), 1, "one image back");
+    assert_eq!(images[0].data_base64, payload, "payload verbatim");
+    let raw = mock
+        .request
+        .recv_timeout(RECV_BOUND)
+        .expect("mock captures");
+    assert!(
+        raw.starts_with("POST /images/generations "),
+        "images path: {raw}"
+    );
+    assert!(raw.contains(r#""model":"gpt-image-1""#), "model: {raw}");
+    assert!(raw.contains(r#""prompt":"a red circle""#), "prompt: {raw}");
+    assert!(raw.contains("b64_json"), "base64 format: {raw}");
+    assert!(raw.contains("Authorization: Bearer"), "bearer auth: {raw}");
+}
+
+#[test]
+fn image_gen_refuses_unknown_models_and_shapes() {
+    let adapter = OpenAiAdapter::new(&ProviderConfig::new(
+        "http://127.0.0.1:9",
+        API_KEY,
+        "gpt-image-1",
+    ))
+    .expect("mock config binds");
+    // A chat model is not an image model: refused before any byte
+    // is sent (port 9 is discard — a send would fail differently).
+    let chat = ImageGenRequest {
+        model: "gpt-4o".to_string(),
+        prompt: "a red circle".to_string(),
+    };
+    assert!(
+        matches!(
+            adapter.generate_images(&chat),
+            Err(ProviderError::Transport(_))
+        ),
+        "chat model refused"
+    );
+    let anthropic = OpenAiAdapter::with_shape(
+        &ProviderConfig::new("http://127.0.0.1:9", API_KEY, "gpt-image-1"),
+        ApiShape::Anthropic,
+    )
+    .expect("anthropic config binds");
+    let request = ImageGenRequest {
+        model: "gpt-image-1".to_string(),
+        prompt: "a red circle".to_string(),
+    };
+    assert!(
+        matches!(
+            anthropic.generate_images(&request),
+            Err(ProviderError::Transport(_))
+        ),
+        "non-OpenAI shape refused"
+    );
 }

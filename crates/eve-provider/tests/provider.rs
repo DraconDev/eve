@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use eve_provider::{
     CancelFlag, ChatMessage, ChatRequest, ChatRole, Chunk, FinishReason, OpenAiAdapter,
-    ProviderConfig, ProviderError, ProviderEvent, SseParser, ToolDef,
+    ProviderConfig, ProviderError, ProviderEvent, SseParser, ThinkingLevel, ToolDef,
 };
 
 const API_KEY: &str = "test-key-that-must-never-leak";
@@ -87,6 +87,7 @@ fn adapter(mock: &Mock) -> OpenAiAdapter {
 
 fn request() -> ChatRequest {
     ChatRequest {
+        thinking: ThinkingLevel::Off,
         model: String::new(), // config model applies
         messages: vec![
             ChatMessage {
@@ -94,12 +95,14 @@ fn request() -> ChatRequest {
                 content: "be brief".to_string(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             },
             ChatMessage {
                 role: ChatRole::User,
                 content: "hi".to_string(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             },
         ],
         tools: Vec::new(),
@@ -322,6 +325,7 @@ fn streams_tool_call_deltas_over_chunked_framing() {
     let (chunks, outcome) = collect(
         &adapter,
         &ChatRequest {
+            thinking: ThinkingLevel::Off,
             tools: vec![ToolDef {
                 name: "fs_read".to_string(),
                 description: "read a file".to_string(),
@@ -601,6 +605,7 @@ fn broken_tool_schema_fails_before_any_byte_is_sent() {
     let (_, outcome) = collect(
         &adapter,
         &ChatRequest {
+            thinking: ThinkingLevel::Off,
             tools: vec![ToolDef {
                 name: "bad".to_string(),
                 description: "broken".to_string(),
@@ -666,11 +671,30 @@ fn config_redaction_and_validation() {
         "http:///v1",
         "http://[::1]:80",
         "http://host:abc",
+        // Header-injection shapes: whitespace or CRLF in the host
+        // or prefix would land in the request head verbatim.
+        "http://ho st",
+        "http://host\r\nX-Injected: 1",
+        "http://user:pass@host",
+        "http://host/v1?x=1",
+        "http://host/v1#frag",
+        "http://host/v1\r\nX-Injected: 1",
+        "http://host/v\\1",
     ] {
         let config = ProviderConfig::new(base, "k", "m");
         assert!(
             OpenAiAdapter::new(&config).is_err(),
             "base accepted: {base:?}"
+        );
+    }
+    // A credential carrying whitespace or controls would splice
+    // extra headers into the request head; the adapter refuses
+    // it before any socket opens.
+    for key in ["k ey", "k\r\nX-Injected: 1", "k\u{7f}"] {
+        let config = ProviderConfig::new("http://127.0.0.1:9", key, "m");
+        assert!(
+            OpenAiAdapter::new(&config).is_err(),
+            "key accepted: {key:?}"
         );
     }
     let config = ProviderConfig::new("http://127.0.0.1:9", "k", "");

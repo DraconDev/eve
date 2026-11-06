@@ -82,6 +82,27 @@ fn parse_target(base_url: &str) -> Result<Target, ProviderError> {
     if authority.is_empty() {
         return Err(ProviderError::Transport("missing host".to_string()));
     }
+    // The authority and prefix are written into the request head
+    // (`Host:` and the request line), so either must never carry
+    // whitespace, controls, or URL metacharacters that would end
+    // the header or start a query/fragment. Userinfo (`@`) is
+    // refused rather than interpreted, since v0 has no credential
+    // surface for it.
+    if rest.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
+        return Err(ProviderError::Transport(
+            "base URL must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    if authority.contains(['@', '?', '#', '[', ']']) {
+        return Err(ProviderError::Transport(format!(
+            "base URL authority is not a plain host: {authority:?}"
+        )));
+    }
+    if prefix.contains(['?', '#', '\\']) {
+        return Err(ProviderError::Transport(format!(
+            "base URL path must not contain ?, #, or backslashes: {prefix:?}"
+        )));
+    }
     // Last colon splits host/port; a bare host defaults to 80.
     // IPv6 literals are out of scope for v0 (loopback tests use
     // 127.0.0.1) and refused loudly rather than misparsed.
@@ -102,6 +123,19 @@ fn parse_target(base_url: &str) -> Result<Target, ProviderError> {
     };
     if host.is_empty() {
         return Err(ProviderError::Transport("missing host".to_string()));
+    }
+    // The host goes into the `Host:` header verbatim. Restrict it
+    // to the plain host-name alphabet: letters, digits, hyphen,
+    // dot, and underscore (kept for local aliases). No percent,
+    // colon, or bracket can reach the header, and a userinfo `@`
+    // was already refused above.
+    if !host
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+    {
+        return Err(ProviderError::Transport(format!(
+            "base URL host is not a plain host name: {host:?}"
+        )));
     }
     Ok(Target {
         host: host.to_string(),
@@ -417,6 +451,10 @@ impl OpenAiAdapter {
         if config.model.is_empty() {
             return Err(ProviderError::Transport("empty model".to_string()));
         }
+        // Refuse a credential that cannot be a header value before
+        // the adapter ever connects: the key is later spliced into
+        // the request head, so it must be printable and token-safe.
+        let _ = shape.auth_headers(&config.api_key, &target.host)?;
         Ok(OpenAiAdapter {
             target,
             api_key: config.api_key.clone(),
@@ -481,12 +519,20 @@ impl OpenAiAdapter {
     pub fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         let mut stream = Self::connect(&self.target, self.connect_timeout, self.idle_timeout)?;
         // The key touches only these header bytes, built here and
-        // never logged or stored elsewhere.
+        // never logged or stored elsewhere. Without a key the auth
+        // line is omitted whole: a blank line would truncate the
+        // head, dropping everything after it.
+        let auth = self.shape.auth_headers(&self.api_key, &self.target.host)?;
+        let auth = if auth.is_empty() {
+            String::new()
+        } else {
+            format!("{auth}\r\n")
+        };
         let head = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\n{}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\n{}Accept: application/json\r\nConnection: close\r\n\r\n",
             self.shape.models_path(&self.target.prefix),
             self.target.host,
-            self.shape.auth_headers(&self.api_key, &self.target.host)
+            auth
         );
         stream.write_all(head.as_bytes()).map_err(io_error)?;
         stream.flush().map_err(io_error)?;
@@ -503,6 +549,67 @@ impl OpenAiAdapter {
         let body =
             Self::read_body_bytes(&mut conn, chunked, content_length, MAX_MODELS_BODY_BYTES)?;
         self.shape.parse_models(&body)
+    }
+
+    /// Generates images: one `POST {prefix}/images/generations`
+    /// exchange, base64 back. Refuses before connecting unless the
+    /// adapter speaks the OpenAI shape and the model is an image
+    /// model ([`crate::image_gen::image_gen_supported`]) — a chat
+    /// model or a Messages/Gemini endpoint cannot run this call,
+    /// so no byte is billed finding out.
+    pub fn generate_images(
+        &self,
+        request: &crate::image_gen::ImageGenRequest,
+    ) -> Result<Vec<crate::image_gen::GeneratedImage>, ProviderError> {
+        if self.shape != crate::shapes::ApiShape::OpenAi {
+            return Err(ProviderError::Transport(format!(
+                "image generation needs an OpenAI-compatible endpoint, not {:?}",
+                self.shape
+            )));
+        }
+        if !crate::image_gen::image_gen_supported(self.shape, &request.model) {
+            return Err(ProviderError::Transport(format!(
+                "{:?} is not an image model",
+                request.model
+            )));
+        }
+        let body = crate::image_gen::request_body(request)?;
+        let mut stream = Self::connect(&self.target, self.connect_timeout, self.idle_timeout)?;
+        // The key touches only these header bytes, built here and
+        // never logged or stored elsewhere (see `list_models`).
+        let auth = self.shape.auth_headers(&self.api_key, &self.target.host)?;
+        let auth = if auth.is_empty() {
+            String::new()
+        } else {
+            format!("{auth}\r\n")
+        };
+        let head = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            crate::image_gen::images_path(&self.target.prefix),
+            self.target.host,
+            auth,
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).map_err(io_error)?;
+        stream.write_all(body.as_bytes()).map_err(io_error)?;
+        stream.flush().map_err(io_error)?;
+        // A generation read has no turn to keep alive: the sink
+        // takes nothing, and the cancel flag is never set.
+        let cancel = CancelFlag::new();
+        let mut sink = |_event: ProviderEvent| {};
+        let mut conn = Conn::new(stream, self.idle_timeout, &cancel, &mut sink);
+        let (code, chunked, content_length) = Self::read_headers(&mut conn)?;
+        if !(200..300).contains(&code) {
+            let head = Self::read_error_body(&mut conn, chunked, content_length)?;
+            return Err(ProviderError::Status { code, head });
+        }
+        let body = Self::read_body_bytes(
+            &mut conn,
+            chunked,
+            content_length,
+            crate::image_gen::MAX_IMAGE_GEN_BYTES,
+        )?;
+        crate::image_gen::parse_response(&body)
     }
 
     fn model_for<'a>(&'a self, request: &'a ChatRequest) -> Result<&'a str, ProviderError> {
@@ -557,11 +664,18 @@ impl OpenAiAdapter {
     fn send(&self, stream: &mut Stream, model: &str, body: &str) -> Result<(), ProviderError> {
         let path = self.shape.chat_path(&self.target.prefix, model)?;
         // The key touches only these header bytes, built here and
-        // never logged or stored elsewhere.
+        // never logged or stored elsewhere. Without a key the auth
+        // line is omitted whole (see `list_models`).
+        let auth = self.shape.auth_headers(&self.api_key, &self.target.host)?;
+        let auth = if auth.is_empty() {
+            String::new()
+        } else {
+            format!("{auth}\r\n")
+        };
         let head = format!(
-            "POST {path} HTTP/1.1\r\nHost: {}\r\n{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nHost: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.target.host,
-            self.shape.auth_headers(&self.api_key, &self.target.host),
+            auth,
             body.len()
         );
         stream.write_all(head.as_bytes()).map_err(io_error)?;
@@ -1527,7 +1641,7 @@ mod redaction_tests {
     #[test]
     fn a_credential_shaped_run_is_redacted() {
         for secret in [
-            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBYeWQ0K3pKNlFpbU9hb2lPT1ZpRGlSMThmek9vdkdILzM0ZHZmalkzY2hvCkdXN2Y1bmxENHpnR1J5aWwzWnFUeG96WGpaUGpwajVYb2NYMXNUY0RlVDgKLT4gWDI1NTE5IGNvOGlNQ3lQclVHcEljZVRHRVRyb29MQVhqRjltWjdnb1UxNTlPUldyd1EKSHNxSVBNb0h4bXY4U2owMjZlMXFJZjRQczArV0kwalAzU1ZjMFJsRDdmbwotPiBYMjU1MTkgNC9sYzZRYXdQVTZLbmdtZ1Q1VWE0dmFPYnNGSGpaT2VzSGpMT1BRbU9GVQpZZjlJRFRBOVlTOVRRbkxPUERMejZGNkg5YUI1M0tYZkRpQkRtZ1B4Wis4Ci0+IFgyNTUxOSBtMnM4Y2JVT2QwSllRYUJYeXRBYVR1QUlFM09LVE1XeTBxNlIrZXNYOVZFCmpYdG9uRUpJOFFBT3diN3R3anYyRDgvTmN3UmNZZDF6b3pVMWhDMVdpN3cKLT4gWDI1NTE5IFZ6U3FuS09odFk2cE5EbDB5Q1M0L1JWR1R6M2xyTUNWS0lOQVRrWndmM1kKRmRUd0JyamlyaC9vY2FRemE5NEZoRjN3YVFiTHdXSkduelR6SGxVWjFuUQotPiByRi1ncmVhc2UgYj9KcUcgMyhASwpTblk5Z05TYVFJdHdMb2FFV1UzMlJlZnRmd2lETWFTb01BSUpqbXZ0NG1Hc1VER2VGZnVVQ2tkUFNub0txRkIrClJwdTNIalc3VytlaVl6QWpDTWdTTWQ4UXNRcFArNWRiMjY3dzdYU3YKLS0tIEVLOXpHaFRlczM4RE5CZTRQejU0ek1Xb1ZXWnlwaE1IQ2EzKzhpMmkwR1UKMYULYrd7Tnl+JQ1mEt6StzJ2xS9eczLlm/ToFXVOvWNLxNLdTSzWi8OLET/MF61vVtFKnAUG6ZBweL3aEW3BsTH2]",
+            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBia1F6VGwzL1B1dFR6R3BjZ1U4Um5iWE9pdTdjeDdFWDlTTVZwb20zT3pBCjM5NjNaeEYza2srQVpHOExFWHlJbGlQbFdHQTQyZnlPVHhWdjRmb1dBOHMKLT4gWDI1NTE5IE51R3c0Z0tKRUZIcDZjL3R4SDRCdjNucVh6VVJOR280RE51NG5xYmY4U2sKS0dRdU9GNzA3YXpBUzVRZVNwUWN6MEN6NmlDYVJkWmFmY2xnUzZuQkpCTQotPiBYMjU1MTkgUGNJVGN6Qk5TWnNFY2ptZUVWb1lTcDJGckdiS0h1MHZYSTdlT1MyV0lDSQp6cGxDL1Y0ek05OVlQZ2Y0bXI4VU4yUE1aMXFPOXlSNkYzeEpmUWYzNmZFCi0+IFgyNTUxOSAxZi9yMlJZaFRVM3k3YUlsQXZTU1NkUGNOakU5TzJCc1N1Y21ucVVnem1vCm5xYnBlamlUV2tXT0xBVXR1cVJ0Z0hxbHgzRUNubFpyU2FRWDdPTDcwd1UKLT4gWDI1NTE5IHRrZllIR2tqQStBKzdzM3J2R3JOTmJlUnFNdXZaaVhsd0phU0hzbFczMlEKWHRMN1JFVFZ3aE1ZeTF5eUJaZGFOZVNIRmc2ckVYakJ2Wk5ML0lWZDFwVQotPiB6NmVFWC1ncmVhc2UgJUg8OykhKSwgUnFPcgpqdwotLS0gVTVYUWx5VFFDSm9QVGdESTdyVG5OaCtFcjJJODBVYXBCMmpoblY3eHhHdwosB+JzHvy0mtTfhI3BRLDfHxTzJq/BB0i1QDFNVxWz9mPjJO3Swc2QzizcnXrlj9Zak7mX7ejrTOHq2e9JFh3VsSg=]",
             "sk_abcdefghijklmnopqrstuvwxyz0123",
             "gsk_abcdefghijklmnopqrstuvwxyz",
             "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ123",
