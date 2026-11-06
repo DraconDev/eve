@@ -212,6 +212,12 @@ impl CommandIndex {
     /// Discover `<dir>/*.md` across explicit operator-named
     /// directories, in order. No recursion, no ambient search, no
     /// subprocesses, no plugin imports — files are read as data.
+    /// An unreadable directory entry is an `Err` (like the
+    /// directory itself), never a silent skip: dropping entries
+    /// would report a smaller command set as the whole set.
+    /// Symlinks are not followed: an asset outside the named
+    /// directory is not the operator's asset, and `is_file` on
+    /// the path would follow it out.
     pub fn discover(dirs: &[&Path]) -> Result<ScanReport, AssetError> {
         let mut report = ScanReport::default();
         for dir in dirs {
@@ -219,10 +225,18 @@ impl CommandIndex {
                 file: dir.to_path_buf(),
                 detail: e.to_string(),
             })?;
-            let mut files: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|ext| ext == "md") && p.is_file())
-                .collect();
+            let mut files: Vec<PathBuf> = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|e| AssetError::Io {
+                    file: dir.to_path_buf(),
+                    detail: e.to_string(),
+                })?;
+                if entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+                    && entry.path().extension().is_some_and(|ext| ext == "md")
+                {
+                    files.push(entry.path());
+                }
+            }
             files.sort();
             for file in files {
                 let stem = file
@@ -345,6 +359,31 @@ mod tests {
             asset("# REV\n---\nbody"),
             Err(AssetError::BadName { .. })
         ));
+    }
+
+    /// Discovery follows no symlinks: an asset only reachable
+    /// through a link to outside the named directory is not the
+    /// operator's asset, and a link is not a file entry the scan
+    /// can vet.
+    #[test]
+    fn discovery_does_not_follow_symlinks() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("eve-cmds-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let outside = dir.join("outside.md");
+        std::fs::write(&outside, "# review\n---\nLook at {args}.").expect("outside asset");
+        let scope = dir.join("scope");
+        std::fs::create_dir_all(&scope).expect("scope dir");
+        std::os::unix::fs::symlink(&outside, scope.join("review.md")).expect("a link");
+        let report = CommandIndex::discover(&[&scope]).expect("the scan runs");
+        assert!(
+            report.index.get("review").is_none(),
+            "a symlinked asset is not discovered"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
