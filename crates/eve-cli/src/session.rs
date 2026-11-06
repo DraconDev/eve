@@ -3370,7 +3370,17 @@ impl ChatSession {
             ));
             return "refused";
         }
+        self.thinking_applied = None;
         self.run_slash_with_pump(line, draw, pump);
+        // `/thinking` refusing (parked, contributed/sandbox source,
+        // unsupported model) must not reply `ran`: the supervisor
+        // reads the outcome word as the answer, and the journal
+        // receipts it too.
+        if invocation.id == eve_cli::command_registry::CommandId::Thinking
+            && self.thinking_applied == Some(false)
+        {
+            return "refused";
+        }
         "ran"
     }
 
@@ -4295,6 +4305,14 @@ pub(crate) struct ChatSession {
     /// switch the level does not survive drops it to off with a
     /// notice rather than sending a parameter the model rejects.
     thinking: eve_provider::ThinkingLevel,
+    /// Whether the most recent `/thinking` dispatch applied (true)
+    /// or refused (false: parked with no live provider,
+    /// sandbox/contributed source, unsupported model, bad level).
+    /// `run_one_command` reads it so a command-inbox reply reports
+    /// `ran` only when the level actually changed or was
+    /// confirmed already active — never for a refusal dressed as
+    /// a success.
+    thinking_applied: Option<bool>,
     /// Round-robin counter for virtual routing. Session memory
     /// only: the journal records each landing, so replay stays
     /// truthful without persisting it.
@@ -4628,6 +4646,7 @@ impl ChatSession {
             branch,
             context_window,
             thinking: eve_provider::ThinkingLevel::Off,
+            thinking_applied: None,
             route_counter: 0,
             routed: None,
             find: None,
@@ -12134,11 +12153,18 @@ impl ChatSession {
     /// A change journals as its own turn, the way a model switch
     /// does: the record shows when the level moved, and the readout
     /// names the level until it is off again.
-    fn cmd_thinking(&mut self, args: Vec<&str>) {
+    ///
+    /// Returns true only when the level applied (or was confirmed
+    /// already active): every refusal — parked with no live
+    /// provider, a contributed/sandbox source, an unsupported
+    /// model, a bad level — returns false, so the command inbox
+    /// can reply `refused` instead of `ran`.
+    fn cmd_thinking(&mut self, args: Vec<&str>) -> bool {
         let Some(live) = self.live.as_ref() else {
             self.view
                 .push_system("/thinking needs a live provider (`eve login` first)");
-            return;
+            self.thinking_applied = Some(false);
+            return false;
         };
         let contributed = matches!(live.source, LiveSource::Plugin(_));
         let (provider, model) = (live.name.clone(), live.model.clone());
@@ -12151,12 +12177,14 @@ impl ChatSession {
                     self.view.show_error(
                         "/thinking takes off, minimal, low, medium, high, xhigh or max",
                     );
-                    return;
+                    self.thinking_applied = Some(false);
+                    return false;
                 }
             },
             _ => {
                 self.view.show_error("/thinking takes one level");
-                return;
+                self.thinking_applied = Some(false);
+                return false;
             }
         };
         // A virtual selection takes any level: the level is an
@@ -12176,25 +12204,29 @@ impl ChatSession {
                     };
                     self.view
                         .push_system(&format!("/thinking: {reason} (staying off)"));
-                    return;
+                    self.thinking_applied = Some(false);
+                    return false;
                 }
                 if contributed {
                     self.view.show_error(&format!(
                         "/thinking {target}: contributed providers take no thinking level"
                     ));
-                    return;
+                    self.thinking_applied = Some(false);
+                    return false;
                 }
                 self.view.show_error(&format!(
                     "/thinking {target}: {provider}/{model} takes no thinking level"
                 ));
-                return;
+                self.thinking_applied = Some(false);
+                return false;
             }
         }
         if target == self.thinking {
             self.view.push_system(&format!(
                 "thinking level {target} already active for {provider}/{model}"
             ));
-            return;
+            self.thinking_applied = Some(true);
+            return true;
         }
         self.thinking = target;
         // Journals as its own turn, shown back verbatim: view and
@@ -12217,6 +12249,8 @@ impl ChatSession {
         ));
         self.update_status("session", "ready");
         self.persist_ui_state();
+        self.thinking_applied = Some(true);
+        true
     }
 
     /// Opens the help overlay: the registry's own command metadata,
@@ -18341,6 +18375,45 @@ mod tests {
         let notes = command_notes(&chat);
         assert_eq!(notes.len(), 1, "the refusal is receipted too: {notes:?}");
         assert_eq!(notes[0].1, "refused", "the receipt says it was refused");
+    }
+
+    /// `/thinking` through the command inbox reports truth: a
+    /// parked session (no live provider) refuses, so the reply
+    /// says `refused`, not `ran` — and the journal receipt says
+    /// the same. A supported live model applies the level and
+    /// replies `ran`.
+    #[test]
+    fn a_thinking_command_reports_refused_when_it_refuses() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        write_command(&chat, "c-think-parked", "/thinking medium");
+        chat.poll_commands(&mut |_| {}, &mut NullPump);
+        let path = dir.join(eve_core::inbox::REPLY_FILE);
+        let (replies, _) = eve_core::inbox::read_replies_from(&path, 0).expect("replies read");
+        assert_eq!(replies.len(), 1, "one reply: {replies:?}");
+        let (outcome, report) = replies[0]
+            .text
+            .split_once('\n')
+            .expect("outcome and report");
+        assert_eq!(outcome, "refused", "parked /thinking is refused: {report:?}");
+        assert!(report.contains("live provider"), "the reason rides: {report:?}");
+        let notes = command_notes(&chat);
+        assert_eq!(notes, vec![("c-think-parked".to_string(), "refused".to_string())]);
+
+        let dir = scratch();
+        let mut chat = session(&dir, Some(live_named("openai", "gpt-5-mini")));
+        write_command(&chat, "c-think-ran", "/thinking medium");
+        chat.poll_commands(&mut |_| {}, &mut NullPump);
+        assert_eq!(chat.thinking, eve_provider::ThinkingLevel::Medium);
+        let path = dir.join(eve_core::inbox::REPLY_FILE);
+        let (replies, _) = eve_core::inbox::read_replies_from(&path, 0).expect("replies read");
+        let (outcome, _) = replies[0]
+            .text
+            .split_once('\n')
+            .expect("outcome and report");
+        assert_eq!(outcome, "ran", "an applied /thinking is ran");
+        let notes = command_notes(&chat);
+        assert_eq!(notes, vec![("c-think-ran".to_string(), "ran".to_string())]);
     }
 
     /// A command that ran leaves a reply the supervisor can read:
