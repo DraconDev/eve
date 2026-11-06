@@ -46,9 +46,10 @@ pub struct CategoryUsage {
     pub temp: u64,
     pub caches: u64,
     pub inbox: u64,
+    pub assets: u64,
 }
 
-/// Which of the seven accounted categories one file belongs to.
+/// Which of the eight accounted categories one file belongs to.
 ///
 /// The category set is the single point of truth shared by the ledger
 /// walk ([`QuotaLedger::refresh`]) and every harness that mirrors it,
@@ -62,6 +63,14 @@ pub enum Category {
     Temp,
     Caches,
     Inbox,
+    /// Image and generated assets stored under `<root>/assets/`.
+    ///
+    /// The files carry caller-chosen names (`image.png`, a mention's
+    /// stem), so no leaf rule can name them; the ledger walk decides
+    /// by place instead — files directly under the root's `assets`
+    /// directory — and [`classify_name`]'s `in_assets` flag carries
+    /// that place to the decision.
+    Assets,
 }
 
 impl CategoryUsage {
@@ -79,6 +88,7 @@ impl CategoryUsage {
             Category::Temp => &mut self.temp,
             Category::Caches => &mut self.caches,
             Category::Inbox => &mut self.inbox,
+            Category::Assets => &mut self.assets,
         };
         *slot = slot.saturating_add(files.saturating_add(bytes));
     }
@@ -91,6 +101,7 @@ impl CategoryUsage {
             .saturating_add(self.temp)
             .saturating_add(self.caches)
             .saturating_add(self.inbox)
+            .saturating_add(self.assets)
     }
 }
 
@@ -113,15 +124,20 @@ pub fn is_session_state_scratch(name: &str) -> bool {
         && sequence.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// Classifies one file name into its accounted category.
+/// Classifies one file name into its accounted category, with the
+/// file's place: `in_assets` is true when the file sits directly under
+/// the session root's `assets` directory, the one place the image
+/// assets live (see [`Category::Assets`]).
 ///
 /// The authoritative classifier. [`QuotaLedger::refresh`] uses it, and so
 /// does `eve-observe`'s storage walk, which is what makes the
 /// "mirrors the ledger walk" claim checkable rather than aspirational.
 /// A name this refuses is refused by both walks, and a `.session.cache.tmp.*`
 /// crash leftover is `temp` for both.
-pub fn classify_name(name: &str) -> Result<Category, WriterError> {
-    if name.starts_with("seg-") && name.ends_with(".evej") {
+pub fn classify_name(name: &str, in_assets: bool) -> Result<Category, WriterError> {
+    if in_assets {
+        Ok(Category::Assets)
+    } else if name.starts_with("seg-") && name.ends_with(".evej") {
         Ok(Category::Segments)
     } else if name.ends_with(".recovery") {
         Ok(Category::Recovery)
@@ -136,12 +152,20 @@ pub fn classify_name(name: &str) -> Result<Category, WriterError> {
         Ok(Category::Snapshots)
     } else if name.ends_with(".cache") {
         Ok(Category::Caches)
-    } else if name == crate::inbox::INBOX_FILE || name == crate::inbox::COMMAND_FILE {
-        // The steer inbox and the command inbox: a supervisor's
-        // channels into a running session, held in the session root.
-        // They are core-managed and durable, so they are accounted for
-        // like one — and they are not caches: a swept inbox is a lost
-        // instruction, and a swept command inbox is a lost command.
+    } else if name == crate::inbox::INBOX_FILE
+        || name == crate::inbox::COMMAND_FILE
+        || name == crate::inbox::REPLY_FILE
+        || name == crate::inbox::UI_FILE
+        || name == crate::inbox::UI_ANSWER_FILE
+    {
+        // The steer inbox, the command inbox, the command replies,
+        // the UI outbox, and the UI answers: a supervisor's channels
+        // into a running session, held in the session root. They are
+        // core-managed and durable, so they are accounted for like
+        // one — and they are not caches: a swept inbox is a lost
+        // instruction, a swept command inbox is a lost command, a
+        // swept reply file is a lost answer, a swept outbox is a
+        // lost question, and a swept answer file is a lost consent.
         Ok(Category::Inbox)
     } else {
         Err(WriterError::Journal(JournalError::Corrupt(
@@ -156,10 +180,11 @@ pub fn classify_name(name: &str) -> Result<Category, WriterError> {
 /// "classify and charge" in one fallible step.
 fn classify_and_charge(
     name: &str,
+    in_assets: bool,
     usage: &mut CategoryUsage,
     cost: u64,
 ) -> Result<(), WriterError> {
-    usage.charge(classify_name(name)?, 0, cost);
+    usage.charge(classify_name(name, in_assets)?, 0, cost);
     Ok(())
 }
 
@@ -192,12 +217,18 @@ impl QuotaLedger {
     /// Re-reads disk truth; reservations are untouched.
     pub fn refresh(&mut self) -> Result<(), WriterError> {
         let mut usage = CategoryUsage::default();
-        self.walk(&self.root.clone(), 0, &mut usage)?;
+        self.walk(&self.root.clone(), 0, false, &mut usage)?;
         self.usage = usage;
         Ok(())
     }
 
-    fn walk(&self, dir: &Path, depth: usize, usage: &mut CategoryUsage) -> Result<(), WriterError> {
+    fn walk(
+        &self,
+        dir: &Path,
+        depth: usize,
+        in_assets: bool,
+        usage: &mut CategoryUsage,
+    ) -> Result<(), WriterError> {
         if depth > MAX_SCAN_DEPTH {
             return Err(WriterError::Journal(JournalError::Corrupt(
                 "session root too deep",
@@ -212,7 +243,15 @@ impl QuotaLedger {
                 )));
             }
             if kind.is_dir() {
-                self.walk(&entry.path(), depth + 1, usage)?;
+                // Only the root's own `assets` directory carries the
+                // assets flag, and only to its direct children: a
+                // deeper tree is not the sanctioned asset place.
+                let child_assets = depth == 0
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name == "assets");
+                self.walk(&entry.path(), depth + 1, child_assets, usage)?;
                 continue;
             }
             let name = entry.file_name();
@@ -221,7 +260,7 @@ impl QuotaLedger {
                 .ok_or(WriterError::Journal(JournalError::Corrupt(
                     "foreign file in session root",
                 )))?;
-            classify_and_charge(name, usage, accounted_len(entry.metadata()?.len()))?;
+            classify_and_charge(name, in_assets, usage, accounted_len(entry.metadata()?.len()))?;
         }
         Ok(())
     }

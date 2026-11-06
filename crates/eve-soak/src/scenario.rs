@@ -468,7 +468,8 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
                 + s.bytes.snapshots
                 + s.bytes.temp
                 + s.bytes.caches
-                + s.bytes.inbox;
+                + s.bytes.inbox
+                + s.bytes.assets;
             used + s.reserved_bytes <= scenario.quota_budget
         }
         Err(_) => false,
@@ -480,7 +481,7 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
     let storage = scan
         .map(|s| {
             format!(
-                "segments={} recovery={} locks={} snapshots={} temp={} caches={} inbox={} reserved={}",
+                "segments={} recovery={} locks={} snapshots={} temp={} caches={} inbox={} assets={} reserved={}",
                 s.bytes.segments,
                 s.bytes.recovery,
                 s.bytes.locks,
@@ -488,6 +489,7 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
                 s.bytes.temp,
                 s.bytes.caches,
                 s.bytes.inbox,
+                s.bytes.assets,
                 s.reserved_bytes,
             )
         })

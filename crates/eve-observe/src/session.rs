@@ -60,7 +60,8 @@ pub fn snapshot_storage(
         .saturating_add(usage.snapshots)
         .saturating_add(usage.temp)
         .saturating_add(usage.caches)
-        .saturating_add(usage.inbox);
+        .saturating_add(usage.inbox)
+        .saturating_add(usage.assets);
     let reserved_bytes = ledger.total().saturating_sub(on_disk);
     let (files, bytes) = count_by_category(root).map_err(|error| error.to_string())?;
     // The two walks must agree, and this is the check that says so — a
@@ -109,8 +110,8 @@ fn count_by_category(
     // leftover it exists to count — and the caller mapped that to the
     // string `"scan refused: foreign file in session root"` with no test
     // to notice.
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
+    let mut stack = vec![(root.to_path_buf(), 0usize, false)];
+    while let Some((dir, depth, in_assets)) = stack.pop() {
         if depth > 16 {
             return Err("session root too deep".into());
         }
@@ -121,7 +122,15 @@ fn count_by_category(
                 return Err("foreign file in session root".into());
             }
             if kind.is_dir() {
-                stack.push((entry.path(), depth + 1));
+                // Mirrors the ledger walk: only the root's own `assets`
+                // directory carries the assets flag, to its direct
+                // children only.
+                let child_assets = depth == 0
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name == "assets");
+                stack.push((entry.path(), depth + 1, child_assets));
                 continue;
             }
             let name = entry
@@ -129,7 +138,7 @@ fn count_by_category(
                 .to_str()
                 .ok_or("foreign file in session root")?
                 .to_string();
-            let category = classify_name(&name)
+            let category = classify_name(&name, in_assets)
                 .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?;
             let cost = accounted_len(entry.metadata()?.len());
             // One charge per category for the file count, one for the
