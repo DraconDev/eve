@@ -32,7 +32,12 @@ use eve_core::SessionId;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const USAGE: &str = "usage: eve cmd --dir <session-root> --session <id> <command>";
+const USAGE: &str = "usage: eve cmd --dir <session-root> --session <id> [--wait [secs]] <command>";
+
+/// How long a bare `--wait` waits for the session's reply: a
+/// command runs at the next turn boundary, which is seconds away
+/// for an idle session and longer for a working one.
+pub(crate) const DEFAULT_WAIT_SECS: u64 = 30;
 
 /// The counter that makes a token unique inside one process.
 ///
@@ -50,6 +55,9 @@ pub(crate) struct Plan {
     pub(crate) session: String,
     /// The command line: the session's own command language.
     pub(crate) command: String,
+    /// How long to wait for the session's reply, in seconds.
+    /// `None` queues and leaves; `Some(0)` reads once.
+    pub(crate) wait: Option<u64>,
 }
 
 /// `eve cmd --dir <session-root> --session <id> <command>`, parsed
@@ -62,6 +70,7 @@ pub(crate) struct Plan {
 pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
     let mut dir: Option<String> = None;
     let mut session: Option<String> = None;
+    let mut wait: Option<u64> = None;
     let mut command: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -85,6 +94,24 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
                     return Err(format!("--session given twice; {USAGE}"));
                 }
                 session = Some(name.clone());
+            }
+            "--wait" => {
+                if wait.is_some() {
+                    return Err(format!("--wait given twice; {USAGE}"));
+                }
+                // The deadline is the next word when it is a
+                // number, and nothing otherwise: a command word
+                // is never a deadline, so `--wait /tree` waits
+                // the default and runs `/tree`.
+                let secs = match args.get(index + 1) {
+                    Some(next) if next.chars().all(|ch| ch.is_ascii_digit()) => {
+                        index += 1;
+                        next.parse::<u64>()
+                            .map_err(|_| format!("--wait needs seconds; {USAGE}"))?
+                    }
+                    _ => DEFAULT_WAIT_SECS,
+                };
+                wait = Some(secs);
             }
             other if other.starts_with('-') && other != "-" => {
                 return Err(format!("unknown cmd option {other:?}; {USAGE}"));
@@ -110,20 +137,55 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
     if command.trim().is_empty() {
         return Err(format!("a command is required; {USAGE}"));
     }
-    // A command is the session's own command language, and that
-    // language starts with a slash. A line that does not is a prompt
-    // that found the wrong door: `eve steer` is where words for the
-    // model go.
-    if !command.starts_with('/') {
+    // A command is the session's own command language: a slash
+    // command or the `!` shell escape. A line that is neither is a
+    // prompt that found the wrong door: `eve steer` is where words
+    // for the model go.
+    if !command.starts_with('/') && !command.starts_with('!') {
         return Err(format!(
-            "a command starts with / (a prompt belongs to `eve steer`); {USAGE}"
+            "a command starts with / or ! (a prompt belongs to `eve steer`); {USAGE}"
         ));
     }
     Ok(Plan {
         dir: PathBuf::from(dir),
         session,
         command,
+        wait,
     })
+}
+
+/// Reads the reply file for the reply with `token`, up to `secs`
+/// seconds. A zero deadline reads once. The poll cadence is the
+/// turn pump's own: fifty milliseconds between reads, so a reply
+/// that lands is seen within a frame, and a session that never
+/// answers costs the deadline and nothing else. A deadline the
+/// clock cannot represent is a usage error, not a panic:
+/// `Instant + Duration` overflows on a huge `--wait`.
+fn wait_for_reply(
+    root: &std::path::Path,
+    session: &str,
+    token: &str,
+    secs: u64,
+) -> Result<Option<InboxMessage>, String> {
+    let path = root.join(inbox::REPLY_FILE);
+    let deadline = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(secs))
+        .ok_or_else(|| "cmd: --wait is too large for a deadline".to_string())?;
+    let mut offset = 0u64;
+    loop {
+        let (replies, next) = inbox::read_replies_from(&path, offset)
+            .map_err(|error| format!("cmd: {}: {error}", path.display()))?;
+        offset = next;
+        for reply in replies {
+            if reply.session == session && reply.token == token {
+                return Ok(Some(reply));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// The delivery token for one command.
@@ -140,8 +202,10 @@ fn next_token() -> String {
     format!("{millis}-{pid}-{count}")
 }
 
-/// Entry point for `eve cmd`. Exit 0 is a command queued, 1 is a write
-/// that failed, 2 is a refusal that wrote nothing.
+/// Entry point for `eve cmd`. Exit 0 is a command queued (or, with
+/// `--wait`, a command that ran), 1 is a write that failed (or,
+/// with `--wait`, a command the session refused or never answered),
+/// 2 is a refusal that wrote nothing.
 pub(crate) fn run(args: Vec<String>) -> ! {
     let plan = match plan(&args) {
         Ok(plan) => plan,
@@ -169,7 +233,26 @@ pub(crate) fn run(args: Vec<String>) -> ! {
         plan.session,
         path.display()
     );
-    std::process::exit(0);
+    let Some(secs) = plan.wait else {
+        std::process::exit(0);
+    };
+    match wait_for_reply(&plan.dir, &plan.session, &message.token, secs) {
+        Ok(Some(reply)) => {
+            println!("{}", reply.text);
+            let outcome = reply.text.lines().next().unwrap_or_default();
+            std::process::exit(i32::from(outcome != "ran"));
+        }
+        Ok(None) => {
+            eprintln!(
+                "cmd: no reply within {secs}s; the command stays queued and the session answers when it takes it"
+            );
+            std::process::exit(1);
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -178,6 +261,14 @@ mod tests {
 
     fn words(list: &[&str]) -> Vec<String> {
         list.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    /// A `--wait` the clock cannot represent is an error, never a
+    /// panic: `Instant + Duration` overflows on huge values.
+    #[test]
+    fn an_unrepresentable_wait_deadline_is_an_error() {
+        let missing = std::path::Path::new("/nonexistent-eve-cmd-root");
+        assert!(wait_for_reply(missing, "s-1", "t-1", u64::MAX).is_err());
     }
 
     #[test]
@@ -267,11 +358,99 @@ mod tests {
         assert!(plan(&words(&["--dir", "r", "--session", "", "/tree"])).is_err());
     }
 
+    /// The `!` escape is a command too: the session's own shell
+    /// escape, run through the same gate a typed line goes through.
+    #[test]
+    fn a_shell_escape_is_a_command() {
+        let parsed = plan(&words(&["--dir", "r", "--session", "s-1", "!echo", "hi"]))
+            .expect("the escape parses");
+        assert_eq!(parsed.command, "!echo hi");
+    }
+
     #[test]
     fn two_tokens_are_never_the_same() {
         let first = next_token();
         let second = next_token();
         assert_ne!(first, second);
         assert!(!first.contains(' '), "a token carries no space");
+    }
+
+    /// `--wait` asks for the reply, with an optional deadline in
+    /// seconds: bare `--wait` takes the default, `--wait 5` takes
+    /// five seconds, and no `--wait` queues and leaves. A value
+    /// that is not a number is a command word, not a deadline.
+    #[test]
+    fn wait_takes_an_optional_deadline_in_seconds() {
+        let plain =
+            plan(&words(&["--dir", "r", "--session", "s-1", "/tree"])).expect("the plan parses");
+        assert_eq!(plain.wait, None, "no --wait queues and leaves");
+        let bare = plan(&words(&[
+            "--dir",
+            "r",
+            "--session",
+            "s-1",
+            "--wait",
+            "/tree",
+        ]))
+        .expect("a bare --wait parses");
+        assert_eq!(bare.wait, Some(DEFAULT_WAIT_SECS));
+        assert_eq!(bare.command, "/tree", "the command keeps its words");
+        let valued = plan(&words(&[
+            "--dir",
+            "r",
+            "--session",
+            "s-1",
+            "--wait",
+            "5",
+            "/tree",
+        ]))
+        .expect("a valued --wait parses");
+        assert_eq!(valued.wait, Some(5));
+        assert_eq!(valued.command, "/tree");
+        assert!(plan(&words(&[
+            "--dir",
+            "r",
+            "--session",
+            "s-1",
+            "--wait",
+            "--wait",
+            "/tree",
+        ]))
+        .is_err());
+    }
+
+    /// The wait reads the reply file for its own token: a reply
+    /// already there answers at once, and none there by a zero
+    /// deadline is a miss, not a hang.
+    #[test]
+    fn the_wait_finds_its_own_token_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("eve-cmd-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join(inbox::REPLY_FILE);
+        inbox::append_reply(
+            &path,
+            &InboxMessage {
+                token: "t-other".to_string(),
+                session: "s-1".to_string(),
+                text: "ran\nelsewhere".to_string(),
+            },
+        )
+        .expect("the other reply appends");
+        inbox::append_reply(
+            &path,
+            &InboxMessage {
+                token: "t-mine".to_string(),
+                session: "s-1".to_string(),
+                text: "ran\n/tree output".to_string(),
+            },
+        )
+        .expect("the reply appends");
+        let found = wait_for_reply(&dir, "s-1", "t-mine", 0)
+            .expect("the wait reads")
+            .expect("the reply is there");
+        assert_eq!(found.text, "ran\n/tree output");
+        let missing = wait_for_reply(&dir, "s-1", "t-absent", 0).expect("the wait reads");
+        assert!(missing.is_none(), "no reply is a miss, not a hang");
     }
 }
