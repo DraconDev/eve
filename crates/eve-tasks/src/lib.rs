@@ -448,7 +448,9 @@ impl TaskManager {
 
     /// Waits until every active task reports or the caller's deadline expires.
     /// On timeout, already queued reports remain available to
-    /// [`Self::poll_completed`]; no completion is fabricated.
+    /// [`Self::poll_completed`]; no completion is fabricated. The wait
+    /// parks rather than spinning: workers settle on their own clocks,
+    /// so polling at full tilt just burns the core the workers need.
     pub fn wait_for_all(&mut self, timeout: Duration) -> Result<Vec<TaskReport>, TaskError> {
         let started = Instant::now();
         loop {
@@ -462,7 +464,7 @@ impl TaskManager {
                     active: self.tasks.len(),
                 });
             }
-            std::thread::yield_now();
+            std::thread::park_timeout(Duration::from_millis(2));
         }
     }
 

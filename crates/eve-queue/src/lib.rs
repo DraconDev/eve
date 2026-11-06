@@ -992,7 +992,13 @@ fn decode_record(body: &[u8]) -> Option<QueueRecord> {
             to: cursor_field(&map, "to")?,
             // Optional: a record written before the worker reported its
             // memory has no `rss` member, and that is not corruption.
-            rss_bytes: map.get("rss").and_then(|raw| raw.parse().ok()),
+            // A member that IS present must parse: a garbage value is
+            // corruption, not a worker that said nothing, so it fails
+            // the record rather than decoding as absent.
+            rss_bytes: match map.get("rss") {
+                None => None,
+                Some(raw) => Some(raw.parse().ok()?),
+            },
         }),
         "run-closed" => Some(QueueRecord::RunClosed {
             run: run_id(&map, "run")?,
@@ -2014,5 +2020,26 @@ mod tests {
             assert_eq!(RunPolicy::parse(policy.as_str()).expect("parses"), policy);
         }
         assert!(RunPolicy::parse("sometimes").is_err());
+    }
+
+    /// A present-but-unparseable `rss` member is corruption, not an
+    /// absent one: decoding it as "not reported" would let a tampered
+    /// or torn record replay as if the worker had said nothing.
+    #[test]
+    fn a_garbage_rss_fails_the_record_instead_of_decoding_as_absent() {
+        let valid = b"v=1 kind=item-settled item=61 run=72756e2d31 outcome=completed reason= bytes=0 to=none";
+        let measured = b"v=1 kind=item-settled item=61 run=72756e2d31 outcome=completed reason= bytes=0 to=none rss=4242";
+        let garbage = b"v=1 kind=item-settled item=61 run=72756e2d31 outcome=completed reason= bytes=0 to=none rss=garbage";
+        let negative = b"v=1 kind=item-settled item=61 run=72756e2d31 outcome=completed reason= bytes=0 to=none rss=-1";
+        match decode_record(valid) {
+            Some(QueueRecord::ItemSettled { rss_bytes: None, .. }) => {}
+            other => panic!("an unmeasured record decodes as absent, got {other:?}"),
+        }
+        match decode_record(measured) {
+            Some(QueueRecord::ItemSettled { rss_bytes: Some(4242), .. }) => {}
+            other => panic!("a measured record carries its rss, got {other:?}"),
+        }
+        assert!(decode_record(garbage).is_none(), "garbage rss is corruption");
+        assert!(decode_record(negative).is_none(), "negative rss is corruption");
     }
 }

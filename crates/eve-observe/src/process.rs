@@ -319,7 +319,10 @@ pub struct CpuSample {
 /// Attributes CPU activity over an interval: pids present in both
 /// snapshots with accrued ticks are busy; zero-delta pids are idle.
 /// Pids seen in only one snapshot, or lacking tick readings, are
-/// omitted rather than guessed at.
+/// omitted rather than guessed at. A tick reading that went backwards
+/// is omitted the same way: the pid was reused or the counter reset,
+/// and calling that "idle" would tell the soak that a busy window
+/// accrued nothing.
 pub fn cpu_delta(before: &TreeSnapshot, after: &TreeSnapshot) -> Vec<CpuSample> {
     let ticks: HashMap<u32, u64> = before
         .processes
@@ -332,7 +335,7 @@ pub fn cpu_delta(before: &TreeSnapshot, after: &TreeSnapshot) -> Vec<CpuSample> 
         .filter_map(|p| {
             let (pid, now) = (p.pid, p.cpu_ticks?);
             let then = ticks.get(&pid)?;
-            let delta = now.saturating_sub(*then);
+            let delta = now.checked_sub(*then)?;
             Some(CpuSample {
                 pid,
                 delta_ticks: delta,

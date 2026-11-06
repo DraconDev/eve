@@ -6,7 +6,7 @@
 //! was already working. This is that way: **append-only files in the
 //! session root** that one process writes and the session reads.
 //!
-//! There are **two** channels, and they are separate files with
+//! There are **five** channels, and they are separate files with
 //! separate schemas on purpose:
 //!
 //! - The **steer inbox** carries *prompts* — words for the model. A
@@ -14,6 +14,12 @@
 //! - The **command inbox** carries *commands* — the session's own
 //!   command language, dispatched exactly as a typed line is. A command
 //!   is control.
+//! - The **command replies** carry the session's *answers* — one per
+//!   command it took, keyed by the command's token.
+//! - The **UI outbox** carries the session's *questions* — approvals
+//!   parked, notices tapped — keyed by request id.
+//! - The **UI answers** carry the supervisor's *answers* — one per
+//!   parked question, matched by its id.
 //!
 //! One must not be able to smuggle the other: a prompt that became a
 //! command would run with the model's say-so rather than the
@@ -39,8 +45,11 @@
 //! The wire form of one line is deliberately dull:
 //!
 //! ```text
-//! eve/steer-v0 <base64 text> <token> <session>
-//! eve/cmd-v0   <base64 text> <token> <session>
+//! eve/steer-v0     <base64 text> <token> <session>
+//! eve/cmd-v0       <base64 text> <token> <session>
+//! eve/cmd-reply-v0 <base64 text> <token> <session>
+//! eve/ui-v0        <base64 text> <token> <session>
+//! eve/ui-answer-v0 <base64 text> <token> <session>
 //! ```
 //!
 //! The text is base64 because a session id may contain a space and the
@@ -67,6 +76,31 @@ pub const STEER_SCHEMA: &str = "eve/steer-v0";
 /// stepped over rather than half-understood.
 pub const COMMAND_SCHEMA: &str = "eve/cmd-v0";
 
+/// The schema tag every command-reply line carries.
+///
+/// The third channel: the session's answers back to the supervisor,
+/// keyed by the command's token. A reply is neither a prompt nor a
+/// command, so it steps past both inbox readers untouched.
+pub const REPLY_SCHEMA: &str = "eve/cmd-reply-v0";
+
+/// The schema tag every UI-outbox line carries.
+///
+/// The fourth channel: the session's questions and notices for the
+/// supervisor — approvals parked, notices tapped — keyed by request
+/// id. The text is a method line plus its body (`confirm\n…`,
+/// `notify\n…`). A UI line is none of the other channels, so it
+/// steps past every other reader untouched.
+pub const UI_SCHEMA: &str = "eve/ui-v0";
+
+/// The schema tag every UI-answer line carries.
+///
+/// The fifth channel: the supervisor's answers to parked
+/// questions, matched by the request id they carry as the token.
+/// The text is the answer (`y` / `n`, in the stdin answer's own
+/// words). An answer line is none of the other channels, so it
+/// steps past every other reader untouched.
+pub const UI_ANSWER_SCHEMA: &str = "eve/ui-answer-v0";
+
 /// The inbox file's name inside a session root.
 ///
 /// The name is also what the quota ledger classifies (see
@@ -79,6 +113,30 @@ pub const INBOX_FILE: &str = "steer.inbox";
 /// A separate file from the steer inbox, and accounted for the same
 /// way: a swept command inbox is a lost command.
 pub const COMMAND_FILE: &str = "command.inbox";
+
+/// The command-reply file's name inside a session root.
+///
+/// The session appends one line per command it takes, under
+/// [`REPLY_SCHEMA`]; a supervisor reads the line with its token.
+/// Accounted like the inboxes: a swept reply file is a lost
+/// answer.
+pub const REPLY_FILE: &str = "command.replies";
+
+/// The UI-outbox file's name inside a session root.
+///
+/// The session appends one line per question or notice, under
+/// [`UI_SCHEMA`]; a supervisor watches the file for what the
+/// session is waiting on. Accounted like the inboxes: a swept
+/// outbox is a lost question.
+pub const UI_FILE: &str = "ui.outbox";
+
+/// The UI-answer file's name inside a session root.
+///
+/// The supervisor appends one line per answer, under
+/// [`UI_ANSWER_SCHEMA`]; a session parked with no stdin waits on
+/// the line with its question's id. Accounted like the inboxes:
+/// a swept answer file is a lost consent.
+pub const UI_ANSWER_FILE: &str = "ui.inbox";
 
 /// The largest message text the inbox accepts, in bytes.
 ///
@@ -201,6 +259,33 @@ pub fn append_command(path: &Path, message: &InboxMessage) -> Result<(), InboxEr
     append_with(COMMAND_SCHEMA, "command", path, message)
 }
 
+/// Appends one reply to the command-reply file.
+///
+/// The same rules, under the reply schema: the token names the
+/// command this answers, and the text is the outcome line plus
+/// the report (`ran\n…` / `refused\n…`).
+pub fn append_reply(path: &Path, message: &InboxMessage) -> Result<(), InboxError> {
+    append_with(REPLY_SCHEMA, "reply", path, message)
+}
+
+/// Appends one request to the UI outbox.
+///
+/// The same rules, under the UI schema: the token is the request
+/// id, and the text is a method line plus its body
+/// (`confirm\n…` / `notify\n…`).
+pub fn append_ui(path: &Path, message: &InboxMessage) -> Result<(), InboxError> {
+    append_with(UI_SCHEMA, "ui", path, message)
+}
+
+/// Appends one answer to the UI answer file.
+///
+/// The same rules, under the answer schema: the token is the
+/// request id this answers, and the text is the answer in the
+/// stdin answer's own words.
+pub fn append_ui_answer(path: &Path, message: &InboxMessage) -> Result<(), InboxError> {
+    append_with(UI_ANSWER_SCHEMA, "ui answer", path, message)
+}
+
 /// Appends one message under one schema.
 fn append_with(
     schema: &str,
@@ -222,6 +307,16 @@ fn append_with(
     if message.session.is_empty() {
         return Err(InboxError::Refused(format!(
             "{kind} message needs a session"
+        )));
+    }
+    // The session is the rest of the line, so a newline in it would be
+    // a second wire line: the writer's session would name one session
+    // and the file would carry that session's header plus a forged
+    // next line. Spaces stay legal — a session id may contain one —
+    // but the line framing cannot.
+    if message.session.contains(['\n', '\r']) {
+        return Err(InboxError::Refused(format!(
+            "{kind} session must not contain a newline"
         )));
     }
     let mut line = encode_line(schema, message);
@@ -262,6 +357,33 @@ pub fn read_commands_from(
     offset: u64,
 ) -> Result<(Vec<InboxMessage>, u64), InboxError> {
     read_with(COMMAND_SCHEMA, path, offset)
+}
+
+/// Reads the replies from `offset`, and the offset just past them.
+///
+/// The same rules, under the reply schema: a line that is not a
+/// reply is stepped over.
+pub fn read_replies_from(path: &Path, offset: u64) -> Result<(Vec<InboxMessage>, u64), InboxError> {
+    read_with(REPLY_SCHEMA, path, offset)
+}
+
+/// Reads the UI requests from `offset`, and the offset just past them.
+///
+/// The same rules, under the UI schema: a line that is not a UI
+/// request is stepped over.
+pub fn read_ui_from(path: &Path, offset: u64) -> Result<(Vec<InboxMessage>, u64), InboxError> {
+    read_with(UI_SCHEMA, path, offset)
+}
+
+/// Reads the UI answers from `offset`, and the offset just past them.
+///
+/// The same rules, under the answer schema: a line that is not a
+/// UI answer is stepped over.
+pub fn read_ui_answers_from(
+    path: &Path,
+    offset: u64,
+) -> Result<(Vec<InboxMessage>, u64), InboxError> {
+    read_with(UI_ANSWER_SCHEMA, path, offset)
 }
 
 /// Reads the messages of one schema from `offset`.
@@ -474,17 +596,22 @@ mod tests {
         assert!(append(&path, &message("", "s-1", "hi")).is_err());
         // A message addressed to nobody is not a message.
         assert!(append(&path, &message("t-1", "", "hi")).is_err());
+        // A newline in the session would forge a second wire line:
+        // the session is the rest of the line, so framing cannot
+        // carry it. Spaces stay legal — a session id may hold one.
+        assert!(append(&path, &message("t-1", "s-1\nforged", "hi")).is_err());
+        assert!(append(&path, &message("t-1", "s-1\rforged", "hi")).is_err());
         assert!(!path.exists(), "a refused message writes nothing");
     }
 
-    /// The two channels are separate files under separate schemas.
+    /// The two inboxes are separate files under separate schemas.
     ///
     /// A prompt must not be able to smuggle a command, and a command
     /// must not be able to pass as a prompt: the steer reader steps
     /// over a command line, and the command reader steps over a steer
     /// line. One file for both would make the two indistinguishable.
     #[test]
-    fn the_two_channels_do_not_read_each_other() {
+    fn the_two_inboxes_do_not_read_each_other() {
         let dir = scratch("two-channels");
         let steer = inbox_path(&dir);
         let command = dir.join(COMMAND_FILE);
@@ -510,5 +637,72 @@ mod tests {
             commands.is_empty(),
             "a prompt line is not a command: {commands:?}"
         );
+    }
+
+    /// The reply channel is a third file under a third schema: the
+    /// session's answers back to the supervisor, keyed by the
+    /// command's token. Neither inbox reader takes a reply line.
+    #[test]
+    fn replies_round_trip_under_their_own_schema() {
+        let dir = scratch("replies");
+        let replies = dir.join(REPLY_FILE);
+        append_reply(&replies, &message("t-1", "s-1", "ran\n/tree output"))
+            .expect("the reply appends");
+        let (answers, _) = read_replies_from(&replies, 0).expect("the replies read");
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].token, "t-1");
+        assert_eq!(answers[0].text, "ran\n/tree output");
+        let (prompts, _) = read_from(&replies, 0).expect("the steer reader reads");
+        assert!(prompts.is_empty(), "a reply is not a prompt");
+        let (commands, _) = read_commands_from(&replies, 0).expect("the command reader reads");
+        assert!(commands.is_empty(), "a reply is not a command");
+    }
+
+    /// The UI outbox is the fourth file under a fourth schema: the
+    /// session's questions and notices for the supervisor, keyed by
+    /// request id. No inbox reader takes a UI line.
+    #[test]
+    fn ui_requests_round_trip_under_their_own_schema() {
+        let dir = scratch("ui");
+        let outbox = dir.join(UI_FILE);
+        append_ui(
+            &outbox,
+            &message("q-1", "s-1", "confirm\nrun `cargo test`?"),
+        )
+        .expect("the request appends");
+        append_ui(&outbox, &message("q-2", "s-1", "notify\nturn settled"))
+            .expect("the notice appends");
+        let (requests, _) = read_ui_from(&outbox, 0).expect("the outbox reads");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].token, "q-1");
+        assert_eq!(requests[0].text, "confirm\nrun `cargo test`?");
+        let (prompts, _) = read_from(&outbox, 0).expect("the steer reader reads");
+        assert!(prompts.is_empty(), "a UI line is not a prompt");
+        let (commands, _) = read_commands_from(&outbox, 0).expect("the command reader reads");
+        assert!(commands.is_empty(), "a UI line is not a command");
+        let (replies, _) = read_replies_from(&outbox, 0).expect("the reply reader reads");
+        assert!(replies.is_empty(), "a UI line is not a reply");
+    }
+
+    /// The UI answer inbox is the fifth file under a fifth schema: the
+    /// supervisor's answers to parked questions, matched by request
+    /// id. No other reader takes an answer line.
+    #[test]
+    fn ui_answers_round_trip_under_their_own_schema() {
+        let dir = scratch("ui-answers");
+        let answers = dir.join(UI_ANSWER_FILE);
+        append_ui_answer(&answers, &message("q-1", "s-1", "y")).expect("the answer appends");
+        let (read, _) = read_ui_answers_from(&answers, 0).expect("the answers read");
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].token, "q-1");
+        assert_eq!(read[0].text, "y");
+        let (prompts, _) = read_from(&answers, 0).expect("the steer reader reads");
+        assert!(prompts.is_empty(), "an answer is not a prompt");
+        let (commands, _) = read_commands_from(&answers, 0).expect("the command reader reads");
+        assert!(commands.is_empty(), "an answer is not a command");
+        let (replies, _) = read_replies_from(&answers, 0).expect("the reply reader reads");
+        assert!(replies.is_empty(), "an answer is not a reply");
+        let (requests, _) = read_ui_from(&answers, 0).expect("the UI reader reads");
+        assert!(requests.is_empty(), "an answer is not a request");
     }
 }

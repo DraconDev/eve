@@ -575,6 +575,43 @@ fn cpu_delta_attributes_only_pids_present_in_both_snapshots() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// A tick counter that went backwards is omitted, not reported idle.
+///
+/// The tic numbers are per-process, so a pid reused by a new process
+/// between snapshots — or a counter reset — reads as a smaller `now`.
+/// Saturating the difference to zero called that "idle": a busy window
+/// reported as no work, which is exactly the figure the beta gate
+/// reads.
+#[test]
+fn cpu_delta_omits_a_pid_whose_ticks_went_backwards() {
+    let root = scratch_root("cpu-delta-backwards");
+    let proc = root.join("proc");
+    std::fs::create_dir_all(&proc).expect("fake proc root");
+    let stat = |pid: u32, ppid: u32, ticks: u64| {
+        let entry = proc.join(pid.to_string());
+        std::fs::create_dir_all(&entry).expect("proc entry");
+        std::fs::write(entry.join("comm"), format!("p{pid}")).expect("comm");
+        std::fs::write(
+            entry.join("stat"),
+            format!("{} (p{}) S {} 1 1 0 0 0 0 0 0 {} {} 0 0 0 1 0 1 0 0 0 0\n", pid, pid, ppid, ticks, ticks),
+        )
+        .expect("stat");
+    };
+    stat(100, 1, 50);
+    stat(200, 100, 50);
+    let before = snapshot_tree_with_proc(100, &proc);
+    // 100 is steady; 200's pid now names a younger process.
+    stat(200, 100, 3);
+    let after = snapshot_tree_with_proc(100, &proc);
+
+    let samples = cpu_delta(&before, &after);
+    let pids: Vec<u32> = samples.iter().map(|sample| sample.pid).collect();
+    assert_eq!(pids, vec![100], "the regressed pid is omitted, not idle");
+    assert!(samples[0].idle, "the steady pid still reads idle");
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// A missing metric is reported "by name, never fabricated as zero".
 /// The all-missing case is covered — an empty proc dir, where every
 /// metric is absent. The *partial* case is not, and it is the harder

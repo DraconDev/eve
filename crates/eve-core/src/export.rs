@@ -211,6 +211,32 @@ pub fn export_session_jsonl(
     session: &SessionId,
     out_path: &Path,
 ) -> Result<ExportReport, ExportError> {
+    // Replay the session directory. The visitor counts records
+    // and writes their raw bytes (envelope JSON + newline) to
+    // the temp file. The visitor returns `true` to keep going
+    // and `false` to stop early; we always return `true`
+    // because the contract is "all records", not "first N".
+    let mut records = 0;
+    let path = publish_export(out_path, |writer, temp_path| {
+        records = write_jsonl(writer, journal_dir, session, temp_path)?;
+        Ok(())
+    })?;
+    Ok(ExportReport {
+        records_written: records,
+        path,
+    })
+}
+
+/// Publishes one export file atomically: refused rather than
+/// overwriting, written to a sibling temp under `O_EXCL`, fsynced,
+/// linked onto the target with create-if-absent semantics, and the
+/// parent directory synced. The JSONL export and the Markdown
+/// export share this path, so both formats keep the same
+/// durability contract while rendering different bytes.
+pub fn publish_export(
+    out_path: &Path,
+    write: impl FnOnce(&mut dyn std::io::Write, &Path) -> Result<(), ExportError>,
+) -> Result<PathBuf, ExportError> {
     // Refuse-before-create: the contract says "refused rather
     // than overwriting", and the check is cheaper than any
     // recovery from a half-written target.
@@ -235,13 +261,7 @@ pub fn export_session_jsonl(
             message: error.to_string(),
         })?;
     let mut writer = BufWriter::new(file);
-
-    // Replay the session directory. The visitor counts records
-    // and writes their raw bytes (envelope JSON + newline) to
-    // the temp file. The visitor returns `true` to keep going
-    // and `false` to stop early; we always return `true`
-    // because the contract is "all records", not "first N".
-    let records = write_jsonl(&mut writer, journal_dir, session, &temp_path)?;
+    write(&mut writer, &temp_path)?;
 
     // Flush the BufWriter and fsync the file so a crash
     // between flush and link does not leave a temp whose
@@ -283,11 +303,13 @@ pub fn export_session_jsonl(
     // The target and the temp are one inode now; removing our
     // temp name leaves the published file intact. The guard stays
     // armed across the unlink, so a failed unlink still cleans up
-    // (removing one name never harms the other).
-    fs::remove_file(&temp_path).map_err(|error| ExportError::Io {
-        path: temp_path.clone(),
-        message: error.to_string(),
-    })?;
+    // (removing one name never harms the other). An unlink failure
+    // after a successful link is NOT an export failure: the file is
+    // published, and reporting Err would tell the caller the export
+    // did not happen while a later retry hits TargetExists. The
+    // guard removes the stale name on drop; the parent sync below
+    // still runs so the published entry is durable.
+    let _ = fs::remove_file(&temp_path);
 
     // Sync the parent directory: the link wrote a directory
     // entry, but the entry is only durable once the directory's
@@ -314,10 +336,7 @@ pub fn export_session_jsonl(
     // would only fail harmlessly, but disarmed states intent).
     guard.disarm();
 
-    Ok(ExportReport {
-        records_written: records,
-        path: out_path.to_path_buf(),
-    })
+    Ok(out_path.to_path_buf())
 }
 
 /// Count the records a replay of `journal_dir` would yield, for
