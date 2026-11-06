@@ -14,10 +14,11 @@
 //! machine that can hold a hundred agents.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use eve_core::ids::PluginId;
 use eve_core::quota::QuotaConfig;
@@ -80,6 +81,16 @@ pub struct FleetSpec {
     /// `sessions` — a fleet that quietly repeats a brief is a fixture
     /// pretending to be a fleet.
     pub scripts: Vec<Vec<ScriptEvent>>,
+    /// The repository the fleet cultivates, when the workers are real.
+    ///
+    /// `None` keeps the scripted-echo workers that never touch a
+    /// repository. `Some` puts each session on its own worktree —
+    /// branch `eve/<session>`, beside the repository — with an
+    /// executor rooted at that tree, and merges each finished branch
+    /// back. The journals stay under the fleet dir either way: the
+    /// session's project is where its tools run, the session's root
+    /// is where its transcript lives.
+    pub project: Option<std::path::PathBuf>,
 }
 
 /// What one worker is doing, as the fleet can see it.
@@ -275,6 +286,156 @@ impl ToolExecutor for EchoExecutor {
     }
 }
 
+/// How long one worktree operation may take: add, list-inside-add,
+/// and merge are all local git, so thirty seconds is a hung git
+/// rather than a slow one.
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Executes a cultivating worker's calls against its own tree: `fs/*`
+/// dispatches to the file tools scoped at the tree root, and
+/// everything else is unavailable — a fleet script writes files, it
+/// never executes. A brief that reaches for a shell fails its call
+/// rather than running one, so the refusal is in the report.
+#[derive(Debug)]
+struct TreeExecutor {
+    tree: PathBuf,
+}
+
+impl ToolExecutor for TreeExecutor {
+    fn execute(
+        &mut self,
+        _ctx: &ExecutorCtx,
+        name: &str,
+        args: &[u8],
+    ) -> Result<Vec<u8>, ToolError> {
+        if !name.starts_with("fs/") {
+            return Err(ToolError::Unavailable(
+                "fleet scripts write files; execution is unavailable",
+            ));
+        }
+        eve_fs::dispatch(&self.tree, name, args).map_err(|error| {
+            ToolError::Failed(format!("{} ({})", error.message, error.code).into_bytes())
+        })
+    }
+}
+
+/// What a worker runs: the echo fixture, or a tree-rooted executor
+/// when the fleet cultivates a project. One type for both keeps the
+/// loop's construction single — the two modes differ in policy and
+/// executor, not in quota, turns, or shape.
+#[derive(Debug)]
+enum FleetExecutor {
+    Echo(EchoExecutor),
+    Tree(TreeExecutor),
+}
+
+impl ToolExecutor for FleetExecutor {
+    fn execute(
+        &mut self,
+        ctx: &ExecutorCtx,
+        name: &str,
+        args: &[u8],
+    ) -> Result<Vec<u8>, ToolError> {
+        match self {
+            Self::Echo(inner) => inner.execute(ctx, name, args),
+            Self::Tree(inner) => inner.execute(ctx, name, args),
+        }
+    }
+}
+
+/// The git the worktree side shells to: `EVE_GIT_BINARY` when it
+/// names an absolute file, else the first `git` on `PATH`. The
+/// worktree library takes an absolute argv and never searches, so the
+/// fleet resolves it the way the supervisor does.
+fn resolve_git() -> Result<PathBuf, String> {
+    if let Some(value) = std::env::var_os("EVE_GIT_BINARY") {
+        let path = PathBuf::from(value);
+        if !path.is_absolute() {
+            return Err("EVE_GIT_BINARY must be absolute".to_string());
+        }
+        if !path.is_file() {
+            return Err(format!("git binary {} is missing", path.display()));
+        }
+        return Ok(path);
+    }
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let candidate = dir.join("git");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err("fleet project mode needs a git binary on PATH (or EVE_GIT_BINARY)".to_string())
+}
+
+/// Where one cultivating worker's branch lives, for the landing.
+struct Cultivation {
+    git: PathBuf,
+    tree: PathBuf,
+}
+
+/// Commits the tree's work under the fleet's own identity, when the
+/// tree has any: `add -A` plus a fixed-shape message naming the
+/// session. Identity rides on `-c` flags — including a signing opt
+/// out, so an operator's `commit.gpgsign` never parks a headless
+/// worker at a passphrase prompt — never in a config file. Returns
+/// whether anything was committed: a tree the worker left clean has
+/// nothing to land, so it skips the merge too. Every verb runs through
+/// [`eve_git::run_git`] with [`GIT_TIMEOUT`], so a hung git — or a
+/// configured helper holding the pipes — fails the landing instead of
+/// hanging the fleet, and no verb's output grows without bound.
+fn commit_tree(git: &Path, tree: &Path, name: &str) -> Result<bool, String> {
+    let status = eve_git::run_git(
+        git,
+        tree,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+        GIT_TIMEOUT,
+    )
+    .map_err(|error| format!("git status: {}", error.message))?;
+    if status.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(false);
+    }
+    let message = format!("fleet {name} work");
+    for argv in [
+        vec!["add", "-A"],
+        vec![
+            "-c",
+            "user.name=eve-fleet",
+            "-c",
+            "user.email=fleet@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            message.as_str(),
+        ],
+    ] {
+        let verb = argv[argv.len() - 1].to_string();
+        eve_git::run_git(git, tree, &argv, GIT_TIMEOUT)
+            .map_err(|error| format!("git {verb}: {}", error.message))?;
+    }
+    Ok(true)
+}
+
+/// Lands one finished branch: commits the tree's work and merges it
+/// back, under the fleet's merge lock — two merges at once on the
+/// main repository are the contention the worktrees exist to remove.
+/// A branch that fails to land is kept, worktree and all, for the
+/// supervisor to inspect.
+fn land_branch(
+    cultivation: &Cultivation,
+    project: &Path,
+    name: &str,
+    merge_lock: &Mutex<()>,
+) -> Result<(), String> {
+    if !commit_tree(&cultivation.git, &cultivation.tree, name)? {
+        return Ok(());
+    }
+    let _guard = merge_lock.lock().unwrap_or_else(|error| error.into_inner());
+    eve_git::worktree::merge(&cultivation.git, project, name, GIT_TIMEOUT)
+        .map(|_| ())
+        .map_err(|error| format!("merge: {error}"))
+}
+
 #[derive(Debug)]
 struct ScriptedProvider {
     events: VecDeque<ProviderEvent>,
@@ -306,6 +467,7 @@ fn session_catalog(tools: &[String]) -> Result<ToolCatalog, String> {
     let contributions: Vec<Contribution> = tools
         .iter()
         .map(|name| Contribution {
+            models: Vec::new(),
             kind: ContributionKind::Tool,
             name: name.clone(),
         })
@@ -327,12 +489,22 @@ fn session_catalog(tools: &[String]) -> Result<ToolCatalog, String> {
     registry
         .activate(staged, activators)
         .map_err(|e| format!("activate: {e}"))?;
+    // The catalog describes the tools the executor actually runs:
+    // `fs/*` names take the file tools' own descriptors (with their
+    // schemas, so a well-formed write validates), and anything else
+    // keeps the fixture descriptor whose empty schema takes `{}`.
+    let fs = eve_fs::descriptors();
     let descriptors: Vec<ToolDescriptor> = tools
         .iter()
-        .map(|name| ToolDescriptor {
-            name: name.clone(),
-            description: "fleet fixture tool".to_string(),
-            params: ParamSchema::default(),
+        .map(|name| {
+            fs.iter()
+                .find(|real| real.name == *name)
+                .cloned()
+                .unwrap_or_else(|| ToolDescriptor {
+                    name: name.clone(),
+                    description: "fleet fixture tool".to_string(),
+                    params: ParamSchema::default(),
+                })
         })
         .collect();
     ToolCatalog::build(&registry, descriptors).map_err(|e| format!("catalog: {e}"))
@@ -343,6 +515,7 @@ fn run_one_inner(
     root: &Path,
     name: &str,
     script: &[ScriptEvent],
+    merge_lock: &Mutex<()>,
 ) -> SessionReport {
     let blank = SessionReport {
         session: name.to_string(),
@@ -391,6 +564,53 @@ fn run_one_inner(
             return report;
         }
     };
+    // What the worker runs: the echo fixture, or its own tree when
+    // the fleet cultivates a project. A cultivating worker makes its
+    // tree before the session opens — the tree is the session's
+    // working directory, not something the session makes for itself —
+    // and runs without the destructive gate: the supervisor delegated
+    // these trees, and the tree executor only writes files, so an
+    // execution-shaped call fails as unavailable rather than asking
+    // nobody.
+    let (executor, policy, cultivation) = match &spec.project {
+        None => (
+            FleetExecutor::Echo(EchoExecutor),
+            // The destructive gate is armed, so a worker that reaches
+            // for an execution-shaped tool asks first. Nobody answers
+            // in a headless fleet, so the call is denied and the
+            // worker is left **waiting for a human** — the state the
+            // fleet table exists to show.
+            ApprovalPolicy::new(PolicyRule::Allow).with_destructive_gate(true),
+            None,
+        ),
+        Some(project) => {
+            let git = match resolve_git() {
+                Ok(git) => git,
+                Err(error) => {
+                    let mut report = blank;
+                    report.error = Some(error);
+                    return report;
+                }
+            };
+            let added = match eve_git::worktree::add(&git, project, name, GIT_TIMEOUT) {
+                Ok(added) => added,
+                Err(error) => {
+                    let mut report = blank;
+                    report.error = Some(format!("worktree: {error}"));
+                    return report;
+                }
+            };
+            let cultivation = Cultivation {
+                git,
+                tree: added.path.clone(),
+            };
+            (
+                FleetExecutor::Tree(TreeExecutor { tree: added.path }),
+                ApprovalPolicy::new(PolicyRule::Allow),
+                Some(cultivation),
+            )
+        }
+    };
     let mut agent_loop = match AgentLoop::open(
         &root.join("segments"),
         session_id,
@@ -402,12 +622,7 @@ fn run_one_inner(
             budget_bytes: 1 << 20,
         },
         catalog,
-        // The destructive gate is armed, so a worker that reaches for
-        // an execution-shaped tool asks first. Nobody answers in a
-        // headless fleet, so the call is denied and the worker is left
-        // **waiting for a human** — the state the fleet table exists
-        // to show.
-        ApprovalPolicy::new(PolicyRule::Allow).with_destructive_gate(true),
+        policy,
         LoopConfig {
             max_turns: spec.turns_each,
             max_turn_bytes: 1 << 20,
@@ -415,7 +630,7 @@ fn run_one_inner(
                 max_output_bytes: 1 << 16,
             },
         },
-        EchoExecutor,
+        executor,
         ScriptedProvider { events },
     ) {
         Ok(agent_loop) => agent_loop,
@@ -426,7 +641,24 @@ fn run_one_inner(
         }
     };
     match agent_loop.run(0) {
-        Ok(report) => to_session_report(name, report),
+        Ok(report) => {
+            // A finished branch lands: only a completed run merges,
+            // so an unfinished worker's branch stays where the
+            // supervisor can inspect it. A landing failure reads like
+            // a run failure — the work did not land — with the branch
+            // and its tree kept for forensics.
+            if report.outcome == Some(RunOutcome::Completed) {
+                if let (Some(project), Some(cultivation)) = (&spec.project, &cultivation) {
+                    if let Err(error) = land_branch(cultivation, project, name, merge_lock) {
+                        let mut landed = blank;
+                        landed.opened = true;
+                        landed.error = Some(error);
+                        return landed;
+                    }
+                }
+            }
+            to_session_report(name, report)
+        }
         Err(error) => {
             let mut report = blank;
             report.opened = true;
@@ -509,12 +741,17 @@ pub fn spawn(dir: &Path, spec: &FleetSpec) -> Result<(FleetHandle, FleetObserver
         .map(|(index, script)| (index, script.clone()))
         .collect();
     let queue = Arc::new(Mutex::new(briefs));
+    // One merge at a time on the main repository: the worktrees remove
+    // the contention between workers, and this removes the contention
+    // between landings.
+    let merge_lock = Arc::new(Mutex::new(()));
     let workers = spec.concurrency.min(spec.sessions);
     let mut threads = Vec::with_capacity(workers);
     for worker in 0..workers {
         let spec = spec.clone();
         let tx = tx.clone();
         let queue = Arc::clone(&queue);
+        let merge_lock = Arc::clone(&merge_lock);
         let dir = dir.to_path_buf();
         threads.push(
             std::thread::Builder::new()
@@ -533,7 +770,7 @@ pub fn spawn(dir: &Path, spec: &FleetSpec) -> Result<(FleetHandle, FleetObserver
                         // The worker is running: the table says so
                         // before it finishes.
                         let _ = tx.send(running_report(&name));
-                        let report = run_one_inner(&spec, &root, &name, &script);
+                        let report = run_one_inner(&spec, &root, &name, &script, &merge_lock);
                         let _ = tx.send(report);
                     }
                 })
@@ -586,5 +823,25 @@ fn running_report(name: &str) -> SessionReport {
         calls_failed: 0,
         calls_denied: 0,
         error: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh row is queued with no counts. The integration test
+    /// cannot pin this on a live fleet — worker threads start
+    /// reporting the moment `spawn` returns, so the all-queued table
+    /// exists only in a scheduling window — but the mapping itself
+    /// is pure and pinned here, load-independent.
+    #[test]
+    fn a_fresh_row_is_queued_with_no_counts() {
+        let report = queued_report("s-9");
+        assert_eq!(report.state(), WorkerState::Queued);
+        assert!(
+            !report.counts_known(),
+            "a row that has not run has no counts to report"
+        );
     }
 }

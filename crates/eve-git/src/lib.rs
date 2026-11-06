@@ -373,7 +373,9 @@ fn start_held(
 }
 
 /// Runs one git verb with lock-free/pager-free/prompt-free flags, a
-/// bounded output take, and a caller deadline.
+/// bounded output take, and a caller deadline. Public so sibling
+/// crates that shell to git (eve-fleet's landing) share the one
+/// deadline-and-cap implementation instead of growing their own.
 ///
 /// `git` is not a leaf process: it runs configured helpers (`core.fsmonitor`
 /// for status, `diff.external` and textconv for diff) that inherit these
@@ -383,7 +385,7 @@ fn start_held(
 /// run until the child exited, which is exactly what the deadline waits
 /// for. The status wait and the pumps are then bounded rather than joined,
 /// so no surviving helper can hold the call open.
-pub(crate) fn run_git(
+pub fn run_git(
     git: &Path,
     repo: &Path,
     args: &[&str],
@@ -793,6 +795,7 @@ pub fn manifest() -> PluginManifest {
         contributions: METHODS
             .iter()
             .map(|name| Contribution {
+                models: Vec::new(),
                 kind: ContributionKind::Tool,
                 name: name.to_string(),
             })
