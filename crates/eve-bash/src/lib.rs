@@ -822,6 +822,27 @@ fn start_held(
 /// the shell path and the argv path from drifting apart — an argv runner
 /// must be exactly as bounded as the shell one, not a bare
 /// `Command::output()` that blocks forever.
+/// Joins one output pump with a bounded grace.
+///
+/// A command that backgrounds a detached descendant inheriting
+/// the pipe write ends (e.g. `sleep 9999 &`) keeps those ends
+/// open after the child exits, so EOF never arrives and an
+/// unbounded join hangs the tool call forever — wedging the
+/// plugin, since `reaped` is already set and even `cancel()`
+/// cannot unstick it. The child is reaped by the time this runs,
+/// so the output collected up to the grace is the call's output;
+/// a pump still blocked on a descendant's pipe is detached, not
+/// joined.
+fn join_pump_bounded(handle: std::thread::JoinHandle<()>) {
+    let started = std::time::Instant::now();
+    while !handle.is_finished() && started.elapsed() < std::time::Duration::from_millis(100) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
+}
+
 fn spawn_reporting(
     cmd: &mut std::process::Command,
     timeout: Duration,
@@ -877,27 +898,6 @@ fn spawn_reporting(
     };
     let (status_tx, status_rx) = std::sync::mpsc::channel();
     let waiter_child = Arc::clone(&child_arc);
-/// Joins one output pump with a bounded grace.
-///
-/// A command that backgrounds a detached descendant inheriting
-/// the pipe write ends (e.g. `sleep 9999 &`) keeps those ends
-/// open after the child exits, so EOF never arrives and an
-/// unbounded join hangs the tool call forever — wedging the
-/// plugin, since `reaped` is already set and even `cancel()`
-/// cannot unstick it. The child is reaped by the time this runs,
-/// so the output collected up to the grace is the call's output;
-/// a pump still blocked on a descendant's pipe is detached, not
-/// joined.
-fn join_pump_bounded(handle: std::thread::JoinHandle<()>) {
-    let started = std::time::Instant::now();
-    while !handle.is_finished() && started.elapsed() < std::time::Duration::from_millis(100) {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    if handle.is_finished() {
-        let _ = handle.join();
-    }
-}
-
     let reaped_flag = cancel.reaped();
     std::thread::spawn(move || {
         // Poll `try_wait` instead of blocking in `wait()`.
