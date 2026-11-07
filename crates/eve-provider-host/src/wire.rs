@@ -490,6 +490,13 @@ pub enum WireEvent {
         prompt: u64,
         completion: u64,
         total: u64,
+        /// Cached-input tokens the request re-read cheaply. Today's
+        /// backends usually count these inside `prompt`; reporting
+        /// the split lets the host journal cache instead of zeroing
+        /// it, and lets cost price cached input separately.
+        cache_read: u64,
+        /// Cached-input tokens the request wrote into cache.
+        cache_write: u64,
     },
     Idle,
     /// End of run (implies the turn's finish; the loop closes a
@@ -534,11 +541,23 @@ pub fn parse_event(input: &[u8]) -> Result<WireEvent, String> {
             ))
         }
         "usage" => {
-            exact_keys(&pairs, &["event", "prompt", "completion", "total"])?;
+            exact_keys(
+                &pairs,
+                &[
+                    "event",
+                    "prompt",
+                    "completion",
+                    "total",
+                    "cache_read",
+                    "cache_write",
+                ],
+            )?;
             Ok(WireEvent::Usage {
                 prompt: take_int(&pairs, "prompt")?,
                 completion: take_int(&pairs, "completion")?,
                 total: take_int(&pairs, "total")?,
+                cache_read: take_int(&pairs, "cache_read")?,
+                cache_write: take_int(&pairs, "cache_write")?,
             })
         }
         "idle" => {
@@ -569,6 +588,8 @@ pub enum ScriptEvent {
         prompt: u64,
         completion: u64,
         total: u64,
+        cache_read: u64,
+        cache_write: u64,
     },
     Idle,
     RunEnd,
@@ -601,11 +622,23 @@ pub fn parse_script(input: &[u8]) -> Result<ScriptEvent, String> {
             Ok(ScriptEvent::Finish(reason))
         }
         "usage" => {
-            exact_keys(&pairs, &["event", "prompt", "completion", "total"])?;
+            exact_keys(
+                &pairs,
+                &[
+                    "event",
+                    "prompt",
+                    "completion",
+                    "total",
+                    "cache_read",
+                    "cache_write",
+                ],
+            )?;
             Ok(ScriptEvent::Usage {
                 prompt: take_int(&pairs, "prompt")?,
                 completion: take_int(&pairs, "completion")?,
                 total: take_int(&pairs, "total")?,
+                cache_read: take_int(&pairs, "cache_read")?,
+                cache_write: take_int(&pairs, "cache_write")?,
             })
         }
         "idle" => {
@@ -643,9 +676,15 @@ pub fn finish_event(reason: &str) -> Vec<u8> {
     format!("{{\"event\":\"finish\",\"reason\":{}}}", esc(reason)).into_bytes()
 }
 
-pub fn usage_event(prompt: u64, completion: u64, total: u64) -> Vec<u8> {
+pub fn usage_event(
+    prompt: u64,
+    completion: u64,
+    total: u64,
+    cache_read: u64,
+    cache_write: u64,
+) -> Vec<u8> {
     format!(
-        "{{\"event\":\"usage\",\"prompt\":{prompt},\"completion\":{completion},\"total\":{total}}}"
+        "{{\"event\":\"usage\",\"prompt\":{prompt},\"completion\":{completion},\"total\":{total},\"cache_read\":{cache_read},\"cache_write\":{cache_write}}}"
     )
     .into_bytes()
 }
@@ -771,6 +810,16 @@ mod tests {
         assert!(parse_event(&text_event("hi")).is_ok());
         assert!(parse_event(b"{\"event\":\"idle\"}").is_ok());
         assert!(parse_event(b"{\"event\":\"run_end\"}").is_ok());
+        assert_eq!(
+            parse_event(&usage_event(10, 2, 12, 7, 3)),
+            Ok(WireEvent::Usage {
+                prompt: 10,
+                completion: 2,
+                total: 12,
+                cache_read: 7,
+                cache_write: 3,
+            })
+        );
         // Unknown fields, duplicates, and missing keys fail.
         for bad in [
             &b"{\"event\":\"idle\",\"x\":1}"[..],
@@ -779,7 +828,8 @@ mod tests {
             b"{\"event\":\"bogus\"}",
             b"{\"event\":\"finish\",\"reason\":\"soon\"}",
             b"{\"event\":\"text\",\"data\":\"!!!\"}",
-            b"{\"event\":\"usage\",\"prompt\":1,\"completion\":2,\"total\":\"3\"}",
+            b"{\"event\":\"usage\",\"prompt\":1,\"completion\":2,\"total\":\"3\",\"cache_read\":4,\"cache_write\":5}",
+            b"{\"event\":\"usage\",\"prompt\":1,\"completion\":2,\"total\":3}",
         ] {
             assert!(parse_event(bad).is_err(), "rejects {bad:?}");
         }
@@ -799,6 +849,18 @@ mod tests {
         assert_eq!(
             parse_script(b"{\"event\":\"finish\",\"reason\":\"cancelled\"}"),
             Ok(ScriptEvent::Finish("cancelled".to_string()))
+        );
+        assert_eq!(
+            parse_script(
+                b"{\"event\":\"usage\",\"prompt\":10,\"completion\":2,\"total\":12,\"cache_read\":7,\"cache_write\":3}"
+            ),
+            Ok(ScriptEvent::Usage {
+                prompt: 10,
+                completion: 2,
+                total: 12,
+                cache_read: 7,
+                cache_write: 3,
+            })
         );
         assert!(parse_script(b"{\"event\":\"finish\",\"reason\":\"soon\"}").is_err());
         // The cancel ack is a fixed-shape bool object (asserted as

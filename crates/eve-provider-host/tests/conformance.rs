@@ -190,7 +190,7 @@ fn streams_scripted_turn() {
         text_line("hello "),
         text_line("world"),
         "{\"event\":\"tool_call\",\"id\":\"c1\",\"name\":\"fs_read\",\"args\":\"{}\"}".to_string(),
-        "{\"event\":\"usage\",\"prompt\":3,\"completion\":5,\"total\":8}".to_string(),
+        "{\"event\":\"usage\",\"prompt\":3,\"completion\":5,\"total\":8,\"cache_read\":2,\"cache_write\":1}".to_string(),
         "{\"event\":\"finish\",\"reason\":\"stop\"}".to_string(),
         "{\"event\":\"run_end\"}".to_string(),
     ];
@@ -223,6 +223,8 @@ fn streams_scripted_turn() {
             prompt: 3,
             completion: 5,
             total: 8,
+            cache_read: 2,
+            cache_write: 1,
         }
     );
     assert_eq!(
@@ -523,8 +525,8 @@ fn a_refused_request_is_refused_not_swallowed() {
 fn finish_and_usage_reported() {
     let dir = scratch("usage");
     let script = vec![
-        "{\"event\":\"usage\",\"prompt\":1,\"completion\":2,\"total\":3}".to_string(),
-        "{\"event\":\"usage\",\"prompt\":10,\"completion\":20,\"total\":30}".to_string(),
+        "{\"event\":\"usage\",\"prompt\":1,\"completion\":2,\"total\":3,\"cache_read\":4,\"cache_write\":5}".to_string(),
+        "{\"event\":\"usage\",\"prompt\":10,\"completion\":20,\"total\":30,\"cache_read\":6,\"cache_write\":7}".to_string(),
         "{\"event\":\"finish\",\"reason\":\"length\"}".to_string(),
     ];
     let (mut supervisor, registry, _plugin) = launch(&dir, "p-usage", &script, &[]);
@@ -539,6 +541,8 @@ fn finish_and_usage_reported() {
             prompt: 11,
             completion: 22,
             total: 33,
+            cache_read: 10,
+            cache_write: 12,
         }
     );
     assert_eq!(provider.last_finish(), Some(wire::FinishReason::Length));
@@ -640,7 +644,7 @@ fn usage_frames_do_not_burn_idle_budget() {
     // NOT stall: only idle/empty frames burn the budget.
     let dir = scratch("usage-idle");
     let mut script: Vec<String> = (0..60)
-        .map(|i| format!("{{\"event\":\"usage\",\"prompt\":{i},\"completion\":1,\"total\":1}}"))
+        .map(|i| format!("{{\"event\":\"usage\",\"prompt\":{i},\"completion\":1,\"total\":1,\"cache_read\":1,\"cache_write\":1}}"))
         .collect();
     script.push("{\"event\":\"finish\",\"reason\":\"stop\"}".to_string());
     let (mut supervisor, registry, _plugin) = launch(&dir, "p-usageidle", &script, &[]);
@@ -655,6 +659,8 @@ fn usage_frames_do_not_burn_idle_budget() {
             prompt: (0..60).sum(),
             completion: 60,
             total: 60,
+            cache_read: 60,
+            cache_write: 60,
         }
     );
     supervisor.shutdown_all();
@@ -680,9 +686,9 @@ fn driver_usage_counters_become_no_ledger_frames() {
     // frame may be (the driver invents nothing).
     let plug_dir = scratch("usage-noledger-plug");
     let script = vec![
-        r#"{"event":"usage","prompt":11,"completion":22,"total":33}"#.to_string(),
+        r#"{"event":"usage","prompt":11,"completion":22,"total":33,"cache_read":7,"cache_write":9}"#.to_string(),
         text_line("billed-ish"),
-        r#"{"event":"usage","prompt":1,"completion":2,"total":3}"#.to_string(),
+        r#"{"event":"usage","prompt":1,"completion":2,"total":3,"cache_read":6,"cache_write":8}"#.to_string(),
         r#"{"event":"finish","reason":"stop"}"#.to_string(),
         r#"{"event":"run_end"}"#.to_string(),
     ];

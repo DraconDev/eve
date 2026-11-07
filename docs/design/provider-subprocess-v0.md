@@ -66,7 +66,7 @@ Host-side driver + scripted fixture + conformance tests:
   - `{"event":"tool_call","id":s,"name":s,"args":"<base64>"}`
   - `{"event":"finish","reason":"stop|length|tool_calls|cancelled"}`
     (ends one TURN; the stream stays open)
-  - `{"event":"usage","prompt":u,"completion":u,"total":u}`
+  - `{"event":"usage","prompt":u,"completion":u,"total":u,"cache_read":u,"cache_write":u}`
   - `{"event":"idle"}` (nothing yet; poll again)
   - `{"event":"run_end"}` (ends the RUN; implies the turn's
     finish — the loop closes a dirty turn as completed)

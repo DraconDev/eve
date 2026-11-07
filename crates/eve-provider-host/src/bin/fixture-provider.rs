@@ -78,7 +78,9 @@ impl Fixture {
                 prompt,
                 completion,
                 total,
-            } => wire::usage_event(prompt, completion, total),
+                cache_read,
+                cache_write,
+            } => wire::usage_event(prompt, completion, total, cache_read, cache_write),
             wire::ScriptEvent::Idle => wire::idle_event(),
             wire::ScriptEvent::RunEnd => wire::run_end_event(),
         })

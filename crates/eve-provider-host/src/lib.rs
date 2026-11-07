@@ -77,6 +77,10 @@ pub struct UsageCounters {
     pub completion: u64,
     /// Provider-reported total.
     pub total: u64,
+    /// Cached-input tokens re-read cheaply.
+    pub cache_read: u64,
+    /// Cached-input tokens written into cache.
+    pub cache_write: u64,
 }
 
 /// Turn completion from the host's point of view. `Unknown` means
@@ -367,10 +371,14 @@ impl<'a> SubprocessProvider<'a> {
                 prompt,
                 completion,
                 total,
+                cache_read,
+                cache_write,
             } => {
                 self.usage.prompt = self.usage.prompt.saturating_add(prompt);
                 self.usage.completion = self.usage.completion.saturating_add(completion);
                 self.usage.total = self.usage.total.saturating_add(total);
+                self.usage.cache_read = self.usage.cache_read.saturating_add(cache_read);
+                self.usage.cache_write = self.usage.cache_write.saturating_add(cache_write);
                 // Productive: resets the idle budget.
                 Ok(PollStep::Progress)
             }

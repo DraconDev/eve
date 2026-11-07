@@ -276,6 +276,23 @@ mod tests {
     }
 
     #[test]
+    fn cache_split_is_priced_at_the_prompt_rate() {
+        // Prompt 1M with 500k read and 250k written at gpt-4o's
+        // prompt rate prices 1,750,000 tokens' worth — caching does
+        // not silently cheapen the billed turn.
+        let mut cached = usage(1_000_000, 0);
+        cached.cache_read_tokens = 500_000;
+        cached.cache_write_tokens = 250_000;
+        assert_eq!(cost_estimate_usd_micro("gpt-4o", &cached), Some(4_375_000));
+        // And the cache split is what distinguishes it from the
+        // same whole count reported as plain prompt tokens.
+        assert_eq!(
+            cost_estimate_usd_micro("gpt-4o", &cached),
+            cost_estimate_usd_micro("gpt-4o", &usage(1_750_000, 0))
+        );
+    }
+
+    #[test]
     fn specific_ids_win_over_family_prefixes() {
         // `gpt-4o-mini` contains `gpt-4o`: table order must save it.
         let full = usage(1_000_000, 0);

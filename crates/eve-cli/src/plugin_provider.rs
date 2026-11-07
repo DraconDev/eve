@@ -219,11 +219,8 @@ impl TurnSource for PluginProvider {
                         prompt_tokens: usage.prompt,
                         completion_tokens: usage.completion,
                         total_tokens: usage.total,
-                        // The plugin protocol reports no cache
-                        // split, so contributed turns carry their
-                        // prompt count whole, like OpenAI/Gemini.
-                        cache_read_tokens: 0,
-                        cache_write_tokens: 0,
+                        cache_read_tokens: usage.cache_read,
+                        cache_write_tokens: usage.cache_write,
                     })));
                     return plugin_finish(driver.last_finish(), driver.turn_outcome());
                 }
@@ -336,6 +333,101 @@ mod tests {
     /// A refusal is a refusal, and it is not a transport fault: the
     /// turn path does not retry a plugin that will not take the
     /// request.
+    /// A scripted plugin turn that reports a cache split reaches the
+    /// caller's usage report.
+    ///
+    /// The plugin protocol carries `cache_read`/`cache_write` on its
+    /// usage frame, so a plugin turn's billed usage names the cached
+    /// input it actually consumed instead of reading as zero-cache
+    /// (which priced every cached turn as uncached input the plugin
+    /// had never reported).
+    #[test]
+    fn a_plugin_turn_reports_its_cache_split_to_the_turn() {
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!(
+            "eve-plugin-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let script = dir.join("script.jsonl");
+        std::fs::write(
+            &script,
+            "{\"event\":\"usage\",\"prompt\":1000000,\"completion\":0,\"total\":1000000,\"cache_read\":500000,\"cache_write\":250000}\n{\"event\":\"text\",\"data\":\"the answer\"}\n{\"event\":\"finish\",\"reason\":\"stop\"}\n",
+        )
+        .expect("the script is written");
+        // The fixture writes the request to its endpoint and the
+        // endpoint only drains it: the request handshake succeeds
+        // without a backend behind it.
+        let sink = TcpListener::bind("127.0.0.1:0").expect("the sink binds");
+        let endpoint = sink.local_addr().expect("the sink's addr");
+        let _drain = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = sink.accept() {
+                let mut buf = [0u8; 4096];
+                while stream.read(&mut buf).map(|read| read > 0).unwrap_or(false) {}
+            }
+        });
+        let binary = eve_test_support::binaries::sibling_bin("fixture-provider");
+        let mut supervisor = Supervisor::new(eve_supervise::SuperviseConfig {
+            handshake_deadline: Duration::from_secs(5),
+            shutdown_grace: Duration::from_millis(200),
+            stderr_cap_bytes: 4096,
+            max_restarts: 0,
+            restart_base: Duration::from_millis(10),
+            restart_max: Duration::from_millis(50),
+        });
+        let plugin = eve_core::ids::PluginId::new("fixture-provider").expect("a valid plugin id");
+        supervisor
+            .spawn_supervised(
+                plugin.clone(),
+                &binary,
+                &[
+                    script.to_string_lossy().to_string(),
+                    format!("endpoint={endpoint}"),
+                ],
+            )
+            .expect("the provider spawns");
+        let mut provider = PluginProvider::new(
+            Arc::new(Mutex::new(supervisor)),
+            plugin,
+            "fixture-provider".to_string(),
+        );
+        let request = ChatRequest {
+            thinking: eve_provider::ThinkingLevel::Off,
+            model: "fixture-model".to_string(),
+            messages: vec![ChatMessage {
+                role: ChatRole::User,
+                content: "the question".to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                images: Vec::new(),
+            }],
+            tools: Vec::new(),
+        };
+        let mut usages = Vec::new();
+        let mut texts = Vec::new();
+        let finish = provider
+            .stream(
+                &request,
+                &eve_provider::CancelFlag::new(),
+                &mut |event| match event {
+                    ProviderEvent::Chunk(Chunk::Usage(usage)) => usages.push(usage),
+                    ProviderEvent::Chunk(Chunk::Text(text)) => texts.push(text),
+                    _ => {}
+                },
+            )
+            .expect("the scripted turn runs");
+        assert_eq!(finish, FinishReason::Stop);
+        assert!(texts.iter().any(|text| text.contains("the answer")));
+        assert_eq!(usages.len(), 1, "one turn ends with one usage report");
+        assert_eq!(usages[0].prompt_tokens, 1_000_000);
+        assert_eq!(usages[0].cache_read_tokens, 500_000);
+        assert_eq!(usages[0].cache_write_tokens, 250_000);
+    }
+
     #[test]
     fn a_refused_request_is_a_refusal_not_a_transport_fault() {
         let error = plugin_error(
