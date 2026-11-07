@@ -419,9 +419,15 @@ fn script_finish(reason: &str) -> Vec<u8> {
     format!("{{\"event\":\"finish\",\"reason\":{}}}", wire::esc(reason)).into_bytes()
 }
 
-fn script_usage(prompt: u64, completion: u64, total: u64) -> Vec<u8> {
+fn script_usage(
+    prompt: u64,
+    completion: u64,
+    total: u64,
+    cache_read: u64,
+    cache_write: u64,
+) -> Vec<u8> {
     format!(
-        "{{\"event\":\"usage\",\"prompt\":{prompt},\"completion\":{completion},\"total\":{total}}}"
+        "{{\"event\":\"usage\",\"prompt\":{prompt},\"completion\":{completion},\"total\":{total},\"cache_read\":{cache_read},\"cache_write\":{cache_write}}}"
     )
     .into_bytes()
 }
@@ -455,7 +461,7 @@ fn coding_script(repo: &Path) -> Vec<Vec<u8>> {
             "git/log",
             &format!(r#"{{"repo": "{r}", "limit": 5}}"#),
         ),
-        script_usage(1, 1, 2),
+        script_usage(1, 1, 2, 0, 0),
         script_finish("stop"),
         script_run_end(),
     ]
