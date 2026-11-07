@@ -72,12 +72,15 @@ pub struct Plugin<W: Write> {
 }
 
 impl<W: Write> Plugin<W> {
+    /// Writes one frame. A closed pipe (the host went away) is
+    /// silence, not a panic: the contract is exit 0 on EOF, and
+    /// a panicking emitter would exit 101 with noise the host
+    /// already stopped reading. The read loop ends on EOF and
+    /// the process exits cleanly.
     fn emit(&mut self, line: &str) {
-        self.out
-            .write_all(line.as_bytes())
-            .expect("plugin writes frame");
-        self.out.write_all(b"\n").expect("plugin writes LF");
-        self.out.flush().expect("plugin flushes frame");
+        let _ = self.out.write_all(line.as_bytes());
+        let _ = self.out.write_all(b"\n");
+        let _ = self.out.flush();
     }
 
     pub fn reply(&mut self, id: &str, raw: &[u8]) {

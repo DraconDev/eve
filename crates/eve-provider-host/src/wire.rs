@@ -86,7 +86,10 @@ fn fail(what: &str) -> Result<Vec<(String, Val)>, String> {
 }
 
 /// Parses one flat object (`{...}` only, no nesting, no escapes
-/// beyond strings). Duplicate keys: last wins. Trailing bytes fail.
+/// beyond strings). Duplicate keys are refused (see
+/// [`exact_keys`]): a duplicate would make the object ambiguous,
+/// and the exact-keys contract downstream rejects it anyway.
+/// Trailing bytes fail.
 fn parse_flat(input: &[u8]) -> Result<Vec<(String, Val)>, String> {
     let text = std::str::from_utf8(input).map_err(|_| "malformed event: utf8".to_string())?;
     let bytes = text.as_bytes();
@@ -261,7 +264,9 @@ pub fn esc(body: &str) -> String {
 }
 
 fn get<'a>(pairs: &'a [(String, Val)], key: &str) -> Option<&'a Val> {
-    pairs.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+    // Duplicates are refused by exact_keys, so the first (only)
+    // match is the value; there is no last-wins to resolve.
+    pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
 fn take_str(pairs: &[(String, Val)], key: &str) -> Result<String, String> {

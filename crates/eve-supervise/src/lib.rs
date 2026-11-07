@@ -43,6 +43,10 @@ const GRACE_POLL_STEP: Duration = Duration::from_millis(1);
 /// child does not spin the loop. The cadence Pi's loader ticks at,
 /// and the cadence the provider's own read yields at.
 const CALL_POLL_STEP: Duration = Duration::from_millis(80);
+/// Fire-and-forget notification write deadline: long enough to
+/// write a small event into a healthy pipe, short enough that a
+/// child not draining stdin cannot park the caller.
+const NOTIFY_DEADLINE: Duration = Duration::from_millis(250);
 
 /// Supervision tuning. Zero durations are legal (tests use them so no
 /// test ever sleeps); production defaults are conservative.
@@ -400,13 +404,21 @@ impl ChildControl {
     /// `body`, written only when the stdin lock is free. Returns false
     /// when there is no stdin, the writer is busy, or the frame/write
     /// fails — the caller escalates instead of waiting.
+    ///
+    /// The write itself is deadline-bounded (the same
+    /// [`write_request`] discipline as the call path): a child that
+    /// stops draining stdin fills the pipe, and a direct `write_all`
+    /// would park this thread forever — contradicting the
+    /// fire-and-forget contract callers (the hooks doc) rely on.
     pub fn try_notify(&self, name: &str, body: &[u8]) -> bool {
         let Some(stdin) = self.stdin.as_ref() else {
             return false;
         };
-        let Ok(mut stdin) = stdin.try_lock() else {
+        // Fail fast when the writer is busy, like before: the
+        // bounded write below is for a free pipe that is full.
+        if stdin.try_lock().is_err() {
             return false;
-        };
+        }
         let frame = match Frame::new(
             FrameKind::Notification,
             Payload::Event {
@@ -421,10 +433,10 @@ impl ChildControl {
             Ok(line) => line,
             Err(_) => return false,
         };
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| stdin.flush())
-            .is_ok()
+        matches!(
+            write_request(Some(stdin), line.into_bytes(), NOTIFY_DEADLINE),
+            RequestWrite::Complete(Ok(()))
+        )
     }
 
     /// Kill followed by a blocking reap. Called after a kill decision,
