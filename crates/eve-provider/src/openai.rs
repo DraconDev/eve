@@ -172,6 +172,23 @@ fn token_clean(head: &str, cap: usize) -> String {
     redact_credentials(&out)
 }
 
+/// Like [`token_clean`], plus an exact comparison against the
+/// configured key: a peer that echoes the literal credential in
+/// any shape — not just the well-known prefixes — is redacted.
+///
+/// The prefix redaction above only catches key SHAPES; an opaque
+/// key (no `sk-` prefix) echoed in a 4xx body would otherwise
+/// pass through verbatim. The exact key is the one comparison
+/// that closes that, so every peer-echoed error string that has
+/// adapter context goes through here.
+fn token_clean_with_key(head: &str, cap: usize, key: &str) -> String {
+    let cleaned = token_clean(head, cap);
+    if key.is_empty() {
+        return cleaned;
+    }
+    cleaned.replace(key, "[redacted]")
+}
+
 /// Replaces credential-shaped runs with `[redacted]`.
 ///
 /// Deliberately narrow and shape-based, because this runs on every
@@ -507,7 +524,7 @@ impl OpenAiAdapter {
         let mut conn = Conn::new(stream, self.idle_timeout, cancel, on_event);
         let (code, chunked, content_length) = Self::read_headers(&mut conn)?;
         if !(200..300).contains(&code) {
-            let head = Self::read_error_body(&mut conn, chunked, content_length)?;
+            let head = self.read_error_body(&mut conn, chunked, content_length)?;
             return Err(ProviderError::Status { code, head });
         }
         self.read_sse(&mut conn, chunked, content_length)
@@ -543,7 +560,7 @@ impl OpenAiAdapter {
         let mut conn = Conn::new(stream, self.idle_timeout, &cancel, &mut sink);
         let (code, chunked, content_length) = Self::read_headers(&mut conn)?;
         if !(200..300).contains(&code) {
-            let head = Self::read_error_body(&mut conn, chunked, content_length)?;
+            let head = self.read_error_body(&mut conn, chunked, content_length)?;
             return Err(ProviderError::Status { code, head });
         }
         let body =
@@ -600,7 +617,7 @@ impl OpenAiAdapter {
         let mut conn = Conn::new(stream, self.idle_timeout, &cancel, &mut sink);
         let (code, chunked, content_length) = Self::read_headers(&mut conn)?;
         if !(200..300).contains(&code) {
-            let head = Self::read_error_body(&mut conn, chunked, content_length)?;
+            let head = self.read_error_body(&mut conn, chunked, content_length)?;
             return Err(ProviderError::Status { code, head });
         }
         let body = Self::read_body_bytes(
@@ -719,7 +736,8 @@ impl OpenAiAdapter {
             if buf.len() > cap {
                 let sample = String::from_utf8_lossy(&buf[..buf.len().min(64)]).into_owned();
                 return Err(ProviderError::Protocol(format!(
-                    "header exceeds {cap} bytes, sample: {sample:?} buf_len={}",
+                    "header exceeds {cap} bytes, sample: {} buf_len={}",
+                    token_clean(&sample, 64),
                     buf.len()
                 )));
             }
@@ -796,6 +814,7 @@ impl OpenAiAdapter {
     /// hold the host open while it answers a status the client
     /// already has.
     fn read_error_body(
+        &self,
         conn: &mut Conn,
         chunked: bool,
         content_length: Option<usize>,
@@ -837,9 +856,10 @@ impl OpenAiAdapter {
             // stops at the cap whatever the endpoint declared.
             Self::read_head_bytes(conn, &mut body, content_length.unwrap_or(usize::MAX))?;
         }
-        Ok(token_clean(
+        Ok(token_clean_with_key(
             &String::from_utf8_lossy(&body),
             MAX_STATUS_BODY_HEAD,
+            &self.api_key,
         ))
     }
 
@@ -1629,7 +1649,28 @@ mod resolve_tests {
 
 #[cfg(test)]
 mod redaction_tests {
-    use super::{redact_credentials, token_clean};
+    use super::{redact_credentials, token_clean, token_clean_with_key};
+
+    /// An opaque key (no vendor prefix) echoed by the peer is
+    /// redacted by exact comparison against the configured key.
+    ///
+    /// The shape-based redaction only catches known prefixes; a
+    /// key like `opaque-test-key-123` echoed in a 4xx body passed
+    /// through verbatim. Against the adapter's own key, the echo
+    /// dies regardless of shape.
+    #[test]
+    fn the_configured_key_is_redacted_by_exact_comparison() {
+        let key = "opaque-test-key-1234567890";
+        let text = format!("invalid api key {key} for this account");
+        // Shape redaction alone does not know this key.
+        assert!(token_clean(&text, 2048).contains(key));
+        let cleaned = token_clean_with_key(&text, 2048, key);
+        assert!(!cleaned.contains(key), "the key never survives: {cleaned}");
+        assert!(cleaned.contains("[redacted]"), "{cleaned}");
+        assert!(cleaned.contains("invalid api key"), "prose survives: {cleaned}");
+        // An empty configured key changes nothing.
+        assert_eq!(token_clean_with_key("hello", 2048, ""), "hello");
+    }
 
     /// A credential echoed by the peer never reaches a diagnostic.
     ///
@@ -1637,11 +1678,12 @@ mod redaction_tests {
     /// scrubbed key-shaped runs, so an endpoint that repeats the request
     /// credential in its 4xx body wrote it into the error `Display`, the
     /// UI, and the journal. `token_clean` is the single funnel every
-    /// peer-controlled string passes through.
+    /// peer-controlled string passes through; peer-echoed error bodies
+    /// additionally compare against the configured key.
     #[test]
     fn a_credential_shaped_run_is_redacted() {
         for secret in [
-            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBia1F6VGwzL1B1dFR6R3BjZ1U4Um5iWE9pdTdjeDdFWDlTTVZwb20zT3pBCjM5NjNaeEYza2srQVpHOExFWHlJbGlQbFdHQTQyZnlPVHhWdjRmb1dBOHMKLT4gWDI1NTE5IE51R3c0Z0tKRUZIcDZjL3R4SDRCdjNucVh6VVJOR280RE51NG5xYmY4U2sKS0dRdU9GNzA3YXpBUzVRZVNwUWN6MEN6NmlDYVJkWmFmY2xnUzZuQkpCTQotPiBYMjU1MTkgUGNJVGN6Qk5TWnNFY2ptZUVWb1lTcDJGckdiS0h1MHZYSTdlT1MyV0lDSQp6cGxDL1Y0ek05OVlQZ2Y0bXI4VU4yUE1aMXFPOXlSNkYzeEpmUWYzNmZFCi0+IFgyNTUxOSAxZi9yMlJZaFRVM3k3YUlsQXZTU1NkUGNOakU5TzJCc1N1Y21ucVVnem1vCm5xYnBlamlUV2tXT0xBVXR1cVJ0Z0hxbHgzRUNubFpyU2FRWDdPTDcwd1UKLT4gWDI1NTE5IHRrZllIR2tqQStBKzdzM3J2R3JOTmJlUnFNdXZaaVhsd0phU0hzbFczMlEKWHRMN1JFVFZ3aE1ZeTF5eUJaZGFOZVNIRmc2ckVYakJ2Wk5ML0lWZDFwVQotPiB6NmVFWC1ncmVhc2UgJUg8OykhKSwgUnFPcgpqdwotLS0gVTVYUWx5VFFDSm9QVGdESTdyVG5OaCtFcjJJODBVYXBCMmpoblY3eHhHdwosB+JzHvy0mtTfhI3BRLDfHxTzJq/BB0i1QDFNVxWz9mPjJO3Swc2QzizcnXrlj9Zak7mX7ejrTOHq2e9JFh3VsSg=]",
+            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBhY0NkeXNNZmtEM0pLeVNLNHNnS05UZ3Fpa2tkRDAyalBkdTFySGI0MjJvCjgvVzk0WmVGTnFEaG5Zby9oN09tMjVDQ2ZsMXFYcnFIdG5JTlVybUJhYXcKLT4gWDI1NTE5IG9Ja203QlZ0S2I2dWh1OXA5TWtHZ0tleXNBK1E1NENpSldDdHRISWNHbGsKamxOZXNNTUszUFBDK2F1STNkdENRUURMSjFkNituRGhLMHJDbkM0NDVDTQotPiBYMjU1MTkgcUhaRWFRRzA5TmI1V29zRDJTU3lZd0JTM3dYOGliUGsvZjVaOWlvaUNRVQpHcG5KVTRiKzlDVGtaZ2RPdDVmOWRQWWlmQUpYN0N0cVZCT2t2U3BOT0k0Ci0+IFgyNTUxOSB3ZXdvMkozOUE4WU42RHNyRUNobm9IODlLU3dIRERybE41RFVYMlpRVHdRCjIrV2xiUFk2ZVo5V3F0dTFJSXFpZ3lWdUx4QVFzL3htNjM5cUNGRTFtdTQKLT4gWDI1NTE5IGgyYnI4UEtiK3FSUWFCS2FoTm0vOEl6VHJONW1hanU2N3c3emhoM2hSR00KRzgrRm52QmZpMUF0OUJKMDZjdWFNMFVoSnZXTzczdDFpWXpMaUUwaDR6UQotPiB+LWdyZWFzZSBiIVBFUCA9MzpGWWsyIFksSV0+WwpEZUVvNHZYcWQ1UG4xaUowRWtnaFhNaWh5dUlNZVV2VEFNWXVjZzB1MWd0ckp6M3JVY1lqV2VyOVNQb2d1RUVvClZObk4vUEJzUXMrMStWZjQKLS0tIE91WWxtOUQrS09qYlhJMHEyWUk3VENHdlhPbUtHdDFJWEdZVXZERHl2a0kKIuXt34otM3YwPtc2UMqsP9oenwRMLsxqnzIibWDJ6qgdshPjuUoqakJEKdOYetJA2CJlo9WXMy3P1pXDM8jQI2Ua]",
             "sk_abcdefghijklmnopqrstuvwxyz0123",
             "gsk_abcdefghijklmnopqrstuvwxyz",
             "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ123",

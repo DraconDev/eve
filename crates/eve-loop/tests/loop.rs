@@ -50,6 +50,7 @@ fn registered(owner: &str, tools: &[&str]) -> Registry {
     let contributions: Vec<Contribution> = tools
         .iter()
         .map(|name| Contribution {
+            models: Vec::new(),
             kind: ContributionKind::Tool,
             name: name.to_string(),
         })
@@ -446,6 +447,43 @@ fn multi_turn_run_settles_text_and_tool_calls_durably() {
             "turn=2 outcome=completed".to_string()
         ]
     );
+}
+
+/// One malformed provider call id fails that call, not the whole
+/// turn: the id cannot name a journal frame, so the call settles
+/// failed in the report and the run still closes Completed.
+/// (Before, the invalid id halted the run as a writer error with
+/// no terminal frame.)
+#[test]
+fn a_malformed_provider_call_id_fails_one_call_and_the_turn_continues() {
+    let dir = root("badid");
+    let set_dir = dir.join("run.segments");
+    let budget = 1 << 20;
+    let provider = ScriptedProvider::new(vec![
+        ProviderEvent::ToolCall {
+            id: "x".repeat(129),
+            name: "tool/read".to_string(),
+            args: read_args("a"),
+        },
+        ProviderEvent::ToolCall {
+            id: "c-2".to_string(),
+            name: "tool/write".to_string(),
+            args: read_args("b"),
+        },
+        ProviderEvent::TurnEnd,
+        ProviderEvent::RunEnd,
+    ]);
+    let mut loopy = open_loop(
+        &set_dir,
+        budget,
+        generous(),
+        allow_all(),
+        ScriptedExecutor::succeed(&["tool/read", "tool/write"], b"wrote"),
+        provider,
+    );
+    let report = loopy.run(0).expect("run completes");
+    assert_eq!(report.outcome, Some(RunOutcome::Completed));
+    assert_eq!((report.calls_failed, report.calls_settled), (1, 1));
 }
 
 #[test]

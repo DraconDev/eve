@@ -1698,8 +1698,15 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         args: &[u8],
         live: &mut dyn FnMut() -> bool,
     ) -> Result<SettledAs, DispatchHalt> {
-        let call_id =
-            CallId::new(id).map_err(|_| DispatchHalt::Writer(WriterError::InvalidMetadata))?;
+        // A provider-supplied id that is not a valid CallId fails
+        // THIS call, not the whole turn: the id cannot name any
+        // journal frame, so there is nothing to admit it under, but
+        // halting here killed the run with no terminal frame over
+        // one malformed id. The call settles failed and the turn
+        // continues to its own terminal.
+        let Some(call_id) = CallId::new(id).ok() else {
+            return Ok(SettledAs::Failed);
+        };
         if self.gate.check(name, args).is_err() {
             return Ok(SettledAs::Denied);
         }

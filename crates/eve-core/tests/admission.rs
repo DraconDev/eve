@@ -116,6 +116,41 @@ fn exhaustion_rejects_dispatch_before_any_effect() {
     assert_eq!(writer.high_water(), None);
 }
 
+/// A near-cap output settles within its earmark: the journaled
+/// frame carries the payload base64-encoded, so the earmark
+/// must be sized on the encoded worst case. Sized on raw, the
+/// CLI's 18432-byte cap always refused at the top of its range
+/// with RecordSize, and the loop journaled the call Unknown.
+#[test]
+fn a_near_cap_output_settles_within_its_earmark() {
+    let dir = root("earmark");
+    let set_dir = dir.join("set.segments");
+    let budget = 1 << 22;
+    let mut writer = open(&set_dir, budget, 1 << 20);
+    let max_output = 18_432;
+    let config = AdmissionConfig {
+        max_output_bytes: max_output,
+    };
+    let token = writer
+        .admit_call(call("c-1"), branch(), 200, config)
+        .unwrap();
+    writer
+        .dispatch_intent(
+            &token,
+            &envelope(1, EventKind::CallAdmitted, Some(call("c-1")), vec![1; 16]),
+        )
+        .unwrap();
+    writer
+        .settle_output(
+            &token,
+            &envelope(2, EventKind::Message, Some(call("c-1")), vec![2; max_output as usize]),
+        )
+        .expect("a worst-case output settles within the encoded earmark");
+    writer
+        .settle_terminal(&token, branch(), CallOutcome::Settled, b"ok")
+        .unwrap();
+}
+
 #[test]
 fn admitted_call_settles_within_reservation() {
     let dir = root("settle");

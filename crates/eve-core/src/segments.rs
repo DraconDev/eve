@@ -791,7 +791,17 @@ impl SegmentSet {
             .saturating_add(crate::quota::accounted_len(MAX_SEGMENT_HEADER_BYTES));
         // Output can trigger rollover too: its earmark carries the same
         // fresh-header allowance, or an in-bound output would be refused.
-        let output_earmark = round_earmark(config.max_output_bytes.saturating_add(4))
+        // The journaled frame carries the payload base64-encoded, so
+        // the earmark must be sized on the ENCODED worst case
+        // (4/3 expansion), not the raw bytes: sized on raw, outputs
+        // near the cap needed more than the earmark and were refused
+        // with RecordSize, journaling the call Unknown.
+        let encoded_worst = config
+            .max_output_bytes
+            .saturating_add(2)
+            .saturating_div(3)
+            .saturating_mul(4);
+        let output_earmark = round_earmark(encoded_worst.saturating_add(4))
             .saturating_add(crate::quota::accounted_len(MAX_SEGMENT_HEADER_BYTES));
         let terminal_earmark = round_earmark(MAX_TERMINAL_FRAME_BYTES)
             .saturating_add(crate::quota::accounted_len(MAX_SEGMENT_HEADER_BYTES));
