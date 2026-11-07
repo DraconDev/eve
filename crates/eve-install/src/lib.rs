@@ -1207,8 +1207,11 @@ pub struct Installer {
 impl Installer {
     /// Open (creating) the plugin dir and sweep crash leftovers:
     /// intent-marked staging is discarded, uncommitted backups
-    /// are restored, committed-but-unswept backups are dropped.
-    /// Every sweep is reported, never silent.
+    /// are restored, the newest committed backup is retained for
+    /// rollback (a backup whose manifest does not even parse
+    /// beside a valid current is dropped as junk), and only the
+    /// restore and drop are reported. Every sweep is reported,
+    /// never silent.
     pub fn open(dir: &Path) -> Result<(Self, RecoveryReport), InstallError> {
         let io = |e: std::io::Error| InstallError::Io(e.to_string());
         fs::create_dir_all(dir).map_err(io)?;
@@ -1271,8 +1274,13 @@ impl Installer {
                 report.discarded_staging.push(tag);
             }
         }
-        // Backups: valid current manifest means commit finished
-        // (drop the backup); otherwise restore the backup.
+        // Backups: the newest retained backup stays for rollback
+        // (it survives `open`, so `rollback()` works across
+        // processes). The sweep's remaining jobs are crash
+        // recovery only: a missing or unparseable current is
+        // restored from its backup, and a backup that cannot even
+        // be read never rolls anything back, so beside a valid
+        // current it is dropped as junk.
         let backup = dir.join(BACKUP_DIR);
         let mut backups: Vec<_> = fs::read_dir(&backup)
             .map_err(io)?
@@ -1290,6 +1298,14 @@ impl Installer {
                 .and_then(|bytes| parse_manifest(&tag, &bytes).ok())
                 .is_some();
             if current_valid {
+                let backup_manifest = path.join(MANIFEST_NAME);
+                let backup_valid = fs::read(&backup_manifest)
+                    .ok()
+                    .and_then(|bytes| parse_manifest(&tag, &bytes).ok())
+                    .is_some();
+                if backup_valid {
+                    continue;
+                }
                 fs::remove_dir_all(&path).map_err(io)?;
                 report.dropped_backup.push(tag);
             } else {
@@ -2097,9 +2113,22 @@ impl Installer {
         let _guard = self.lock()?;
         self.check_pin(name, &manifest.version)?;
         if self.dir.join(BACKUP_DIR).join(name).exists() {
-            return Err(InstallError::StagingBusy {
-                name: name.to_string(),
-            });
+            // A retained backup belongs to one generation only: the
+            // install that parks the current tree as the new
+            // backup supersedes it, so upgrades keep working while
+            // `rollback` always points at the tree last installed
+            // from. A backup without a live current is an
+            // unrestored crash leftover — `Installer::open` is the
+            // only thing allowed to resolve it, and installing
+            // over it would discard recovery material.
+            if self.installed_manifest(name).is_none() {
+                return Err(InstallError::StagingBusy {
+                    name: name.to_string(),
+                });
+            }
+            fs::remove_dir_all(self.dir.join(BACKUP_DIR).join(name))
+                .map_err(|e| self.io("supersede retained backup", e))?;
+            sync_dir(&self.dir.join(BACKUP_DIR));
         }
         // Conflict / idempotence against the current install.
         let old = self.installed_manifest(name);

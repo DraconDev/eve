@@ -134,15 +134,19 @@ content and `replace:false` → `Conflict` naming both versions.
 **Crash recovery** (`Installer::open` runs it): staging dirs
 with an intent but no commit marker are discarded; a `.backup` is
 renamed back over current **only when the current tree is missing or
-unparseable** — if the current tree parses, the backup is dropped and
-the current tree is kept. Every
+unparseable** — if the current tree parses, a parseable backup is
+**retained** as the newest rollback material and survives `open`,
+so `rollback()` works in later processes; a backup whose manifest
+does not even parse beside a valid current is dropped as junk.
+Every
 recovery is reported (`Recovered{discarded, restored}`), never
 silent. **Which tree an interrupted install resolves to depends on
 which of the two commit windows the crash fell in**, and both are
 pinned (`a_crash_in_each_commit_window_resolves_the_way_its_state_implies`):
 before the staging rename lands, the previous working tree is
 restored; after it lands, the new tree — fully verified, and renamed
-into place — survives and the parked old tree is swept. *This corrects
+into place — survives; the parked old tree is preserved (one
+generation) for a later rollback. *This corrects
 an earlier draft*, which said an interrupted installation "always
 resolves to the previous working tree or a clean absent": that holds
 for the first window only, and rolling back a landed install in the
@@ -182,8 +186,11 @@ stage+verify+commit only;
 `UnknownPlugin{name}`, `BuildPending{name}`, `BuildDenied{name}`
 (script changed after approval → approval voided, re-approval required),
 `BuildFailed{name, head}`, `TooLarge{name, path}`,
-`StagingBusy{name}` (a stale staging or backup directory is still
-held), `PinViolation{name, want, got}`, `DowngradeDenied{name, current, new}`,
+`StagingBusy{name}` (a staging directory for this pid is still
+in use, or a backup exists whose current tree `Installer::open`
+has not restored: installing never starts over recovery
+material; a retained backup beside a valid current is superseded,
+never refused), `PinViolation{name, want, got}`, `DowngradeDenied{name, current, new}`,
 `RollbackUnavailable{name}`, `Archive{name, reason}`, `Cargo{name, head}`.
 Every variant names the plugin and the decisive fact; command output
 is retained only as token-cleaned heads.

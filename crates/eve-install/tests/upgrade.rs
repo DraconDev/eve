@@ -594,23 +594,19 @@ fn rollback_flow() {
     );
 }
 
-/// A rollback is a one-shot token: it arms a toggle, and the next
-/// install or upgrade is refused until the store is reopened.
+/// A rollback toggles, and an upgrade supersedes the stale backup
+/// instead of being refused.
 ///
 /// The contract says a rollback toggles back and that "there is exactly
-/// one generation of backup, never a history". The existing fixture
-/// proves the toggle and stops, so "never a history" rested on the word
-/// "one", and the *consequence* of holding a backup — that the store is
-/// locked against any further install — was documented nowhere.
-///
-/// That consequence is the operator-visible half: roll a plugin back,
-/// then try to upgrade it, and you get `StagingBusy` ("stale
-/// staging/backup busy; reopen swept it or remove by hand") until the
-/// installer is reopened and the backup is swept. Both halves are
-/// pinned here, and the second upgrade then proves the point: the
-/// toggled-forward tree is unreachable.
+/// one generation of backup, never a history". Side A keeps exactly
+/// that one generation across processes: the retained backup survives
+/// `Installer::open`, so a fresh process can roll back — and the next
+/// upgrade supersedes it (parks the current tree as the new backup)
+/// instead of being refused by `StagingBusy`. The toggle's forward
+/// tree is gone once an upgrade lands, which is how "never a
+/// history" holds for real.
 #[test]
-fn a_rollback_arms_a_one_shot_toggle_and_never_keeps_a_history() {
+fn a_rollback_arms_a_toggle_and_the_next_upgrade_supersedes_the_stale_backup() {
     let _serial = SERIAL.lock().unwrap();
     let root = workspace("rollback-one-generation");
     let plugins = root.join("plugins");
@@ -654,35 +650,34 @@ fn a_rollback_arms_a_one_shot_toggle_and_never_keeps_a_history() {
     installer.rollback("gen").expect("rollback toggles back");
     assert_eq!(installer.status("gen").expect("status").version, "1.0.0");
 
-    // The armed toggle blocks the next install outright -- and says how
-    // to clear it, rather than failing as a corrupt store.
-    match installer.upgrade_local("gen", &v3, &upgrade_opts()) {
-        Err(error @ eve_install::InstallError::StagingBusy { .. }) => {
-            let rendered = error.to_string();
-            assert!(
-                rendered.contains("gen"),
-                "the refusal names the plugin: {rendered}"
-            );
-            assert!(
-                rendered.contains("reopen swept it"),
-                "and the repair, so an operator is not left guessing: {rendered}"
-            );
-        }
-        other => panic!("an armed rollback must refuse the next install: {other:?}"),
-    }
-
-    // Reopening sweeps the backup, which resolves the toggle and drops
-    // the reachable v2 tree with it.
-    let (mut installer, report) = eve_install::Installer::open(&plugins).expect("reopen works");
+    // The armed toggle does not block the next upgrade: installing
+    // parks the current tree as the new backup, superseding the
+    // stale one, so the toggle's reachable tree is gone for good.
+    assert!(
+        plugins.join(".backup").join("gen").is_dir(),
+        "the rolled-back backup is retained, waiting for rollback or supersede"
+    );
     assert_eq!(
-        report.dropped_backup,
-        vec!["gen".to_string()],
-        "the armed backup is swept"
+        installer
+            .upgrade_local("gen", &v3, &upgrade_opts())
+            .expect("v3 upgrades over a retained backup"),
+        eve_install::UpgradeOutcome::Upgraded {
+            old_version: "1.0.0".to_string(),
+            version: "3.0.0".to_string()
+        }
     );
 
-    installer
-        .upgrade_local("gen", &v3, &upgrade_opts())
-        .expect("v3 upgrades");
+    // Reopening leaves the new backup alone: v1 is one generation
+    // back, and v2 exists nowhere in the store now.
+    let (mut installer, report) = eve_install::Installer::open(&plugins).expect("reopen works");
+    assert!(
+        report.dropped_backup.is_empty(),
+        "nothing is dropped: the newest backup is retained"
+    );
+    assert!(
+        plugins.join(".backup").join("gen").is_dir(),
+        "the newest backup survives open"
+    );
     assert_eq!(installer.status("gen").expect("status").version, "3.0.0");
     let back = installer.rollback("gen").expect("the backup rolls back");
     assert_eq!(
@@ -720,6 +715,66 @@ fn a_rollback_arms_a_one_shot_toggle_and_never_keeps_a_history() {
             .unwrap()],
     );
     assert_eq!(out, "v3", "and forward lands on the current tree");
+}
+
+/// A rollback works in a different process than the one that
+/// upgraded: the retained backup survives `Installer::open`, so a
+/// fresh `Installer` on the same store can roll back to it.
+#[test]
+fn rollback_reaches_the_backup_left_by_an_earlier_process() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("cross-process-rollback");
+    let plugins = root.join("plugins");
+    let v1 = make_source(
+        &root,
+        "x-v1",
+        "x",
+        "1.0.0",
+        &[("tool.sh", "#!/bin/sh\necho v1\n")],
+        None,
+        None,
+    );
+    let v2 = make_source(
+        &root,
+        "x-v2",
+        "x",
+        "2.0.0",
+        &[("tool.sh", "#!/bin/sh\necho v2\n")],
+        None,
+        None,
+    );
+    let mut first = open(&plugins);
+    first
+        .install_local("x", &v1, &opts(false))
+        .expect("v1 installs");
+    first
+        .upgrade_local("x", &v2, &upgrade_opts())
+        .expect("v2 upgrades");
+    drop(first);
+
+    // A fresh process reopens the store and rolls back — the
+    // backup from the upgrade is still there, in the same place
+    // the earlier process left it.
+    let (mut second, report) = Installer::open(&plugins).expect("reopen works");
+    assert!(
+        report.dropped_backup.is_empty() && report.restored_from_backup.is_empty(),
+        "open neither drops nor restores the retained backup: {report:?}"
+    );
+    let back = second
+        .rollback("x")
+        .expect("rollback across processes works");
+    assert_eq!(
+        back,
+        eve_install::RollbackOutcome::RolledBack {
+            version: "1.0.0".to_string()
+        }
+    );
+    assert_eq!(second.status("x").expect("status").version, "1.0.0");
+    let out = run_entry(
+        &find_binary("sh"),
+        &[installed_entry(&plugins, "x", "tool.sh").to_str().unwrap()],
+    );
+    assert_eq!(out, "v1", "the rolled-back tree is the one that runs");
 }
 
 #[test]

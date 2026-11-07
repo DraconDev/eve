@@ -506,7 +506,9 @@ fn recovery_sweep_reports_every_leftover() {
     // Stale legacy fetch scratch without intent.
     let stale_fetch = plugins.join(".staging/.gitfetch-eps.99998");
     std::fs::create_dir_all(&stale_fetch).unwrap();
-    // Committed-but-unswept backup beside a valid current.
+    // Committed backup beside a valid current: the newest
+    // rollback material is retained (side A), never dropped for
+    // having a working current next to it.
     copy_dir(&plugins.join("eps"), &plugins.join(".backup/eps"));
 
     let (_, report) = Installer::open(&plugins).unwrap();
@@ -514,8 +516,12 @@ fn recovery_sweep_reports_every_leftover() {
     assert!(report
         .discarded_staging
         .contains(&".gitfetch-eps.99998".to_string()));
-    assert_eq!(report.dropped_backup, vec!["eps".to_string()]);
+    assert!(report.dropped_backup.is_empty());
     assert!(report.restored_from_backup.is_empty());
+    assert!(
+        plugins.join(".backup").join("eps").is_dir(),
+        "the retained backup survives open for a cross-process rollback"
+    );
 
     // Crash between the commit renames: backup holds the old tree,
     // current is gone. Reopen must restore it (reported).
@@ -573,8 +579,12 @@ fn a_crash_in_each_commit_window_resolves_the_way_its_state_implies() {
     );
     assert_eq!(
         report.dropped_backup,
-        vec!["win".to_string()],
-        "the parked old tree is swept"
+        Vec::<String>::new(),
+        "a valid current never loses its retained backup to the sweep"
+    );
+    assert!(
+        plugins.join(".backup").join("win").is_dir(),
+        "the parked old tree is retained for rollback"
     );
     assert_eq!(
         reopened.status("win").expect("status").version,
@@ -1272,8 +1282,9 @@ fn committed_replace_survives_backup_cleanup_failure() {
         plugins.join(".backup").join("alpha").exists(),
         "the undroppable backup is retained, not half-removed"
     );
-    // Restored perms let the next open sweep it, since the current
-    // manifest is valid.
+    // Restored perms now let the next open keep the leftover
+    // backup as retained rollback material, since it is a
+    // parseable tree beside a valid current.
     let mut stack = vec![plugins.join(".backup").join("alpha")];
     while let Some(dir) = stack.pop() {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).ok();
@@ -1286,10 +1297,10 @@ fn committed_replace_survives_backup_cleanup_failure() {
     }
     let (reopened, report) = Installer::open(&plugins).expect("reopen works");
     assert!(
-        !plugins.join(".backup").join("alpha").exists(),
-        "open sweeps the leftover backup"
+        plugins.join(".backup").join("alpha").is_dir(),
+        "open now preserves the undroppable backup instead of sweeping it"
     );
-    assert!(report.dropped_backup.contains(&"alpha".to_string()));
+    assert!(report.dropped_backup.is_empty());
     drop(reopened);
 }
 
