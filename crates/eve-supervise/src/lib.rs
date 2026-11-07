@@ -1165,21 +1165,75 @@ fn pump_handle_line(line: &[u8], frames: &mpsc::SyncSender<PumpMessage>) -> Resu
 /// prefix, an id carrying the framing layer's own escape sets) is
 /// not an error frame at all and keeps the fatal behavior.
 fn recover_error_frame(line: &[u8]) -> Option<(String, i32)> {
-    let text = core::str::from_utf8(line).ok()?;
-    let rest = text.strip_prefix("{\"error\":{\"code\":")?;
-    let comma = rest.find(',')?;
-    let code: i32 = rest[..comma].trim().parse().ok()?;
-    let id_marker = ",\"id\":\"";
-    let id_start = rest[comma..].find(id_marker)? + comma + id_marker.len();
-    let id_part = &rest[id_start..];
-    let id_end = id_part.find('"')?;
-    let id = &id_part[..id_end];
+    // The whole line, byte-exact: the encoder emits
+    // `{"error":{"code":<int>,"message":"<m>"},"id":"<s>",
+    // "jsonrpc":"2.0"}` + LF, so any line deviating from that
+    // skeleton at any position stops being an error frame this
+    // host could have sent and keeps the fatal behavior.
+    let mut rest = line;
+    rest = rest.strip_prefix(b"{\"error\":{\"code\":")?;
+    // Integer code, ASCII, tight left edge.
+    let mut i = 0;
+    if rest.first() == Some(&b'-') {
+        i = 1;
+    }
+    let digits_start = i;
+    while rest.get(i).is_some_and(|byte| byte.is_ascii_digit()) {
+        i += 1;
+    }
+    if i == digits_start {
+        return None;
+    }
+    let code: i32 = core::str::from_utf8(&rest[..i]).ok()?.parse().ok()?;
+    rest = rest[i..].strip_prefix(b",\"message\":\"")?;
+    // JSON string member: escapes consume their whole sequence,
+    // an unescaped quote ends the string, raw controls are never
+    // canonical.
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i] {
+            b'"' => break,
+            b'\\' => match rest.get(i + 1) {
+                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                    i += 2;
+                }
+                Some(b'u')
+                    if rest
+                        .get(i + 2..i + 6)
+                        .is_some_and(|hex| hex.iter().all(|byte| byte.is_ascii_hexdigit())) =>
+                {
+                    i += 6;
+                }
+                _ => return None,
+            },
+            0x20..=0x7e => i += 1,
+            _ => return None,
+        }
+    }
+    if i >= rest.len() {
+        return None;
+    }
+    rest = rest[i..].strip_prefix(b"\"},\"id\":\"")?;
+    // Top-level id, closed by the next quote, then the fixed
+    // trailer, then the LF and nothing else.
+    if rest.is_empty() {
+        return None;
+    }
+    let id_end = rest.iter().position(|byte| *byte == b'"')?;
+    let id = &rest[..id_end];
     let token = !id.is_empty()
         && id.len() <= 128
         && id
-            .bytes()
-            .all(|b| (32..=126).contains(&b) && b != b'"' && b != b'\\');
-    token.then(|| (id.to_string(), code))
+            .iter()
+            .all(|byte| (32..=126).contains(byte) && *byte != b'"' && *byte != b'\\');
+    if !token {
+        return None;
+    }
+    if rest[id_end..] == *b"\",\"jsonrpc\":\"2.0\"}\n" {
+        Some((String::from_utf8(id.to_vec()).ok()?, code))
+    } else {
+        None
+    }
 }
 
 /// Drains stderr into the shared last-N-bytes ring. Never blocks the
@@ -1525,33 +1579,59 @@ mod tests {
     #[test]
     fn recover_extracts_only_the_canonical_error_shape() {
         // The recoverable shape: a complete line whose fields read
-        // out through the canonical positions.
+        // out through the canonical positions. Lines arrive with
+        // their terminating LF, as the pump delivers them.
         let line =
             br#"{"error":{"code":-32000,"message":"bad \n value"},"id":"abc-1","jsonrpc":"2.0"}"#;
+        let mut with_lf = line.to_vec();
+        with_lf.push(b'\n');
         assert_eq!(
-            recover_error_frame(line),
+            recover_error_frame(&with_lf),
             Some(("abc-1".to_string(), -32000))
         );
         // A message with a quote decodes to a quote character, the
         // same invalid class through the other member of the pair.
         let line = br#"{"error":{"code":7,"message":"say \"hi\""},"id":"q","jsonrpc":"2.0"}"#;
-        assert_eq!(recover_error_frame(line), Some(("q".to_string(), 7)));
+        let mut with_lf = line.to_vec();
+        with_lf.push(b'\n');
+        assert_eq!(recover_error_frame(&with_lf), Some(("q".to_string(), 7)));
+        // Trailing garbage after the suffix is not canonical: the
+        // line must end exactly at the jsonrpc terminator.
+        let line = br#"{"error":{"code":42,"message":"x"},"id":"abc-1","jsonrpc":"2.0"}GARBAGE"#;
+        let mut with_lf = line.to_vec();
+        with_lf.push(b'\n');
+        assert_eq!(recover_error_frame(&with_lf), None);
+        // An unclosed frame (missing the jsonrpc/} tail) likewise
+        // stays fatal, however complete its head looks.
+        let line = br#"{"error":{"code":42,"message":"x"},"id":"abc-1""#;
+        let mut with_lf = line.to_vec();
+        with_lf.push(b'\n');
+        assert_eq!(recover_error_frame(&with_lf), None);
+        // An id nested inside the error object is not the top-level
+        // id: recovery never takes it, and the message-first shape
+        // the encoder produces cannot be forged by one "id" appearing
+        // earlier.
+        let line =
+            br#"{"error":{"code":1,"id":"fake","message":"x"},"id":"abc-1","jsonrpc":"2.0"}"#;
+        let mut with_lf = line.to_vec();
+        with_lf.push(b'\n');
+        assert_eq!(recover_error_frame(&with_lf), None);
         // Not an error frame at all: a result frame is decodable and
         // never reaches recovery — but if the decode would have
         // failed on, say, framing, the shape checks below keep it
         // fatal, id intact or not.
         assert_eq!(
             recover_error_frame(
-                b"{\"jsonrpc\":\"2.0\",\"id\":\"abc-1\",\"result\":{\"data\":\"\"}}"
+                b"{\"jsonrpc\":\"2.0\",\"id\":\"abc-1\",\"result\":{\"data\":\"\"}}\n"
             ),
             None
         );
-        assert_eq!(recover_error_frame(b"not json at all"), None);
+        assert_eq!(recover_error_frame(b"not json at all\n"), None);
         // Member order differs from the canonical shape: a
         // hand-written writer's error frame stays fatal.
         assert_eq!(
             recover_error_frame(
-                b"{\"id\":\"abc-1\",\"error\":{\"code\":1,\"message\":\"x\"},\"jsonrpc\":\"2.0\"}"
+                b"{\"id\":\"abc-1\",\"error\":{\"code\":1,\"message\":\"x\"},\"jsonrpc\":\"2.0\"}\n"
             ),
             None
         );
