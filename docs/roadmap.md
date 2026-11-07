@@ -100,10 +100,9 @@ transcript UI and does not have the field's full editor conveniences.
   command surfaces, a frozen plugin ABI with a conformance runner, an
   offline-first build with no distribution, and honesty about what the
   harness is not.
-- Behind: the composer is a line editor (no word-wise motion, kill ring,
-  undo, or external editor); the key set is fixed; there are no images,
-  transcript search, visible mid-turn queue, shell completion script,
-  or picker for `@` mentions, which are expanded on submit.
+- Behind: the composer is a line editor with word-wise motion, a kill ring, undo, and an external editor (`$VISUAL`/`$EDITOR`); the key set is remappable; there are no images,
+transcript search, visible mid-turn queue, shell completion script,
+or picker for `@` mentions, which are expanded on submit.
 - Deliberately not: hosted surfaces (web, desktop, IDE, cloud) and a
   long provider list. The offline-first thesis is the point.
 
@@ -194,11 +193,13 @@ fix, and the tasklist has been re-ranked to match:
    `--concurrency` is how many workers may run at once; the briefs
    queue and a worker takes the next one when it finishes, so the
    fleet's resident cost is the pool's and not the session count's.
-   What remains is the fleet *using* it: `eve worktree add|list|merge|remove`
-   gives each agent its own working tree beside the repository, on its own
-   `eve/<name>` branch, and merges the work back — safely, or not at all. The
-   pool's workers are scripted fixtures that never touch a repository, so they
-   have nothing to isolate yet.
+   The fleet *uses* it now: `eve fleet run --project <repo>` puts each
+   session on its own worktree (branch `eve/<session>`, beside the
+   repository) with an executor rooted at that tree — `fs/*` calls
+   dispatch to the file tools, everything else is unavailable — and
+   each finished branch merges back under one fleet-wide merge lock.
+   Without `--project` the pool's workers stay the scripted fixtures
+   that never touch a repository.
 5. **Former fullscreen separated-draft queue (retired):** the archived
    TUI showed and edited a bounded queue while a turn ran (T14, preserved
    under `../archive/tui/retirement-20261029/docs/design/pi-terminal-parity.md`).
@@ -303,9 +304,18 @@ under "The adjustment: scale first, not ergonomics".
   shape is now a **plugin**, not a release — the session's turn path
   asks a `TurnSource` for a stream, so an endpoint pushes and a
   contributed provider is pulled
-  (`docs/design/provider-subprocess-v0.md`). What is left is the
-  catalog's own breadth: the endpoint table still lists fewer
-  providers than the shop has.
+  (`docs/design/provider-subprocess-v0.md`). The endpoint table was
+  inventoried against Pi 1.4.0's vendors on 2026-11-02 (M2): the one
+  missing vendor that fits the shipped shapes and Bearer auth —
+  llama.cpp's local server — is now a row (`llamacpp`,
+  `http://localhost:8080/v1`, keyless), bringing the table to twenty
+  names. Every other Pi vendor the table lacks needs new auth, not a
+  new row: Azure OpenAI (api-key header plus deployment paths),
+  Bedrock (SigV4), Vertex (GCP OAuth), the subscription OAuth flows
+  (Copilot, ChatGPT, Codex, Kimi coding, Meta Muse), and Cloudflare
+  Workers AI (account id in the path — a custom endpoint today).
+  Each of those is its own follow-up with its own credential
+  design; none of them is a table row.
 - **EVE-55: cost/latency ledger.** Per-call usage records in the
   session journal; `eve usage` summary. Needed before agents can
   spend money unattended.
@@ -335,9 +345,11 @@ under "The adjustment: scale first, not ergonomics".
   `GET /api/v1/workers` route is documented in
   `docs/design/web-retirement.md`). A killed worker settles as
   `failed`; it is never left open. Depth stamping and per-worker brief
-  templating have shipped; parent-ledger budget carving remains open
-  (deliberately deferred: a child's spend is not carved from a parent
-  quota).
+  templating have shipped, and so has parent-ledger budget carving:
+  a fan-out with `FanoutConfig::parent_budget` reserves each child's
+  full budget up front, refuses an over-budget batch before anything is
+  journaled, reconciles measured spend at settle, and charges a dead
+  worker in full (see `docs/design/orchestration-v0.md`).
 - Headless queue runs over ordered work (see
   `docs/design/headless-queue-run-v0.md`): `eve queue run` drives a
   queue file through the existing headless turn — one turn per item in
@@ -351,9 +363,11 @@ under "The adjustment: scale first, not ergonomics".
   and approval-catalog projection).
 - EVE-65 implemented in `eve-hooks` and `eve-tasks`: session lifecycle
   hooks and a bounded, session-owned background task manager (see
-  `docs/design/hooks-tasks-v0.md`). The shipped CLI does not dispatch
-  them yet — a tool call is answered by the operator, not by a hook —
-  and the MCP client now ships (`eve-mcp`, `eve mcp probe`).
+  `docs/design/hooks-tasks-v0.md`). The shipped CLI dispatches hooks:
+  user-config `hooks.<name>` subscriptions preflight at loop open and
+  answer every tool call pre-dispatch (deny fails the call with the
+  hook's verdict text in the settle); `eve-tasks` stays library-only.
+  The MCP client now ships (`eve-mcp`, `eve mcp probe`).
 - Session persistence + resume across restarts (EVE-67 transcript
   rebuild on reopen), session-owned goal ledger with journal import
   (R3 in `eve-goals`: open/report/complete/block over

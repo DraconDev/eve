@@ -7,7 +7,12 @@ are labeled estimates, never quotes.
 ## Record
 
 `EventKind::Usage` frames carry [`CallUsage`][cu] JSON, one object
-per billed provider turn: schema `v`, model id, prompt/completion/total
+per billed provider turn: schema `v`, model id, prompt/completion/total,
+plus the cache split (`cache_read`/`cache_write`) since schema v3.
+`prompt` is fresh input only — a cache read is reported as cache, not
+as prompt — so a prompt count from before the split reads higher than
+the same turn journals today; the billed total is unchanged, because
+cache is priced at the prompt rate. v1/v2 lines parse with zero cache.
 `cost_usd_micro` is null when no row prices the model, never `0` —
 zero is a priced call that happened to cost nothing, and the two must not
 be conflated (`an_unpriced_model_is_none_rather_than_zero`). Matching is
@@ -106,7 +111,7 @@ requires the estimate never to fall as the counters grow).
 
 ## `eve usage [session-root]`
 
-Read-only replay of the `chat` session (default `.eve-chat`):
+Read-only replay of the root's live session (default `.eve-chat`):
 billed turns, token totals, estimated cost in dollars, summed
 latency, a per-model turn/token breakdown, the unpriced-turn
 count, and the skipped-corrupt count. An empty session reports
