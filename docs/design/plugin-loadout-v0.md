@@ -230,7 +230,7 @@ whatever ships.
 
 ## Validation Plan
 
-- Every unit: `bash scripts/verify.sh` (all five gates) and
+- Every unit: `bash scripts/verify.sh` (all six gates) and
   `bash scripts/test-gates.sh` pass; no new warnings.
 - Units 1–3: new SDK/template plugins pass `eve-conformance`
   good fixtures and fail broken fixtures usefully; timed
