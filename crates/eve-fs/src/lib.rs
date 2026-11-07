@@ -840,6 +840,7 @@ pub fn manifest() -> PluginManifest {
         contributions: METHODS
             .iter()
             .map(|name| Contribution {
+                models: Vec::new(),
                 kind: ContributionKind::Tool,
                 name: name.to_string(),
             })
@@ -939,9 +940,6 @@ mod tests {
     }
 }
 
-/// The mode of the file being replaced, or `None` when there is
-/// none yet.
-#[cfg(target_os = "linux")]
 /// The mode a replacement inherits from the file it replaces.
 ///
 /// Permission bits only. A replacement is written to a temp file and
@@ -960,14 +958,17 @@ fn target_mode_at(parent: &std::fs::File, name: &str) -> Option<rustix::fs::Mode
 }
 
 /// The mode of the file being replaced, or `None` when there is
-/// none yet.
+/// none yet. Permission bits only (0o777): a full mode would
+/// carry setuid/setgid onto the replacement through the
+/// temp-plus-rename placement, the non-Linux twin of the Linux
+/// branch's `inheritable_mode` masking.
 #[cfg(not(target_os = "linux"))]
 fn target_mode(path: &Path) -> Option<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let metadata = std::fs::symlink_metadata(path).ok()?;
-        return Some(metadata.permissions().mode() & 0o7777);
+        return Some(metadata.permissions().mode() & 0o777);
     }
     #[cfg(not(unix))]
     {

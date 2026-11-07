@@ -272,9 +272,14 @@ impl HttpConn {
         }
         for line in head.lines().skip(1) {
             // HTTP field names are case-insensitive: match the
-            // session header in any casing.
-            if line.len() >= SESSION_HEADER.len()
-                && line[..SESSION_HEADER.len()].eq_ignore_ascii_case(SESSION_HEADER)
+            // session header in any casing. The prefix match must
+            // not slice by byte offset: a non-ASCII header name
+            // can straddle the prefix length and panic on a
+            // char boundary, so use a checked prefix read.
+            let Some(name) = line.get(..SESSION_HEADER.len()) else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case(SESSION_HEADER)
                 && line[SESSION_HEADER.len()..].starts_with(':')
             {
                 let value = line[SESSION_HEADER.len() + 1..].trim().to_string();
@@ -683,6 +688,24 @@ mod tests {
         let target = parse_target("http://127.0.0.1:8080/mcp", "s").unwrap();
         assert_eq!(target.port, 8080);
         assert_eq!(target.path, "/mcp");
+    }
+
+    /// A non-ASCII response header whose name straddles the
+    /// session-header prefix length must not panic the field
+    /// scan: byte-offset slicing assumed the prefix always
+    /// ended on a char boundary.
+    #[test]
+    fn a_non_ascii_header_name_does_not_panic_the_field_scan() {
+        let mut conn = HttpConn::new("s", "http://127.0.0.1:8080/mcp").expect("target parses");
+        let head = format!(
+            "HTTP/1.1 200 OK\r\n{}€: yes\r\nmcp-session-id: abc",
+            "a".repeat(13)
+        );
+        let is_sse = conn
+            .read_head_fields("s", &head)
+            .expect("the head parses");
+        assert!(!is_sse);
+        assert_eq!(conn.session_id.as_deref(), Some("abc"));
     }
 
     #[test]

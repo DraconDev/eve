@@ -140,6 +140,7 @@ pub fn mapped_name(server: &str, tool: &str) -> String {
 /// Registry contribution for one mapped tool.
 pub fn contribution(server: &str, tool: &McpTool) -> Contribution {
     Contribution {
+        models: Vec::new(),
         kind: ContributionKind::Tool,
         name: mapped_name(server, &tool.name),
     }
@@ -588,6 +589,21 @@ impl McpClient {
     /// Get one prompt rendered with arguments.
     pub fn get_prompt(&mut self, name: &str, args_json: &str) -> Result<Vec<u8>, McpError> {
         self.require("prompts/get", "prompts", self.caps.prompts)?;
+        // The arguments are spliced into the params JSON, so they
+        // must be a JSON object first: a malformed or non-object
+        // splice would corrupt the request line itself.
+        let parsed = eve_provider::parse_json(args_json.as_bytes()).map_err(|error| {
+            McpError::Protocol(format!(
+                "{} prompts/get: args are not a JSON object: {error}",
+                self.transport()
+            ))
+        })?;
+        if !matches!(parsed, JVal::Obj(_)) {
+            return Err(McpError::Protocol(format!(
+                "{} prompts/get: args must be a JSON object",
+                self.transport()
+            )));
+        }
         let params = format!("{{\"name\":{},\"arguments\":{args_json}}}", esc(name));
         let deadline = self.config.op_deadline;
         let reply = self.round_trip("prompts/get", &params, deadline)?;

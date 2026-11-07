@@ -143,6 +143,12 @@ fn stdio_call_execute_and_server_error() {
     // Non-object args never dispatch.
     let error = client.call_tool("echo", "[1]").unwrap_err();
     assert!(matches!(error, McpError::Protocol(_)), "{error}");
+    // The prompt path splices args the same way, so it gets the
+    // same object check before any byte is sent.
+    let error = client.get_prompt("greet", "[1]").unwrap_err();
+    assert!(matches!(error, McpError::Protocol(_)), "{error}");
+    let error = client.get_prompt("greet", "{not json").unwrap_err();
+    assert!(matches!(error, McpError::Protocol(_)), "{error}");
     // Server errors surface code + head.
     let error = client.call_tool("fail", "{}").unwrap_err();
     assert_eq!(
