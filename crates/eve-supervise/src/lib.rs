@@ -1189,6 +1189,12 @@ fn recover_error_frame(line: &[u8]) -> Option<(String, i32)> {
     // JSON string member: escapes consume their whole sequence,
     // an unescaped quote ends the string, raw controls are never
     // canonical.
+    // The whole line must be valid UTF-8 before any of it is
+    // structural: inside a message, any byte at or above 0x20 is
+    // string content (multibyte chars included), and only raw
+    // controls, an unescaped quote, or a bad escape stop the scan.
+    let line = core::str::from_utf8(line).ok()?;
+    let _ = line;
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
@@ -1206,7 +1212,7 @@ fn recover_error_frame(line: &[u8]) -> Option<(String, i32)> {
                 }
                 _ => return None,
             },
-            0x20..=0x7e => i += 1,
+            0x20.. => i += 1,
             _ => return None,
         }
     }
@@ -1595,6 +1601,28 @@ mod tests {
         let mut with_lf = line.to_vec();
         with_lf.push(b'\n');
         assert_eq!(recover_error_frame(&with_lf), Some(("q".to_string(), 7)));
+        // A message with raw UTF-8 multibyte content recovers
+        // like the escaped-control case: non-ASCII bytes in an
+        // otherwise canonical string are content, not a gateway
+        // violation, so the frame stays whole.
+        let line =
+            "{\"error\":{\"code\":1,\"message\":\"café\"},\"id\":\"x\",\"jsonrpc\":\"2.0\"}\n"
+                .as_bytes();
+        assert_eq!(recover_error_frame(line), Some(("x".to_string(), 1)));
+        // Same for a raw DEL byte.
+        let line =
+            "{\"error\":{\"code\":1,\"message\":\"a\u{7f}b\"},\"id\":\"x\",\"jsonrpc\":\"2.0\"}\n"
+                .as_bytes();
+        assert_eq!(recover_error_frame(line), Some(("x".to_string(), 1)));
+        // But invalid UTF-8 inside the string is not a message at
+        // all: no canonical writer emits it, so it stays fatal.
+        let line = b"{\"error\":{\"code\":1,\"message\":\"bad \xff byte\"},\"id\":\"x\",\"jsonrpc\":\"2.0\"}\n";
+        assert_eq!(recover_error_frame(line), None);
+        // And a raw control inside the string likewise stays fatal.
+        let line =
+            "{\"error\":{\"code\":1,\"message\":\"ab\"},\"id\":\"x\",\"jsonrpc\":\"2.0\"}\n"
+                .as_bytes();
+        assert_eq!(recover_error_frame(line), None);
         // Trailing garbage after the suffix is not canonical: the
         // line must end exactly at the jsonrpc terminator.
         let line = br#"{"error":{"code":42,"message":"x"},"id":"abc-1","jsonrpc":"2.0"}GARBAGE"#;
