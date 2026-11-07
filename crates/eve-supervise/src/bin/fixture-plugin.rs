@@ -127,6 +127,45 @@ fn main() {
                 }
             }
         }
+        // Answer the first call with a raw invalid error frame —
+        // written as bytes, so an error message carrying a quote
+        // goes out that the frozen token rule would refuse — and
+        // keep answering calls afterwards. Proves the host settles
+        // the first call as a per-call failure instead of dropping
+        // the connection over it.
+        "bad-error-then-ok" => {
+            let mut protocol = serve_handshake(&mut input, &mut out);
+            let mut bad = false;
+            loop {
+                let Some(line) = read_line(&mut input, "fixture reads call") else {
+                    std::process::exit(0);
+                };
+                if !bad {
+                    bad = true;
+                    let frame = decode_frame(&line).expect("call decodes");
+                    let id = match frame.payload {
+                        eve_plugin_api::Payload::Call { id, .. } => id,
+                        _ => std::process::exit(6),
+                    };
+                    let raw = format!(
+                        "{{\"error\":{{\"code\":-32000,\"message\":\"bad \\n value\"}},\"id\":\"{}\",\"jsonrpc\":\"2.0\"}}\n",
+                        id
+                    );
+                    out.write_all(raw.as_bytes())
+                        .expect("fixture writes raw error frame");
+                    out.flush().expect("fixture flushes raw error frame");
+                    let _ = &mut protocol;
+                } else {
+                    let frame = decode_frame(&line).expect("call decodes");
+                    let reply = protocol
+                        .receive(&frame, &["tool/echo"], |_, params| Ok(params.to_vec()))
+                        .expect("call dispatched");
+                    if let Some(reply) = reply {
+                        write_frame(&mut out, &reply);
+                    }
+                }
+            }
+        }
         // Die before reading anything (supervisor sees exit-on-write or EOF).
         "exit-early" => {
             let code = std::env::args()

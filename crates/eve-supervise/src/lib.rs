@@ -10,8 +10,7 @@
 
 use eve_core::ids::PluginId;
 use eve_plugin_api::{
-    encode_frame, CallOutputBudget, Frame, FrameDecoder, FrameKind, HostHandshake, Payload,
-    RpcError,
+    encode_frame, CallOutputBudget, Frame, FrameKind, HostHandshake, Payload, RpcError,
 };
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -358,6 +357,15 @@ impl StderrTail {
 
 enum PumpMessage {
     Frame(Frame),
+    /// A complete error frame that the framing rules refused, whose
+    /// id and code are still readable: it settles that call as a
+    /// failure and the connection survives. The frozen v0 token
+    /// rule is unchanged — the response is delivered as a
+    /// per-call failure, never as a valid frame.
+    BadError {
+        id: String,
+        code: i32,
+    },
     /// Decoder fault or read error: the connection is dead.
     Fault(String),
     /// Clean EOF with no partial line.
@@ -1066,46 +1074,52 @@ fn start_child(
     })
 }
 
-/// Reads stdout chunks through the production decoder, forwarding one
-/// frame at a time. Any fault poisons this connection only and is
-/// reported once; the thread then exits.
+/// Reads stdout bytes, assembling one LF-terminated line at a time
+/// and decoding each with the production framing rules. One framing
+/// fault (not the `BadError` recovery below) ends this connection:
+/// the thread reports it once and exits.
 fn pump_stdout(mut stdout: ChildStdout, frames: mpsc::SyncSender<PumpMessage>) {
-    let mut decoder = FrameDecoder::default();
+    use eve_plugin_api::MAX_FRAME_BYTES;
+    let cap = MAX_FRAME_BYTES as usize;
     let mut chunk = vec![0u8; PUMP_CHUNK_BYTES];
+    // Raw bytes of the current incomplete line (without the
+    // terminating LF), capped one byte below the wire cap so a
+    // cap-sized line plus its LF stays inside the same budget the
+    // production decoder allows.
+    let mut line: Vec<u8> = Vec::new();
     loop {
         match stdout.read(&mut chunk) {
             Ok(0) => {
-                let message = match decoder.finish() {
-                    Ok(()) => PumpMessage::Eof,
-                    Err(error) => PumpMessage::Fault(format!("truncated output: {error:?}")),
-                };
-                let _ = frames.send(message);
+                if line.is_empty() {
+                    // Clean EOF with no partial line.
+                    let _ = frames.send(PumpMessage::Eof);
+                } else {
+                    // EOF mid-line is a truncated frame.
+                    let _ = frames.send(PumpMessage::Fault(format!(
+                        "truncated output: {:?}",
+                        eve_plugin_api::FrameError::Malformed
+                    )));
+                }
                 return;
             }
             Ok(read) => {
-                // The decoder consumes a prefix; loop until the whole
-                // chunk is fed so coalesced frames all surface.
-                let mut rest = &chunk[..read];
-                let mut fault: Option<String> = None;
-                while !rest.is_empty() && fault.is_none() {
-                    match decoder.feed(rest) {
-                        Ok((used, Some(frame))) => {
-                            rest = &rest[used..];
-                            if frames.send(PumpMessage::Frame(frame)).is_err() {
-                                return;
-                            }
+                for &byte in &chunk[..read] {
+                    if byte == b'\n' {
+                        line.push(byte);
+                        if pump_handle_line(&line, &frames).is_err() {
+                            return;
                         }
-                        Ok((used, None)) => {
-                            rest = &rest[used..];
-                        }
-                        Err(error) => {
-                            fault = Some(format!("framing: {error:?}"));
-                        }
+                        line.clear();
+                        continue;
                     }
-                }
-                if let Some(reason) = fault {
-                    let _ = frames.send(PumpMessage::Fault(reason));
-                    return;
+                    if line.len() >= cap - 1 {
+                        let _ = frames.send(PumpMessage::Fault(format!(
+                            "framing: {:?}",
+                            eve_plugin_api::FrameError::Oversize(cap)
+                        )));
+                        return;
+                    }
+                    line.push(byte);
                 }
             }
             Err(error) => {
@@ -1114,6 +1128,58 @@ fn pump_stdout(mut stdout: ChildStdout, frames: mpsc::SyncSender<PumpMessage>) {
             }
         }
     }
+}
+
+/// Decodes one complete line; a decodable frame goes out as-is and a
+/// complete-but-invalid error frame is recovered into a `BadError`
+/// (the connection survives); anything else is the framing fault
+/// that ends the connection, reported exactly as the production
+/// decoder reports it.
+fn pump_handle_line(line: &[u8], frames: &mpsc::SyncSender<PumpMessage>) -> Result<(), ()> {
+    match eve_plugin_api::decode_frame(line) {
+        Ok(frame) => {
+            if frames.send(PumpMessage::Frame(frame)).is_err() {
+                return Err(());
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if let Some((id, code)) = recover_error_frame(line) {
+                return if frames.send(PumpMessage::BadError { id, code }).is_err() {
+                    Err(())
+                } else {
+                    Ok(())
+                };
+            }
+            let _ = frames.send(PumpMessage::Fault(format!("framing: {error:?}")));
+            Err(())
+        }
+    }
+}
+
+/// Extracts `(id, code)` from a complete error frame the framing
+/// rules refused: only the canonical produced shape is recovered —
+/// `{"error":{"code":<int>,...},"id":"<id>",...}` with plain,
+/// token-valid id bytes — so the recovery never guesses at an
+/// arbitrary line. Anything else (not UTF-8, not the canonical
+/// prefix, an id carrying the framing layer's own escape sets) is
+/// not an error frame at all and keeps the fatal behavior.
+fn recover_error_frame(line: &[u8]) -> Option<(String, i32)> {
+    let text = core::str::from_utf8(line).ok()?;
+    let rest = text.strip_prefix("{\"error\":{\"code\":")?;
+    let comma = rest.find(',')?;
+    let code: i32 = rest[..comma].trim().parse().ok()?;
+    let id_marker = ",\"id\":\"";
+    let id_start = rest[comma..].find(id_marker)? + comma + id_marker.len();
+    let id_part = &rest[id_start..];
+    let id_end = id_part.find('"')?;
+    let id = &id_part[..id_end];
+    let token = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| (32..=126).contains(&b) && b != b'"' && b != b'\\');
+    token.then(|| (id.to_string(), code))
 }
 
 /// Drains stderr into the shared last-N-bytes ring. Never blocks the
@@ -1207,6 +1273,17 @@ fn handshake(
             Err(SuperviseError::HandshakeRejected {
                 plugin: plugin.clone(),
                 reason,
+                stderr: running.stderr_snapshot(),
+            })
+        }
+        Ok(PumpMessage::BadError { code, .. }) => {
+            // An invalid error frame before the handshake settles no
+            // call: there is no call to fail, so the plugin's
+            // handshake is simply rejected, as with any other
+            // pre-ready deviation.
+            Err(SuperviseError::HandshakeRejected {
+                plugin: plugin.clone(),
+                reason: format!("non-conforming error frame during handshake (code {code})"),
                 stderr: running.stderr_snapshot(),
             })
         }
@@ -1375,6 +1452,21 @@ fn await_response(
                     });
                 }
             },
+            Ok(PumpMessage::BadError { id: reply, code }) => {
+                // The plugin's error frame broke the frozen token
+                // rule and is not a valid frame; settle the call as
+                // a per-call failure and leave the connection live
+                // behind it (the decision behind this variant).
+                if reply == id {
+                    return CallEvent::PluginFailure(CallFailure {
+                        code,
+                        message: "invalid error frame".to_string(),
+                    });
+                }
+                return CallEvent::Fatal(FatalCall::Malformed {
+                    reason: format!("uncorrelated error frame for call {id:?} (id {reply:?})"),
+                });
+            }
             Ok(PumpMessage::Fault(reason)) => {
                 // A fault on an already-exited child reports the exit
                 // (reaped blocking: EOF-adjacent death may still be
@@ -1429,6 +1521,56 @@ fn await_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recover_extracts_only_the_canonical_error_shape() {
+        // The recoverable shape: a complete line whose fields read
+        // out through the canonical positions.
+        let line =
+            br#"{"error":{"code":-32000,"message":"bad \n value"},"id":"abc-1","jsonrpc":"2.0"}"#;
+        assert_eq!(
+            recover_error_frame(line),
+            Some(("abc-1".to_string(), -32000))
+        );
+        // A message with a quote decodes to a quote character, the
+        // same invalid class through the other member of the pair.
+        let line = br#"{"error":{"code":7,"message":"say \"hi\""},"id":"q","jsonrpc":"2.0"}"#;
+        assert_eq!(recover_error_frame(line), Some(("q".to_string(), 7)));
+        // Not an error frame at all: a result frame is decodable and
+        // never reaches recovery — but if the decode would have
+        // failed on, say, framing, the shape checks below keep it
+        // fatal, id intact or not.
+        assert_eq!(
+            recover_error_frame(
+                b"{\"jsonrpc\":\"2.0\",\"id\":\"abc-1\",\"result\":{\"data\":\"\"}}"
+            ),
+            None
+        );
+        assert_eq!(recover_error_frame(b"not json at all"), None);
+        // Member order differs from the canonical shape: a
+        // hand-written writer's error frame stays fatal.
+        assert_eq!(
+            recover_error_frame(
+                b"{\"id\":\"abc-1\",\"error\":{\"code\":1,\"message\":\"x\"},\"jsonrpc\":\"2.0\"}"
+            ),
+            None
+        );
+        // An id carrying the framing layer's escape set is not
+        // recovered: recovery never guesses at decoded characters.
+        assert_eq!(
+            recover_error_frame(
+                br#"{"error":{"code":1,"message":"x"},"id":"a\"b","jsonrpc":"2.0"}"#
+            ),
+            None
+        );
+        // An unparseable code stays fatal.
+        assert_eq!(
+            recover_error_frame(
+                br#"{"error":{"code":"1","message":"x"},"id":"abc-1","jsonrpc":"2.0"}"#
+            ),
+            None
+        );
+    }
 
     #[test]
     fn backoff_doubles_and_caps() {

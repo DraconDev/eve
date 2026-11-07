@@ -34,6 +34,13 @@ responsiveness (`crash_reports_status_and_host_survives`,
   and unregisters the child with its bounded stderr tail attached
   (`hang_call_hits_deadline_and_kills`, `malformed_output_kills_and_reports`,
   `call_write_obeys_deadline_when_child_stops_draining_stdin`).
+  One decoder answer is not a supervision failure: an error frame
+  that the frozen token rule refuses is decoded to its id and code
+  and settles its call as a per-call failure, so the connection
+  survives a message one rule too long or with one bad character
+  (`an_invalid_error_frame_settles_one_call_and_the_child_survives`);
+  every other decoder fault still kills, reaps, and unregisters,
+  and so does an invalid error frame before the handshake settles.
 - Success bytes are charged to a per-call `CallOutputBudget` (64 KiB).
   Over-limit output kills the child and fails the call: truncation
   would be a silent lie, and the connection is no longer trustworthy

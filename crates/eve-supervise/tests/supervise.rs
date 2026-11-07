@@ -383,6 +383,73 @@ fn a_plugin_error_is_an_outcome_and_the_child_stays_registered() {
     );
 }
 
+/// An error frame that violates the frozen token rule settles its
+/// call as a per-call failure; the connection survives. The
+/// fixture answers its first call with raw bytes whose message
+/// carries a control character (encoded `\n`), the framing rules
+/// refuse it, and the host reports it as a CallFailure, still
+/// holding the same live child for the next call.
+#[test]
+fn an_invalid_error_frame_settles_one_call_and_the_child_survives() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    supervised
+        .spawn(pid("p-baderr"), &bin, &args("bad-error-then-ok"))
+        .unwrap();
+    assert!(
+        supervised.is_running(&pid("p-baderr")),
+        "the plugin is registered after its handshake"
+    );
+
+    // The invalid error frame is not a valid frame, but it is this
+    // call's answer: the host must report a per-call failure, not
+    // tear down the connection over it.
+    let failure = supervised
+        .call(
+            &pid("p-baderr"),
+            "tool/echo",
+            b"first",
+            Duration::from_secs(5),
+        )
+        .expect("the call is answered")
+        .expect_err("the plugin's bad error settles the call as a failure");
+    assert_eq!(
+        failure.code, -32_000,
+        "the plugin's code survives: {failure:?}"
+    );
+    assert!(
+        failure.message.contains("invalid error frame"),
+        "the synthesized message names the non-conforming frame: {failure:?}"
+    );
+
+    // And the connection is exactly as healthy as before:
+    // same child, still answering normally.
+    assert!(
+        supervised.is_running(&pid("p-baderr")),
+        "a bad error frame is not a supervision failure: the child stays registered"
+    );
+    let reply = supervised
+        .call(
+            &pid("p-baderr"),
+            "tool/echo",
+            b"second",
+            Duration::from_secs(5),
+        )
+        .expect("the same child answers the next call")
+        .expect("and this one succeeds");
+    assert_eq!(
+        reply,
+        b"second".to_vec(),
+        "the surviving child works normally"
+    );
+
+    let report = supervised.shutdown_plugin(&pid("p-baderr"));
+    assert!(
+        report.was_running,
+        "the child the bad frame arrived on was still running to be shut down"
+    );
+}
+
 #[test]
 fn shutdown_kills_the_plugins_whole_process_group() {
     let bin = fixture();
