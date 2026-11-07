@@ -244,10 +244,26 @@ impl CommandIndex {
                     .and_then(|s| s.to_str())
                     .unwrap_or_default()
                     .to_string();
-                let bytes = fs::read(&file).map_err(|e| AssetError::Io {
-                    file: file.clone(),
-                    detail: e.to_string(),
-                })?;
+                // Bounded read: the cap bounds the read itself,
+                // not just the kept prefix. A same-name file that
+                // grew after a size check would otherwise be
+                // fully materialised before the check refused it.
+                let bytes = {
+                    use std::io::Read as _;
+                    let opened = fs::File::open(&file).map_err(|e| AssetError::Io {
+                        file: file.clone(),
+                        detail: e.to_string(),
+                    })?;
+                    let mut buffer = Vec::new();
+                    opened
+                        .take(MAX_ASSET_BYTES + 1)
+                        .read_to_end(&mut buffer)
+                        .map_err(|e| AssetError::Io {
+                            file: file.clone(),
+                            detail: e.to_string(),
+                        })?;
+                    buffer
+                };
                 if bytes.len() as u64 > MAX_ASSET_BYTES {
                     report.malformed.push(AssetError::TooLarge { file });
                     continue;

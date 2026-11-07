@@ -512,9 +512,12 @@ pub struct SegmentSet {
     ///
     /// Dense ordering does NOT read this copy: the owner writes its own
     /// frames straight to the journal, which advances
-    /// `active.written_high_water()`, so this field only ever moves on the
-    /// call paths and lagged behind a committed turn. Ordering reads the
-    /// journal's mark (see `SegmentSet::expected_next`).
+    /// `active.written_high_water()`, and `append`/`append_charged`
+    /// advance this copy on the owner path too, so the two agree.
+    /// (An earlier revision moved this copy only on the call paths,
+    /// lagging behind a committed turn; do not reintroduce that.)
+    /// Ordering reads the journal's mark (see
+    /// `SegmentSet::expected_next`).
     written_high: Option<Sequence>,
     /// Session budget ledger: disk truth plus outstanding reservations.
     ledger: QuotaLedger,
@@ -534,11 +537,11 @@ impl SegmentSet {
     ///
     /// Read the *journal's* written mark, not the copy this set keeps. The
     /// owner's own frames go straight to the journal, which is what advances
-    /// that mark, while this set's copy only moved on the call paths — so
-    /// the copy lagged behind a committed turn and every call frame after it
-    /// was refused as a non-dense sequence. An approval the operator had
-    /// just granted failed with `turn failed: writer: non-dense journal
-    /// sequence` and the approved call never ran.
+    /// that mark; the copy tracks it on every append path now, but
+    /// ordering still reads the journal's mark as the authority. An
+    /// approval the operator had just granted failed with `turn failed:
+    /// writer: non-dense journal sequence` when the copy lagged, and
+    /// the approved call never ran.
     fn expected_next(&self) -> Result<Option<Sequence>, WriterError> {
         match self.active.written_high_water() {
             None => Ok(Some(Sequence::FIRST)),
