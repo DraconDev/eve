@@ -263,7 +263,16 @@ impl HttpConn {
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
             .and_then(|code| code.parse().ok())
-            .unwrap_or(0);
+            // An unparseable status line is a protocol failure,
+            // never a server status of 0: `unwrap_or(0)` made a
+            // malformed reply indistinguishable from a server-
+            // reported status and carried a bogus code downstream.
+            .ok_or_else(|| {
+                McpError::Protocol(format!(
+                    "http {server}: malformed status line: {}",
+                    head_line(head)
+                ))
+            })?;
         if !(200..300).contains(&status) {
             return Err(McpError::Server {
                 code: status as i64,

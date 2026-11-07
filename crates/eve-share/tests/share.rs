@@ -329,10 +329,9 @@ fn share_caps_hold_at_both_ends_of_every_constant() {
         Err(ShareError::NotYetValid { .. })
     ));
 
-    // The interaction the caps imply: the largest catalog the exporter
-    // will build is one its own verifier refuses. Pinned so the
-    // asymmetry stays visible rather than becoming an operator
-    // surprise.
+    // The caps interact: 256 maximal entries would exceed the
+    // total cap, so the exporter refuses the catalog itself rather
+    // than emitting an envelope its own verifier refuses.
     // Every name here is the same width, so one calibration covers the
     // lot: take the fixed part from the crate's own oversize diagnostic.
     let fixed = |name: &str| -> usize {
@@ -364,14 +363,13 @@ fn share_caps_hold_at_both_ends_of_every_constant() {
             plugin: "p".to_string(),
         })
         .collect();
-    let bytes = export(&maximal, &key, issued, expires).expect("each entry is inside the cap");
-    assert!(
-        bytes.len() > MAX_TOTAL_BYTES,
-        "a full catalog exceeds the total cap, which export never checks: {} bytes",
-        bytes.len()
-    );
-    assert!(matches!(
-        verify(&bytes, &trust, issued + 1),
-        Err(ShareError::OversizeEnvelope { .. })
-    ));
+    let error = export(&maximal, &key, issued, expires)
+        .expect_err("a catalog past the total cap is refused at export");
+    match error {
+        ShareError::OversizeEnvelope { len } => assert!(
+            len > MAX_TOTAL_BYTES,
+            "the refused total names the excess: {len}"
+        ),
+        other => panic!("expected OversizeEnvelope, got {other:?}"),
+    }
 }

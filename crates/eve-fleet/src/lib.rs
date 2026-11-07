@@ -227,8 +227,21 @@ impl FleetObserver {
                 None => self.latest.push(report),
             }
         }
+        // Session order is numeric, not lexicographic: `s-10`
+        // must follow `s-9`, not precede `s-2`. Names that are
+        // not `s-<number>` keep the plain string order.
+        fn session_order(left: &str, right: &str) -> std::cmp::Ordering {
+            let number = |name: &str| {
+                name.strip_prefix("s-")
+                    .and_then(|suffix| suffix.parse::<u64>().ok())
+            };
+            match (number(left), number(right)) {
+                (Some(a), Some(b)) => a.cmp(&b).then_with(|| left.cmp(right)),
+                _ => left.cmp(right),
+            }
+        }
         self.latest
-            .sort_by(|left, right| left.session.cmp(&right.session));
+            .sort_by(|left, right| session_order(&left.session, &right.session));
         self.latest.clone()
     }
 }

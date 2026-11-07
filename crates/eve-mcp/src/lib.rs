@@ -397,19 +397,18 @@ impl McpClient {
             )));
         }
         let server_caps = reply.get("capabilities");
+        // A capability set to `false` is not offered: `!matches!(v,
+        // JVal::Null)` mapped it to true, so a server advertising
+        // `"tools": false` still let list_tools/call_tool proceed.
+        let offered = |family: &str| {
+            server_caps
+                .and_then(|c| c.get(family))
+                .is_some_and(|v| !matches!(v, JVal::Null | JVal::Bool(false)))
+        };
         self.caps = ServerCaps {
-            tools: server_caps
-                .and_then(|c| c.get("tools"))
-                .map(|v| !matches!(v, JVal::Null))
-                .unwrap_or(false),
-            resources: server_caps
-                .and_then(|c| c.get("resources"))
-                .map(|v| !matches!(v, JVal::Null))
-                .unwrap_or(false),
-            prompts: server_caps
-                .and_then(|c| c.get("prompts"))
-                .map(|v| !matches!(v, JVal::Null))
-                .unwrap_or(false),
+            tools: offered("tools"),
+            resources: offered("resources"),
+            prompts: offered("prompts"),
         };
         // Initialized notification: best effort, but a child
         // that dies on it fails the handshake (never report a

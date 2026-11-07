@@ -382,6 +382,15 @@ pub fn export(
         body.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
         body.extend_from_slice(&encoded);
     }
+    // The exporter must never emit an envelope its own verifier
+    // refuses: entries and per-entry bytes are capped, but without
+    // a total cap 256 maximal entries exceeded MAX_TOTAL_BYTES
+    // and verify() answered OversizeEnvelope for our own export.
+    // Refuse here, naming the total, before signing.
+    let total = body.len().saturating_add(SIGNATURE_LEN);
+    if total > MAX_TOTAL_BYTES {
+        return Err(ShareError::OversizeEnvelope { len: total });
+    }
     let signature = key.sign(&body)?;
     body.extend_from_slice(&signature);
     Ok(body)
