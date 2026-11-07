@@ -521,9 +521,7 @@ fn field_number(body: &str, key: &str) -> Option<u64> {
 /// Number or literal `null` following the first `key`.
 fn field_number_or_null(body: &str, key: &str) -> Option<Option<u64>> {
     let rest = body.split_once(key)?.1;
-    if rest.starts_with("null") {
-        // `null` must also end the field: `nullx` is not null.
-        let after = &rest["null".len()..];
+    if let Some(after) = rest.strip_prefix("null") {
         return if after.starts_with(',') || after.starts_with('}') {
             Some(None)
         } else {
@@ -538,8 +536,7 @@ fn field_number_or_null(body: &str, key: &str) -> Option<Option<u64>> {
 /// keys): `null` has no quote to include.
 fn field_string_or_null(body: &str, key: &str) -> Option<Option<String>> {
     let rest = body.split_once(key)?.1;
-    if rest.starts_with("null") {
-        let after = &rest["null".len()..];
+    if let Some(after) = rest.strip_prefix("null") {
         return if after.starts_with(',') || after.starts_with('}') {
             Some(None)
         } else {
