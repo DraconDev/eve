@@ -396,6 +396,69 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
         .any(|status| status.name == "invalid" && !status.abi_valid));
 }
 
+/// `eve models` answers a contributed provider from its static
+/// manifest against a real scratch store: the declared ids on
+/// stdout, the plugin provenance on stderr — no credential, no
+/// fetch, no cache file.
+#[test]
+fn models_lists_a_contributed_providers_declared_catalog() {
+    let temp = TempDir::new("contributed-models");
+    let project = temp.path().join("project");
+    let home = temp.path().join("home");
+    let store = temp.path().join("store");
+    let source_root = temp.path().join("sources");
+    let config = temp.path().join("config");
+    let trust = temp.path().join("trust");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&home).unwrap();
+
+    install_provider_plugin(
+        &store,
+        &source_root,
+        "atlas",
+        "atlas",
+        &["atlas-1", "atlas-2"],
+    );
+    write_config(
+        &config,
+        &format!("plugins.dir = {}\nplugins.allow = atlas\n", store.display()),
+    );
+
+    let enabled = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        None,
+        None,
+        &["plugin", "enable", "atlas"],
+    );
+    assert_success("plugin enable", &enabled);
+
+    let models = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        None,
+        None,
+        &["models", "atlas"],
+    );
+    assert_success("models atlas", &models);
+    assert_eq!(
+        String::from_utf8_lossy(&models.stdout),
+        "atlas-1\natlas-2\n",
+        "the manifest-ordered catalog prints on stdout"
+    );
+    assert!(
+        String::from_utf8_lossy(&models.stderr).contains(
+            "2 model(s) contributed by plugin atlas (static manifest; no fetch, no cache)"
+        ),
+        "provenance rides stderr: {}",
+        String::from_utf8_lossy(&models.stderr)
+    );
+}
+
 fn install_abi_plugin(
     store: &Path,
     source_root: &Path,
@@ -428,6 +491,43 @@ fn install_abi_plugin(
         json_string(name),
         hash,
         abi_json
+    );
+    fs::write(source.join("eve-plugin.json"), manifest).unwrap();
+    let (mut installer, _) = Installer::open(store).unwrap();
+    installer
+        .install_local(name, &source, &InstallOpts::default())
+        .unwrap();
+}
+
+/// A provider contribution with a static declared catalog: the
+/// plugin answers no calls in this test — `eve models` reads the
+/// manifest, never the process.
+fn install_provider_plugin(
+    store: &Path,
+    source_root: &Path,
+    name: &str,
+    provider: &str,
+    models: &[&str],
+) {
+    let source = source_root.join(name);
+    fs::create_dir_all(source.join("bin")).unwrap();
+    fs::write(source.join("bin/plugin"), FIXTURE).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(source.join("bin/plugin"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hash = eve_install::sha256_hex(&source.join("bin/plugin")).unwrap();
+    let catalog = models
+        .iter()
+        .map(|model| json_string(model))
+        .collect::<Vec<_>>()
+        .join(",");
+    let manifest = format!(
+        "{{\"name\":{},\"version\":\"0.1.0\",\"entry\":\"bin/plugin\",\"files\":[{{\"path\":\"bin/plugin\",\"sha256\":\"{}\"}}],\"abi\":{{\"protocol\":\"v0\",\"contributions\":[{{\"kind\":\"provider\",\"name\":{},\"models\":[{catalog}]}}],\"tools\":[],\"args\":[]}}}}",
+        json_string(name),
+        hash,
+        json_string(provider),
     );
     fs::write(source.join("eve-plugin.json"), manifest).unwrap();
     let (mut installer, _) = Installer::open(store).unwrap();

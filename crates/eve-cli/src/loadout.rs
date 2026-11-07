@@ -117,6 +117,10 @@ pub(crate) struct ActiveLoadout {
 pub(crate) struct SharedProviders {
     /// The plugin that contributes each provider name.
     owners: BTreeMap<String, PluginId>,
+    /// The static model catalog each contributed provider declared,
+    /// in manifest order. Empty when the provider declared none —
+    /// the model id then stays operator-typed.
+    models: BTreeMap<String, Vec<String>>,
     /// The supervisor every plugin in the loadout runs under.
     supervisor: Option<Arc<Mutex<Supervisor>>>,
 }
@@ -125,10 +129,12 @@ impl SharedProviders {
     /// Builds the handle from a loadout's own facts.
     pub(crate) fn new(
         owners: BTreeMap<String, PluginId>,
+        models: BTreeMap<String, Vec<String>>,
         supervisor: Arc<Mutex<Supervisor>>,
     ) -> Self {
         SharedProviders {
             owners,
+            models,
             supervisor: Some(supervisor),
         }
     }
@@ -157,6 +163,42 @@ impl SharedProviders {
     pub(crate) fn supervisor(&self) -> Option<Arc<Mutex<Supervisor>>> {
         self.supervisor.clone()
     }
+
+    /// The static model catalog the provider declared, in manifest
+    /// order. Empty when the provider declared none or is unknown —
+    /// both mean the model id stays operator-typed. Names normalize
+    /// the way [`Self::owner`] resolves them, so both spellings of a
+    /// dashed provider reach the same catalog.
+    pub(crate) fn models(&self, name: &str) -> Vec<String> {
+        if let Some(models) = self.models.get(name) {
+            return models.clone();
+        }
+        let wanted = eve_config::credentials::normalize_provider(name);
+        self.models
+            .iter()
+            .find(|(declared, _)| {
+                eve_config::credentials::normalize_provider(declared).as_deref()
+                    == wanted.as_deref()
+            })
+            .map(|(_, models)| models.clone())
+            .unwrap_or_default()
+    }
+
+    /// Every contributed provider name with its declared catalog, in
+    /// index order. The picker offers these rows beside the endpoint
+    /// catalogs, with the owner as provenance.
+    pub(crate) fn contributed(&self) -> Vec<(String, String, Vec<String>)> {
+        self.owners
+            .iter()
+            .map(|(name, plugin)| {
+                (
+                    name.clone(),
+                    plugin.to_string(),
+                    self.models.get(name).cloned().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
 }
 
 impl ActiveLoadout {
@@ -166,6 +208,20 @@ impl ActiveLoadout {
 
     pub(crate) fn catalog(&self) -> &ToolCatalog {
         &self.catalog
+    }
+
+    /// The committed registry: hook chains resolve subscription
+    /// names through it, so a configured hook answers only when a
+    /// loadout member actually contributes it.
+    pub(crate) fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// The supervisor the loadout's children run under: hook chains
+    /// call through it, sharing the lock with tool dispatch, so a
+    /// hook call and a tool call never interleave mid-frame.
+    pub(crate) fn supervisor_handle(&self) -> Arc<Mutex<Supervisor>> {
+        Arc::clone(&self.supervisor)
     }
 
     /// The provider half of this loadout.
@@ -183,7 +239,15 @@ impl ActiveLoadout {
                     .map(|plugin| (name.clone(), plugin.clone()))
             })
             .collect();
-        SharedProviders::new(owners, Arc::clone(&self.supervisor))
+        // Snapshotted here because the registry moves into the
+        // executor with the loadout: the session keeps this handle,
+        // not the registry.
+        let models = self
+            .registry
+            .provider_names()
+            .map(|name| (name.clone(), self.registry.provider_models(name)))
+            .collect();
+        SharedProviders::new(owners, models, Arc::clone(&self.supervisor))
     }
 
     pub(crate) fn call(

@@ -233,10 +233,7 @@ impl ApiShape {
         if api_key.is_empty() {
             return Ok(String::new());
         }
-        if !api_key
-            .bytes()
-            .all(|byte| (0x21..=0x7e).contains(&byte))
-        {
+        if !api_key.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
             return Err(ProviderError::Transport(
                 "API key must be printable ASCII without whitespace".to_string(),
             ));

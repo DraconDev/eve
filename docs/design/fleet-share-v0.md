@@ -145,7 +145,7 @@ code (`share_round_trips_export_verify_and_import`,
 ## Operator surface (`eve fleet run|status|promote`)
 
 The library spawns and observes; the CLI is the operator's hands.
-`eve fleet run --dir <dir> [--sessions N] [--concurrency C] [--turns M] [--tools a,b]`
+`eve fleet run --dir <dir> [--sessions N] [--concurrency C] [--turns M] [--tools a,b] [--project <repo>]`
 spawns the fleet (default 4 sessions, 4 turns each, one `fleet/echo`
 fixture tool), watches it while it runs, persists each `SessionReport`
 as a row in `<dir>/fleet-status.tsv`, and prints the same rows plus a
@@ -156,6 +156,15 @@ fleet. Exit 0 is every session opened clean, 1 is a run with a failure
 to end with no frontend code
 (`fleet_run_renders_one_row_per_session_and_status_replays_them`
 plus refusal and virgin-dir negatives).
+
+`--project <repo>` makes the workers real: each session runs on its
+own worktree (branch `eve/<session>`, beside the repository) with an
+executor rooted at that tree — `fs/*` calls dispatch to the file
+tools, everything else is unavailable — and each finished branch
+merges back under one fleet-wide merge lock. The journals stay under
+the fleet dir. The supervisor delegates the trees, not the machine:
+scripts can only write files under their own tree, and the
+commit/merge plumbing is fixed worker code, not script input.
 
 ### The pool
 

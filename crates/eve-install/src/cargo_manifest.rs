@@ -10,18 +10,21 @@
 //! entry = "bin/my-plugin"   # file flow: must be listed in `files`
 //! binary = "my-plugin"      # cargo flow: built, never listed
 //! files = ["README.md"]     # hashed companions (defaults below)
+//! abi = '{"protocol": "v0", ...}'  # JSON string, validated like a manifest block
 //! ```
 //!
 //! Only a deliberately small TOML subset is recognized (string
 //! values, string arrays, `#` comments, `[dotted.sections]`); the
 //! parse is strict and anything else is refused, never guessed.
-//! `name`/`version` default to the `[package]` values. A present
-//! `eve-plugin.json` that differs is refused — regeneration is
-//! explicit (`remove` the file first), never silent.
+//! `name`/`version` default to the `[package]` values. A hand-touched
+//! manifest newer than `Cargo.toml` is used as-is; a stale one
+//! regenerates, keeping a validated `abi` block the metadata does
+//! not replace.
 
 use super::{
-    atomic_write, clean_relpath, hex_bytes, parse_manifest_bytes, render_manifest, InstallError,
-    Manifest, ManifestFile, MANIFEST_NAME, MAX_FILES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES,
+    atomic_write, clean_relpath, hex_bytes, parse_abi_descriptor, parse_manifest_bytes,
+    render_manifest, AbiDescriptor, InstallError, Manifest, ManifestFile, MANIFEST_NAME, MAX_FILES,
+    MAX_FILE_BYTES, MAX_MANIFEST_BYTES,
 };
 use eve_core::ids::PluginId;
 use sha2::{Digest, Sha256};
@@ -231,16 +234,23 @@ fn derive_cargo_manifest(project_dir: &Path) -> Result<PathBuf, InstallError> {
     if binary.is_some() && files.iter().any(|file: &ManifestFile| file.path == entry) {
         return Err(bad("cargo entry must be built, not listed"));
     }
-    // A generated cargo manifest does not invent ABI metadata. If an
-    // operator-maintained manifest already carried a validated block,
-    // preserve it across a metadata-driven regeneration; the host
-    // still treats the block as untrusted input and reparses it on
-    // every install. This keeps package/approval commits lossless
-    // without making Cargo.toml a second ABI schema.
-    let abi = fs::read(&manifest_path)
-        .ok()
-        .and_then(|bytes| parse_manifest_bytes(&bytes).ok())
-        .and_then(|manifest| manifest.abi);
+    // Static ABI metadata comes from `[package.metadata.eve] abi`,
+    // a JSON string in the manifest `abi` field's own shape (a TOML
+    // literal string quotes it without escapes). It is validated by
+    // the same parser every install uses, so a derived block is never
+    // looser than a hand-written one. Without it, an
+    // operator-maintained manifest's validated block is preserved
+    // across a metadata-driven regeneration; the host still treats
+    // the block as untrusted input and reparses it on every install.
+    // A generated manifest never invents ABI metadata: with neither
+    // source the block is absent and `enable` says so.
+    let abi = match opt_str(eve, "abi", project_dir)? {
+        Some(spec) => Some(parse_abi_json(&name, &spec)?),
+        None => fs::read(&manifest_path)
+            .ok()
+            .and_then(|bytes| parse_manifest_bytes(&bytes).ok())
+            .and_then(|manifest| manifest.abi),
+    };
     let manifest = Manifest {
         name: name.clone(),
         version,
@@ -349,6 +359,17 @@ fn opt_str(
             reason: format!("{key:?} must be a string"),
         }),
     }
+}
+
+/// Parses an `abi` JSON string from `[package.metadata.eve]` with the
+/// same validator the manifest path uses.
+fn parse_abi_json(name: &str, spec: &str) -> Result<AbiDescriptor, InstallError> {
+    let value =
+        eve_provider::parse_json(spec.as_bytes()).map_err(|error| InstallError::Manifest {
+            name: name.to_string(),
+            reason: format!("bad \"abi\" JSON: {error}"),
+        })?;
+    parse_abi_descriptor(name, &value)
 }
 
 /// Minimal TOML values: strings and string arrays only.
@@ -692,6 +713,123 @@ mod tests {
         assert_eq!(kept, dir.join("eve-plugin.json"));
         let text = std::fs::read_to_string(&kept).expect("readable");
         assert_eq!(text, "{\"hand\":true}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `[package.metadata.eve] abi` is a JSON string in the manifest
+    /// `abi` field's shape: the deriver validates it with the same
+    /// parser every install uses, so a source tree yields an
+    /// enableable plugin with no sidecar JSON to hand-write.
+    #[test]
+    fn metadata_abi_string_derives_an_enableable_manifest() {
+        const ABI: &str = "{\"protocol\":\"v0\",\"contributions\":[{\"kind\":\"tool\",\"name\":\"demo-tool\"}],\"tools\":[{\"name\":\"demo-tool\",\"description\":\"demo\",\"params\":{\"required\":[],\"optional\":[]}}],\"args\":[]}";
+        let toml = format!(
+            "[package]\nname = \"abi-plug\"\nversion = \"0.1.0\"\n\n[package.metadata.eve]\nentry = \"run.sh\"\nfiles = [\"run.sh\"]\nabi = '{ABI}'\n"
+        );
+        let dir = project("abi-meta", &toml, &[("run.sh", "#!/bin/sh\n")]);
+        let manifest_path = materialize_cargo_manifest(&dir).expect("materializes");
+        let bytes = std::fs::read(&manifest_path).expect("readable");
+        let manifest = parse_manifest_bytes(&bytes).expect("the derived manifest validates");
+        let abi = manifest.abi.expect("the derived manifest carries abi");
+        assert_eq!(abi.protocol, "v0");
+        assert_eq!(abi.tools.len(), 1, "the declared tool survives");
+        assert_eq!(abi.tools[0].name, "demo-tool");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A metadata `abi` that is not JSON — or not a valid descriptor —
+    /// fails the derivation loudly, and the unquoted inline-table form
+    /// stays outside the strict TOML subset.
+    #[test]
+    fn bad_metadata_abi_fails_loudly() {
+        for (case, abi_line, expected) in [
+            (
+                "not-json",
+                "abi = '{\"protocol\": broken'",
+                "bad \"abi\" JSON",
+            ),
+            (
+                "bad-protocol",
+                "abi = '{\"protocol\":\"v9\",\"contributions\":[],\"tools\":[],\"args\":[]}'",
+                "unsupported ABI protocol",
+            ),
+            (
+                "inline-table",
+                "abi = { protocol = \"v0\" }",
+                "unsupported value",
+            ),
+        ] {
+            let toml = format!(
+                "[package]\nname = \"bad-abi\"\nversion = \"0.1.0\"\n\n[package.metadata.eve]\nentry = \"run.sh\"\nfiles = [\"run.sh\"]\n{abi_line}\n"
+            );
+            let dir = project(&format!("bad-abi-{case}"), &toml, &[("run.sh", "x")]);
+            match materialize_cargo_manifest(&dir) {
+                Err(InstallError::Manifest { reason, .. }) => {
+                    assert!(
+                        reason.contains(expected),
+                        "{case} names the problem: {reason}"
+                    );
+                }
+                other => panic!("{case} must refuse: {other:?}"),
+            }
+            assert!(!dir.join(MANIFEST_NAME).exists(), "{case} writes nothing");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// An explicit metadata `abi` wins over a preserved manifest
+    /// block: the metadata section drives regeneration, so what it
+    /// declares is current intent, not carried-over state. Derives
+    /// directly — the point is regeneration precedence, and freshness
+    /// has its own test above.
+    #[test]
+    fn metadata_abi_wins_over_a_preserved_manifest_block() {
+        const A: &str = "{\"protocol\":\"v0\",\"contributions\":[{\"kind\":\"tool\",\"name\":\"tool-a\"}],\"tools\":[{\"name\":\"tool-a\",\"description\":\"a\",\"params\":{\"required\":[],\"optional\":[]}}],\"args\":[]}";
+        const B: &str = "{\"protocol\":\"v0\",\"contributions\":[{\"kind\":\"tool\",\"name\":\"tool-b\"}],\"tools\":[{\"name\":\"tool-b\",\"description\":\"b\",\"params\":{\"required\":[],\"optional\":[]}}],\"args\":[]}";
+        let toml_b = format!(
+            "[package]\nname = \"abi-prec\"\nversion = \"0.1.0\"\n\n[package.metadata.eve]\nentry = \"run.sh\"\nfiles = [\"run.sh\"]\nabi = '{B}'\n"
+        );
+        let dir = project("abi-prec", &toml_b, &[("run.sh", "x")]);
+        materialize_cargo_manifest(&dir).expect("first derivation carries B");
+        let toml_a = format!(
+            "[package]\nname = \"abi-prec\"\nversion = \"0.1.0\"\n\n[package.metadata.eve]\nentry = \"run.sh\"\nfiles = [\"run.sh\"]\nabi = '{A}'\n"
+        );
+        std::fs::write(dir.join("Cargo.toml"), toml_a).expect("metadata now declares A");
+        derive_cargo_manifest(&dir).expect("regenerates");
+        let bytes = std::fs::read(dir.join(MANIFEST_NAME)).expect("readable");
+        let manifest = parse_manifest_bytes(&bytes).expect("validates");
+        let abi = manifest.abi.expect("abi present");
+        let tools: Vec<&str> = abi.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(
+            tools,
+            vec!["tool-a"],
+            "the declared block wins over the carried-over one"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without a metadata `abi`, a validated manifest block is
+    /// preserved across regeneration: package and approval commits
+    /// stay lossless.
+    #[test]
+    fn regeneration_without_metadata_abi_preserves_a_validated_block() {
+        const B: &str = "{\"protocol\":\"v0\",\"contributions\":[{\"kind\":\"tool\",\"name\":\"tool-b\"}],\"tools\":[{\"name\":\"tool-b\",\"description\":\"b\",\"params\":{\"required\":[],\"optional\":[]}}],\"args\":[]}";
+        let toml_b = format!(
+            "[package]\nname = \"abi-keep\"\nversion = \"0.1.0\"\n\n[package.metadata.eve]\nentry = \"run.sh\"\nfiles = [\"run.sh\"]\nabi = '{B}'\n"
+        );
+        let dir = project("abi-keep", &toml_b, &[("run.sh", "x"), ("README.md", "y")]);
+        materialize_cargo_manifest(&dir).expect("first derivation carries B");
+        std::fs::write(dir.join("Cargo.toml"), FILE_PROJECT).expect("metadata drops abi");
+        derive_cargo_manifest(&dir).expect("regenerates");
+        let bytes = std::fs::read(dir.join(MANIFEST_NAME)).expect("readable");
+        let manifest = parse_manifest_bytes(&bytes).expect("validates");
+        let abi = manifest.abi.expect("abi present");
+        let tools: Vec<&str> = abi.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(
+            tools,
+            vec!["tool-b"],
+            "the validated block survives regeneration"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

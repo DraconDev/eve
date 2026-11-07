@@ -87,6 +87,7 @@ fn registered(owner: &str) -> Registry {
         .stage(
             pid(owner),
             vec![Contribution {
+                models: Vec::new(),
                 kind: ContributionKind::Provider,
                 name: "scripted-provider".to_string(),
             }],

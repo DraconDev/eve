@@ -10,7 +10,7 @@
 
 use eve_provider::{
     CancelFlag, ChatMessage, ChatRequest, ChatRole, Chunk, FinishReason, OpenAiAdapter,
-    ProviderError, ProviderEvent, ToolDef,
+    ProviderError, ProviderEvent, ThinkingLevel, ToolDef,
 };
 use std::collections::BTreeMap;
 
@@ -255,6 +255,7 @@ pub fn stream_turn(
     model: &str,
     user_text: &str,
     max_context_bytes: usize,
+    thinking: ThinkingLevel,
     on_event: &mut dyn FnMut(TurnEvent<'_>),
 ) -> Result<TurnOutcome, ProviderError> {
     stream_turn_with_tools(
@@ -263,6 +264,7 @@ pub fn stream_turn(
         user_text,
         max_context_bytes,
         &[],
+        thinking,
         &CancelFlag::new(),
         on_event,
     )
@@ -271,12 +273,17 @@ pub fn stream_turn(
 /// Stream one turn and assemble only complete, successful tool plans.
 /// Assembly state is recreated for every attempt, so a truncated or
 /// failed attempt can never leak a partial call into execution.
+// The eight parameters are the request's parts plus the turn's
+// controls; bundling them would hide the call sites, not simplify
+// them.
+#[allow(clippy::too_many_arguments)]
 pub fn stream_turn_with_tools(
     source: &mut dyn TurnSource,
     model: &str,
     user_text: &str,
     max_context_bytes: usize,
     tools: &[ToolDef],
+    thinking: ThinkingLevel,
     cancel: &CancelFlag,
     on_event: &mut dyn FnMut(TurnEvent<'_>),
 ) -> Result<TurnOutcome, ProviderError> {
@@ -293,8 +300,10 @@ pub fn stream_turn_with_tools(
             content: user_text.to_string(),
             tool_call_id: None,
             tool_calls: Vec::new(),
+            images: Vec::new(),
         }],
         tools: tools.to_vec(),
+        thinking,
     };
     run_turn(source, &request, cancel, on_event)
 }
@@ -370,12 +379,17 @@ fn escaped_len(value: &str) -> usize {
 /// turn's own question. The whole assembled history counts against the
 /// per-model budget, and a request that exceeds it ends the turn
 /// loudly before any socket opens.
+// The eight parameters are the request's parts plus the turn's
+// controls; bundling them would hide the call sites, not simplify
+// them.
+#[allow(clippy::too_many_arguments)]
 pub fn stream_turn_with_history(
     source: &mut dyn TurnSource,
     model: &str,
     messages: Vec<ChatMessage>,
     max_context_bytes: usize,
     tools: &[ToolDef],
+    thinking: ThinkingLevel,
     cancel: &CancelFlag,
     on_event: &mut dyn FnMut(TurnEvent<'_>),
 ) -> Result<TurnOutcome, ProviderError> {
@@ -394,16 +408,23 @@ pub fn stream_turn_with_history(
         model: model.to_string(),
         messages,
         tools: tools.to_vec(),
+        thinking,
     };
     run_turn(source, &request, cancel, on_event)
 }
 
-fn accumulate_usage(total: &mut eve_provider::Usage, report: eve_provider::Usage) {
+pub(crate) fn accumulate_usage(total: &mut eve_provider::Usage, report: eve_provider::Usage) {
     total.prompt_tokens = total.prompt_tokens.saturating_add(report.prompt_tokens);
     total.completion_tokens = total
         .completion_tokens
         .saturating_add(report.completion_tokens);
     total.total_tokens = total.total_tokens.saturating_add(report.total_tokens);
+    total.cache_read_tokens = total
+        .cache_read_tokens
+        .saturating_add(report.cache_read_tokens);
+    total.cache_write_tokens = total
+        .cache_write_tokens
+        .saturating_add(report.cache_write_tokens);
 }
 
 /// Merge the usage snapshot attached to a refusal with the usage chunks
@@ -411,11 +432,16 @@ fn accumulate_usage(total: &mut eve_provider::Usage, report: eve_provider::Usage
 /// counters reported with the refusal event (Anthropic's output count is
 /// a running total), so fieldwise max preserves both sources without
 /// counting a repeated cumulative value twice.
-fn max_usage(left: eve_provider::Usage, right: eve_provider::Usage) -> eve_provider::Usage {
+pub(crate) fn max_usage(
+    left: eve_provider::Usage,
+    right: eve_provider::Usage,
+) -> eve_provider::Usage {
     eve_provider::Usage {
         prompt_tokens: left.prompt_tokens.max(right.prompt_tokens),
         completion_tokens: left.completion_tokens.max(right.completion_tokens),
         total_tokens: left.total_tokens.max(right.total_tokens),
+        cache_read_tokens: left.cache_read_tokens.max(right.cache_read_tokens),
+        cache_write_tokens: left.cache_write_tokens.max(right.cache_write_tokens),
     }
 }
 
@@ -758,8 +784,15 @@ mod tests {
             idle_timeout: Duration::from_millis(100),
         };
         let mut adapter = OpenAiAdapter::new(&config).expect("mock binds");
-        let outcome = stream_turn(&mut adapter, "mock", "hi", 1 << 20, &mut |_| {})
-            .expect("recovers after the stalled attempt");
+        let outcome = stream_turn(
+            &mut adapter,
+            "mock",
+            "hi",
+            1 << 20,
+            ThinkingLevel::Off,
+            &mut |_| {},
+        )
+        .expect("recovers after the stalled attempt");
 
         assert_eq!(outcome.attempts, 2, "the turn really did retry");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
@@ -853,6 +886,7 @@ mod tests {
             "mock",
             "hi",
             1 << 20,
+            ThinkingLevel::Off,
             &mut |event| match event {
                 TurnEvent::Fragment(fragment) => seen.push(fragment.to_string()),
                 TurnEvent::Retry => retries += 1,
@@ -918,6 +952,7 @@ mod tests {
                 description: "read".to_string(),
                 parameters_json: "{}".to_string(),
             }],
+            ThinkingLevel::Off,
             &CancelFlag::new(),
             &mut |_| {},
         )
@@ -944,6 +979,7 @@ mod tests {
             "hello",
             1 << 20,
             &[],
+            ThinkingLevel::Off,
             &cancel,
             &mut |_| {},
         )
@@ -1017,6 +1053,7 @@ mod tests {
             "inspect",
             1 << 20,
             &[],
+            ThinkingLevel::Off,
             &CancelFlag::new(),
             &mut |_| {},
         )
@@ -1082,6 +1119,7 @@ mod tests {
             "x",
             1 << 20,
             &[],
+            ThinkingLevel::Off,
             &CancelFlag::new(),
             &mut |_| {},
         )
@@ -1102,19 +1140,19 @@ mod tests {
             reply(stream, &chat_body(&["Hello, ", "world"]));
         });
         let mut shown = String::new();
-        let outcome =
-            stream_turn(
-                &mut adapter(&base),
-                "mock",
-                "hi",
-                1 << 20,
-                &mut |event| match event {
-                    TurnEvent::Fragment(fragment) => shown.push_str(fragment),
-                    TurnEvent::Retry => panic!("first attempt succeeds"),
-                    TurnEvent::Heartbeat => {}
-                },
-            )
-            .expect("streams");
+        let outcome = stream_turn(
+            &mut adapter(&base),
+            "mock",
+            "hi",
+            1 << 20,
+            ThinkingLevel::Off,
+            &mut |event| match event {
+                TurnEvent::Fragment(fragment) => shown.push_str(fragment),
+                TurnEvent::Retry => panic!("first attempt succeeds"),
+                TurnEvent::Heartbeat => {}
+            },
+        )
+        .expect("streams");
         assert_eq!(outcome.chunks, 2);
 
         let dir = std::env::temp_dir().join(format!(
@@ -1215,24 +1253,24 @@ mod tests {
         view.push_user("hi");
         view.begin_assistant();
         let mut retries = 0;
-        let outcome =
-            stream_turn(
-                &mut adapter(&base),
-                "mock",
-                "hi",
-                1 << 20,
-                &mut |event| match event {
-                    TurnEvent::Fragment(fragment) => {
-                        view.append_chunk(fragment);
-                    }
-                    TurnEvent::Retry => {
-                        retries += 1;
-                        view.restart_assistant();
-                    }
-                    TurnEvent::Heartbeat => {}
-                },
-            )
-            .expect("recovers after mid-stream truncation");
+        let outcome = stream_turn(
+            &mut adapter(&base),
+            "mock",
+            "hi",
+            1 << 20,
+            ThinkingLevel::Off,
+            &mut |event| match event {
+                TurnEvent::Fragment(fragment) => {
+                    view.append_chunk(fragment);
+                }
+                TurnEvent::Retry => {
+                    retries += 1;
+                    view.restart_assistant();
+                }
+                TurnEvent::Heartbeat => {}
+            },
+        )
+        .expect("recovers after mid-stream truncation");
 
         assert_eq!(outcome.attempts, 2);
         assert_eq!(retries, 1);
@@ -1315,19 +1353,19 @@ mod tests {
             reply(stream, &chat_body(&["Hello, ", "world"]));
         });
         let mut seen = Vec::new();
-        let outcome =
-            stream_turn(
-                &mut adapter(&base),
-                "mock",
-                "hi",
-                1 << 20,
-                &mut |event| match event {
-                    TurnEvent::Fragment(fragment) => seen.push(fragment.to_string()),
-                    TurnEvent::Retry => panic!("first attempt succeeds"),
-                    TurnEvent::Heartbeat => {}
-                },
-            )
-            .expect("streams");
+        let outcome = stream_turn(
+            &mut adapter(&base),
+            "mock",
+            "hi",
+            1 << 20,
+            ThinkingLevel::Off,
+            &mut |event| match event {
+                TurnEvent::Fragment(fragment) => seen.push(fragment.to_string()),
+                TurnEvent::Retry => panic!("first attempt succeeds"),
+                TurnEvent::Heartbeat => {}
+            },
+        )
+        .expect("streams");
         assert_eq!(outcome.text, "Hello, world");
         assert_eq!(outcome.chunks, 2, "two SSE events, two callbacks");
         assert_eq!(seen, vec!["Hello, ".to_string(), "world".to_string()]);
@@ -1355,11 +1393,18 @@ mod tests {
         let base = serve_multi(1, Arc::clone(&hits), move |_, stream| {
             reply(stream, &body);
         });
-        let outcome = stream_turn(&mut adapter(&base), "mock", "hi", 1 << 20, &mut |event| {
-            if matches!(event, TurnEvent::Retry) {
-                panic!("first attempt succeeds");
-            }
-        })
+        let outcome = stream_turn(
+            &mut adapter(&base),
+            "mock",
+            "hi",
+            1 << 20,
+            ThinkingLevel::Off,
+            &mut |event| {
+                if matches!(event, TurnEvent::Retry) {
+                    panic!("first attempt succeeds");
+                }
+            },
+        )
         .expect("streams");
         assert_eq!(outcome.text, "Hi");
         assert_eq!(outcome.usage.prompt_tokens, 3);
@@ -1392,8 +1437,15 @@ mod tests {
             body.push_str("data: [DONE]\n\n");
             reply(stream, &body);
         });
-        let outcome = stream_turn(&mut adapter(&base), "mock", "hi", 1 << 20, &mut |_| {})
-            .expect("retry succeeds");
+        let outcome = stream_turn(
+            &mut adapter(&base),
+            "mock",
+            "hi",
+            1 << 20,
+            ThinkingLevel::Off,
+            &mut |_| {},
+        )
+        .expect("retry succeeds");
         assert_eq!(outcome.attempts, 2);
         assert_eq!(outcome.usage.prompt_tokens, 13, "10 failed + 3 won");
         assert_eq!(outcome.usage.completion_tokens, 5);
@@ -1411,19 +1463,19 @@ mod tests {
         });
         let mut seen = Vec::new();
         let mut retries = 0;
-        let outcome =
-            stream_turn(
-                &mut adapter(&base),
-                "mock",
-                "hi",
-                1 << 20,
-                &mut |event| match event {
-                    TurnEvent::Fragment(fragment) => seen.push(fragment.to_string()),
-                    TurnEvent::Retry => retries += 1,
-                    TurnEvent::Heartbeat => {}
-                },
-            )
-            .expect("recovers");
+        let outcome = stream_turn(
+            &mut adapter(&base),
+            "mock",
+            "hi",
+            1 << 20,
+            ThinkingLevel::Off,
+            &mut |event| match event {
+                TurnEvent::Fragment(fragment) => seen.push(fragment.to_string()),
+                TurnEvent::Retry => retries += 1,
+                TurnEvent::Heartbeat => {}
+            },
+        )
+        .expect("recovers");
         assert_eq!(retries, 1);
         assert_eq!(outcome.text, "back");
         assert_eq!(outcome.attempts, 2);
@@ -1442,6 +1494,7 @@ mod tests {
             "mock",
             "toolong",
             4,
+            ThinkingLevel::Off,
             &mut |event| match event {
                 TurnEvent::Fragment(_) => seen += 1,
                 TurnEvent::Retry => panic!("refused before any socket"),
@@ -1474,6 +1527,7 @@ mod tests {
             "mock",
             "hi",
             1 << 20,
+            ThinkingLevel::Off,
             &mut |event| match event {
                 TurnEvent::Fragment(_) => seen += 1,
                 TurnEvent::Retry => panic!("401 never retries"),
@@ -1515,6 +1569,7 @@ mod tests {
             "mock",
             "hi",
             1 << 20,
+            ThinkingLevel::Off,
             &mut |event| match event {
                 TurnEvent::Fragment(_) => seen += 1,
                 TurnEvent::Retry => panic!("a filtered answer must never retry"),
@@ -1554,6 +1609,8 @@ mod tests {
                     prompt_tokens: 17,
                     completion_tokens: 3,
                     total_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
                 })));
                 Err(ProviderError::Refused {
                     reason: "refusal".to_string(),
@@ -1562,8 +1619,15 @@ mod tests {
             }
         }
 
-        let error = stream_turn(&mut RefusesAfterUsage, "mock", "hi", 1 << 20, &mut |_| {})
-            .expect_err("a refusal remains an error");
+        let error = stream_turn(
+            &mut RefusesAfterUsage,
+            "mock",
+            "hi",
+            1 << 20,
+            ThinkingLevel::Off,
+            &mut |_| {},
+        )
+        .expect_err("a refusal remains an error");
         assert_eq!(
             error,
             ProviderError::Refused {
@@ -1572,6 +1636,8 @@ mod tests {
                     prompt_tokens: 17,
                     completion_tokens: 3,
                     total_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
                 }),
             },
             "usage delivered before the refusal error remains attached to it"

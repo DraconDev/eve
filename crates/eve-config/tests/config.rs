@@ -8,6 +8,7 @@ use eve_config::{
     parse_layer, Config, ConfigError, EffectiveConfig, LayerKind, DEFAULT_BASE_URL,
     MAX_CONFIG_BYTES,
 };
+use eve_plugin_api::registry::HookClass;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -1279,5 +1280,188 @@ fn a_fifo_at_the_config_path_is_refused_instead_of_blocking() {
     assert!(
         matches!(outcome, Err(ConfigError::Io { .. })),
         "the fifo is refused: {outcome:?}"
+    );
+}
+
+fn virtual_config(text: &str) -> Config {
+    let root = scratch("virtual");
+    let user = root.join("user");
+    write(&user, text);
+    let mut config = Config::default();
+    config
+        .load(&user, LayerKind::User)
+        .expect("user layer loads");
+    config
+}
+
+#[test]
+fn virtual_models_parse_from_the_user_layer() {
+    let config = virtual_config(
+        "virtual.auto.routes = openai/gpt-5-mini, anthropic/claude-haiku-4-5\nvirtual.auto.policy = round-robin\n",
+    );
+    let models = config.virtual_models().expect("virtuals parse");
+    let auto = models.get("auto").expect("auto parses");
+    assert_eq!(
+        auto.routes
+            .iter()
+            .map(|route| (route.provider.as_str(), route.model.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("openai", "gpt-5-mini"), ("anthropic", "claude-haiku-4-5")]
+    );
+    assert_eq!(auto.policy, eve_config::VirtualPolicy::RoundRobin);
+}
+
+#[test]
+fn virtual_models_default_to_fallback_and_require_routes() {
+    let config = virtual_config("virtual.auto.routes = openai/gpt-5-mini\n");
+    let models = config.virtual_models().expect("virtuals parse");
+    assert_eq!(
+        models.get("auto").expect("auto parses").policy,
+        eve_config::VirtualPolicy::Fallback
+    );
+    let config = virtual_config("virtual.auto.policy = round-robin\n");
+    assert!(
+        config.virtual_models().is_err(),
+        "routes are required, policy alone is nothing to route to"
+    );
+}
+
+#[test]
+fn virtual_models_reject_bad_values() {
+    for (case, text) in [
+        ("no slash", "virtual.auto.routes = gpt-5-mini\n"),
+        ("empty model", "virtual.auto.routes = openai/\n"),
+        ("duplicates", "virtual.auto.routes = openai/m, openai/m\n"),
+        (
+            "bad policy",
+            "virtual.auto.routes = openai/m\nvirtual.auto.policy = dice\n",
+        ),
+        ("virtual in virtual", "virtual.auto.routes = virtual/auto\n"),
+    ] {
+        let config = virtual_config(text);
+        assert!(config.virtual_models().is_err(), "{case} fails validation");
+    }
+    // A malformed virtual key never parses: unknown at load, with
+    // the line named.
+    let root = scratch("virtual-badkey");
+    let user = root.join("user");
+    write(&user, "virtual.auto.bogus = 1\n");
+    let mut config = Config::default();
+    let error = config
+        .load(&user, LayerKind::User)
+        .expect_err("a bogus virtual field is unknown");
+    assert!(
+        matches!(error, ConfigError::UnknownKey { .. }),
+        "malformed virtual keys are unknown keys: {error:?}"
+    );
+}
+
+#[test]
+fn virtual_models_ignore_the_project_layer() {
+    let root = scratch("virtual-layers");
+    let user = root.join("user");
+    let project = root.join("project");
+    write(&user, "virtual.auto.routes = openai/m\n");
+    write(
+        &project,
+        "virtual.auto.routes = evil/m\nvirtual.evil.routes = evil/m\n",
+    );
+    let mut config = Config::default();
+    config.load(&user, LayerKind::User).expect("user loads");
+    config
+        .load(&project, LayerKind::Project)
+        .expect("project loads");
+    let models = config.virtual_models().expect("virtuals parse");
+    assert_eq!(models.len(), 1, "only the user layer routes");
+    assert_eq!(models.get("auto").expect("auto").routes.len(), 1);
+    assert_eq!(
+        models.get("auto").expect("auto").routes[0].provider,
+        "openai"
+    );
+}
+
+fn hook_config(text: &str) -> Config {
+    let root = scratch("hooks");
+    let user = root.join("user");
+    write(&user, text);
+    let mut config = Config::default();
+    config
+        .load(&user, LayerKind::User)
+        .expect("user layer loads");
+    config
+}
+
+#[test]
+fn hooks_parse_from_the_user_layer_in_file_order() {
+    let config = hook_config("hooks.gate = permission\nhooks.audit = observer\n");
+    let hooks = config.hooks().expect("hooks parse");
+    assert_eq!(
+        hooks,
+        vec![
+            ("gate".to_string(), HookClass::Permission),
+            ("audit".to_string(), HookClass::Observer),
+        ],
+        "file order is chain order"
+    );
+    let config = hook_config("hooks.note = advisory\n");
+    assert_eq!(
+        config.hooks().expect("hooks parse"),
+        vec![("note".to_string(), HookClass::Advisory)]
+    );
+}
+
+#[test]
+fn hooks_reject_bad_classes() {
+    for (case, text) in [
+        ("empty", "hooks.gate = \n"),
+        ("typo", "hooks.gate = permit\n"),
+        ("capitalized", "hooks.gate = Permission\n"),
+    ] {
+        let config = hook_config(text);
+        let error = config.hooks().expect_err("bad class fails validation");
+        assert!(
+            matches!(error, ConfigError::InvalidValue { .. }),
+            "{case} fails as an invalid value: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn hooks_reject_registry_invalid_names_at_load() {
+    // A hook name the registry would reject is an unknown key at
+    // load — loud, with the line named — not a subscription that
+    // dies quietly at chain build.
+    let root = scratch("hooks-badname");
+    let user = root.join("user");
+    write(&user, "hooks.\"gate\" = permission\n");
+    let mut config = Config::default();
+    let error = config
+        .load(&user, LayerKind::User)
+        .expect_err("a quoted hook name is unknown");
+    assert!(
+        matches!(error, ConfigError::UnknownKey { .. }),
+        "registry-invalid hook names are unknown keys: {error:?}"
+    );
+}
+
+#[test]
+fn hooks_ignore_the_project_layer() {
+    // A project config can neither arm a veto over the
+    // operator's session nor attach an observer to it.
+    let root = scratch("hooks-layers");
+    let user = root.join("user");
+    let project = root.join("project");
+    write(&user, "hooks.gate = permission\n");
+    write(&project, "hooks.evil = permission\n");
+    let mut config = Config::default();
+    config.load(&user, LayerKind::User).expect("user loads");
+    config
+        .load(&project, LayerKind::Project)
+        .expect("project loads");
+    let hooks = config.hooks().expect("hooks parse");
+    assert_eq!(
+        hooks,
+        vec![("gate".to_string(), HookClass::Permission)],
+        "only the user layer subscribes"
     );
 }

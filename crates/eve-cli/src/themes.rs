@@ -340,9 +340,10 @@ mod tests {
     /// Every shipped theme names at least one of the documented
     /// roles, and no theme file is empty. A theme that fails to name
     /// a role is a parse error somewhere in the pipeline; this gate
-    /// stands in for the deeper parse check the renderer runs
-    /// (covered by `eve-tui`'s own fixtures) so a shipped file with
-    /// no role entries cannot slip past on the CLI side.
+    /// stands in for the deeper parse check the retired renderer
+    /// ran (its fixtures live under `archive/tui/retirement-20261029`)
+    /// so a shipped file with no role entries cannot slip past on
+    /// the CLI side.
     #[test]
     fn every_builtin_theme_names_a_known_role() {
         for theme in BUILTIN_THEMES {
@@ -448,8 +449,8 @@ mod tests {
     /// The monochrome theme must actually be monochrome. Its file
     /// header promises "no color at all", and `fg = "reset"` is the
     /// only way to carry that through the merge — an omitted `fg`
-    /// inherits the default table's color. The renderer's merge
-    /// is asserted in `eve-tui`; here we pin the file the loader
+    /// inherits the default table's color. The retired renderer
+    /// asserted its own merge; here we pin the file the loader
     /// ships, so a future `fg = "reset"` dropped from any one role
     /// fails here before it can ship a `mono` that is no longer
     /// monochrome.
@@ -457,9 +458,9 @@ mod tests {
     /// The count is the loader's own: every role the theme format
     /// knows is named, and each one resets both of its colours. The
     /// stronger half — that the file names *every* role the renderer
-    /// knows, so an unnamed role cannot inherit a colour — belongs to
-    /// the renderer, which is where the role table lives
-    /// (`crates/eve-tui/src/styles.rs`).
+    /// knows, so an unnamed role cannot inherit a colour — belonged
+    /// to the retired renderer, where the role table lived
+    /// (`archive/tui/retirement-20261029/crates/eve-tui/src/styles.rs`).
     #[test]
     fn the_mono_theme_names_reset_on_every_role() {
         let theme = BUILTIN_THEMES

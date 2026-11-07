@@ -425,6 +425,7 @@ fn open_loadout_loop(
         .stage(
             plugin_id,
             vec![Contribution {
+                models: Vec::new(),
                 kind: ContributionKind::Tool,
                 name: "fs/read".to_string(),
             }],

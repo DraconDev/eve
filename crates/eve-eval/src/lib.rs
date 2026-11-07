@@ -582,6 +582,7 @@ fn session_catalog(tools: &[String]) -> Result<ToolCatalog, String> {
     let contributions: Vec<Contribution> = tools
         .iter()
         .map(|name| Contribution {
+            models: Vec::new(),
             kind: ContributionKind::Tool,
             name: name.clone(),
         })

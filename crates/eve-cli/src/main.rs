@@ -12,16 +12,22 @@
 //! and resolving the missing `SessionView::set_mask_input` API the picker
 //! depends on. See `docs/design/pi-terminal-parity.md`.
 
+mod answer;
+mod argv_spec;
 mod branch;
 mod callargs;
 mod cmd;
 mod command_contrib;
 mod complete;
 mod events;
+mod export_html;
+mod export_md;
 mod fanout;
+mod find;
 mod fleet;
 mod goals;
 mod history;
+mod keybindings;
 mod loadout;
 mod mcp;
 mod oauth;
@@ -38,10 +44,34 @@ mod steer;
 mod stop;
 mod summary;
 mod turn;
+mod ui;
 mod worktree;
 
 use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, InvocationSource};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Resolve one path-position token: a leading dash is a flag, never
+/// a path. `--help`/`-h` prints this command's usage line and exits 0;
+/// any other dash token names itself as an unknown flag and falls into
+/// the full usage with exit 2. Before this, `eve chat --help` minted a
+/// `--help` directory; now no dash token can become a path.
+fn argv_path(token: String, command: &str, usage_line: &str) -> PathBuf {
+    argv_flag_check(&token, command, usage_line);
+    PathBuf::from(token)
+}
+
+/// The refusal half of [`argv_path`], for sites that keep the token as
+/// a `String`: exits on a flag, returns on a path.
+fn argv_flag_check(token: &str, command: &str, usage_line: &str) {
+    if token == "--help" || token == "-h" {
+        println!("usage: {usage_line}");
+        std::process::exit(0);
+    }
+    if token.starts_with('-') {
+        eprintln!("eve {command}: unknown flag {token:?}");
+        usage();
+    }
+}
 
 fn usage() -> ! {
     eprintln!("usage: eve [chat [session-root]]");
@@ -49,9 +79,10 @@ fn usage() -> ! {
         "       eve exec [session-root] [--sandbox off|workspace|read-only] [--] <prompt...>"
     );
     eprintln!("       eve usage [session-root]");
+    eprintln!("       eve state [session-root]");
     eprintln!("       eve report [session-root] [--out <file>]");
     eprintln!("       eve fanout <session-root> <workers> <task words...>");
-    eprintln!("       eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b]");
+    eprintln!("       eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b] [--project <repo>]");
     eprintln!(
         "       eve fleet status --dir <dir> [--table] [--follow] [--poll-ms <milliseconds>]"
     );
@@ -98,6 +129,7 @@ fn usage() -> ! {
     eprintln!("       eve cmd --dir <session-root> --session <id> <command>");
     eprintln!("       eve worktree <add|list|merge|remove> [--project <dir>] [--name <name>]");
     eprintln!("       eve queue status [session-root] [--name <queue>] [--json]");
+    eprintln!("       eve completion <bash|zsh|fish>");
     eprintln!("With no subcommand, eve runs the line-oriented prompt loop; `eve chat` is the same");
     eprintln!("loop by name, and `eve exec` runs one pipe-safe one-shot turn.");
     eprintln!("`eve web` is retired; the browser workbench is gone, so the command");
@@ -122,6 +154,25 @@ fn main() {
     match invocation.id {
         CommandId::Version => println!("eve {}", env!("CARGO_PKG_VERSION")),
         CommandId::Help => print!("{}", registry.help()),
+        CommandId::Completion => {
+            let (shell, extra) = (args.next(), args.next());
+            let (Some(shell), None) = (shell, extra) else {
+                usage();
+            };
+            const LINE: &str = "eve completion <bash|zsh|fish>";
+            argv_flag_check(&shell, "completion", LINE);
+            match shell.as_str() {
+                "bash" => print!("{}", argv_spec::render_bash()),
+                "zsh" => print!("{}", argv_spec::render_zsh()),
+                "fish" => print!("{}", argv_spec::render_fish()),
+                _ => {
+                    eprintln!(
+                        "eve completion: unknown shell {shell:?}; expected bash, zsh, or fish"
+                    );
+                    std::process::exit(2);
+                }
+            }
+        }
         CommandId::Web => {
             // `eve web` is retired and the workbench crate is gone
             // (`docs/design/web-retirement.md` step 7). The registry
@@ -140,8 +191,10 @@ fn main() {
             if extra.is_some() {
                 usage();
             }
-            let root = dir.unwrap_or_else(|| ".eve-chat".to_string());
-            let root = Path::new(&root);
+            let root = dir
+                .map(|dir| argv_path(dir, "chat", "eve [chat [session-root]]"))
+                .unwrap_or_else(|| PathBuf::from(".eve-chat"));
+            let root = root.as_path();
             // A bare `eve` is the plain prompt loop on every surface:
             // a terminal, a pipe, a redirect, a script. The loop
             // works with or without a terminal — piped stdin is read
@@ -248,18 +301,38 @@ fn main() {
             if extra.is_some() {
                 usage();
             }
-            run_usage(Path::new(&dir.unwrap_or_else(|| ".eve-chat".to_string())));
+            let dir = dir
+                .map(|dir| argv_path(dir, "usage", "eve usage [session-root]"))
+                .unwrap_or_else(|| PathBuf::from(".eve-chat"));
+            run_usage(&dir);
+        }
+        CommandId::State => {
+            let (dir, extra) = (args.next(), args.next());
+            if extra.is_some() {
+                usage();
+            }
+            let dir = dir
+                .map(|dir| argv_path(dir, "state", "eve state [session-root]"))
+                .unwrap_or_else(|| PathBuf::from(".eve-chat"));
+            run_state(&dir);
         }
         CommandId::Report => {
             let rest: Vec<String> = args.collect();
+            const LINE: &str = "eve report [session-root] [--out <file>]";
             let (dir, out) = match rest.as_slice() {
-                [] => (".eve-chat".to_string(), None),
-                [dir] if dir != "--out" => (dir.clone(), None),
-                [flag, path] if flag == "--out" => (".eve-chat".to_string(), Some(path.clone())),
-                [dir, flag, path] if flag == "--out" => (dir.clone(), Some(path.clone())),
+                [] => (PathBuf::from(".eve-chat"), None),
+                [dir] if dir != "--out" => (argv_path(dir.clone(), "report", LINE), None),
+                [flag, path] if flag == "--out" => {
+                    argv_flag_check(path, "report", LINE);
+                    (PathBuf::from(".eve-chat"), Some(path.clone()))
+                }
+                [dir, flag, path] if flag == "--out" => {
+                    argv_flag_check(path, "report", LINE);
+                    (argv_path(dir.clone(), "report", LINE), Some(path.clone()))
+                }
                 _ => usage(),
             };
-            run_report(Path::new(&dir), out.as_deref());
+            run_report(&dir, out.as_deref());
         }
         CommandId::Models => {
             let rest: Vec<String> = args.collect();
@@ -282,7 +355,14 @@ fn main() {
             let (Some(dir), Some(session), None) = (dir, session, extra) else {
                 usage();
             };
-            replay(Path::new(&dir), &session);
+            replay(
+                &argv_path(
+                    dir,
+                    "replay",
+                    "eve replay <session-segments-dir> <session-id>",
+                ),
+                &session,
+            );
         }
         CommandId::Run => {
             let (flag, dir, session, extra) = (args.next(), args.next(), args.next(), args.next());
@@ -291,14 +371,18 @@ fn main() {
             else {
                 usage();
             };
-            run_headless(Path::new(&dir), session.as_deref(), false);
+            run_headless(
+                &argv_path(dir, "run", "eve run --headless <session-root> [session-id]"),
+                session.as_deref(),
+                false,
+            );
         }
         CommandId::List => {
             let (dir, extra) = (args.next(), args.next());
             let (Some(dir), None) = (dir, extra) else {
                 usage();
             };
-            list(Path::new(&dir));
+            list(&argv_path(dir, "list", "eve list <session-segments-dir>"));
         }
         CommandId::Resume => {
             let (flag, dir, session, extra) = (args.next(), args.next(), args.next(), args.next());
@@ -307,14 +391,22 @@ fn main() {
             else {
                 usage();
             };
-            run_headless(Path::new(&dir), Some(&session), true);
+            run_headless(
+                &argv_path(
+                    dir,
+                    "resume",
+                    "eve resume --headless <session-root> <session-id>",
+                ),
+                Some(&session),
+                true,
+            );
         }
         CommandId::Eval => {
             let (verb, dir, extra) = (args.next(), args.next(), args.next());
             let (Some("run"), Some(dir), None) = (verb.as_deref(), dir, extra) else {
                 usage();
             };
-            run_eval(Path::new(&dir));
+            run_eval(&argv_path(dir, "eval", "eve eval run <fixtures-dir>"));
         }
         CommandId::Mcp => mcp::run(args.collect()),
         CommandId::Share => share::run(args.collect()),
@@ -323,6 +415,8 @@ fn main() {
         CommandId::Events => events::run(args.collect()),
         CommandId::Steer => steer::run(args.collect()),
         CommandId::Cmd => cmd::run(args.collect()),
+        CommandId::Answer => answer::run(args.collect()),
+        CommandId::Ui => ui::run(args.collect()),
         CommandId::Worktree => worktree::run(args.collect()),
         CommandId::Fleet => fleet::run(args.collect()),
         CommandId::Fanout => {
@@ -334,6 +428,7 @@ fn main() {
             run_worker(&rest);
         }
         CommandId::Model
+        | CommandId::Thinking
         | CommandId::Docs
         | CommandId::Policy
         | CommandId::Trust
@@ -342,8 +437,11 @@ fn main() {
         | CommandId::Restore
         | CommandId::Tree
         | CommandId::Fork
+        | CommandId::Clone
+        | CommandId::ForkTo
         | CommandId::Compact
         | CommandId::Diff
+        | CommandId::Find
         | CommandId::Undo
         | CommandId::Loadout
         | CommandId::Tools
@@ -354,11 +452,14 @@ fn main() {
         | CommandId::Copy
         | CommandId::Export
         | CommandId::Import
+        | CommandId::Image
+        | CommandId::Notify
         | CommandId::Reload
         | CommandId::Hotkeys
         | CommandId::Session
         | CommandId::Quit
         | CommandId::Goal
+        | CommandId::Settings
         | CommandId::Cancel => {
             eprintln!(
                 "{}",
@@ -401,7 +502,11 @@ fn run_fanout(args: &[String]) {
     if args.len() < 3 {
         usage();
     }
-    let root = Path::new(&args[0]);
+    let root = argv_path(
+        args[0].clone(),
+        "fanout",
+        "eve fanout <session-root> <workers> <task words...>",
+    );
     let count: usize = match args[1].parse() {
         Ok(count) if count >= 1 => count,
         _ => usage(),
@@ -424,7 +529,7 @@ fn run_fanout(args: &[String]) {
     if task.trim().is_empty() {
         usage();
     }
-    std::fs::create_dir_all(root).unwrap_or_else(|error| {
+    std::fs::create_dir_all(&root).unwrap_or_else(|error| {
         eprintln!("cannot create session root {}: {error}", root.display());
         std::process::exit(1);
     });
@@ -467,7 +572,7 @@ fn run_fanout(args: &[String]) {
         ),
     }
     let report = fanout::run(
-        root,
+        &root,
         &launch,
         &fanout::specs(count, &task),
         &stop,
@@ -706,7 +811,8 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> ! {
         "list" => {
             let root = args
                 .next()
-                .unwrap_or_else(|| ".eve-chat/skills".to_string());
+                .map(|root| argv_path(root, "skills list", "eve skills list [skill-root]"))
+                .unwrap_or_else(|| PathBuf::from(".eve-chat/skills"));
             if args.next().is_some() {
                 usage();
             }
@@ -735,15 +841,18 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> ! {
             std::process::exit(0);
         }
         "install" => {
+            const LINE: &str = "eve skills install <local-dir> [skill-root] [--replace]";
             let Some(source) = args.next() else {
                 usage();
             };
+            let source = argv_path(source, "skills install", LINE);
             let mut root = ".eve-chat/skills".to_string();
             let mut replace = false;
             for argument in args {
                 if argument == "--replace" {
                     replace = true;
                 } else if root == ".eve-chat/skills" {
+                    argv_flag_check(&argument, "skills install", LINE);
                     root = argument;
                 } else {
                     usage();
@@ -802,6 +911,11 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> ! {
                         usage();
                     }
                 } else if root == ".eve-chat/skills" {
+                    argv_flag_check(
+                        &argument,
+                        "skills run",
+                        "eve skills run <skill> <tool> [skill-root] [--params <json>] [--timeout <secs>]",
+                    );
                     root = argument;
                 } else {
                     usage();
@@ -1551,6 +1665,11 @@ fn run_plugin(mut args: impl Iterator<Item = String>) -> ! {
             let (Some(name), Some(dir)) = (name, dir) else {
                 usage();
             };
+            let dir = argv_path(
+                dir,
+                "plugin new",
+                "eve plugin new <name> <dir> [--lang rust|typescript|python]",
+            );
             // Optional trailing `--lang <rust|typescript|python>`;
             // anything else is a usage error, never silently ignored.
             let mut lang = plugin::PluginLang::Rust;
@@ -1571,13 +1690,14 @@ fn run_plugin(mut args: impl Iterator<Item = String>) -> ! {
             match plugin::scaffold_lang(Path::new(&dir), &name, lang) {
                 Ok(written) => {
                     println!(
-                        "scaffolded plugin {name} in {dir} ({} files)",
+                        "scaffolded plugin {name} in {} ({} files)",
+                        dir.display(),
                         written.len()
                     );
                     for path in &written {
                         println!("  {}", path.display());
                     }
-                    println!("next: eve plugin dev {dir}");
+                    println!("next: eve plugin dev {}", dir.display());
                     std::process::exit(0);
                 }
                 Err(error) => {
@@ -1594,6 +1714,8 @@ fn run_plugin(mut args: impl Iterator<Item = String>) -> ! {
             if dir == "--watch" {
                 dir = ".".to_string();
                 watch = true;
+            } else {
+                argv_flag_check(&dir, "plugin dev", "eve plugin dev [dir] [--watch]");
             }
             for argument in args {
                 if argument == "--watch" && !watch {
@@ -1641,6 +1763,9 @@ fn run_plugin(mut args: impl Iterator<Item = String>) -> ! {
             let (Some(binary), Some(frames_file)) = (binary, frames_file) else {
                 usage();
             };
+            const LINE: &str = "eve plugin trace <binary> <frames-file> [--timeout <secs>]";
+            let binary = argv_path(binary, "plugin trace", LINE);
+            let frames_file = argv_path(frames_file, "plugin trace", LINE);
             let mut timeout_secs: u64 = 10;
             let mut rest = args;
             if let Some(flag) = rest.next() {
@@ -1659,7 +1784,7 @@ fn run_plugin(mut args: impl Iterator<Item = String>) -> ! {
                 usage();
             }
             let text = std::fs::read_to_string(&frames_file).unwrap_or_else(|error| {
-                eprintln!("trace: cannot read {frames_file}: {error}");
+                eprintln!("trace: cannot read {}: {error}", frames_file.display());
                 std::process::exit(1);
             });
             let frames: Vec<String> = text.lines().map(str::to_string).collect();
@@ -1822,6 +1947,7 @@ fn run_headless(root: &Path, session: Option<&str>, require_history: bool) {
         .stage(
             plugin_id,
             vec![Contribution {
+                models: Vec::new(),
                 kind: ContributionKind::Tool,
                 name: "tool/read".to_string(),
             }],
@@ -2157,6 +2283,14 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
         .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
     let mut names = eve_config::credentials::list_providers(&entries);
     names.extend(eve_config::credentials::env_providers());
+    // Keyless endpoints are discoverable too, but only for the
+    // providers that connect without a key: a bare base URL for a
+    // keyed provider authenticates nothing and stays invisible.
+    names.extend(
+        eve_config::credentials::keyless_providers(&entries)
+            .into_iter()
+            .filter(|name| eve_provider::key_optional(name)),
+    );
     names.sort();
     names.dedup();
     let mut ready = Vec::new();
@@ -2429,7 +2563,34 @@ fn run_login(provider: &str, base_url: Option<&str>) {
             std::process::exit(1);
         }
         LoginOutcome::ConnectKeyless => {
-            println!("{provider} connects with no stored key");
+            // Keyless still persists the endpoint: a connect that
+            // stores nothing is undiscoverable, and every later
+            // command would fail asking for a login that already
+            // happened. Bare login stores the default endpoint, so
+            // the entry exists to discover.
+            let endpoint = match base_url {
+                Some(url) => url.to_string(),
+                None => match eve_provider::default_base_url(provider) {
+                    Some(default) => default.to_string(),
+                    None => {
+                        eprintln!(
+                            "no default endpoint for {provider} — pass a base URL: `eve login {provider} <base-url>`"
+                        );
+                        std::process::exit(1);
+                    }
+                },
+            };
+            let path = eve_config::credentials::default_path().unwrap_or_else(|error| {
+                eprintln!("credentials path: {error}");
+                std::process::exit(1);
+            });
+            eve_config::credentials::store_keyless(&path, provider, &endpoint).unwrap_or_else(
+                |error| {
+                    eprintln!("login failed: {error}");
+                    std::process::exit(1);
+                },
+            );
+            println!("{provider} connects with no stored key (endpoint {endpoint})");
             return;
         }
         LoginOutcome::StoreKey(key) => key,
@@ -2604,6 +2765,29 @@ fn resolve_live(
                 eve_config::credentials::load_file(path).map_err(|error| error.to_string())?;
             eve_config::credentials::resolve(&fresh, name).map_err(|error| error.to_string())
         }
+        // No key and no grant, but a keyless endpoint: local
+        // servers connect with nothing but the URL. Keyed
+        // providers never land here — `key_optional` gates the
+        // fallback, so a base URL alone cannot authenticate them.
+        Err(error @ eve_config::credentials::CredentialsError::UnknownProvider { .. })
+            if eve_provider::key_optional(name) =>
+        {
+            match (
+                eve_config::credentials::normalize_provider(name),
+                eve_config::credentials::keyless_base_url(entries, name),
+            ) {
+                (Some(provider), Some(base_url)) => {
+                    Ok(eve_config::credentials::ProviderCredentials {
+                        provider,
+                        api_key: String::new(),
+                        base_url,
+                        from_env: false,
+                        auth: eve_config::credentials::AuthSource::Keyless,
+                    })
+                }
+                _ => Err(error.to_string()),
+            }
+        }
         other => other.map_err(|error| error.to_string()),
     }
 }
@@ -2668,14 +2852,12 @@ fn check_one(
     } else {
         creds.base_url.trim().to_string()
     };
-    let source = match (
-        creds.auth == eve_config::credentials::AuthSource::OAuth,
-        creds.from_env,
-    ) {
-        (false, true) => "api key from env",
-        (false, false) => "api key from file",
-        (true, true) => "oauth token from env",
-        (true, false) => "oauth token from file",
+    let source = match (&creds.auth, creds.from_env) {
+        (eve_config::credentials::AuthSource::ApiKey, true) => "api key from env",
+        (eve_config::credentials::AuthSource::ApiKey, false) => "api key from file",
+        (eve_config::credentials::AuthSource::OAuth, true) => "oauth token from env",
+        (eve_config::credentials::AuthSource::OAuth, false) => "oauth token from file",
+        (eve_config::credentials::AuthSource::Keyless, _) => "no key (local endpoint)",
     };
     let mut config = eve_provider::ProviderConfig::new(&url, &creds.api_key, "auth-check");
     config.connect_timeout = std::time::Duration::from_secs(5);
@@ -3133,6 +3315,13 @@ pub(crate) struct UsageLedger {
     pub prompt: u64,
     pub completion: u64,
     pub total: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// The last record's context: fresh prompt plus cache, the size
+    /// the model was handed most recently. A reading, not a sum —
+    /// the context grows with the conversation rather than
+    /// accumulating. Zero when the journal holds no usage.
+    pub context_used: u64,
     pub cost_micro: u64,
     pub priced_turns: u64,
     pub unpriced: u64,
@@ -3158,6 +3347,9 @@ pub(crate) fn summarize_usage(root: &Path) -> Result<UsageLedger, String> {
         prompt: 0,
         completion: 0,
         total: 0,
+        cache_read: 0,
+        cache_write: 0,
+        context_used: 0,
         cost_micro: 0,
         priced_turns: 0,
         unpriced: 0,
@@ -3181,6 +3373,14 @@ pub(crate) fn summarize_usage(root: &Path) -> Result<UsageLedger, String> {
                 ledger.prompt = ledger.prompt.saturating_add(billed.prompt_tokens);
                 ledger.completion = ledger.completion.saturating_add(billed.completion_tokens);
                 ledger.total = ledger.total.saturating_add(billed.total_tokens);
+                ledger.cache_read = ledger.cache_read.saturating_add(billed.cache_read_tokens);
+                ledger.cache_write = ledger.cache_write.saturating_add(billed.cache_write_tokens);
+                // The replay runs oldest-first, so the last record
+                // wins: the context is a reading, not a sum.
+                ledger.context_used = billed
+                    .prompt_tokens
+                    .saturating_add(billed.cache_read_tokens)
+                    .saturating_add(billed.cache_write_tokens);
                 ledger.latency_ms = ledger.latency_ms.saturating_add(billed.latency_ms);
                 ledger.attempts = ledger.attempts.saturating_add(u64::from(billed.attempts));
                 ledger.pricing_version = ledger.pricing_version.max(billed.pricing_version);
@@ -3191,7 +3391,15 @@ pub(crate) fn summarize_usage(root: &Path) -> Result<UsageLedger, String> {
                     }
                     None => ledger.unpriced += 1,
                 }
-                let entry = ledger.by_model.entry(billed.model).or_insert((0, 0));
+                // A routed call groups under its landing with the
+                // selection beside it: same physical pair via two
+                // virtuals is two rows, because the routes chose
+                // them for different reasons.
+                let key = match &billed.via {
+                    Some(selection) => format!("{} (via {selection})", billed.model),
+                    None => billed.model,
+                };
+                let entry = ledger.by_model.entry(key).or_insert((0, 0));
                 entry.0 += 1;
                 entry.1 = entry.1.saturating_add(billed.total_tokens);
             }
@@ -3211,6 +3419,8 @@ fn run_usage(root: &Path) {
     });
     println!("billed turns: {}", ledger.turns);
     println!("prompt tokens: {}", ledger.prompt);
+    println!("cache read tokens: {}", ledger.cache_read);
+    println!("cache write tokens: {}", ledger.cache_write);
     println!("completion tokens: {}", ledger.completion);
     println!("total tokens: {}", ledger.total);
     println!(
@@ -3226,6 +3436,46 @@ fn run_usage(root: &Path) {
     }
     if ledger.skipped > 0 {
         println!("skipped corrupt usage records: {}", ledger.skipped);
+    }
+}
+
+/// `eve state [session-root]`: the supervisor's snapshot — which
+/// session, which recalled pair, what spend, how full the context
+/// is. Reads settled facts without joining the session, so a
+/// supervisor polls it the way it polls `eve events`. Deliberately
+/// silent about the thinking level (session memory, unjournaled)
+/// and liveness (no file answers "streaming").
+fn run_state(root: &Path) {
+    let ledger = summarize_usage(root).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+    println!("session: {}", session::live_session_id(root).as_str());
+    let pair = session::recall_model(root);
+    match &pair {
+        Some((provider, model)) => println!("live: {provider}/{model}"),
+        None => println!("live: none"),
+    }
+    println!("billed turns: {}", ledger.turns);
+    println!("prompt tokens: {}", ledger.prompt);
+    println!("cache read tokens: {}", ledger.cache_read);
+    println!("cache write tokens: {}", ledger.cache_write);
+    println!("completion tokens: {}", ledger.completion);
+    println!("total tokens: {}", ledger.total);
+    println!(
+        "estimated cost: ${:.6}",
+        ledger.cost_micro as f64 / 1_000_000.0
+    );
+    // The context fill against the recalled pair's window. No pair
+    // or no window prints nothing rather than a percentage against
+    // nothing — the tenths arithmetic matches `/usage` exactly.
+    if let Some((provider, model)) = pair.as_ref() {
+        if let Some(window) = session::model_context_window(provider, model).filter(|w| *w > 0) {
+            println!(
+                "{}",
+                session::format_context_fill(ledger.context_used, window)
+            );
+        }
     }
 }
 
@@ -3311,7 +3561,64 @@ fn deliver_report_text(
 /// catalog. Registry URLs serve from a fresh cache without
 /// network (TTL, `EVE_CATALOG_TTL_SECS`); `--refresh` forces the
 /// pull. Vendor endpoints always call live.
+///
+/// A contributed provider's declared catalog: the plugin name and
+/// its manifest-ordered model ids, or `None` when no enabled plugin
+/// contributes `provider`. Pure over runtime manifests: the
+/// unit-testable seam under `eve models`.
+fn contributed_models_from_runtimes(
+    runtimes: &[eve_install::RuntimePlugin],
+    provider: &str,
+) -> Option<(String, Vec<String>)> {
+    let wanted = eve_config::credentials::normalize_provider(provider);
+    runtimes.iter().find_map(|runtime| {
+        runtime.abi.contributions.iter().find_map(|contribution| {
+            if contribution.kind != eve_plugin_api::registry::ContributionKind::Provider {
+                return None;
+            }
+            let declared = eve_config::credentials::normalize_provider(&contribution.name);
+            if declared.as_deref() == wanted.as_deref() {
+                Some((runtime.name.clone(), contribution.models.clone()))
+            } else {
+                None
+            }
+        })
+    })
+}
+
+/// The enabled local plugins' answer for `provider`, read through
+/// an inspector that never creates, locks, or writes — inert
+/// discovery even against a missing store.
+fn contributed_models(provider: &str) -> Option<(String, Vec<String>)> {
+    let config =
+        crate::loadout::load_local_plugin_config(&eve_config::default_config_path()).ok()??;
+    let inspector = eve_install::PluginInspector::new(&config.dir);
+    let runtimes = inspector.enabled_runtime(&config.allow).ok()?;
+    contributed_models_from_runtimes(&runtimes, provider)
+}
+
 fn run_models(provider: &str, force_refresh: bool) {
+    // A contributed provider's models come from its manifest, not a
+    // fetch: no credential, no endpoint, no cache write. A refresh
+    // flag is meaningless against a static manifest and reads the
+    // same rows.
+    if let Some((plugin, models)) = contributed_models(provider) {
+        if models.is_empty() {
+            eprintln!(
+                "{provider} is contributed by plugin {plugin} and declares no models \
+                 (the model id stays operator-typed)"
+            );
+        } else {
+            for id in &models {
+                println!("{id}");
+            }
+            eprintln!(
+                "{} model(s) contributed by plugin {plugin} (static manifest; no fetch, no cache)",
+                models.len()
+            );
+        }
+        std::process::exit(0);
+    }
     let path = eve_config::credentials::default_path().unwrap_or_else(|error| {
         eprintln!("credentials path: {error}");
         std::process::exit(1);
@@ -3386,7 +3693,7 @@ mod login_tests {
 
     #[test]
     fn empty_paste_connects_keyless_and_refuses_keyed() {
-        for provider in ["ollama", "lmstudio", "loopback"] {
+        for provider in ["ollama", "lmstudio", "loopback", "llamacpp"] {
             assert_eq!(
                 login_key_action(provider, ""),
                 LoginKeyAction::ConnectKeyless,
@@ -3676,5 +3983,87 @@ mod registry_tests {
         assert!(error.contains("partially unavailable"), "{error}");
         assert!(error.contains("ready provider: ready"), "{error}");
         assert!(error.contains("stale: no cached model"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod contributed_models_tests {
+    use super::contributed_models_from_runtimes;
+
+    fn runtime(
+        name: &str,
+        contributions: Vec<eve_plugin_api::registry::Contribution>,
+    ) -> eve_install::RuntimePlugin {
+        eve_install::RuntimePlugin {
+            name: name.to_string(),
+            version: "0.1.0".to_string(),
+            root: std::path::PathBuf::from("/nonexistent"),
+            entry: std::path::PathBuf::from("/nonexistent/bin/plugin"),
+            args: Vec::new(),
+            abi: eve_install::AbiDescriptor {
+                protocol: "v0".to_string(),
+                contributions,
+                tools: Vec::new(),
+                args: Vec::new(),
+            },
+        }
+    }
+
+    fn provider(name: &str, models: &[&str]) -> eve_plugin_api::registry::Contribution {
+        eve_plugin_api::registry::Contribution {
+            kind: eve_plugin_api::registry::ContributionKind::Provider,
+            name: name.to_string(),
+            models: models.iter().map(|model| model.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn contributed_models_resolve_by_normalized_provider_name() {
+        let runtimes = vec![
+            runtime("other", vec![provider("other-ai", &["om"])]),
+            runtime(
+                "fixture",
+                vec![
+                    eve_plugin_api::registry::Contribution {
+                        kind: eve_plugin_api::registry::ContributionKind::Tool,
+                        name: "fixture/read".to_string(),
+                        models: Vec::new(),
+                    },
+                    provider("fixture-provider", &["fm-a", "fm-b"]),
+                ],
+            ),
+        ];
+        // Both spellings reach the dashed provider; tool
+        // contributions never answer a provider query.
+        for query in ["fixture-provider", "fixture_provider"] {
+            assert_eq!(
+                contributed_models_from_runtimes(&runtimes, query),
+                Some((
+                    "fixture".to_string(),
+                    vec!["fm-a".to_string(), "fm-b".to_string()]
+                )),
+                "{query} resolves to the declared catalog"
+            );
+        }
+        assert_eq!(
+            contributed_models_from_runtimes(&runtimes, "fixture/read"),
+            None,
+            "a tool contribution is not a provider"
+        );
+        assert_eq!(
+            contributed_models_from_runtimes(&runtimes, "nope"),
+            None,
+            "an unknown provider is not contributed"
+        );
+    }
+
+    #[test]
+    fn an_undeclared_catalog_is_some_with_no_models() {
+        let runtimes = vec![runtime("bare", vec![provider("bare-ai", &[])])];
+        assert_eq!(
+            contributed_models_from_runtimes(&runtimes, "bare-ai"),
+            Some(("bare".to_string(), Vec::new())),
+            "contributed-but-undeclared still answers, with no models"
+        );
     }
 }

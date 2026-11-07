@@ -172,15 +172,18 @@ guesses that a dead fan-out's worker is still working.
   session still always quits, the same way it does in every other
   state — it is the operator's emergency stop and the surface
   must never trap it.)
-- **Stamped depth, no budget carving, no streaming.** A worker cannot
+- **Stamped depth, carved budgets, no streaming.** A worker cannot
   spawn (it refuses session-command briefs, and its approval catalog is not
   staged). The depth the parent stamps on a child is in the `Spawned`
   record in the parent's journal and the `ChildStarted` record the
   parent writes into the child session's handoff journal before the
   child starts; the child reads it from there, not from a variable in
   its own environment, so the cap is parent-enforced. A child's spend
-  is not carved from a parent quota; and results arrive at
-  termination only. These remain the follow-up extensions in
+  is carved from the parent quota when the fan-out configures one
+  (`FanoutConfig::parent_budget`: reserve up front, reconcile actuals
+  at settle, charge the dead in full — see
+  [`orchestration-v0.md`](orchestration-v0.md)); and results arrive at
+  termination only. Streaming remains the follow-up extension in
   [`orchestration-v0.md`](orchestration-v0.md).
 - **The projection reads the journal, never the report.** The projection
   (formerly the workbench's worker view; see

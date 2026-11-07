@@ -77,11 +77,20 @@ stamped counter rather than by the absence of one:
   child's spend is reported on termination and reconciled to the
   parent ledger; a child that dies unreconciled is charged in full
   (fail-closed accounting — death never mints budget).
-  **Partly shipped:** each worker runs under a per-handoff
+  **Shipped:** each worker runs under a per-handoff
   `HandoffBudget` (input, output, turns, tools, events) the coordinator
-  enforces, and a breach settles as `failed`. Carving that budget out of
-  a *parent* quota and reconciling the child's spend back to it is not
-  implemented.
+  enforces, and a breach settles as `failed`. A fan-out with
+  `FanoutConfig::parent_budget` carves those budgets out of the parent
+  aggregate: the batch total reserves up front (an over-budget batch is
+  refused before anything is journaled), each settle reconciles the
+  worker's measured spend, and a worker that dies unreconciled is
+  charged its full reservation. The remainder rides the report
+  (`FanoutReport::parent_remaining`); the journal carries the same
+  arithmetic's inputs (`Spawned` budgets, `ChildCompleted` actuals) so
+  a host replays it after a crash
+  (`parent_quota_drops_by_the_childs_measured_spend`,
+  `parent_quota_refuses_a_batch_that_does_not_fit`,
+  `parent_quota_charges_a_dead_worker_in_full`).
 
 ## Follow-up supervision extension: cancellation
 

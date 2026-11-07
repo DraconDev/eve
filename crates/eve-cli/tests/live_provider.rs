@@ -42,8 +42,10 @@ fn one_live_openai_compatible_request() {
             content: "Reply with exactly: eve-live-smoke".to_string(),
             tool_call_id: None,
             tool_calls: Vec::new(),
+            images: Vec::new(),
         }],
         tools: Vec::new(),
+        thinking: eve_provider::ThinkingLevel::Off,
     };
     let mut text = String::new();
     let mut requests = 0_u32;

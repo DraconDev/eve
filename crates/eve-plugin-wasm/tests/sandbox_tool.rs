@@ -53,6 +53,7 @@ fn catalog(methods: &[&str]) -> ToolCatalog {
     let contributions: Vec<Contribution> = methods
         .iter()
         .map(|m| Contribution {
+            models: Vec::new(),
             kind: ContributionKind::Tool,
             name: mapped_name("fx", m),
         })

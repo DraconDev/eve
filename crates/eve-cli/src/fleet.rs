@@ -68,7 +68,7 @@ const MIN_POLL_MS: u64 = 1;
 /// The ceiling: past a minute the viewport is a poll, not a follow.
 const MAX_POLL_MS: u64 = 60_000;
 
-const USAGE: &str = "usage: eve fleet run --dir <dir> [--sessions N] [--concurrency C] [--turns M] [--tools a,b] | eve fleet status --dir <dir> [--table] [--follow] [--poll-ms <milliseconds>] | eve fleet promote --dir <dir> <session>";
+const USAGE: &str = "usage: eve fleet run --dir <dir> [--sessions N] [--concurrency C] [--turns M] [--tools a,b] [--project <repo>] | eve fleet status --dir <dir> [--table] [--follow] [--poll-ms <milliseconds>] | eve fleet promote --dir <dir> <session>";
 
 /// What one invocation of `eve fleet` is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +106,9 @@ pub(crate) struct Plan {
     pub(crate) turns: u32,
     /// Fixture tool names every session commits (`run` only).
     pub(crate) tools: Vec<String>,
+    /// The repository the fleet cultivates (`run` only): each session
+    /// works on its own worktree and merges back when it finishes.
+    pub(crate) project: Option<PathBuf>,
     /// Render the aligned viewport rather than the key/value rows
     /// (`status` only).
     pub(crate) table: bool,
@@ -134,6 +137,7 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
     let mut concurrency = DEFAULT_CONCURRENCY;
     let mut turns = DEFAULT_TURNS;
     let mut tools: Option<Vec<String>> = None;
+    let mut project: Option<PathBuf> = None;
     let mut table = false;
     let mut follow = false;
     let mut poll_ms: Option<u64> = None;
@@ -256,6 +260,19 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
                 }
                 tools = Some(parsed);
             }
+            "--project" => {
+                if verb != Verb::Run {
+                    return Err(format!("--project does not apply to status; {USAGE}"));
+                }
+                index += 1;
+                let Some(repo) = args.get(index) else {
+                    return Err(format!("--project needs a directory; {USAGE}"));
+                };
+                if project.is_some() {
+                    return Err(format!("--project given twice; {USAGE}"));
+                }
+                project = Some(PathBuf::from(repo));
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown fleet option {other:?}; {USAGE}"));
             }
@@ -290,6 +307,7 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
         concurrency,
         turns,
         tools: tools.unwrap_or_else(|| vec![DEFAULT_TOOL.to_string()]),
+        project,
         table,
         follow,
         poll_ms: poll_ms.unwrap_or(DEFAULT_POLL_MS),
@@ -682,6 +700,7 @@ fn run_fleet(plan: &Plan) -> i32 {
         scripts: (0..plan.sessions)
             .map(|_| smoke_script(&plan.tools))
             .collect(),
+        project: plan.project.clone(),
     };
     let (handle, mut observer) = match eve_fleet::spawn(&plan.dir, &spec) {
         Ok(fleet) => fleet,
@@ -950,6 +969,26 @@ mod tests {
         assert!(plan(&args(&["run"])).is_err());
         assert!(plan(&args(&["status"])).is_err());
         assert!(plan(&args(&["run", "--dir", "f", "--dir", "g"])).is_err());
+    }
+
+    #[test]
+    fn plan_takes_a_project_only_for_run() {
+        let parsed = plan(&args(&["run", "--dir", "f", "--project", "r"])).expect("parses");
+        assert_eq!(parsed.project, Some(PathBuf::from("r")));
+        assert!(plan(&args(&["status", "--dir", "f", "--project", "r"])).is_err());
+        assert!(plan(&args(&[
+            "run",
+            "--dir",
+            "f",
+            "--project",
+            "r",
+            "--project",
+            "s"
+        ]))
+        .is_err());
+        assert!(plan(&args(&["run", "--dir", "f", "--project"])).is_err());
+        let plain = plan(&args(&["run", "--dir", "f"])).expect("parses");
+        assert_eq!(plain.project, None);
     }
 
     #[test]

@@ -17,6 +17,7 @@ fn tool(name: &str) -> Contribution {
     Contribution {
         kind: ContributionKind::Tool,
         name: name.to_string(),
+        models: Vec::new(),
     }
 }
 
@@ -24,6 +25,7 @@ fn provider(name: &str) -> Contribution {
     Contribution {
         kind: ContributionKind::Provider,
         name: name.to_string(),
+        models: Vec::new(),
     }
 }
 
@@ -31,6 +33,7 @@ fn hook(name: &str) -> Contribution {
     Contribution {
         kind: ContributionKind::Hook(HookClass::Permission),
         name: name.to_string(),
+        models: Vec::new(),
     }
 }
 
@@ -508,6 +511,7 @@ fn manifest_shape_refused_before_any_activation() {
                 vec![Contribution {
                     kind: ContributionKind::Tool,
                     name: bad.to_string(),
+                    models: Vec::new(),
                 }],
             )
             .unwrap_err();
@@ -629,4 +633,46 @@ fn double_activation_is_refused_without_orphans() {
         .activate(staged, vec![succeeding("t2", &log)])
         .unwrap();
     assert_eq!(registry.tool_owner("t2"), Some(&plugin("p-r")));
+}
+
+#[test]
+fn provider_models_come_from_the_contribution() {
+    // A provider contribution carries its static model catalog: the
+    // picker and `eve models` read it without spawning the plugin.
+    // Models leave with the plugin on unregister — no ghosts.
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut registry = Registry::new();
+    let staged = registry
+        .stage(
+            plugin("p-a"),
+            vec![
+                Contribution {
+                    kind: ContributionKind::Provider,
+                    name: "fixture".to_string(),
+                    models: vec!["m1".to_string(), "m2".to_string()],
+                },
+                provider("bare"),
+            ],
+        )
+        .unwrap();
+    registry
+        .activate(
+            staged,
+            vec![succeeding("fixture", &log), succeeding("bare", &log)],
+        )
+        .unwrap();
+    assert_eq!(registry.provider_models("fixture"), vec!["m1", "m2"]);
+    assert!(
+        registry.provider_models("bare").is_empty(),
+        "no declared models is an empty catalog, never an error"
+    );
+    assert!(
+        registry.provider_models("nope").is_empty(),
+        "an unknown provider has no models"
+    );
+    registry.unregister(&plugin("p-a")).unwrap();
+    assert!(
+        registry.provider_models("fixture").is_empty(),
+        "unregister drops the models with the plugin"
+    );
 }

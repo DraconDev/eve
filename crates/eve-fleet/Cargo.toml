@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 eve-core = { path = "../eve-core" }
+eve-fs = { path = "../eve-fs" }
+eve-git = { path = "../eve-git" }
 eve-loop = { path = "../eve-loop" }
 eve-plugin-api = { path = "../eve-plugin-api" }
 

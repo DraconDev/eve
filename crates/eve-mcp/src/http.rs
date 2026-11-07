@@ -710,9 +710,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\n{}€: yes\r\nmcp-session-id: abc",
             "a".repeat(13)
         );
-        let is_sse = conn
-            .read_head_fields("s", &head)
-            .expect("the head parses");
+        let is_sse = conn.read_head_fields("s", &head).expect("the head parses");
         assert!(!is_sse);
         assert_eq!(conn.session_id.as_deref(), Some("abc"));
     }

@@ -24,6 +24,7 @@ fn spec(sessions: usize, tools: &[&str], tool: &str) -> FleetSpec {
         turns_each: 8,
         tools: tools.iter().map(|name| name.to_string()).collect(),
         scripts: (0..sessions).map(|_| work_script(tool)).collect(),
+        project: None,
     }
 }
 
@@ -91,6 +92,7 @@ fn fleet_refuses_out_of_bound_session_counts() {
         turns_each: 8,
         tools: tools.clone(),
         scripts: vec![script.clone()],
+        project: None,
     };
     assert!(spawn(&dir, &zero).is_err(), "zero sessions refused");
     let huge = FleetSpec {
@@ -99,6 +101,7 @@ fn fleet_refuses_out_of_bound_session_counts() {
         turns_each: 8,
         tools: tools.clone(),
         scripts: vec![script.clone()],
+        project: None,
     };
     assert!(spawn(&dir, &huge).is_err(), "65 sessions refused");
     // The pool has its own bounds: a fleet with no workers never runs,
@@ -110,6 +113,7 @@ fn fleet_refuses_out_of_bound_session_counts() {
         turns_each: 8,
         tools: tools.clone(),
         scripts: vec![script.clone(), script.clone()],
+        project: None,
     };
     assert!(
         spawn(&dir, &no_workers).is_err(),
@@ -121,6 +125,7 @@ fn fleet_refuses_out_of_bound_session_counts() {
         turns_each: 8,
         tools,
         scripts: vec![script.clone(), script.clone()],
+        project: None,
     };
     assert!(
         spawn(&dir, &wide_pool).is_err(),
@@ -203,6 +208,7 @@ fn a_worker_whose_call_waited_for_a_human_reads_waiting_for_a_human() {
         turns_each: 8,
         tools: vec!["fleet/exec".to_string()],
         scripts,
+        project: None,
     };
     let (handle, mut observer) = spawn(&dir, &spec).expect("spawn");
     handle.join();
@@ -246,6 +252,7 @@ fn a_worker_that_ran_out_of_turns_reads_verifying() {
         turns_each: 2,
         tools: vec!["fleet/echo".to_string()],
         scripts,
+        project: None,
     };
     let (handle, mut observer) = spawn(&dir, &spec).expect("spawn");
     handle.join();
@@ -317,6 +324,13 @@ fn a_fleet_whose_briefs_do_not_match_its_workers_is_refused() {
 /// that have not had their turn are **queued** — a state of their
 /// own, not a failure and not a run. Every session is a row from the
 /// first moment, and the row says which of the three it is.
+///
+/// The first poll below cannot assert an all-`Queued` table: worker
+/// threads start reporting the moment `spawn` returns, so that table
+/// exists only in the scheduling window before the first worker
+/// reports, and under load the observer lands after it. What the
+/// product guarantees — a row per session from the start, never a
+/// failure, no counts on a queued row — is what the poll asserts.
 #[test]
 fn every_session_is_a_row_from_the_start_and_a_queued_one_is_not_a_failure() {
     let dir = scratch("queued");
@@ -329,18 +343,20 @@ fn every_session_is_a_row_from_the_start_and_a_queued_one_is_not_a_failure() {
     assert_eq!(
         queued.len(),
         4,
-        "every session is a row before any worker starts: {queued:?}"
+        "every session is a row from the start: {queued:?}"
     );
     for report in &queued {
-        assert_eq!(
+        assert_ne!(
             report.state(),
-            eve_fleet::WorkerState::Queued,
-            "a brief with no worker is queued: {report:?}"
+            eve_fleet::WorkerState::Failed,
+            "a brief that has not run is never a failure: {report:?}"
         );
-        assert!(
-            !report.counts_known(),
-            "and it has no counts to report: {report:?}"
-        );
+        if report.state() == eve_fleet::WorkerState::Queued {
+            assert!(
+                !report.counts_known(),
+                "and a queued brief has no counts to report: {report:?}"
+            );
+        }
     }
     handle.join();
     let finished = observer.poll();
@@ -394,4 +410,156 @@ fn the_pool_bounds_the_workers_that_run_at_once() {
         "the pool bounds the running workers: {widest} were running at once"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Locates a git binary through `PATH`: the worktree side takes an
+/// absolute argv and never searches, so the harness resolves it the
+/// way the supervisor does.
+fn git_binary() -> std::path::PathBuf {
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let candidate = dir.join("git");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("no git on PATH for fixtures");
+}
+
+fn git(repo: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new(git_binary())
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", repo.join("no-such-global-config"))
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {args:?} succeeds in {repo:?}");
+}
+
+/// A repository with one commit for a fleet to cultivate: the base
+/// the workers' branches fork from and merge back into.
+fn seed_repo(dir: &std::path::Path) -> std::path::PathBuf {
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    git(&repo, &["init", "-b", "main"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=eve-test",
+            "-c",
+            "user.email=test@localhost",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    );
+    repo
+}
+
+/// Real pool workers each run on their own `eve/<name>` tree: three
+/// sessions over a pool of two, each writing its own file through
+/// `fs/write`, and every finished branch merged back — the base holds
+/// all three files, the branches exist, and each branch's own commit
+/// touches only its own file.
+#[test]
+fn fleet_workers_cultivate_their_own_trees_and_merge_back() {
+    let dir = scratch("worktrees");
+    let repo = seed_repo(&dir);
+    let sessions = 3;
+    let scripts: Vec<Vec<ScriptEvent>> = (0..sessions)
+        .map(|index| {
+            let args =
+                format!("{{\"path\": \"worker-{index}.txt\", \"content\": \"from s-{index}\\n\"}}");
+            vec![
+                ScriptEvent::Text(format!("worker {index} check-in")),
+                ScriptEvent::ToolCall {
+                    id: format!("call-{index}"),
+                    name: "fs/write".to_string(),
+                    args: args.into_bytes(),
+                },
+                ScriptEvent::TurnEnd,
+                ScriptEvent::RunEnd,
+            ]
+        })
+        .collect();
+    let spec = FleetSpec {
+        sessions,
+        concurrency: 2,
+        turns_each: 8,
+        tools: vec!["fs/write".to_string()],
+        scripts,
+        project: Some(repo.clone()),
+    };
+    let fleet_dir = dir.join("fleet");
+    let (handle, mut observer) = spawn(&fleet_dir, &spec).expect("spawn");
+    handle.join();
+    let mut reports = observer.poll();
+    reports.sort_by(|a, b| a.session.cmp(&b.session));
+    assert_eq!(reports.len(), sessions, "one report per session");
+    for (index, report) in reports.iter().enumerate() {
+        assert_eq!(report.session, format!("s-{index}"));
+        assert!(report.opened, "session {index} opened: {report:?}");
+        assert_eq!(report.error, None, "session {index} clean: {report:?}");
+        assert_eq!(report.outcome, Some(RunOutcome::Completed));
+        assert_eq!(
+            report.calls_settled, 1,
+            "session {index} wrote its file: {report:?}"
+        );
+    }
+    // Every finished branch merged back: the base holds all three files.
+    for index in 0..sessions {
+        let path = repo.join(format!("worker-{index}.txt"));
+        let content = std::fs::read_to_string(&path)
+            .unwrap_or_else(|_| panic!("worker {index}'s file merged to the base"));
+        assert_eq!(content, format!("from s-{index}\n"));
+    }
+    // The branches exist under the namespace, one per worker.
+    for index in 0..sessions {
+        let status = std::process::Command::new(git_binary())
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "--verify", &format!("eve/s-{index}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "branch eve/s-{index} exists");
+    }
+    // Each branch's own commit touches only its own file: a tree
+    // forked after an earlier landing inherits that work from a main
+    // that moved, but the worker authored exactly its own file — the
+    // trees isolate uncommitted work, not merged history.
+    for index in 0..sessions {
+        let out = std::process::Command::new(git_binary())
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "show",
+                "--name-only",
+                "--format=",
+                &format!("eve/s-{index}"),
+            ])
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git show reads eve/s-{index}");
+        let files: Vec<&str> = std::str::from_utf8(&out.stdout)
+            .expect("filenames are UTF-8")
+            .lines()
+            .collect();
+        assert_eq!(
+            files,
+            [format!("worker-{index}.txt")],
+            "eve/s-{index} authored only its own file"
+        );
+    }
+    let stem = repo.file_name().expect("repo name").to_string_lossy();
+    let trees = repo
+        .parent()
+        .expect("repo parent")
+        .join(format!("{stem}-worktrees"));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&trees).ok();
 }

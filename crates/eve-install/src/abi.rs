@@ -171,7 +171,8 @@ fn descriptor(name: &str, value: &JVal) -> Result<ToolDescriptor, InstallError> 
 /// ```json
 /// "abi": {
 ///   "protocol": "v0",
-///   "contributions": [{"kind":"tool", "name":"example/read"}],
+///   "contributions": [{"kind":"tool", "name":"example/read"},
+///     {"kind":"provider", "name":"example-ai", "models":["m1", "m2"]}],
 ///   "tools": [{"name":"example/read", "description":"...", "params": {
 ///     "required":[{"name":"path", "kind":"string"}], "optional":[]}}],
 ///   "args": []
@@ -212,9 +213,45 @@ pub fn parse(name: &str, value: &JVal) -> Result<super::AbiDescriptor, InstallEr
                 format!("duplicate ABI contribution {contribution_name:?}"),
             ));
         }
+        // A provider contribution may declare its static model
+        // catalog: the ids the plugin answers for. Absent means
+        // undeclared — the model id stays operator-typed — while a
+        // present-but-empty or duplicate-carrying list is an author
+        // error, loud now rather than a confusing picker later.
+        let models = match item.get("models") {
+            None => Vec::new(),
+            Some(JVal::Arr(entries)) => {
+                if kind != ContributionKind::Provider {
+                    return Err(bad(name, "abi.models is only for provider contributions"));
+                }
+                if entries.is_empty() || entries.len() > MAX_ABI_ITEMS {
+                    return Err(bad(name, "abi.models length is out of range"));
+                }
+                let mut models = Vec::with_capacity(entries.len());
+                let mut seen = BTreeSet::new();
+                for entry in entries {
+                    let id = entry
+                        .as_str()
+                        .ok_or_else(|| bad(name, "abi.models entries must be strings"))?;
+                    if id.is_empty() || id.len() > 256 {
+                        return Err(bad(name, "abi.models entry has invalid length"));
+                    }
+                    if id.bytes().any(|byte| byte == 0 || byte.is_ascii_control()) {
+                        return Err(bad(name, "abi.models entry contains a control byte"));
+                    }
+                    if !seen.insert(id.to_string()) {
+                        return Err(bad(name, format!("duplicate abi.models entry {id:?}")));
+                    }
+                    models.push(id.to_string());
+                }
+                models
+            }
+            Some(_) => return Err(bad(name, "abi.models must be an array")),
+        };
         contributions.push(Contribution {
             kind,
             name: contribution_name,
+            models,
         });
     }
 
@@ -261,4 +298,88 @@ pub fn parse(name: &str, value: &JVal) -> Result<super::AbiDescriptor, InstallEr
         tools,
         args,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn abi(contributions: &str) -> JVal {
+        let body = format!(
+            r#"{{"protocol":"v0","contributions":[{contributions}],"tools":[],"args":[]}}"#
+        );
+        eve_provider::parse_json(body.as_bytes()).expect("fixture parses")
+    }
+
+    #[test]
+    fn provider_models_parse_from_the_manifest() {
+        let descriptor = parse(
+            "fixture",
+            &abi(r#"{"kind":"provider","name":"fixture-ai","models":["m1","m2"]}"#),
+        )
+        .expect("models parse");
+        assert_eq!(descriptor.contributions.len(), 1);
+        let contribution = &descriptor.contributions[0];
+        assert_eq!(contribution.kind, ContributionKind::Provider);
+        assert_eq!(contribution.models, vec!["m1", "m2"]);
+    }
+
+    #[test]
+    fn absent_models_leave_an_empty_catalog() {
+        let descriptor = parse(
+            "fixture",
+            &abi(r#"{"kind":"provider","name":"fixture-ai"}"#),
+        )
+        .expect("absent models parse");
+        assert!(
+            descriptor.contributions[0].models.is_empty(),
+            "undeclared means operator-typed, never an error"
+        );
+    }
+
+    #[test]
+    fn models_on_a_tool_contribution_fail_loudly() {
+        let error = parse(
+            "fixture",
+            &abi(r#"{"kind":"tool","name":"fixture/read","models":["m1"]}"#),
+        )
+        .expect_err("models on a tool must fail");
+        assert!(
+            error.to_string().contains("only for provider"),
+            "the refusal names the rule: {error}"
+        );
+    }
+
+    #[test]
+    fn models_reject_malformed_lists() {
+        for (case, models) in [
+            ("empty", "[]"),
+            ("duplicates", r#"["m1","m1"]"#),
+            ("non-array", r#""m1""#),
+            ("non-string", "[42]"),
+        ] {
+            let contribution =
+                format!(r#"{{"kind":"provider","name":"fixture-ai","models":{models}}}"#);
+            parse("fixture", &abi(&contribution)).expect_err(&format!("{case} models must fail"));
+        }
+    }
+
+    #[test]
+    fn models_reject_bad_ids() {
+        let long = "m".repeat(257);
+        for (case, id) in [
+            ("empty", String::new()),
+            ("overlong", long),
+            // A JSON unicode escape for BEL: the parser sees the
+            // control byte, not the six characters.
+            ("control-byte", "m\\u00071".to_string()),
+        ] {
+            let contribution = if case == "control-byte" {
+                format!(r#"{{"kind":"provider","name":"fixture-ai","models":["{id}"]}}"#)
+            } else {
+                format!(r#"{{"kind":"provider","name":"fixture-ai","models":[{id:?}]}}"#)
+            };
+            parse("fixture", &abi(&contribution)).expect_err(&format!("{case} model id must fail"));
+        }
+    }
 }

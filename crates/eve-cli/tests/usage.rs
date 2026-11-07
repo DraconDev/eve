@@ -51,10 +51,13 @@ impl ToolExecutor for NullExecutor {
 
 fn billed(model: &str, prompt: u64, completion: u64, cost: Option<u64>) -> CallUsage {
     CallUsage {
+        via: None,
         model: model.to_string(),
         prompt_tokens: prompt,
         completion_tokens: completion,
         total_tokens: prompt + completion,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
         cost_usd_micro: cost,
         latency_ms: 40,
         attempts: 1,
@@ -69,6 +72,9 @@ fn billed(model: &str, prompt: u64, completion: u64, cost: Option<u64>) -> CallU
 fn usage_summarizes_billed_turns() {
     let dir = scratch();
     std::fs::create_dir_all(dir.join("segments")).expect("dirs");
+    let mut cached = billed("claude-sonnet-4-5", 100, 50, Some(10));
+    cached.cache_read_tokens = 600;
+    cached.cache_write_tokens = 200;
     let mut agent_loop = AgentLoop::open(
         &dir.join("segments"),
         SessionId::new("chat").expect("static session id"),
@@ -97,6 +103,9 @@ fn usage_summarizes_billed_turns() {
                 ProviderEvent::TextChunk(b"second".to_vec()),
                 ProviderEvent::Usage(billed("mystery-model", 7, 3, None)),
                 ProviderEvent::TurnEnd,
+                ProviderEvent::TextChunk(b"third".to_vec()),
+                ProviderEvent::Usage(cached),
+                ProviderEvent::TurnEnd,
                 ProviderEvent::RunEnd,
             ]),
         },
@@ -112,22 +121,28 @@ fn usage_summarizes_billed_turns() {
         .expect("usage runs");
     assert!(output.status.success(), "exit 0: {output:?}");
     let stdout = String::from_utf8(output.stdout).expect("utf8");
-    assert!(stdout.contains("billed turns: 2"), "{stdout}");
-    assert!(stdout.contains("prompt tokens: 1000007"), "{stdout}");
-    assert!(stdout.contains("completion tokens: 500003"), "{stdout}");
-    assert!(stdout.contains("total tokens: 1500010"), "{stdout}");
-    assert!(stdout.contains("estimated cost: $0.450000"), "{stdout}");
+    assert!(stdout.contains("billed turns: 3"), "{stdout}");
+    assert!(stdout.contains("prompt tokens: 1000107"), "{stdout}");
+    assert!(stdout.contains("cache read tokens: 600"), "{stdout}");
+    assert!(stdout.contains("cache write tokens: 200"), "{stdout}");
+    assert!(stdout.contains("completion tokens: 500053"), "{stdout}");
+    assert!(stdout.contains("total tokens: 1500160"), "{stdout}");
+    assert!(stdout.contains("estimated cost: $0.450010"), "{stdout}");
     assert!(
         stdout.contains("unpriced turns (no estimate row): 1"),
         "{stdout}"
     );
-    assert!(stdout.contains("provider latency ms: 80"), "{stdout}");
+    assert!(stdout.contains("provider latency ms: 120"), "{stdout}");
     assert!(
         stdout.contains("model gpt-4o-mini: 1 turn(s), 1500000 token(s)"),
         "{stdout}"
     );
     assert!(
         stdout.contains("model mystery-model: 1 turn(s), 10 token(s)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("model claude-sonnet-4-5: 1 turn(s), 150 token(s)"),
         "{stdout}"
     );
 }

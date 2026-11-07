@@ -79,7 +79,7 @@ pub(crate) struct Candidate {
     pub text: String,
     /// One line about what the candidate is.
     ///
-    /// Not decoration. A popup that lists nineteen providers with no
+    /// Not decoration. A popup that lists twenty providers with no
     /// word about them is a list the operator has to decode; "logged
     /// in" or "3 models" turns the same list into a decision, and
     /// the line costs one string per source.
@@ -933,9 +933,13 @@ impl History {
                         continue;
                     };
                     let line = line.trim_end_matches('\r');
-                    if !line.is_empty() {
-                        entries.push(line.to_string());
+                    if line.is_empty() {
+                        continue;
                     }
+                    // The `\r` escape restores here: `push` rejects
+                    // literal carriage returns, so every interior
+                    // one is a newline the writer escaped.
+                    entries.push(line.replace('\r', "\n"));
                 }
             }
         }
@@ -952,14 +956,16 @@ impl History {
     /// Record one submitted line and persist best-effort. Empty,
     /// oversized, control-bearing, and credential-shaped lines are
     /// not recorded: the history file must never become a second
-    /// credential store.
+    /// credential store. Newlines are the exception to the control
+    /// rule: a multiline draft stores with `\n` escaped as `\r`
+    /// (see `load`), so the file stays line-shaped and the recall
+    /// submits exactly what was typed.
     pub(crate) fn push(&mut self, line: &str) {
         let line = line.trim();
-        if line.is_empty()
-            || line.len() > MAX_HISTORY_LINE_BYTES
-            || line.chars().any(char::is_control)
-            || looks_secret(line)
-        {
+        if line.is_empty() || line.len() > MAX_HISTORY_LINE_BYTES || looks_secret(line) {
+            return;
+        }
+        if line.chars().any(|ch| ch.is_control() && ch != '\n') {
             return;
         }
         self.entries.retain(|entry| entry != line);
@@ -983,7 +989,15 @@ impl History {
         }
         let mut text = String::new();
         for entry in &self.entries {
-            text.push_str(entry);
+            // Multiline entries escape to one file line. `\r` is
+            // unambiguous here: `push` has always rejected every
+            // other control character, so no stored entry can hold
+            // a literal carriage return — except this escape.
+            for chunk in entry.split('\n') {
+                text.push_str(chunk);
+                text.push('\r');
+            }
+            text.pop();
             text.push('\n');
         }
         if text.len() > MAX_HISTORY_BYTES {
@@ -1813,5 +1827,19 @@ mod tests {
         std::fs::write(&path, b"ok line\n\xffnot utf8\n").unwrap();
         let reloaded = History::load(Some(path));
         assert_eq!(reloaded.entries(), ["ok line"]);
+    }
+
+    /// Multiline drafts round-trip through history: newlines are
+    /// escaped on the way in and restored on the way out, so a
+    /// recalled draft submits exactly what was typed.
+    #[test]
+    fn history_round_trips_multiline_drafts() {
+        let dir = eve_test_support::scratch::scratch("eve-history-multiline");
+        let path = dir.join("history.txt");
+        let mut history = History::load(Some(path.clone()));
+        history.push("first row\nsecond row");
+        assert_eq!(history.entries(), ["first row\nsecond row"]);
+        let reloaded = History::load(Some(path));
+        assert_eq!(reloaded.entries(), ["first row\nsecond row"]);
     }
 }

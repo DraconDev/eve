@@ -54,7 +54,7 @@ pub fn default_project_config_path() -> PathBuf {
     }
 }
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -251,7 +251,52 @@ fn is_known_key(key: &str) -> bool {
             | "policy.destructive_ask" // legacy no-op; retained so old configs do not block startup
             | "session.quota_bytes"
             | "ui.completion_rows"
-    )
+    ) || is_virtual_key(key)
+        || is_hook_key(key)
+}
+
+/// Whether the key is a well-shaped virtual-model key:
+/// `virtual.<name>.routes|policy` with a lowercase `[a-z0-9-_]`
+/// name. Malformed virtual keys are unknown keys — loud at load,
+/// with the line named — while well-shaped keys with bad values
+/// fail later as invalid values, where the reason can name the
+/// value.
+fn is_virtual_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("virtual.") else {
+        return false;
+    };
+    let Some((name, field)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(field, "routes" | "policy") {
+        return false;
+    }
+    !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        })
+}
+
+/// Whether the key configures a hook subscription: `hooks.<name>`
+/// with a registry-valid name. Everything after the prefix is the
+/// name, so dotted names are unambiguous, and names the registry
+/// would reject are unknown keys — loud at load, with the line
+/// named — while well-shaped keys with bad classes fail later as
+/// invalid values, where the reason can name the value.
+fn is_hook_key(key: &str) -> bool {
+    hook_name(key).is_some()
+}
+
+fn hook_name(key: &str) -> Option<String> {
+    let name = key.strip_prefix("hooks.")?;
+    if name.is_empty() || name.len() > 128 {
+        return None;
+    }
+    if !eve_core::ids::is_valid_id_syntax(name) {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 /// Strictly parse one layer's text. Unknown keys, duplicates and
@@ -310,6 +355,37 @@ pub struct PluginSettings {
     pub allow: Vec<String>,
 }
 
+/// One virtual model from the user layer: a selectable name that
+/// picks a physical `(provider, model)` pair per turn. See
+/// `docs/design/virtual-models-v0.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualModel {
+    /// The declared name, as selected (`/model virtual <name>`).
+    pub name: String,
+    /// Physical pairs in priority order (1–16).
+    pub routes: Vec<VirtualRoute>,
+    /// How a turn picks its route.
+    pub policy: VirtualPolicy,
+}
+
+/// One physical pair a virtual model can land on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualRoute {
+    /// Provider name as declared (endpoint or contributed plugin).
+    pub provider: String,
+    /// Model id as declared.
+    pub model: String,
+}
+
+/// How a virtual model picks its route for a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualPolicy {
+    /// The first route whose source builds. Deterministic.
+    Fallback,
+    /// `counter % routes.len()`, advancing past unbuildable routes.
+    RoundRobin,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     values: HashMap<String, (String, LayerKind, u32)>,
@@ -334,6 +410,19 @@ pub struct Config {
     /// ordinary per-key values, a higher layer can only add names; it
     /// cannot remove a lower-layer or built-in deny.
     deny_tool_entries: Vec<(String, LayerKind, u32)>,
+    /// Raw user-layer `virtual.*` entries: (key, value, 1-based
+    /// line). Virtual models route turns, so they read the user
+    /// layer only — a project config can never reroute the
+    /// operator — and the snapshot keeps that trust fact the way
+    /// `user_allow` does for plugins.
+    user_virtual: Vec<(String, String, u32)>,
+    /// Raw user-layer `hooks.*` entries: (hook name, declared
+    /// class, 1-based line), in file order. Hooks answer tool
+    /// admission and observe tool traffic, so they read the user
+    /// layer only — a project config can neither arm a veto over
+    /// the operator's session nor attach an observer to it — and
+    /// file order is chain order.
+    user_hooks: Vec<(String, String, u32)>,
 }
 
 impl Default for Config {
@@ -345,6 +434,8 @@ impl Default for Config {
             user_allow: (Vec::new(), 0),
             user_dir: None,
             deny_tool_entries: Vec::new(),
+            user_virtual: Vec::new(),
+            user_hooks: Vec::new(),
         };
         config.values.insert(
             "provider.base_url".to_string(),
@@ -410,6 +501,14 @@ impl Config {
                     }
                     "plugins.dir" => self.user_dir = None,
                     _ => {}
+                }
+                if is_virtual_key(&entry.key) {
+                    self.user_virtual
+                        .push((entry.key.clone(), entry.value.clone(), entry.line));
+                }
+                if let Some(name) = hook_name(&entry.key) {
+                    self.user_hooks
+                        .push((name, entry.value.clone(), entry.line));
                 }
             }
             self.values
@@ -737,6 +836,162 @@ impl Config {
             })
             .transpose()?;
         Ok(PluginSettings { dir, allow })
+    }
+
+    /// Virtual models declared in the user layer, keyed by name.
+    ///
+    /// Each `virtual.<name>` needs `.routes` (1–16 `provider/model`
+    /// pairs in priority order); `.policy` defaults to fallback.
+    /// A route naming another virtual is refused, and so is an
+    /// exact-duplicate pair (a repeated route would silently weight
+    /// round-robin). Errors name the user file and line.
+    pub fn virtual_models(&self) -> Result<BTreeMap<String, VirtualModel>, ConfigError> {
+        let path = self
+            .user_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("<user>"));
+        let invalid = |key: &str, line: u32, reason: String| ConfigError::InvalidValue {
+            path: path.clone(),
+            key: key.to_string(),
+            line: if line == 0 { None } else { Some(line) },
+            reason,
+        };
+        let mut grouped: BTreeMap<String, BTreeMap<String, (String, u32)>> = BTreeMap::new();
+        for (key, value, line) in &self.user_virtual {
+            let rest = key.strip_prefix("virtual.").unwrap_or_default();
+            let Some((name, field)) = rest.rsplit_once('.') else {
+                continue;
+            };
+            grouped
+                .entry(name.to_string())
+                .or_default()
+                .insert(field.to_string(), (value.clone(), *line));
+        }
+        let mut models = BTreeMap::new();
+        for (name, fields) in grouped {
+            let (routes_value, routes_line) = fields.get("routes").ok_or_else(|| {
+                invalid(
+                    &format!("virtual.{name}.routes"),
+                    fields.values().map(|(_, line)| *line).min().unwrap_or(0),
+                    format!("virtual.{name} needs routes: nothing to route to"),
+                )
+            })?;
+            let mut routes = Vec::new();
+            let mut seen = BTreeSet::new();
+            for pair in routes_value.split(',') {
+                let pair = pair.trim();
+                let Some((provider, model)) = pair.split_once('/') else {
+                    return Err(invalid(
+                        &format!("virtual.{name}.routes"),
+                        *routes_line,
+                        format!("route {pair:?} is not provider/model"),
+                    ));
+                };
+                let provider = provider.trim();
+                let model = model.trim();
+                if crate::credentials::normalize_provider(provider).is_none() {
+                    return Err(invalid(
+                        &format!("virtual.{name}.routes"),
+                        *routes_line,
+                        format!("route {pair:?} names an invalid provider"),
+                    ));
+                }
+                if model.is_empty()
+                    || model.len() > 256
+                    || model.bytes().any(|byte| {
+                        byte == 0 || byte.is_ascii_control() || byte.is_ascii_whitespace()
+                    })
+                {
+                    return Err(invalid(
+                        &format!("virtual.{name}.routes"),
+                        *routes_line,
+                        format!("route {pair:?} names an invalid model"),
+                    ));
+                }
+                if provider == "virtual" {
+                    return Err(invalid(
+                        &format!("virtual.{name}.routes"),
+                        *routes_line,
+                        "a virtual model cannot route to another virtual model".to_string(),
+                    ));
+                }
+                if !seen.insert((provider.to_string(), model.to_string())) {
+                    return Err(invalid(
+                        &format!("virtual.{name}.routes"),
+                        *routes_line,
+                        format!("duplicate route {pair:?}"),
+                    ));
+                }
+                routes.push(VirtualRoute {
+                    provider: provider.to_string(),
+                    model: model.to_string(),
+                });
+            }
+            if routes.is_empty() || routes.len() > 16 {
+                return Err(invalid(
+                    &format!("virtual.{name}.routes"),
+                    *routes_line,
+                    "routes lists 1-16 provider/model pairs".to_string(),
+                ));
+            }
+            let policy = match fields.get("policy") {
+                None => VirtualPolicy::Fallback,
+                Some((value, line)) => match value.trim() {
+                    "fallback" => VirtualPolicy::Fallback,
+                    "round-robin" => VirtualPolicy::RoundRobin,
+                    other => {
+                        return Err(invalid(
+                            &format!("virtual.{name}.policy"),
+                            *line,
+                            format!("policy {other:?} is not fallback or round-robin"),
+                        ));
+                    }
+                },
+            };
+            models.insert(
+                name.clone(),
+                VirtualModel {
+                    name,
+                    routes,
+                    policy,
+                },
+            );
+        }
+        Ok(models)
+    }
+
+    /// Hook subscriptions from the user layer only: (hook name,
+    /// declared class) pairs in file order, which is chain order.
+    /// Entries fail as invalid values when the class is not one of
+    /// `permission`, `advisory`, or `observer`; names the registry
+    /// would reject never reach this accessor because their keys
+    /// are unknown at load.
+    pub fn hooks(&self) -> Result<Vec<(String, eve_plugin_api::registry::HookClass)>, ConfigError> {
+        let path = self
+            .user_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("<user>"));
+        let mut configured = Vec::with_capacity(self.user_hooks.len());
+        for (name, class, line) in &self.user_hooks {
+            let class = match class.trim() {
+                "permission" => eve_plugin_api::registry::HookClass::Permission,
+                "advisory" => eve_plugin_api::registry::HookClass::Advisory,
+                "observer" => eve_plugin_api::registry::HookClass::Observer,
+                other => {
+                    return Err(ConfigError::InvalidValue {
+                        path: path.clone(),
+                        key: format!("hooks.{name}"),
+                        line: if *line == 0 { None } else { Some(*line) },
+                        reason: format!("class {other:?} is not permission, advisory, or observer"),
+                    });
+                }
+            };
+            // Duplicate keys within a layer are rejected by
+            // `parse_layer`, and this snapshot holds the user
+            // layer only, so each name appears exactly once.
+            configured.push((name.clone(), class));
+        }
+        Ok(configured)
     }
 
     /// Names of project/session-suggested plugins that resolved to

@@ -5,8 +5,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use eve_config::credentials::{
-    catalog_url, list_providers, load_file, normalize_provider, oauth_grant, remove, resolve,
-    store, store_oauth, AuthSource, CredentialsError,
+    catalog_url, keyless_base_url, keyless_providers, list_providers, load_file,
+    normalize_provider, oauth_grant, remove, resolve, store, store_keyless, store_oauth,
+    AuthSource, CredentialsError,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -426,5 +427,45 @@ fn catalog_url_prefers_env_then_file() {
         Some(value) => std::env::set_var(var, value),
         None => std::env::remove_var(var),
     }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Keyless endpoints persist the endpoint, not a key: a local
+/// server has no credential, so there is nothing to store but
+/// where it listens. The entry is discoverable through the
+/// keyless listing and readable through the keyless lookup, while
+/// `resolve` stays key-gated — the CLI composes the fallback,
+/// because the keyless set lives in the provider crate and this
+/// crate must not name it.
+#[test]
+fn keyless_store_lists_and_reads_endpoint_only() {
+    let dir = scratch();
+    let path = dir.join("credentials.env");
+    store_keyless(&path, "llamacpp", "http://127.0.0.1:9/v1").expect("stores");
+    let entries = load_file(&path).expect("loads back");
+    assert_eq!(
+        keyless_base_url(&entries, "llamacpp"),
+        Some("http://127.0.0.1:9/v1".to_string())
+    );
+    assert_eq!(keyless_providers(&entries), vec!["llamacpp".to_string()]);
+    assert!(list_providers(&entries).is_empty());
+    assert!(resolve(&entries, "llamacpp").is_err());
+    assert!(keyless_base_url(&entries, "unconfigured").is_none());
+    // A provider that later pastes a key leaves the keyless
+    // listing: the keyed entry is the stronger credential.
+    store(&path, "llamacpp", "k", "http://127.0.0.1:9/v1").expect("keyed store wins");
+    let entries = load_file(&path).expect("reloads");
+    assert!(keyless_providers(&entries).is_empty());
+    assert!(resolve(&entries, "llamacpp").is_ok());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn keyless_store_refuses_empty_endpoint() {
+    let dir = scratch();
+    let path = dir.join("credentials.env");
+    assert!(store_keyless(&path, "llamacpp", "").is_err());
+    assert!(store_keyless(&path, "llamacpp", "   ").is_err());
+    assert!(store_keyless(&path, "!!!", "http://127.0.0.1:9/").is_err());
     std::fs::remove_dir_all(&dir).ok();
 }

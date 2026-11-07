@@ -200,3 +200,109 @@ fn a_prompt_and_a_command_do_not_read_each_other() {
     assert_eq!(prompts.len(), 1, "the steer inbox holds one prompt");
     assert_eq!(prompts[0].text, "do it differently");
 }
+
+/// `--wait` reads the reply back: the command is queued, the
+/// session's answer arrives under the command's token, and the
+/// report is printed with a zero exit. The stand-in session here
+/// is the test itself — it reads the queued command's token out
+/// of the inbox and answers it — because what is under test is
+/// the wait, not the session.
+#[test]
+fn wait_reads_the_reply_for_its_own_command() {
+    let dir = scratch("wait");
+    let root = dir.join("session");
+    std::fs::create_dir_all(&root).expect("the root exists");
+    let root_arg = root.display().to_string();
+
+    let mut child = Command::new(eve())
+        .current_dir(&dir)
+        .arg("cmd")
+        .args([
+            "--dir",
+            &root_arg,
+            "--session",
+            "s-1",
+            "--wait",
+            "10",
+            "/tree",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("eve cmd spawns");
+    // The command lands first; its token is what the reply must
+    // carry. Bounded: a queue that never lands fails the test
+    // instead of hanging it.
+    let token = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let held = commands(&root);
+            if let Some(first) = held.first() {
+                break first.token.clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the command never landed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    inbox::append_reply(
+        &root.join(inbox::REPLY_FILE),
+        &InboxMessage {
+            token,
+            session: "s-1".to_string(),
+            text: "ran\nturn 1 (completed)".to_string(),
+        },
+    )
+    .expect("the reply appends");
+    let output = child.wait_with_output().expect("eve cmd exits");
+    assert!(
+        output.status.success(),
+        "a ran reply exits zero: {}",
+        stderr_of(&output)
+    );
+    assert!(
+        stdout_of(&output).contains("turn 1 (completed)"),
+        "the report is printed: {}",
+        stdout_of(&output)
+    );
+}
+
+/// `--wait 0` reads once: with no session answering, it reports
+/// the miss and exits non-zero instead of hanging.
+#[test]
+fn wait_without_an_answer_reports_the_miss() {
+    let dir = scratch("wait-miss");
+    let root = dir.join("session");
+    std::fs::create_dir_all(&root).expect("the root exists");
+    let root_arg = root.display().to_string();
+
+    let output = cmd(
+        &dir,
+        &[
+            "--dir",
+            &root_arg,
+            "--session",
+            "s-1",
+            "--wait",
+            "0",
+            "/tree",
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "no reply is a non-zero exit: {}",
+        stdout_of(&output)
+    );
+    assert!(
+        stderr_of(&output).contains("no reply within 0s"),
+        "the miss says what happened: {}",
+        stderr_of(&output)
+    );
+    assert_eq!(
+        commands(&root).len(),
+        1,
+        "the command stays queued for the session"
+    );
+}

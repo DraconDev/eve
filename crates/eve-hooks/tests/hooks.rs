@@ -92,6 +92,7 @@ fn stage_hook(registry: &mut Registry, owner: &str, name: &str, class: HookClass
         .stage(
             pid(owner),
             vec![Contribution {
+                models: Vec::new(),
                 kind: ContributionKind::Hook(class),
                 name: name.to_string(),
             }],
@@ -106,6 +107,7 @@ fn stage_tool(registry: &mut Registry, owner: &str, name: &str) {
         .stage(
             pid(owner),
             vec![Contribution {
+                models: Vec::new(),
                 kind: ContributionKind::Tool,
                 name: name.to_string(),
             }],

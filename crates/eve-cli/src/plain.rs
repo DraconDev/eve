@@ -10,6 +10,7 @@
 //! this crate carries no terminal library.
 
 use crate::complete::{candidates, common_prefix, CompletionContext, History};
+use crate::keybindings::{Action, Key, Keybindings};
 use crate::paint::{board, render_reply, Palette};
 use crate::session::{ChatSession, TurnPump};
 use eve_frontend::view::display_width;
@@ -55,24 +56,100 @@ pub(crate) fn printable(text: &str) -> String {
         .collect()
 }
 
+/// How long a supervised session waits on the supervisor's answer
+/// when stdin holds nothing: `EVE_UI_ANSWER_WAIT_SECS`, in seconds.
+/// Absent, unparsable, or zero refuses fast — exactly the old EOF
+/// behavior — so headless runs never hang on a wait nobody asked for.
+fn ui_answer_wait_secs() -> Option<u64> {
+    std::env::var("EVE_UI_ANSWER_WAIT_SECS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+}
+
+/// Whether stdin's answer words say yes, no, or neither. Shared by
+/// the terminal prompt and the supervisor's answer line so the two
+/// can never disagree on what counts as consent.
+pub(crate) fn answer_words(word: &str) -> Option<bool> {
+    match word {
+        "y" | "Y" | "yes" | "YES" => Some(true),
+        "n" | "N" | "no" | "NO" => Some(false),
+        _ => None,
+    }
+}
+
 fn question(
     input: &mut dyn BufRead,
     diagnostics: &mut dyn Write,
+    id: &str,
     detail: &str,
+    root: &std::path::Path,
+    session: &str,
 ) -> Result<bool, String> {
     loop {
         writeln!(diagnostics, "{} [y/n]", printable(detail))
             .and_then(|_| diagnostics.flush())
             .map_err(|e| format!("write question: {e}"))?;
         match line(input)?.as_deref().map(str::trim) {
-            Some("y" | "Y" | "yes" | "YES") => return Ok(true),
-            Some("n" | "N" | "no" | "NO") => return Ok(false),
-            None => return Err("input ended while approval was required; not approved".to_string()),
-            _ => {
-                writeln!(diagnostics, "answer y or n; no permission has been granted")
-                    .map_err(|e| format!("write question: {e}"))?;
+            Some(word) => match answer_words(word) {
+                Some(allowed) => return Ok(allowed),
+                None => {
+                    writeln!(diagnostics, "answer y or n; no permission has been granted")
+                        .map_err(|e| format!("write question: {e}"))?;
+                }
+            },
+            // Nobody holds stdin: a supervised session waits on the
+            // supervisor's answer instead of refusing outright. A
+            // held stdin (a terminal, a live pipe) never reaches
+            // here — whoever holds it answers.
+            None => match ui_answer_wait_secs() {
+                Some(secs) if !id.is_empty() => {
+                    return wait_ui_answer(root, session, id, secs, diagnostics)
+                }
+                _ => {
+                    return Err("input ended while approval was required; not approved".to_string())
+                }
+            },
+        }
+    }
+}
+
+/// Waits up to `secs` for the supervisor's answer to `id` in the
+/// UI answer file. The first well-formed answer wins; a malformed
+/// one is stepped over like a mistyped terminal line, so a
+/// supervisor that fat-fingered an answer can append a corrected
+/// one. The deadline refuses: a wait that never ends would wedge
+/// the session it was meant to unblock.
+fn wait_ui_answer(
+    root: &std::path::Path,
+    session: &str,
+    id: &str,
+    secs: u64,
+    diagnostics: &mut dyn Write,
+) -> Result<bool, String> {
+    writeln!(
+        diagnostics,
+        "stdin is closed; waiting up to {secs}s for the supervisor's answer to {id}"
+    )
+    .map_err(|e| format!("write question: {e}"))?;
+    let path = root.join(eve_core::inbox::UI_ANSWER_FILE);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut offset = 0u64;
+    loop {
+        let (answers, next) = eve_core::inbox::read_ui_answers_from(&path, offset)
+            .map_err(|e| format!("read ui answers: {e}"))?;
+        offset = next;
+        for answer in answers {
+            if answer.session == session && answer.token == id {
+                if let Some(allowed) = answer_words(answer.text.trim()) {
+                    return Ok(allowed);
+                }
             }
         }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("no supervisor answer within {secs}s; not approved"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -123,8 +200,10 @@ fn settle(
     pump: &mut dyn TurnPump,
     paint: Option<&Palette>,
 ) -> Result<bool, String> {
-    let result = chat.prompt_turn(text, pump, &mut |detail| {
-        question(input, diagnostics, detail)
+    let ui_root = chat.root().to_path_buf();
+    let ui_session = chat.session_id().as_str().to_string();
+    let result = chat.prompt_turn(text, pump, &mut |id, detail| {
+        question(input, diagnostics, id, detail, &ui_root, &ui_session)
     });
     match result {
         Ok(None) => Ok(false),
@@ -159,11 +238,36 @@ fn settle(
 
 /// What one edited line came to. `Cancelled` is Ctrl-C on the
 /// editing line itself: nothing was submitted, so nothing settles.
+/// `Chord` is a single-keystroke summon (Ctrl-O help, Ctrl-T thinking,
+/// Ctrl-P picker): the line settles the chord's slash and the draft
+/// survives it.
 #[derive(Debug, PartialEq, Eq)]
 enum EditedLine {
     Line(String),
     Eof,
     Cancelled,
+    Chord(ChordAction),
+}
+
+/// The composer's single-keystroke summons. Each chord settles the
+/// same slash typing would have produced — the slash command is the
+/// chord's fallback when a terminal swallows the keystroke — so a
+/// chord and its slash can never drift into two behaviors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChordAction {
+    Help,
+    Thinking,
+    Picker,
+}
+
+impl ChordAction {
+    fn slash(self) -> &'static str {
+        match self {
+            ChordAction::Help => "/hotkeys",
+            ChordAction::Thinking => "/thinking",
+            ChordAction::Picker => "/model",
+        }
+    }
 }
 
 /// Saved terminal state (`stty -g`) restored when the guard drops.
@@ -225,6 +329,161 @@ impl Drop for TermGuard {
     fn drop(&mut self) {
         let _ = std::process::Command::new("stty").arg(&self.saved).status();
     }
+}
+
+/// What an external editor handover came to: the rewritten draft,
+/// or the draft kept as-is with the one notice line the operator
+/// sees.
+enum EditOutcome {
+    Rewrote(String),
+    Kept(String),
+}
+
+/// Hands the draft to `$VISUAL`/`$EDITOR` and reads it back.
+///
+/// `$VISUAL` wins, `$EDITOR` is the fallback, empties are
+/// skipped; the value splits on whitespace (the `git` convention,
+/// so `code --wait` works) with the draft file appended last.
+/// The terminal is restored to `term_saved` across the spawn and
+/// raw mode re-entered after, so the editor sees a normal tty
+/// and the line editor resumes exactly where it left off. Only a
+/// zero exit with a readable file rewrites the draft — every
+/// other outcome keeps it, with one notice line.
+fn external_edit(current: &str, term_saved: &str) -> EditOutcome {
+    let configured = std::env::var_os("VISUAL")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("EDITOR").filter(|value| !value.is_empty()));
+    let Some(configured) = configured else {
+        return EditOutcome::Kept(
+            "no editor configured: set $VISUAL or $EDITOR to edit the draft outside the line"
+                .to_string(),
+        );
+    };
+    let Some(command) = configured.to_str() else {
+        return EditOutcome::Kept(
+            "the editor name is not valid UTF-8: fix $VISUAL or $EDITOR".to_string(),
+        );
+    };
+    let mut words = command.split_whitespace();
+    let Some(binary) = words.next() else {
+        return EditOutcome::Kept(
+            "no editor configured: set $VISUAL or $EDITOR to edit the draft outside the line"
+                .to_string(),
+        );
+    };
+    let extra: Vec<&str> = words.collect();
+
+    // One directory per handover, owner-only: the draft can hold
+    // a pasted secret, and the file lives exactly as long as the
+    // editor runs. `prompt.md` names the shape for editors that
+    // pick a mode from the extension.
+    static EDIT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut dir = std::path::PathBuf::new();
+    let mut placed = false;
+    for _ in 0..16 {
+        let attempt = EDIT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|span| span.as_nanos())
+            .unwrap_or(0);
+        dir =
+            std::env::temp_dir().join(format!("eve-edit-{}-{nanos}-{attempt}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                placed = true;
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return EditOutcome::Kept(format!("cannot stage the draft for editing: {error}"));
+            }
+        }
+    }
+    if !placed {
+        return EditOutcome::Kept(
+            "cannot stage the draft for editing: temp dir collision".to_string(),
+        );
+    }
+    struct EditGuard(std::path::PathBuf);
+    impl Drop for EditGuard {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+    let _guard = EditGuard(dir.clone());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+            return EditOutcome::Kept(
+                "cannot stage the draft for editing: temp dir not owner-only".to_string(),
+            );
+        }
+    }
+    let file = dir.join("prompt.md");
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .and_then(|mut handle| {
+            use std::io::Write;
+            handle.write_all(current.as_bytes())
+        })
+        .is_err()
+    {
+        return EditOutcome::Kept(
+            "cannot stage the draft for editing: prompt file unwritable".to_string(),
+        );
+    }
+
+    // The editor inherits everything: it is the operator's own
+    // program, replacing the line for the width of the edit. The
+    // stty calls fail without a tty (tests, pipes) and succeed
+    // with one; either way the spawn below is what matters.
+    let _ = std::process::Command::new("stty")
+        .arg(term_saved)
+        .stdin(std::process::Stdio::inherit())
+        .status();
+    let status = std::process::Command::new(binary)
+        .args(&extra)
+        .arg(&file)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status();
+    let _ = std::process::Command::new("stty")
+        .args(["raw", "-echo"])
+        .status();
+    let status = match status {
+        Ok(status) => status,
+        Err(error) => {
+            return EditOutcome::Kept(format!("cannot run the editor ({binary}): {error}"));
+        }
+    };
+    if !status.success() {
+        #[cfg(unix)]
+        if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+            return EditOutcome::Kept(format!("editor killed by signal {signal}: draft kept"));
+        }
+        return match status.code() {
+            Some(code) => EditOutcome::Kept(format!("editor failed (exit {code}): draft kept")),
+            None => EditOutcome::Kept("editor failed: draft kept".to_string()),
+        };
+    }
+    let rewritten = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return EditOutcome::Kept(format!(
+                "editor left no readable file ({error}): draft kept"
+            ));
+        }
+    };
+    let Ok(text) = String::from_utf8(rewritten) else {
+        return EditOutcome::Kept("editor wrote non-UTF-8: draft kept".to_string());
+    };
+    // Editors terminate the file; the draft is not a file.
+    let text = text.trim_end_matches(['\r', '\n']).to_string();
+    EditOutcome::Rewrote(text)
 }
 
 /// Saved terminal state with echo turned off, restored when the guard
@@ -296,6 +555,24 @@ pub(crate) fn read_secret_line_with_prompt(prompt: Option<&str>) -> Result<Optio
 
 /// Byte-wise line editor state. The buffer is `Vec<char>` so the
 /// cursor is a character index and redraw never splits UTF-8.
+/// What the last editing action was. Consecutive kills
+/// accumulate into one ring entry; yank-pop only follows a yank;
+/// typing runs share one undo snapshot; everything else breaks
+/// all three chains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastAction {
+    Other,
+    Type,
+    Kill,
+    Yank,
+}
+
+/// Undo snapshots and kill-ring entries kept per editor. Pi
+/// leaves both unbounded; Eve bounds everything a session holds,
+/// and thirty-two deep is deeper than any draft's archaeology.
+const UNDO_CAP: usize = 32;
+const KILL_RING_CAP: usize = 32;
+
 #[derive(Debug)]
 struct Editor {
     history: History,
@@ -357,8 +634,60 @@ struct Editor {
     /// no suggestions are computed, and the caller never records
     /// the line in history.
     mask: bool,
+    /// Emacs-style kill ring: killed text, newest last, capped.
+    /// Consecutive kills accumulate into one entry (backward
+    /// kills prepend, forward kills append); anything else starts
+    /// a new entry.
+    kill_ring: Vec<String>,
+    /// What the last editing action was: consecutive kills
+    /// accumulate, and yank-pop only follows a yank.
+    last_action: LastAction,
+    /// Characters inserted by the last yank or yank-pop, so a
+    /// yank-pop knows what to replace.
+    yanked: usize,
+    /// Snapshot undo: buffer plus caret before each mutation run,
+    /// capped. Typing runs share one snapshot; every structural
+    /// edit takes its own.
+    undo: Vec<(Vec<char>, usize)>,
+    /// Physical rows the draft occupied at the last repaint, and
+    /// the caret's row then. Single-line drafts never consult it;
+    /// multiline repaints navigate from it back to the top row.
+    drawn: Option<(usize, usize)>,
     /// Prompt label override for secret entry.
     prompt_override: Option<String>,
+    /// A draft a chord interrupted, restored when the next line
+    /// opens: buffer plus caret. A chord summons its slash over the
+    /// composer, so the prompt it was summoned over must survive it.
+    chord_draft: Option<(Vec<char>, usize)>,
+    /// The resolved chord map this line reads with. Defaults until
+    /// the session hands over its loaded table; `/reload` replaces
+    /// the session's, and the next line picks it up.
+    bindings: Keybindings,
+}
+
+/// What an escape sequence parsed to: a bindable key, a
+/// bracketed paste, or nothing the editor names (ignored, as
+/// unrecognized keys always were).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeKey {
+    Key(Key),
+    Paste,
+    Ignore,
+}
+
+/// Names a modified arrow: Ctrl/Alt-Left/Right move by word, every
+/// other modified key is unbound. The terminals disagree on the
+/// spelling, so the modifier that means "by word" is what matches.
+fn modified_arrow(params: &str, final_byte: u8) -> Option<Key> {
+    let ctrl = matches!(params, "1;5" | "5");
+    let alt = matches!(params, "1;3" | "3");
+    match (ctrl, alt, final_byte) {
+        (true, _, b'C') => Some(Key::CtrlRight),
+        (true, _, b'D') => Some(Key::CtrlLeft),
+        (_, true, b'C') => Some(Key::AltRight),
+        (_, true, b'D') => Some(Key::AltLeft),
+        _ => None,
+    }
 }
 
 impl Editor {
@@ -381,7 +710,20 @@ impl Editor {
             paint: Palette::default(),
             mask: false,
             prompt_override: None,
+            kill_ring: Vec::new(),
+            last_action: LastAction::Other,
+            yanked: 0,
+            undo: Vec::new(),
+            drawn: None,
+            chord_draft: None,
+            bindings: Keybindings::defaults(),
         }
+    }
+
+    /// Reads the next line with `bindings`: the session's loaded
+    /// table, or defaults when no file shaped it.
+    fn set_bindings(&mut self, bindings: Keybindings) {
+        self.bindings = bindings;
     }
 
     fn text(&self) -> String {
@@ -399,6 +741,15 @@ impl Editor {
         self.menu_details.clear();
         self.pick = 0;
         self.menu_start = 0;
+        // The kill ring survives across lines within one session
+        // (like the history it sits beside), but undo does not: a
+        // stack that outlived the submit would resurrect the old
+        // line under the new one. The yank and repaint state resets
+        // with the draft for the same reason.
+        self.last_action = LastAction::Other;
+        self.yanked = 0;
+        self.undo.clear();
+        self.drawn = None;
     }
 
     /// Replaces the whole buffer, keeping the byte count in step.
@@ -468,24 +819,186 @@ impl Editor {
     /// Move the caret to the start of the previous word.
     fn move_word_back(&mut self) {
         self.cursor = self.word_start(self.cursor);
+        self.last_action = LastAction::Other;
     }
 
     /// Move the caret to the start of the next word.
     fn move_word_forward(&mut self) {
         self.cursor = self.word_end(self.cursor);
+        self.last_action = LastAction::Other;
     }
 
     /// Remove the word before the caret.
     fn kill_word_back(&mut self) {
         let start = self.word_start(self.cursor);
-        self.remove_range(start, self.cursor);
-        self.cursor = start;
+        self.kill_range(start, self.cursor, true);
+    }
+
+    /// The caret row's first index: after the previous newline, or
+    /// the buffer start.
+    fn row_start(&self) -> usize {
+        self.buffer[..self.cursor]
+            .iter()
+            .rposition(|ch| *ch == '\n')
+            .map(|at| at + 1)
+            .unwrap_or(0)
+    }
+
+    /// The caret row's end index: the next newline, or the buffer
+    /// end.
+    fn row_end(&self) -> usize {
+        self.buffer[self.cursor..]
+            .iter()
+            .position(|ch| *ch == '\n')
+            .map(|at| self.cursor + at)
+            .unwrap_or(self.buffer.len())
     }
 
     /// Remove the word after the caret.
     fn kill_word_forward(&mut self) {
         let end = self.word_end(self.cursor);
-        self.remove_range(self.cursor, end);
+        self.kill_range(self.cursor, end, false);
+    }
+
+    /// Records the draft for undo, dropping the oldest past the
+    /// cap. Typing calls this once per run; every structural edit
+    /// calls it before acting.
+    fn snapshot(&mut self) {
+        if self.undo.len() >= UNDO_CAP {
+            self.undo.remove(0);
+        }
+        self.undo.push((self.buffer.clone(), self.cursor));
+    }
+
+    /// Feeds killed text to the ring: consecutive kills accumulate
+    /// into the newest entry (backward kills prepend, forward
+    /// kills append), anything else starts a new one. Empty kills
+    /// feed nothing. Only call after an actual deletion — an empty
+    /// kill must not extend the chain.
+    fn ring_push(&mut self, text: &str, backward: bool) {
+        if text.is_empty() {
+            return;
+        }
+        if self.last_action == LastAction::Kill {
+            if let Some(newest) = self.kill_ring.last_mut() {
+                if backward {
+                    newest.insert_str(0, text);
+                } else {
+                    newest.push_str(text);
+                }
+                return;
+            }
+        }
+        if self.kill_ring.len() >= KILL_RING_CAP {
+            self.kill_ring.remove(0);
+        }
+        self.kill_ring.push(text.to_string());
+        self.last_action = LastAction::Kill;
+    }
+
+    /// Removes `start..end` as a kill: snapshot, ring, caret to
+    /// `start`, chain continues. Empty ranges do nothing at all —
+    /// no snapshot, no ring, no chain.
+    fn kill_range(&mut self, start: usize, end: usize, backward: bool) {
+        if start >= end {
+            return;
+        }
+        let killed: String = self.buffer[start..end].iter().collect();
+        self.snapshot();
+        self.remove_range(start, end);
+        self.cursor = start;
+        self.ring_push(&killed, backward);
+    }
+
+    /// Yank the ring's newest entry at the caret. An empty ring is
+    /// a no-op, never an error.
+    fn yank(&mut self) {
+        let Some(entry) = self.kill_ring.last().cloned() else {
+            return;
+        };
+        self.snapshot();
+        // Measured, not assumed: the byte cap can truncate the
+        // insert, and yank-pop must delete exactly what landed.
+        let from = self.cursor;
+        self.insert_str(&entry);
+        self.yanked = self.cursor - from;
+        self.last_action = LastAction::Yank;
+    }
+
+    /// Replace the last yank with the ring's previous entry. Only
+    /// follows a yank or yank-pop with more than one entry; Pi's
+    /// rule, which keeps a stray Alt-Y from eating the draft.
+    fn yank_pop(&mut self) {
+        if self.last_action != LastAction::Yank || self.kill_ring.len() < 2 {
+            return;
+        }
+        self.snapshot();
+        let from = self.cursor.saturating_sub(self.yanked);
+        self.remove_range(from, self.cursor);
+        self.cursor = from;
+        if let Some(previous) = self.kill_ring.pop() {
+            self.kill_ring.insert(0, previous);
+        }
+        if let Some(entry) = self.kill_ring.last().cloned() {
+            let from = self.cursor;
+            self.insert_str(&entry);
+            self.yanked = self.cursor - from;
+        }
+        self.last_action = LastAction::Yank;
+    }
+
+    /// Restore the last undo snapshot. An empty stack is a no-op,
+    /// and undoing breaks every chain.
+    fn undo(&mut self) {
+        let Some((buffer, cursor)) = self.undo.pop() else {
+            return;
+        };
+        self.cursor = cursor.min(buffer.len());
+        self.set_buffer(buffer);
+        self.yanked = 0;
+        self.last_action = LastAction::Other;
+    }
+
+    /// Insert a newline at the caret: the draft goes multiline.
+    /// Typing-shaped (shares the run's snapshot) but never masked —
+    /// callers refuse secrets before reaching here.
+    fn insert_newline(&mut self) {
+        self.insert('\n');
+    }
+
+    /// Move the caret one row up (`up`) or down, holding the
+    /// column where the row allows. Clamps at the first and last
+    /// rows; a motion, so it breaks every chain.
+    fn move_row(&mut self, up: bool) {
+        let row_start = self.row_start();
+        let col = self.cursor - row_start;
+        if up {
+            if row_start == 0 {
+                self.last_action = LastAction::Other;
+                return;
+            }
+            let prev_end = row_start - 1;
+            let prev_start = self.buffer[..prev_end]
+                .iter()
+                .rposition(|ch| *ch == '\n')
+                .map(|at| at + 1)
+                .unwrap_or(0);
+            self.cursor = (prev_start + col).min(prev_end);
+        } else {
+            let row_end = self.row_end();
+            if row_end >= self.buffer.len() {
+                self.last_action = LastAction::Other;
+                return;
+            }
+            let next_start = row_end + 1;
+            let next_end = self.buffer[next_start..]
+                .iter()
+                .position(|ch| *ch == '\n')
+                .map(|at| next_start + at)
+                .unwrap_or(self.buffer.len());
+            self.cursor = (next_start + col).min(next_end);
+        }
+        self.last_action = LastAction::Other;
     }
 
     /// The suggestion menu for the current buffer, as a titled,
@@ -763,21 +1276,49 @@ impl Editor {
         context: &CompletionContext,
     ) -> Result<(), String> {
         let text = self.text();
-        let before = self.cursor;
         let rows = self.suggestion_rows(context);
         let label = self
             .prompt_override
             .clone()
             .unwrap_or_else(|| "eve> ".to_string());
         let prompt = self.paint.user.wrap(&label);
-        let shown = if self.mask {
-            "•".repeat(self.buffer.len())
+        // One physical row per draft row; the mask never holds a
+        // newline, so its bullets stay one row.
+        let shown: Vec<String> = if self.mask {
+            vec!["•".repeat(self.buffer.len())]
         } else {
-            text
+            text.split('\n').map(str::to_string).collect()
         };
-        write!(diagnostics, "\r\u{1b}[K{prompt}{shown}")
-            .map_err(|e| format!("write prompt: {e}"))?;
-        self.clear_list(diagnostics)?;
+        let caret_row = self.buffer[..self.cursor]
+            .iter()
+            .filter(|ch| **ch == '\n')
+            .count();
+        // Every repaint leaves the cursor on the caret row, so the
+        // last repaint's navigation state walks back to the first
+        // draft row. A fresh line (no state yet) is already there.
+        let old_total = self.drawn.map(|(total, _)| total).unwrap_or(0);
+        self.to_first_row(diagnostics)?;
+        for (index, row) in shown.iter().enumerate() {
+            if index == 0 {
+                write!(diagnostics, "\r\u{1b}[K{prompt}{row}")
+                    .map_err(|e| format!("write prompt: {e}"))?;
+            } else {
+                write!(diagnostics, "\r\n\u{1b}[K{row}")
+                    .map_err(|e| format!("write prompt: {e}"))?;
+            }
+        }
+        // A shrunk draft leaves stale rows below the last new one;
+        // clear them (and the old menu further down) before the new
+        // menu paints, then climb back to the last draft row.
+        let stale = old_total.saturating_sub(shown.len());
+        let below = stale + self.list_rows;
+        for _ in 0..below {
+            write!(diagnostics, "\r\n\u{1b}[K").map_err(|e| format!("write candidates: {e}"))?;
+        }
+        if below > 0 {
+            write!(diagnostics, "\u{1b}[{below}A").map_err(|e| format!("write candidates: {e}"))?;
+        }
+        self.list_rows = 0;
         for (index, row) in rows.iter().enumerate() {
             // The block is drawn in the card's chrome roles, the way
             // the start card is: the title leads, the frame recedes,
@@ -815,19 +1356,83 @@ impl Editor {
         // is actually on screen. A character count puts it in the
         // wrong cell as soon as the line holds a wide glyph, and the
         // masked prompt draws bullets rather than the buffer, so the
-        // prefix that is measured has to be the drawn one.
-        let shown_chars: Vec<char> = shown.chars().collect();
-        let drawn_prefix: String = shown_chars.iter().take(before).collect();
-        let column = display_width(&label) + display_width(&drawn_prefix);
-        write!(diagnostics, "\r\u{1b}[{}C", column)
+        // prefix that is measured has to be the drawn one. Only the
+        // first row carries the prompt; deeper rows start at column
+        // zero.
+        let row_prefix: String = self.buffer[self.row_start()..self.cursor].iter().collect();
+        let drawn_prefix = if self.mask {
+            "•".repeat(row_prefix.chars().count())
+        } else {
+            row_prefix
+        };
+        let column = if caret_row == 0 {
+            display_width(&label) + display_width(&drawn_prefix)
+        } else {
+            display_width(&drawn_prefix)
+        };
+        let rows_after = shown.len().saturating_sub(1).saturating_sub(caret_row);
+        if rows_after > 0 {
+            write!(diagnostics, "\u{1b}[{rows_after}A")
+                .map_err(|e| format!("write prompt: {e}"))?;
+        }
+        write!(diagnostics, "\r\u{1b}[{column}C")
             .and_then(|_| diagnostics.flush())
-            .map_err(|e| format!("write prompt: {e}"))
+            .map_err(|e| format!("write prompt: {e}"))?;
+        self.drawn = Some((shown.len(), caret_row));
+        Ok(())
+    }
+
+    /// Moves the cursor from the caret row (where every repaint
+    /// leaves it) to the first draft row. A fresh line or a
+    /// single-row draft is already there.
+    fn to_first_row(&self, diagnostics: &mut dyn Write) -> Result<(), String> {
+        let Some((total, caret_row)) = self.drawn else {
+            return Ok(());
+        };
+        // Down past the rows below the caret, then up the whole
+        // draft: the cursor lands on the first row whatever row it
+        // started on.
+        let down = total.saturating_sub(1).saturating_sub(caret_row);
+        if down > 0 {
+            write!(diagnostics, "\r\u{1b}[{down}B").map_err(|e| format!("write prompt: {e}"))?;
+        }
+        let up = total.saturating_sub(1);
+        if up > 0 {
+            write!(diagnostics, "\u{1b}[{up}A").map_err(|e| format!("write prompt: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Moves the cursor from the caret row to the last draft row.
+    fn to_last_row(&self, diagnostics: &mut dyn Write) -> Result<(), String> {
+        let Some((total, caret_row)) = self.drawn else {
+            return Ok(());
+        };
+        let down = total.saturating_sub(1).saturating_sub(caret_row);
+        if down > 0 {
+            write!(diagnostics, "\r\u{1b}[{down}B").map_err(|e| format!("write prompt: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Prints a one-line notice above a fresh draft: the notice
+    /// scrolls the stale paint into history, everything below is
+    /// cleared, and the next repaint starts from a known cursor.
+    /// Notices that painted mid-draft and repainted in place left
+    /// duplicate drafts; this is the shape that does not.
+    fn note(&mut self, diagnostics: &mut dyn Write, message: &str) -> Result<(), String> {
+        write!(diagnostics, "\r\n{message}\r\n\u{1b}[J")
+            .map_err(|e| format!("write notice: {e}"))?;
+        self.list_rows = 0;
+        self.drawn = None;
+        Ok(())
     }
 
     /// Move past (and clear) a shown suggestion menu before the
     /// edited line is submitted or cancelled, so settled output
     /// never prints over stale candidates.
     fn park_list(&mut self, diagnostics: &mut dyn Write) -> Result<(), String> {
+        self.to_last_row(diagnostics)?;
         self.clear_list(diagnostics)
     }
 
@@ -838,9 +1443,29 @@ impl Editor {
         if self.bytes + ch.len_utf8() > MAX_LINE_BYTES {
             return;
         }
+        // One snapshot per typing run: the first keystroke of the
+        // run records the draft, the rest extend it.
+        if self.last_action != LastAction::Type {
+            self.snapshot();
+        }
         self.buffer.insert(self.cursor, ch);
         self.bytes += ch.len_utf8();
         self.cursor += 1;
+        self.last_action = LastAction::Type;
+    }
+
+    /// Inserts a whole string without run tracking: the caller
+    /// owns the snapshot and the action. Yank, yank-pop, and paste
+    /// insert here; the byte cap still holds per character.
+    fn insert_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            if self.bytes + ch.len_utf8() > MAX_LINE_BYTES {
+                return;
+            }
+            self.buffer.insert(self.cursor, ch);
+            self.bytes += ch.len_utf8();
+            self.cursor += 1;
+        }
     }
 
     fn recall(&mut self, entries_index: usize) {
@@ -855,6 +1480,9 @@ impl Editor {
         if count == 0 {
             return;
         }
+        // A recall breaks the chains but takes no undo snapshot:
+        // the stashed draft is the recall's own undo.
+        self.last_action = LastAction::Other;
         match self.nav {
             None => {
                 self.draft = self.buffer.clone();
@@ -873,6 +1501,7 @@ impl Editor {
         let Some(at) = self.nav else {
             return;
         };
+        self.last_action = LastAction::Other;
         if at + 1 >= self.history.entries().len() {
             self.nav = None;
             self.buffer = std::mem::take(&mut self.draft);
@@ -934,8 +1563,10 @@ impl Editor {
                 next.push_str(&replacement);
                 next.push_str(&line[cursor_byte..]);
                 let new_cursor = next[..completion.start + replacement.len()].chars().count();
+                self.snapshot();
                 self.set_buffer(next.chars().collect());
                 self.cursor = new_cursor;
+                self.last_action = LastAction::Other;
                 self.redraw(diagnostics, context)
             }
             None => self.redraw(diagnostics, context),
@@ -945,13 +1576,24 @@ impl Editor {
     /// Read one edited line. Assumes the terminal is already in
     /// the editor's mode (or the input is a test cursor); always
     /// leaves the prompt line terminated before returning a line.
+    /// `term_saved` is the stty state to restore across an external
+    /// editor handover; `None` disables Ctrl-G (a secret prompt
+    /// must never write its buffer to a file, however briefly).
     fn read_line(
         &mut self,
         input: &mut dyn BufRead,
         diagnostics: &mut dyn Write,
         context: &CompletionContext,
+        term_saved: Option<&str>,
     ) -> Result<EditedLine, String> {
         self.reset();
+        // A chord interrupted the previous line: its draft reopens
+        // here, caret and all, so the summon cost no typing.
+        if let Some((buffer, cursor)) = self.chord_draft.take() {
+            self.bytes = buffer.iter().map(|c| c.len_utf8()).sum();
+            self.cursor = cursor.min(buffer.len());
+            self.buffer = buffer;
+        }
         self.redraw(diagnostics, context)?;
         loop {
             let Some(byte) = next_byte(input)? else {
@@ -961,7 +1603,7 @@ impl Editor {
                 return Ok(EditedLine::Line(self.text()));
             };
             match byte {
-                b'\r' | b'\n' => {
+                b'\r' => {
                     // Enter accepts the menu's pick when the line is a
                     // bare name the menu is still offering. Typing
                     // `/mo`, reading `/model` in the list, and pressing
@@ -993,10 +1635,21 @@ impl Editor {
                     return Ok(EditedLine::Line(self.text()));
                 }
                 0x03 => {
-                    self.park_list(diagnostics)?;
-                    write!(diagnostics, "\r\u{1b}[2K^C\r\n")
-                        .and_then(|_| diagnostics.flush())
-                        .map_err(|e| format!("write prompt: {e}"))?;
+                    // Cancel clears the whole draft: one row erases
+                    // its line, more rows clear down from the first.
+                    // The caret mark lands where the draft was.
+                    if self.drawn.map(|(total, _)| total).unwrap_or(1) > 1 {
+                        self.to_first_row(diagnostics)?;
+                        write!(diagnostics, "\r\u{1b}[J^C\r\n")
+                            .and_then(|_| diagnostics.flush())
+                            .map_err(|e| format!("write prompt: {e}"))?;
+                    } else {
+                        self.park_list(diagnostics)?;
+                        write!(diagnostics, "\r\u{1b}[2K^C\r\n")
+                            .and_then(|_| diagnostics.flush())
+                            .map_err(|e| format!("write prompt: {e}"))?;
+                    }
+                    self.list_rows = 0;
                     self.reset();
                     return Ok(EditedLine::Cancelled);
                 }
@@ -1005,50 +1658,36 @@ impl Editor {
                         return Ok(EditedLine::Eof);
                     }
                 }
-                b'\t' => self.complete(diagnostics, context)?,
+                // Every other key resolves through the bindings: a
+                // bound key fires its action, an unbound one does
+                // nothing — exactly what unrecognized keys did
+                // before bindings existed. Submit, cancel, and EOF
+                // above stay structural and unbindable.
+                0x1b => match self.read_escape_key(input)? {
+                    EscapeKey::Key(key) => {
+                        if let Some(line) = self.apply_key(key, diagnostics, context, term_saved)? {
+                            return Ok(line);
+                        }
+                    }
+                    EscapeKey::Paste => {
+                        self.paste_bracketed(input, diagnostics, context)?;
+                    }
+                    EscapeKey::Ignore => {}
+                },
                 0x7f | 0x08 => {
-                    if self.cursor > 0 {
-                        self.cursor -= 1;
-                        self.remove_at_cursor();
-                        self.redraw(diagnostics, context)?;
+                    if let Some(line) =
+                        self.apply_key(Key::Backspace, diagnostics, context, term_saved)?
+                    {
+                        return Ok(line);
                     }
                 }
-                0x01 => {
-                    self.cursor = 0;
-                    self.redraw(diagnostics, context)?;
+                0x00..=0x1f => {
+                    if let Some(line) =
+                        self.apply_key(Key::Ctrl(byte), diagnostics, context, term_saved)?
+                    {
+                        return Ok(line);
+                    }
                 }
-                0x05 => {
-                    self.cursor = self.buffer.len();
-                    self.redraw(diagnostics, context)?;
-                }
-                0x0b => {
-                    let removed: usize = self.buffer[self.cursor..]
-                        .iter()
-                        .map(|ch| ch.len_utf8())
-                        .sum();
-                    self.buffer.truncate(self.cursor);
-                    self.bytes = self.bytes.saturating_sub(removed);
-                    self.redraw(diagnostics, context)?;
-                }
-                0x15 => {
-                    self.buffer.clear();
-                    self.bytes = 0;
-                    self.cursor = 0;
-                    self.redraw(diagnostics, context)?;
-                }
-                // Ctrl-W: kill the word before the caret. The one
-                // word-wise kill every operator reaches for, and the
-                // one the editor had no answer for — the key arrived,
-                // did nothing, and left the operator with no way to
-                // fix a long word except backspace per character.
-                0x17 => {
-                    self.kill_word_back();
-                    self.redraw(diagnostics, context)?;
-                }
-                0x1b => {
-                    self.escape(input, diagnostics, context)?;
-                }
-                0x00..=0x1f => {}
                 _ => {
                     if let Some(ch) = read_char(input, byte)? {
                         self.insert(ch);
@@ -1073,13 +1712,16 @@ impl Editor {
         // A key is not a word: the secret prompt offers no
         // completion, so it needs no completion snapshot.
         let context = CompletionContext::default();
-        let read = self.read_line(input, diagnostics, &context);
+        let read = self.read_line(input, diagnostics, &context, None);
         self.mask = false;
         self.prompt_override = None;
         self.reset();
         match read? {
             EditedLine::Line(text) => Ok(Some(text)),
-            EditedLine::Eof | EditedLine::Cancelled => Ok(None),
+            // Unreachable: the chords stay dead on masked lines. If
+            // one ever fired here, aborting the key read is the
+            // fail-closed answer — never a partial credential.
+            EditedLine::Eof | EditedLine::Cancelled | EditedLine::Chord(_) => Ok(None),
         }
     }
 
@@ -1134,7 +1776,11 @@ impl Editor {
         let mut next = String::with_capacity(head.len() + picked.len());
         next.push_str(head);
         next.push_str(&picked);
+        // A completion rewrites the draft: undoable, and outside
+        // every chain.
+        self.snapshot();
         self.set_buffer(next.chars().collect());
+        self.last_action = LastAction::Other;
         self.cursor = self.buffer.len();
         self.menu.clear();
         self.menu_details.clear();
@@ -1161,122 +1807,72 @@ impl Editor {
         };
     }
 
-    fn escape(
-        &mut self,
-        input: &mut dyn BufRead,
-        diagnostics: &mut dyn Write,
-        context: &CompletionContext,
-    ) -> Result<(), String> {
-        // CSI (`ESC [`) and SS3 (`ESC O`) both carry cursor keys;
-        // which one arrives depends on the terminal's cursor mode.
-        //
-        // A bare `ESC <letter>` is the Meta form: `ESC b` is Alt-B,
-        // and it is how a terminal spells the word motions when the
-        // operator has no separate Meta key. The editor used to
-        // swallow every one of them, so Alt-B did nothing at all.
+    /// Parses one escape sequence (`ESC` already consumed) into
+    /// the key it names. CSI (`ESC [`) and SS3 (`ESC O`) both carry
+    /// cursor keys; a bare `ESC <letter>` is the Meta form. Numbered
+    /// `~` sequences name Home/End/Delete — bracketed paste opens
+    /// structurally, never as a key — and modified arrows name their
+    /// word motions. Anything else is `Ignore`: a key the surface
+    /// does not name does nothing, never types a character nobody
+    /// asked for.
+    fn read_escape_key(&self, input: &mut dyn BufRead) -> Result<EscapeKey, String> {
         match next_byte(input)? {
-            Some(b'b') => {
-                self.move_word_back();
-                return self.redraw(diagnostics, context);
-            }
-            Some(b'f') => {
-                self.move_word_forward();
-                return self.redraw(diagnostics, context);
-            }
-            Some(b'd') => {
-                self.kill_word_forward();
-                return self.redraw(diagnostics, context);
-            }
-            Some(0x7f | 0x08) => {
-                // Alt-Backspace: kill the word before the caret.
-                self.kill_word_back();
-                return self.redraw(diagnostics, context);
-            }
+            Some(b'b') => return Ok(EscapeKey::Key(Key::Alt(b'b'))),
+            Some(b'f') => return Ok(EscapeKey::Key(Key::Alt(b'f'))),
+            Some(b'd') => return Ok(EscapeKey::Key(Key::Alt(b'd'))),
+            Some(b'y') => return Ok(EscapeKey::Key(Key::Alt(b'y'))),
+            Some(b'\r') => return Ok(EscapeKey::Key(Key::Alt(b'\r'))),
+            Some(0x7f | 0x08) => return Ok(EscapeKey::Key(Key::Alt(0x7f))),
             Some(b'[' | b'O') => {}
-            _ => return Ok(()),
+            _ => return Ok(EscapeKey::Ignore),
         }
         match next_byte(input)? {
-            Some(b'A') => {
-                // Up moves the menu's pick while the menu is open, and
-                // recalls history when it is not: a menu on screen is
-                // what the arrow keys are pointing at.
-                if self.menu.is_empty() {
-                    self.history_up();
-                } else {
-                    self.move_pick(false);
-                }
-                self.redraw(diagnostics, context)
-            }
-            Some(b'B') => {
-                if self.menu.is_empty() {
-                    self.history_down();
-                } else {
-                    self.move_pick(true);
-                }
-                self.redraw(diagnostics, context)
-            }
-            Some(b'C') => {
-                if self.cursor < self.buffer.len() {
-                    self.cursor += 1;
-                }
-                self.redraw(diagnostics, context)
-            }
-            Some(b'D') => {
-                self.cursor = self.cursor.saturating_sub(1);
-                self.redraw(diagnostics, context)
-            }
-            Some(b'H') => {
-                self.cursor = 0;
-                self.redraw(diagnostics, context)
-            }
-            Some(b'F') => {
-                self.cursor = self.buffer.len();
-                self.redraw(diagnostics, context)
-            }
-            None => Ok(()),
+            Some(b'A') => Ok(EscapeKey::Key(Key::Up)),
+            Some(b'B') => Ok(EscapeKey::Key(Key::Down)),
+            Some(b'C') => Ok(EscapeKey::Key(Key::Right)),
+            Some(b'D') => Ok(EscapeKey::Key(Key::Left)),
+            Some(b'H') => Ok(EscapeKey::Key(Key::Home)),
+            Some(b'F') => Ok(EscapeKey::Key(Key::End)),
+            None => Ok(EscapeKey::Ignore),
             Some(lead) => {
-                // A CSI sequence whose byte after `ESC [` is not one of
-                // the plain letters above. Two shapes matter:
+                // A CSI sequence whose byte after `ESC [` is not a
+                // plain letter. Two shapes matter:
                 //
                 //   `ESC [ <n> ~`          — Home, Insert, End, PgUp,
-                //                            PgDn, F5..F8
+                //                            PgDn, F5..F8, Delete
                 //   `ESC [ <n> ; <m> <f>`  — a modified letter key
                 //
                 // Both end at a byte in 0x40..=0x7E, and everything
-                // before it is a parameter. The old code consumed only
-                // `lead` and returned, so the REST of the sequence was
-                // typed as text: `ESC [ 1 ~` (xterm Home) inserted a
-                // literal `~` into the prompt, and Ctrl-Right
-                // (`ESC [ 1 ; 5 C`) inserted `;5C`.
-                //
-                // `lead` was already consumed by the match above, so it
-                // is the sequence's first parameter byte, not the final
-                // one — passing it on as `first` keeps the numbered
-                // forms (`ESC [ 3 ~` is Delete) working.
+                // before it is a parameter. The whole sequence is
+                // consumed either way, so the rest is never typed as
+                // text (`ESC [ 1 ~` once inserted a literal `~`).
                 let mut params = String::new();
                 let mut current = Some(lead);
                 loop {
                     let Some(byte) = current else {
                         // EOF mid-sequence: the terminal went away
                         // rather than sending a key.
-                        return Ok(());
+                        return Ok(EscapeKey::Ignore);
                     };
                     if (0x40..=0x7e).contains(&byte) {
                         if byte != b'~' {
-                            // A final letter: `ESC [ 1 ; 5 C` and the
-                            // like. The modified arrows are bound:
-                            // Ctrl-Left and Ctrl-Right move by word,
-                            // and so do their Alt spellings. Every
-                            // other modified key is unbound, and
-                            // guessing at one is worse than doing
-                            // nothing.
-                            if self.apply_modified_arrow(&params, byte) {
-                                return self.redraw(diagnostics, context);
-                            }
-                            return Ok(());
+                            return Ok(modified_arrow(&params, byte)
+                                .map(EscapeKey::Key)
+                                .unwrap_or(EscapeKey::Ignore));
                         }
-                        self.apply_csi(&params);
-                        return self.redraw(diagnostics, context);
+                        // Bracketed paste opens here: `ESC [ 200 ~`
+                        // starts it and the terminator ends it, with
+                        // the pasted bytes read raw between.
+                        if params == "200" {
+                            return Ok(EscapeKey::Paste);
+                        }
+                        return Ok(match params.as_str() {
+                            "1" | "7" => EscapeKey::Key(Key::Home),
+                            "4" | "8" => EscapeKey::Key(Key::End),
+                            "3" => EscapeKey::Key(Key::Delete),
+                            // Insert, PgUp, PgDn, F5..F8: no binding.
+                            _ => EscapeKey::Ignore,
+                        });
                     }
                     params.push(byte as char);
                     current = next_byte(input)?;
@@ -1285,42 +1881,257 @@ impl Editor {
         }
     }
 
-    /// Apply a modified arrow key's parameters, returning whether the
-    /// sequence was bound.
-    ///
-    /// The word motions are what a modified arrow is for: `Ctrl-Left`
-    /// and `Ctrl-Right` move by word, and so do their `Alt` spellings
-    /// (`ESC [ 1 ; 3 D` and `ESC [ 3 D`). The terminals disagree on
-    /// the spelling, so the forms that mean "by word" are named
-    /// rather than the exact bytes one of them sends.
-    fn apply_modified_arrow(&mut self, params: &str, final_byte: u8) -> bool {
-        let by_word = matches!(params, "1;5" | "1;3" | "5" | "3");
-        if !by_word {
-            return false;
+    /// Fires the action `key` resolves to, if any. `Some(line)` ends
+    /// the read (a chord summon); `None` reads on. The bodies are the
+    /// editor's old arms, unchanged — only the dispatch moved, from
+    /// hardcoded bytes to the resolved table.
+    fn apply_key(
+        &mut self,
+        key: Key,
+        diagnostics: &mut dyn Write,
+        context: &CompletionContext,
+        term_saved: Option<&str>,
+    ) -> Result<Option<EditedLine>, String> {
+        let Some(action) = self.bindings.resolve(&key) else {
+            return Ok(None);
+        };
+        match action {
+            Action::Newline => {
+                // The draft goes multiline and Enter still submits
+                // the whole. Secrets refuse it — a key never holds
+                // one.
+                if !self.mask {
+                    self.insert_newline();
+                    self.redraw(diagnostics, context)?;
+                }
+                Ok(None)
+            }
+            Action::Help | Action::Thinking | Action::Picker => {
+                // The summon chords: the draft is stashed and
+                // reopened on the next line, so the summon costs no
+                // typing. Secret prompts are modal: a masked line
+                // ignores them, so no chord can summon output beside
+                // a credential.
+                if self.mask {
+                    return Ok(None);
+                }
+                let chord = match action {
+                    Action::Help => ChordAction::Help,
+                    Action::Thinking => ChordAction::Thinking,
+                    _ => ChordAction::Picker,
+                };
+                self.chord_draft = Some((std::mem::take(&mut self.buffer), self.cursor));
+                self.cursor = 0;
+                self.bytes = 0;
+                self.park_list(diagnostics)?;
+                write!(diagnostics, "\r\n")
+                    .and_then(|_| diagnostics.flush())
+                    .map_err(|e| format!("write prompt: {e}"))?;
+                Ok(Some(EditedLine::Chord(chord)))
+            }
+            Action::Complete => {
+                self.complete(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::DeleteBack => {
+                if self.cursor > 0 {
+                    self.snapshot();
+                    self.cursor -= 1;
+                    self.remove_at_cursor();
+                    self.last_action = LastAction::Other;
+                    self.redraw(diagnostics, context)?;
+                }
+                Ok(None)
+            }
+            Action::DeleteForward => {
+                // A plain deletion takes an undo snapshot but rings
+                // nothing — it is not a kill.
+                if self.cursor < self.buffer.len() {
+                    self.snapshot();
+                    self.remove_at_cursor();
+                    self.last_action = LastAction::Other;
+                }
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::BeginningOfRow => {
+                self.cursor = self.row_start();
+                self.last_action = LastAction::Other;
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::EndOfRow => {
+                self.cursor = self.row_end();
+                self.last_action = LastAction::Other;
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::KillToEnd => {
+                // Kills to the row end, and eats the newline when
+                // the caret sits on it — the join-lines half of the
+                // gesture. On one row it truncates.
+                let end = self.row_end();
+                if self.cursor < end {
+                    self.kill_range(self.cursor, end, false);
+                } else if self.buffer.get(self.cursor) == Some(&'\n') {
+                    self.kill_range(self.cursor, self.cursor + 1, false);
+                }
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::KillDraft => {
+                // Clears the whole draft (Eve's documented gesture,
+                // not row-start) and rings it as one kill.
+                if !self.buffer.is_empty() {
+                    self.kill_range(0, self.buffer.len(), true);
+                }
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::KillWordBack => {
+                self.kill_word_back();
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::KillWordForward => {
+                self.kill_word_forward();
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::ExternalEdit => {
+                // A rewrite returns to the buffer; anything else —
+                // no editor, a failed spawn, a nonzero exit, an
+                // unreadable file — leaves the draft exactly as it
+                // was, with one notice line saying what happened.
+                if let Some(saved) = term_saved {
+                    match external_edit(&self.text(), saved) {
+                        EditOutcome::Rewrote(text) => {
+                            // The rewrite replaces the draft
+                            // wholesale: undoable, like a paste.
+                            self.snapshot();
+                            self.set_buffer(text.chars().collect());
+                            self.cursor = self.buffer.len();
+                            self.last_action = LastAction::Other;
+                        }
+                        EditOutcome::Kept(notice) => {
+                            self.note(diagnostics, &notice)?;
+                        }
+                    }
+                    self.redraw(diagnostics, context)?;
+                }
+                Ok(None)
+            }
+            Action::Yank => {
+                self.yank();
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::YankPop => {
+                // Yank-pop, cycling the ring after a yank.
+                self.yank_pop();
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::Undo => {
+                self.undo();
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::WordBack => {
+                self.move_word_back();
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::WordForward => {
+                self.move_word_forward();
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::CursorUp => {
+                // Up moves the menu's pick while the menu is open,
+                // the caret row when the draft is multiline, and
+                // recalls history otherwise.
+                if !self.menu.is_empty() {
+                    self.move_pick(false);
+                } else if self.buffer.contains(&'\n') {
+                    self.move_row(true);
+                } else {
+                    self.history_up();
+                }
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::CursorDown => {
+                if !self.menu.is_empty() {
+                    self.move_pick(true);
+                } else if self.buffer.contains(&'\n') {
+                    self.move_row(false);
+                } else {
+                    self.history_down();
+                }
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::CursorLeft => {
+                self.cursor = self.cursor.saturating_sub(1);
+                self.last_action = LastAction::Other;
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
+            Action::CursorRight => {
+                if self.cursor < self.buffer.len() {
+                    self.cursor += 1;
+                }
+                self.last_action = LastAction::Other;
+                self.redraw(diagnostics, context)?;
+                Ok(None)
+            }
         }
-        match final_byte {
-            b'C' => self.move_word_forward(),
-            b'D' => self.move_word_back(),
-            _ => return false,
-        }
-        true
     }
 
-    /// Apply a `~`-terminated CSI sequence's parameters to the line.
-    ///
-    /// The numbered forms are the only ones with meaning here. A key
-    /// without a binding does nothing, which is the contract for an
-    /// unrecognised key: a key the surface does not name is a key that
-    /// does nothing, never a character nobody asked for.
-    fn apply_csi(&mut self, params: &str) {
-        match params {
-            // Home (xterm and rxvt spellings), End, and Delete.
-            "1" | "7" => self.cursor = 0,
-            "4" | "8" => self.cursor = self.buffer.len(),
-            "3" if self.cursor < self.buffer.len() => self.remove_at_cursor(),
-            // Insert, PgUp, PgDn, F5..F8: no binding in this editor.
-            _ => {}
+    /// Reads a bracketed paste (`ESC [ 200 ~` already consumed)
+    /// through its `ESC [ 201 ~` terminator and inserts it as one
+    /// undo unit. Pastes are capped at the line byte cap; an
+    /// unterminated paste (EOF first) inserts what arrived, and
+    /// non-UTF-8 refuses rather than corrupting the draft.
+    fn paste_bracketed(
+        &mut self,
+        input: &mut dyn BufRead,
+        diagnostics: &mut dyn Write,
+        context: &CompletionContext,
+    ) -> Result<(), String> {
+        let mut pasted: Vec<u8> = Vec::new();
+        while let Some(byte) = next_byte(input)? {
+            pasted.push(byte);
+            if pasted.len() >= 6 && pasted[pasted.len() - 6..] == *b"\x1b[201~" {
+                pasted.truncate(pasted.len() - 6);
+                break;
+            }
+            if pasted.len() > MAX_LINE_BYTES + 6 {
+                break;
+            }
         }
+        let Ok(text) = String::from_utf8(pasted) else {
+            // A paste the draft cannot hold is refused loudly,
+            // not half-inserted.
+            self.note(diagnostics, "paste is not valid UTF-8: dropped")?;
+            return self.redraw(diagnostics, context);
+        };
+        if text.is_empty() {
+            return self.redraw(diagnostics, context);
+        }
+        // Secrets hold no newlines: a pasted key takes its first
+        // row (copies trail a newline almost always), and the rest
+        // is not a key.
+        let text = if self.mask {
+            text.lines().next().unwrap_or_default().to_string()
+        } else {
+            text
+        };
+        self.snapshot();
+        self.insert_str(&text);
+        self.last_action = LastAction::Other;
+        self.redraw(diagnostics, context)
     }
 }
 
@@ -1541,8 +2352,13 @@ pub(crate) fn run_interactive(
             // rebuilding it per keystroke re-read every provider
             // catalog twice for every character typed. A switch on
             // the previous line is still what this line sees.
+            //
+            // The chord table is likewise per line: `/reload` may
+            // have replaced it, and the next line reads with the
+            // new map.
             let context = chat.completion_context();
-            editor.read_line(input, diagnostics, &context)
+            editor.set_bindings(chat.keybindings().clone());
+            editor.read_line(input, diagnostics, &context, Some(&saved))
         };
         match edited? {
             EditedLine::Eof => {
@@ -1551,6 +2367,29 @@ pub(crate) fn run_interactive(
             }
             EditedLine::Cancelled => {
                 drop(guard);
+                continue;
+            }
+            EditedLine::Chord(action) => {
+                // The guard goes first: the answer is written with a
+                // bare newline, which only lands right in the
+                // operator's own terminal mode. The draft needs no
+                // restore here — the next line's read reopens it.
+                drop(guard);
+                // No history push: history is typed lines, and a chord
+                // is a keystroke. Typing the slash — the chord's
+                // fallback — enters history the normal way.
+                editor.paint = Palette::load();
+                if !settle(
+                    chat,
+                    action.slash(),
+                    input,
+                    output,
+                    diagnostics,
+                    pump,
+                    Some(&editor.paint),
+                )? {
+                    return Ok(!chat.run_failed());
+                }
                 continue;
             }
             EditedLine::Line(text) => {
@@ -1664,6 +2503,82 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    /// Editor tests mutate `VISUAL`/`EDITOR`, which is
+    /// process-global: serialize them so a parallel test never
+    /// reads another test's editor.
+    static EDITOR_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn editor_serial() -> std::sync::MutexGuard<'static, ()> {
+        EDITOR_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Writes an executable script-editor into a fresh temp dir;
+    /// returns the dir (removed by the caller) and the script.
+    fn script_editor(body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "eve-edit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("editor dir");
+        let script = dir.join("editor.sh");
+        std::fs::write(&script, body).expect("editor script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+                .expect("editor runs");
+        }
+        (dir, script)
+    }
+
+    /// Runs one line with Ctrl-G pressed after the typed text,
+    /// under the given editor environment.
+    fn drive_external_edit(
+        typed: &[u8],
+        visual: Option<&str>,
+        editor: Option<&str>,
+    ) -> (EditedLine, Vec<u8>) {
+        let _guard = editor_serial();
+        let previous_visual = std::env::var_os("VISUAL");
+        let previous_editor = std::env::var_os("EDITOR");
+        match visual {
+            Some(value) => std::env::set_var("VISUAL", value),
+            None => std::env::remove_var("VISUAL"),
+        }
+        match editor {
+            Some(value) => std::env::set_var("EDITOR", value),
+            None => std::env::remove_var("EDITOR"),
+        }
+        let mut sequence = typed.to_vec();
+        sequence.push(0x07);
+        sequence.push(b'\r');
+        let mut editor = Editor::new(History::load(None));
+        let mut diagnostics = Vec::new();
+        let line = editor
+            .read_line(
+                &mut Cursor::new(sequence),
+                &mut diagnostics,
+                &editor_ctx(),
+                Some("sane"),
+            )
+            .expect("edited line reads");
+        match previous_visual {
+            Some(value) => std::env::set_var("VISUAL", value),
+            None => std::env::remove_var("VISUAL"),
+        }
+        match previous_editor {
+            Some(value) => std::env::set_var("EDITOR", value),
+            None => std::env::remove_var("EDITOR"),
+        }
+        (line, diagnostics)
+    }
+
     #[test]
     fn input_is_bounded_and_eof_is_not_a_prompt() {
         assert_eq!(
@@ -1675,15 +2590,287 @@ mod tests {
         assert!(line(&mut Cursor::new(vec![0xff])).is_err());
     }
 
+    /// Serializes the tests that scope `EVE_UI_ANSWER_WAIT_SECS`:
+    /// the process environment is global, so two of them running
+    /// together would each restore the other's value.
+    static UI_WAIT_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ScopedUiWait {
+        previous: Option<String>,
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ScopedUiWait {
+        fn set(secs: &str) -> Self {
+            let serial = UI_WAIT_SERIAL
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let previous = std::env::var("EVE_UI_ANSWER_WAIT_SECS").ok();
+            std::env::set_var("EVE_UI_ANSWER_WAIT_SECS", secs);
+            Self {
+                previous,
+                _serial: serial,
+            }
+        }
+
+        /// Points both config layers at an empty scratch file: a
+        /// supervised loop opens a real session, and the operator's
+        /// own config (hard-denies included) must not leak in.
+        fn with_clean_config(self, home: &std::path::Path) -> ScopedSupervised {
+            use std::os::unix::fs::PermissionsExt as _;
+            let config = home.join("config");
+            std::fs::write(&config, "").expect("empty config stages");
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))
+                .expect("config is owner-only");
+            let previous_user = std::env::var(eve_config::CONFIG_FILE_ENV).ok();
+            let previous_project = std::env::var(eve_config::PROJECT_CONFIG_ENV).ok();
+            std::env::set_var(eve_config::CONFIG_FILE_ENV, &config);
+            std::env::set_var(eve_config::PROJECT_CONFIG_ENV, &config);
+            ScopedSupervised {
+                _wait: self,
+                previous_user,
+                previous_project,
+            }
+        }
+    }
+
+    impl Drop for ScopedUiWait {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("EVE_UI_ANSWER_WAIT_SECS", value),
+                None => std::env::remove_var("EVE_UI_ANSWER_WAIT_SECS"),
+            }
+        }
+    }
+
+    struct ScopedSupervised {
+        _wait: ScopedUiWait,
+        previous_user: Option<String>,
+        previous_project: Option<String>,
+    }
+
+    impl Drop for ScopedSupervised {
+        fn drop(&mut self) {
+            match self.previous_user.take() {
+                Some(value) => std::env::set_var(eve_config::CONFIG_FILE_ENV, value),
+                None => std::env::remove_var(eve_config::CONFIG_FILE_ENV),
+            }
+            match self.previous_project.take() {
+                Some(value) => std::env::set_var(eve_config::PROJECT_CONFIG_ENV, value),
+                None => std::env::remove_var(eve_config::PROJECT_CONFIG_ENV),
+            }
+        }
+    }
+
     #[test]
     fn questions_need_explicit_consent_and_eof_refuses() {
+        // No wait scoped: EOF refuses fast, exactly as before. The
+        // var is cleared under the serial lock so an ambient
+        // setting cannot turn this fast refusal into a wait.
+        let _serial = UI_WAIT_SERIAL
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var("EVE_UI_ANSWER_WAIT_SECS").ok();
+        std::env::remove_var("EVE_UI_ANSWER_WAIT_SECS");
+        let root = eve_test_support::scratch::scratch("eve-plain-q");
         let mut diagnostics = Vec::new();
-        assert!(question(&mut Cursor::new(b"maybe\ny\n"), &mut diagnostics, "allow?").unwrap());
+        assert!(question(
+            &mut Cursor::new(b"maybe\ny\n"),
+            &mut diagnostics,
+            "q-0",
+            "allow?",
+            &root,
+            "s-1",
+        )
+        .unwrap());
         assert!(String::from_utf8(diagnostics)
             .unwrap()
             .contains("no permission has been granted"));
-        assert!(!question(&mut Cursor::new(b"no\n"), &mut Vec::new(), "allow?").unwrap());
-        assert!(question(&mut Cursor::new(b""), &mut Vec::new(), "allow?").is_err());
+        assert!(!question(
+            &mut Cursor::new(b"no\n"),
+            &mut Vec::new(),
+            "q-0",
+            "allow?",
+            &root,
+            "s-1",
+        )
+        .unwrap());
+        assert!(question(
+            &mut Cursor::new(b""),
+            &mut Vec::new(),
+            "q-0",
+            "allow?",
+            &root,
+            "s-1",
+        )
+        .is_err());
+        match previous {
+            Some(value) => std::env::set_var("EVE_UI_ANSWER_WAIT_SECS", value),
+            None => std::env::remove_var("EVE_UI_ANSWER_WAIT_SECS"),
+        }
+    }
+
+    /// Closed stdin plus a scoped wait reads the supervisor's
+    /// answer for the question's id: a pre-seeded `y` grants, and
+    /// an answer to another question is not this one.
+    #[test]
+    fn closed_stdin_with_a_wait_reads_the_supervisors_answer() {
+        let _wait = ScopedUiWait::set("10");
+        let root = eve_test_support::scratch::scratch("eve-plain-ui");
+        let answers = root.join(eve_core::inbox::UI_ANSWER_FILE);
+        eve_core::inbox::append_ui_answer(
+            &answers,
+            &eve_core::inbox::InboxMessage {
+                token: "q-other".to_string(),
+                session: "s-1".to_string(),
+                text: "n".to_string(),
+            },
+        )
+        .expect("the other answer appends");
+        eve_core::inbox::append_ui_answer(
+            &answers,
+            &eve_core::inbox::InboxMessage {
+                token: "q-1".to_string(),
+                session: "s-1".to_string(),
+                text: "y".to_string(),
+            },
+        )
+        .expect("the answer appends");
+        assert!(
+            question(
+                &mut Cursor::new(b""),
+                &mut Vec::new(),
+                "q-1",
+                "allow?",
+                &root,
+                "s-1",
+            )
+            .expect("the supervisor answered"),
+            "the pre-seeded yes grants"
+        );
+    }
+
+    /// The wait is reactive: an answer that lands mid-wait is
+    /// picked up, and a wait nobody answers refuses at the
+    /// deadline instead of hanging.
+    #[test]
+    fn the_wait_picks_up_a_late_answer_and_refuses_at_the_deadline() {
+        let _wait = ScopedUiWait::set("10");
+        let root = eve_test_support::scratch::scratch("eve-plain-ui-late");
+        let writer = root.join(eve_core::inbox::UI_ANSWER_FILE);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            eve_core::inbox::append_ui_answer(
+                &writer,
+                &eve_core::inbox::InboxMessage {
+                    token: "q-9".to_string(),
+                    session: "s-1".to_string(),
+                    text: "n".to_string(),
+                },
+            )
+            .expect("the late answer appends");
+        });
+        assert!(
+            !question(
+                &mut Cursor::new(b""),
+                &mut Vec::new(),
+                "q-9",
+                "allow?",
+                &root,
+                "s-1",
+            )
+            .expect("the late answer lands"),
+            "the late no refuses"
+        );
+        drop(_wait);
+
+        let _wait = ScopedUiWait::set("1");
+        let error = question(
+            &mut Cursor::new(b""),
+            &mut Vec::new(),
+            "q-0",
+            "allow?",
+            &root,
+            "s-1",
+        )
+        .expect_err("nobody answers");
+        assert!(
+            error.contains("no supervisor answer within 1s"),
+            "the deadline refuses out loud: {error}"
+        );
+    }
+
+    /// The supervised loop end to end: stdin holds the prompts and
+    /// then ends, the edit parks under Ask, the park publishes its
+    /// question, the supervisor answers from the outbox, and the
+    /// grant applies the edit. The stand-in supervisor is a thread
+    /// — it watches the outbox file and answers the first confirm
+    /// it sees — because what is under test is the loop, not the
+    /// shell. The edit target lives outside the session root: the
+    /// quota guard would refuse a staged file inside it.
+    #[test]
+    fn a_supervised_park_is_answered_from_the_outbox_and_resumes() {
+        let home = eve_test_support::scratch::scratch("eve-plain-supervised-home");
+        let _supervised = ScopedUiWait::set("30").with_clean_config(&home);
+        let root = eve_test_support::scratch::scratch("eve-plain-supervised");
+        let target = home.join("notes.txt");
+        std::fs::write(&target, "before\n").expect("edit target stages");
+        let watch = root.clone();
+        let supervisor = std::thread::spawn(move || {
+            let outbox = watch.join(eve_core::inbox::UI_FILE);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+            loop {
+                let (requests, _) =
+                    eve_core::inbox::read_ui_from(&outbox, 0).expect("the outbox reads");
+                if let Some(ask) = requests
+                    .iter()
+                    .find(|ask| ask.text.starts_with("confirm\n"))
+                {
+                    eve_core::inbox::append_ui_answer(
+                        &watch.join(eve_core::inbox::UI_ANSWER_FILE),
+                        &eve_core::inbox::InboxMessage {
+                            token: ask.token.clone(),
+                            session: ask.session.clone(),
+                            text: "y".to_string(),
+                        },
+                    )
+                    .expect("the answer appends");
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no parked question appeared"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let mut chat = ChatSession::open(&root, None).expect("open session");
+        let mut output = Vec::new();
+        let mut diagnostics = Vec::new();
+        let input = format!(
+            "/policy ask\n/edit {} :: before :: after\n",
+            target.display()
+        );
+        let settled = run(
+            &mut chat,
+            &mut Cursor::new(input.into_bytes()),
+            &mut output,
+            &mut diagnostics,
+            false,
+            &mut crate::session::NullPump,
+        )
+        .expect("the supervised loop runs");
+        assert!(
+            settled,
+            "the loop settles clean: {:?}",
+            String::from_utf8_lossy(&diagnostics)
+        );
+        supervisor.join().expect("the supervisor answered");
+        let landed = std::fs::read_to_string(&target).expect("target reads");
+        assert!(
+            landed.contains("after"),
+            "the granted edit applied: {landed:?}"
+        );
     }
 
     #[test]
@@ -2049,27 +3236,44 @@ mod tests {
     /// "by word" is what the binding names.
     #[test]
     fn the_modified_arrows_move_by_word() {
-        for params in ["1;5", "1;3", "5", "3"] {
-            let mut editor = Editor::new(History::load(None));
-            editor.buffer = "alpha beta".chars().collect();
-            editor.bytes = editor.buffer.iter().map(|ch| ch.len_utf8()).sum();
-            editor.cursor = editor.buffer.len();
-            assert!(
-                editor.apply_modified_arrow(params, b'D'),
-                "{params} is bound to a word motion"
-            );
-            assert_eq!(editor.cursor, 6, "{params} moves back one word");
-            assert!(
-                editor.apply_modified_arrow(params, b'C'),
-                "{params} is bound to a word motion"
-            );
-            assert_eq!(editor.cursor, 10, "{params} moves forward one word");
+        for (params, left, right) in [
+            ("1;5", Key::CtrlLeft, Key::CtrlRight),
+            ("1;3", Key::AltLeft, Key::AltRight),
+            ("5", Key::CtrlLeft, Key::CtrlRight),
+            ("3", Key::AltLeft, Key::AltRight),
+        ] {
+            let editor = Editor::new(History::load(None));
+            for (key, final_byte) in [(left, b'D'), (right, b'C')] {
+                let sequence = format!("\x1b[{params}{}", final_byte as char);
+                let mut input = std::io::Cursor::new(sequence.into_bytes());
+                // The ESC byte is consumed by the dispatch arm; the
+                // parser reads what follows it.
+                assert_eq!(input.fill_buf().unwrap()[0], 0x1b);
+                input.consume(1);
+                match editor.read_escape_key(&mut input).expect("sequence parses") {
+                    EscapeKey::Key(parsed) => {
+                        assert_eq!(parsed, key, "{params} names its modifier")
+                    }
+                    other => panic!("{params} parses to a key: {other:?}"),
+                }
+            }
         }
-        // An unmodified arrow is not a word motion, and an unknown
-        // modifier is not bound at all.
-        let mut editor = Editor::new(History::load(None));
-        assert!(!editor.apply_modified_arrow("1;2", b'C'), "unbound");
-        assert!(!editor.apply_modified_arrow("", b'C'), "unbound");
+        // The named keys resolve to the word motions, and an unknown
+        // modifier parses to nothing at all.
+        let editor = Editor::new(History::load(None));
+        assert_eq!(
+            editor.bindings.resolve(&Key::CtrlLeft),
+            Some(Action::WordBack)
+        );
+        assert_eq!(
+            editor.bindings.resolve(&Key::AltRight),
+            Some(Action::WordForward)
+        );
+        let mut input = std::io::Cursor::new(b"[1;2C".to_vec());
+        assert!(
+            matches!(editor.read_escape_key(&mut input), Ok(EscapeKey::Ignore)),
+            "an unknown modifier is unbound"
+        );
     }
 
     /// Enter on a directory pick walks into it instead of submitting.
@@ -2250,7 +3454,12 @@ mod tests {
         let mut editor = Editor::new(History::load(None));
         let mut diagnostics = Vec::new();
         let line = editor
-            .read_line(&mut Cursor::new(b"/mo\r"), &mut diagnostics, &editor_ctx())
+            .read_line(
+                &mut Cursor::new(b"/mo\r"),
+                &mut diagnostics,
+                &editor_ctx(),
+                None,
+            )
             .expect("edited line reads");
         // Enter took the menu's pick: the list was the operator's
         // answer, so submitting the bare fragment would have been a
@@ -2273,6 +3482,82 @@ mod tests {
         );
     }
 
+    /// A chord summons its slash without eating the draft.
+    ///
+    /// Ctrl-O is help over the composer, not a submit: the keystroke
+    /// returns the chord, and the next line reopens on the stashed
+    /// draft, so the prompt the chord was summoned over survives it.
+    #[test]
+    fn chord_help_fires_and_the_draft_survives_it() {
+        let mut editor = Editor::new(History::load(None));
+        let mut diagnostics = Vec::new();
+        let fired = editor
+            .read_line(
+                &mut Cursor::new(b"hel\x0f"),
+                &mut diagnostics,
+                &editor_ctx(),
+                None,
+            )
+            .expect("chord reads");
+        assert_eq!(fired, EditedLine::Chord(ChordAction::Help));
+        let restored = editor
+            .read_line(
+                &mut Cursor::new(b"\r"),
+                &mut diagnostics,
+                &editor_ctx(),
+                None,
+            )
+            .expect("restored line reads");
+        assert_eq!(restored, EditedLine::Line("hel".into()));
+    }
+
+    /// Each chord maps to the slash it summons, so the settled answer
+    /// is exactly what typing the command would have produced — and
+    /// the typed command is the fallback when a terminal swallows the
+    /// keystroke.
+    #[test]
+    fn chords_map_to_the_slash_they_summon() {
+        assert_eq!(ChordAction::Help.slash(), "/hotkeys");
+        assert_eq!(ChordAction::Thinking.slash(), "/thinking");
+        assert_eq!(ChordAction::Picker.slash(), "/model");
+        let mut editor = Editor::new(History::load(None));
+        let mut diagnostics = Vec::new();
+        for (byte, action) in [
+            (0x0f, ChordAction::Help),
+            (0x14, ChordAction::Thinking),
+            (0x10, ChordAction::Picker),
+        ] {
+            let fired = editor
+                .read_line(
+                    &mut Cursor::new(vec![byte]),
+                    &mut diagnostics,
+                    &editor_ctx(),
+                    None,
+                )
+                .expect("chord reads");
+            assert_eq!(fired, EditedLine::Chord(action));
+        }
+    }
+
+    /// Secret prompts are modal: chords stay dead on a masked line, so
+    /// a stray Ctrl-O over a key entry never summons output beside the
+    /// credential being typed.
+    #[test]
+    fn chords_stay_dead_on_secret_lines() {
+        let mut editor = Editor::new(History::load(None));
+        editor.mask = true;
+        let mut diagnostics = Vec::new();
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"x\x0f\x14\x10\r"),
+                &mut diagnostics,
+                &editor_ctx(),
+                None,
+            )
+            .expect("secret line reads");
+        assert_eq!(line, EditedLine::Line("x".into()));
+    }
+
     /// The menu's pick is what Enter accepts, and the arrows move it.
     ///
     /// Typing `/mo` used to show `/model` and then submit `/mo` — a
@@ -2290,6 +3575,7 @@ mod tests {
                 &mut Cursor::new(b"/mo\x1b[B\r"),
                 &mut Vec::new(),
                 &editor_ctx(),
+                None,
             )
             .expect("edited line reads");
         assert_eq!(line, EditedLine::Line("/models".into()));
@@ -2301,6 +3587,7 @@ mod tests {
                 &mut Cursor::new(b"/mo\x1b[A\r"),
                 &mut Vec::new(),
                 &editor_ctx(),
+                None,
             )
             .expect("edited line reads");
         assert_eq!(line, EditedLine::Line("/models".into()));
@@ -2314,6 +3601,7 @@ mod tests {
                 &mut Cursor::new(b"/mo\x1b[B\r"),
                 &mut diagnostics,
                 &editor_ctx(),
+                None,
             )
             .expect("edited line reads");
         let shown = String::from_utf8(diagnostics).unwrap();
@@ -2336,6 +3624,7 @@ mod tests {
                 &mut Cursor::new(b"/model gpt\r"),
                 &mut Vec::new(),
                 &editor_ctx(),
+                None,
             )
             .expect("edited line reads");
         assert_eq!(line, EditedLine::Line("/model gpt".into()));
@@ -2350,6 +3639,7 @@ mod tests {
                 &mut Cursor::new(b"/mod\t\r"),
                 &mut diagnostics,
                 &editor_ctx(),
+                None,
             )
             .expect("edited line reads");
         assert_eq!(line, EditedLine::Line("/model".into()));
@@ -2368,6 +3658,7 @@ mod tests {
                 &mut Cursor::new(b"/qui\t\r"),
                 &mut Vec::new(),
                 &editor_ctx(),
+                None,
             )
             .expect("edited line reads");
         assert_eq!(line, EditedLine::Line("/quit ".into()));
@@ -2385,6 +3676,7 @@ mod tests {
                 &mut Cursor::new(b"\x1b[A\x1b[A\x1b[B\r"),
                 &mut Vec::new(),
                 &editor_ctx(),
+                None,
             )
             .expect("edited line reads");
         assert_eq!(line, EditedLine::Line("latest prompt".into()));
@@ -2398,6 +3690,7 @@ mod tests {
                 &mut Cursor::new(b"draft\x1b[A\x1b[B\r"),
                 &mut Vec::new(),
                 &editor_ctx(),
+                None,
             )
             .expect("edited line reads");
         assert_eq!(line, EditedLine::Line("draft".into()));
@@ -2422,6 +3715,7 @@ mod tests {
                 &mut Cursor::new(b"abc\x1b[1~X\r"),
                 &mut Vec::new(),
                 &editor_ctx(),
+                None,
             )
             .expect("edited line reads");
         assert_eq!(
@@ -2441,7 +3735,12 @@ mod tests {
         ] {
             let mut editor = Editor::new(History::load(None));
             let line = editor
-                .read_line(&mut Cursor::new(sequence), &mut Vec::new(), &editor_ctx())
+                .read_line(
+                    &mut Cursor::new(sequence),
+                    &mut Vec::new(),
+                    &editor_ctx(),
+                    None,
+                )
                 .expect("edited line reads");
             assert_eq!(
                 line,
@@ -2461,6 +3760,7 @@ mod tests {
                 &mut Cursor::new(b"typed\x03"),
                 &mut diagnostics,
                 &editor_ctx(),
+                None,
             )
             .expect("cancel reads");
         assert_eq!(line, EditedLine::Cancelled);
@@ -2473,7 +3773,12 @@ mod tests {
 
         let mut editor = Editor::new(History::load(None));
         let line = editor
-            .read_line(&mut Cursor::new(b"\x04"), &mut Vec::new(), &editor_ctx())
+            .read_line(
+                &mut Cursor::new(b"\x04"),
+                &mut Vec::new(),
+                &editor_ctx(),
+                None,
+            )
             .expect("eof reads");
         assert_eq!(line, EditedLine::Eof);
     }
@@ -2487,6 +3792,7 @@ mod tests {
                 &mut Cursor::new(b"helo\x1b[D\x7flp\r"),
                 &mut Vec::new(),
                 &editor_ctx(),
+                None,
             )
             .expect("edited line reads");
         assert_eq!(line, EditedLine::Line("helpo".into()));
@@ -2498,5 +3804,360 @@ mod tests {
             printable("\x1b[2Jhello\u{009b}world\x07\n\t!"),
             "[2Jhelloworld\n\t!"
         );
+    }
+
+    /// Ctrl-G hands the draft to `$VISUAL` and reads the rewrite
+    /// back: the script sees the typed text in the file and the
+    /// line submits what the script wrote.
+    #[test]
+    fn ctrl_g_returns_the_editor_rewrite_to_the_draft() {
+        let (dir, script) = script_editor(
+            "#!/bin/sh\n[ \"$(cat \"$1\")\" = 'hello' ] || exit 9\nprintf 'rewritten\\n' > \"$1\"\n",
+        );
+        let path = script.to_string_lossy().into_owned();
+        let (line, _) = drive_external_edit(b"hello", Some(&path), None);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(line, EditedLine::Line("rewritten".into()));
+    }
+
+    /// A failing editor leaves the draft untouched: exit 3 keeps
+    /// every typed character, and the notice says what happened.
+    #[test]
+    fn ctrl_g_leaves_the_draft_when_the_editor_fails() {
+        let (dir, script) = script_editor("#!/bin/sh\nexit 3\n");
+        let path = script.to_string_lossy().into_owned();
+        let (line, diagnostics) = drive_external_edit(b"hello", Some(&path), None);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(line, EditedLine::Line("hello".into()));
+        let text = String::from_utf8_lossy(&diagnostics);
+        assert!(
+            text.contains("exit 3") || text.contains("failed"),
+            "the failure is reported, not silent: {text:?}"
+        );
+    }
+
+    /// No editor configured, no handover: the draft stands and
+    /// the notice names the missing `$VISUAL`/`$EDITOR`.
+    #[test]
+    fn ctrl_g_without_an_editor_keeps_the_draft() {
+        let (line, diagnostics) = drive_external_edit(b"hello", None, None);
+        assert_eq!(line, EditedLine::Line("hello".into()));
+        let text = String::from_utf8_lossy(&diagnostics);
+        assert!(
+            text.contains("VISUAL") && text.contains("EDITOR"),
+            "the notice names the fix: {text:?}"
+        );
+    }
+
+    /// The G1 proof, step by step: word motion crosses a word,
+    /// kills feed the ring (consecutive ones accumulate), yank
+    /// brings the newest back, yank-pop brings back the one before
+    /// that, and undo restores what each step took. The draft is
+    /// asserted after every step.
+    #[test]
+    fn composer_kill_ring_yank_and_undo_drive() {
+        let mut editor = Editor::new(History::load(None));
+        for ch in "alpha beta".chars() {
+            editor.insert(ch);
+        }
+        assert_eq!(editor.text(), "alpha beta");
+        editor.move_word_back();
+        assert_eq!(editor.cursor, 6, "motion crosses the word");
+        editor.move_word_forward();
+        assert_eq!(editor.cursor, 10, "and back");
+        editor.kill_word_back();
+        assert_eq!(editor.text(), "alpha ", "the kill takes the word");
+        assert_eq!(editor.kill_ring, vec!["beta".to_string()]);
+        editor.yank();
+        assert_eq!(editor.text(), "alpha beta", "yank brings it back");
+        assert_eq!(editor.cursor, 10);
+
+        // A typed word between kills splits the ring: two entries,
+        // newest last. Yank takes the newest; yank-pop cycles back
+        // to the one before that.
+        for ch in " gamma".chars() {
+            editor.insert(ch);
+        }
+        assert_eq!(editor.text(), "alpha beta gamma");
+        editor.kill_word_back();
+        assert_eq!(editor.text(), "alpha beta ");
+        assert_eq!(
+            editor.kill_ring,
+            vec!["beta".to_string(), "gamma".to_string()]
+        );
+        editor.yank();
+        assert_eq!(editor.text(), "alpha beta gamma");
+        editor.yank_pop();
+        assert_eq!(
+            editor.text(),
+            "alpha beta beta",
+            "yank-pop brings back the one before that"
+        );
+        editor.undo();
+        assert_eq!(
+            editor.text(),
+            "alpha beta gamma",
+            "undo restores before yank-pop"
+        );
+        editor.undo();
+        assert_eq!(
+            editor.text(),
+            "alpha beta ",
+            "undo restores before the yank"
+        );
+
+        // Two consecutive backward kills accumulate into one
+        // entry, newest text last: the entry reads whole.
+        let mut editor = Editor::new(History::load(None));
+        for ch in "ab cd".chars() {
+            editor.insert(ch);
+        }
+        editor.kill_word_back();
+        editor.kill_word_back();
+        assert_eq!(editor.text(), "");
+        assert_eq!(
+            editor.kill_ring,
+            vec!["ab cd".to_string()],
+            "consecutive kills accumulate"
+        );
+        editor.yank();
+        assert_eq!(editor.text(), "ab cd");
+    }
+
+    /// The chords dispatch through the key loop: Ctrl-W kills,
+    /// Ctrl-Y yanks, Alt-Y pops, Ctrl-- undoes.
+    #[test]
+    fn composer_chords_dispatch_kill_yank_and_undo() {
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"alpha beta\x17\x19\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+                None,
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("alpha beta".into()));
+
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"alpha beta\x17\x1f\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+                None,
+            )
+            .expect("edited line reads");
+        assert_eq!(
+            line,
+            EditedLine::Line("alpha beta".into()),
+            "undo restores the killed word"
+        );
+
+        // Two kills with a typed word between, then yank and
+        // yank-pop: the pop cycles back to the first kill.
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"one two\x17X\x17\x19\x1by\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+                None,
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("one two".into()));
+    }
+
+    /// A rebound chord fires under its new key and sleeps under
+    /// its old one; a disabled chord sleeps everywhere it used to
+    /// fire. Yank moves to Ctrl-N here and kill-to-end unbinds: the
+    /// kill still rings (Ctrl-W is untouched), so the yank-back
+    /// proves which key woke it.
+    #[test]
+    fn rebound_chord_fires_and_disabled_chord_sleeps() {
+        let path = std::env::temp_dir().join(format!(
+            "eve-rebind-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::write(&path, r#"{"line.yank": "ctrl+n", "line.kill-to-end": []}"#)
+            .expect("write keybindings");
+        let bindings = Keybindings::load(&path).expect("keybindings load");
+
+        // The rebound key yanks the kill back.
+        let mut editor = Editor::new(History::load(None));
+        editor.set_bindings(bindings.clone());
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"alpha beta\x17\x0e\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+                None,
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("alpha beta".into()));
+
+        // The old key sleeps: the kill stays killed.
+        let mut editor = Editor::new(History::load(None));
+        editor.set_bindings(bindings.clone());
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"alpha beta\x17\x19\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+                None,
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("alpha ".into()));
+
+        // The disabled chord fires nowhere: no kill, no ring.
+        let mut editor = Editor::new(History::load(None));
+        editor.set_bindings(bindings);
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"alpha beta\x0b\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+                None,
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("alpha beta".into()));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Ctrl-J and Alt-Enter insert newlines; Enter still submits
+    /// the whole draft, newlines and all.
+    #[test]
+    fn composer_newline_chords_go_multiline_and_enter_submits_whole() {
+        let mut editor = Editor::new(History::load(None));
+        let mut diagnostics = Vec::new();
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"ab\x0aCD\r"),
+                &mut diagnostics,
+                &editor_ctx(),
+                None,
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("ab\nCD".into()));
+        let paint = String::from_utf8(diagnostics).expect("terminal output is UTF-8");
+        assert!(
+            paint.contains("\r\n\x1b[KCD"),
+            "the second row paints on its own cleared row: {paint:?}"
+        );
+
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"ab\x1b\rCD\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+                None,
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("ab\nCD".into()));
+    }
+
+    /// Arrows move by row inside a multiline draft (holding the
+    /// column where the row allows) and recall history only when
+    /// the draft is one row.
+    #[test]
+    fn composer_arrows_move_rows_in_multiline() {
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"ab\x0aCD\x1b[AX\x1b[BY\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+                None,
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("abX\nCDY".into()));
+    }
+
+    /// Home, End, Ctrl-A, Ctrl-E, and Ctrl-K are row-wise: on one
+    /// row they read exactly as before, and on a later row they
+    /// stay on it. Ctrl-K at a row end eats the newline.
+    #[test]
+    fn composer_row_motion_and_kill_stay_on_the_row() {
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"ab\x0aCD\x1b[HX\x0b\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+                None,
+            )
+            .expect("edited line reads");
+        assert_eq!(
+            line,
+            EditedLine::Line("ab\nX".into()),
+            "Home lands on the row, Ctrl-K kills to its end"
+        );
+
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"ab\x0aCD\x01X\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+                None,
+            )
+            .expect("edited line reads");
+        assert_eq!(
+            line,
+            EditedLine::Line("ab\nXCD".into()),
+            "Ctrl-A lands on the row, not the buffer"
+        );
+    }
+
+    /// Bracketed paste inserts the whole paste — newlines included —
+    /// as one undo unit, and the markers never leak into the draft.
+    #[test]
+    fn composer_bracketed_paste_inserts_whole() {
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"\x1b[200~pasted\ntext\x1b[201~\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+                None,
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("pasted\ntext".into()));
+
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"ab\x1b[200~XY\x1b[201~\x1f\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+                None,
+            )
+            .expect("edited line reads");
+        assert_eq!(
+            line,
+            EditedLine::Line("ab".into()),
+            "one undo takes the whole paste back"
+        );
+    }
+
+    /// Secrets refuse newlines: a key never holds one, and a
+    /// swallowed Ctrl-J must not submit the half-pasted key.
+    #[test]
+    fn composer_secrets_refuse_newlines() {
+        let mut editor = Editor::new(History::load(None));
+        let key = editor
+            .read_secret(
+                &mut Cursor::new(b"part\x0arest\r"),
+                &mut Vec::new(),
+                "minimax",
+            )
+            .expect("secret reads");
+        assert_eq!(key.as_deref(), Some("partrest"));
     }
 }

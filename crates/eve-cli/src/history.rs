@@ -69,6 +69,7 @@ impl Exchange {
                 content: question.text.clone(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             });
         }
         for answer in &self.answers {
@@ -77,6 +78,7 @@ impl Exchange {
                 content: answer.text.clone(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             });
         }
         messages
@@ -335,6 +337,7 @@ impl Conversation {
                 content: format!("Summary of the conversation so far:\n\n{account}"),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             });
         }
         let used = crate::turn::history_bytes(&messages);

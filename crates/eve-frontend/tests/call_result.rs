@@ -160,6 +160,60 @@ fn the_assistants_text_wins_over_the_result() {
     );
 }
 
+/// A round that streamed nothing leaves its line behind, empty —
+/// a follow-up the model answered with silence after its tool
+/// result. The reply is the last thing said, not the last line
+/// opened, so the blank trailing line does not shadow earlier text.
+#[test]
+fn a_silent_follow_up_round_does_not_blank_the_reply() {
+    let mut view = SessionView::new();
+    view.begin_assistant();
+    view.append_chunk("first answer");
+    view.begin_assistant();
+
+    assert_eq!(
+        view.settled_reply(0).as_deref(),
+        Some("first answer"),
+        "the earlier text answers, not the empty trailing line"
+    );
+}
+
+/// Whitespace-only is contentless the same way: the harness reads a
+/// spaces-only line as blank, so the reply rule does too.
+#[test]
+fn a_whitespace_only_trailing_line_does_not_blank_the_reply() {
+    let mut view = SessionView::new();
+    view.begin_assistant();
+    view.append_chunk("first answer");
+    view.begin_assistant();
+    view.append_chunk("   ");
+
+    assert_eq!(
+        view.settled_reply(0).as_deref(),
+        Some("first answer"),
+        "the earlier text answers, not the blank trailing line"
+    );
+}
+
+/// A turn whose every line is blank keeps its blank reply: nothing
+/// was said at all, and the reply does not invent an answer.
+#[test]
+fn an_all_silent_turn_keeps_its_blank_reply() {
+    let mut view = SessionView::new();
+    view.begin_assistant();
+    view.begin_assistant();
+
+    assert_eq!(
+        view.settled_reply(0).as_deref(),
+        Some(""),
+        "silence stays silence"
+    );
+    assert!(
+        view.recorded_since(0),
+        "the empty lines still count as recorded"
+    );
+}
+
 /// A reply never echoes an earlier turn: the same rule the assistant
 /// lines follow.
 #[test]

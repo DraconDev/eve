@@ -593,7 +593,10 @@ fn cpu_delta_omits_a_pid_whose_ticks_went_backwards() {
         std::fs::write(entry.join("comm"), format!("p{pid}")).expect("comm");
         std::fs::write(
             entry.join("stat"),
-            format!("{} (p{}) S {} 1 1 0 0 0 0 0 0 {} {} 0 0 0 1 0 1 0 0 0 0\n", pid, pid, ppid, ticks, ticks),
+            format!(
+                "{} (p{}) S {} 1 1 0 0 0 0 0 0 {} {} 0 0 0 1 0 1 0 0 0 0\n",
+                pid, pid, ppid, ticks, ticks
+            ),
         )
         .expect("stat");
     };

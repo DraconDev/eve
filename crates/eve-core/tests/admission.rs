@@ -143,7 +143,12 @@ fn a_near_cap_output_settles_within_its_earmark() {
     writer
         .settle_output(
             &token,
-            &envelope(2, EventKind::Message, Some(call("c-1")), vec![2; max_output as usize]),
+            &envelope(
+                2,
+                EventKind::Message,
+                Some(call("c-1")),
+                vec![2; max_output as usize],
+            ),
         )
         .expect("a worst-case output settles within the encoded earmark");
     writer

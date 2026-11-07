@@ -48,7 +48,9 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Crates that draw in a terminal, and so must not reach the web.
-const TERMINAL_CRATES: [&str; 1] = ["eve-tui"];
+/// (`eve-tui` held this slot until the TUI cut retired it; the line
+/// loop in `eve-cli` is the terminal surface now.)
+const TERMINAL_CRATES: [&str; 1] = ["eve-cli"];
 
 #[test]
 fn no_crate_outside_the_web_imports_eve_web_view() {
@@ -108,6 +110,10 @@ fn no_terminal_crate_depends_on_the_web_workbench() {
     let mut offenders = Vec::new();
     for crate_name in TERMINAL_CRATES {
         let manifest = root.join("crates").join(crate_name).join("Cargo.toml");
+        assert!(
+            manifest.is_file(),
+            "{crate_name}/Cargo.toml ships, so the dependency check below means something"
+        );
         let text = std::fs::read_to_string(&manifest).unwrap_or_default();
         if text.lines().any(|line| line.contains("eve-web")) {
             offenders.push(format!(

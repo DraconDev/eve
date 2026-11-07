@@ -9,9 +9,10 @@
 //! (`/proc`, in `a_completed_fan_out_leaves_no_worker_process_behind`).
 use eve_core::{BranchId, SessionId};
 use eve_fanout::{
-    read_workers, Fanout, FanoutConfig, StopFlag, WorkerOutcome, WorkerProgram, WorkerSpec,
-    WorkerState,
+    read_workers, Fanout, FanoutConfig, FanoutError, StopFlag, WorkerOutcome, WorkerProgram,
+    WorkerSpec, WorkerState,
 };
+use eve_subagents::HandoffBudget;
 use eve_supervise::SuperviseConfig;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -107,6 +108,35 @@ fn retry_while_held<T>(
                     eve_fanout::FanoutError::Handoff(eve_subagents::HandoffError::Journal(
                         WriterError::Lock(LockError::Held(_))
                     ))
+                );
+                if !held || start.elapsed() >= std::time::Duration::from_secs(5) {
+                    panic!("{what} failed for a reason retrying cannot fix: {error:?}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+/// Same inherited-fd race as `retry_while_held`, for the direct journal
+/// reopens: `HandoffJournal::open` returns `HandoffError`, not
+/// `FanoutError`, so the run-scoped helper cannot wrap it. A post-run
+/// reopen races a sibling test's forked-but-not-yet-exec'd worker the
+/// same way a second run in the same root does.
+fn retry_open_while_held<T>(
+    what: &str,
+    mut attempt: impl FnMut() -> Result<T, eve_subagents::HandoffError>,
+) -> Result<T, eve_subagents::HandoffError> {
+    use eve_core::lock::LockError;
+    use eve_core::writer::WriterError;
+    let start = std::time::Instant::now();
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                let held = matches!(
+                    &error,
+                    eve_subagents::HandoffError::Journal(WriterError::Lock(LockError::Held(_)))
                 );
                 if !held || start.elapsed() >= std::time::Duration::from_secs(5) {
                     panic!("{what} failed for a reason retrying cannot fix: {error:?}");
@@ -219,12 +249,14 @@ fn one_session_runs_a_fan_out_and_journals_every_worker() {
 
     // The parent handoff journal carries one spawn and one terminal per
     // worker, and nothing else.
-    let mut journal = eve_subagents::HandoffJournal::open(
-        &root.join("handoffs"),
-        parent(),
-        BranchId::new("b").expect("static id"),
-        Default::default(),
-    )
+    let mut journal = retry_open_while_held("handoff journal reopen", || {
+        eve_subagents::HandoffJournal::open(
+            &root.join("handoffs"),
+            parent(),
+            BranchId::new("b").expect("static id"),
+            Default::default(),
+        )
+    })
     .expect("the handoff journal reopens");
     let records = journal.records().expect("records replay");
     assert_eq!(records.len(), 6, "3 spawns + 3 terminals: {records:?}");
@@ -668,6 +700,49 @@ fn a_reader_reads_a_journal_a_fan_out_is_still_writing() {
 }
 
 #[test]
+fn a_journal_reopen_waits_out_a_transient_lock_holder() {
+    // Deterministic pin for the loaded-suite flake: a lock held by a
+    // sibling (a pre-exec forked child in production, another thread
+    // here — flock locks attach to the open file description, so a
+    // second open in this process also sees `Held`) must delay the
+    // reopen, not fail it. The attempt count proves the retry path
+    // ran rather than the first open succeeding outright.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = root("reopen-retry");
+    let dir = root.join("handoffs");
+    let first = eve_subagents::HandoffJournal::open(
+        &dir,
+        parent(),
+        BranchId::new("b").expect("static id"),
+        Default::default(),
+    )
+    .expect("first open takes the lock");
+    let attempts = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(first);
+        });
+        let journal = retry_open_while_held("reopen", || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            eve_subagents::HandoffJournal::open(
+                &dir,
+                parent(),
+                BranchId::new("b").expect("static id"),
+                Default::default(),
+            )
+        })
+        .expect("the reopen waits out the holder");
+        assert!(
+            attempts.load(Ordering::SeqCst) > 1,
+            "the first open raced the holder and retried"
+        );
+        drop(journal);
+    });
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_root_that_never_ran_a_fan_out_projects_as_empty_and_creates_nothing() {
     let root = root("empty");
     let rows = read_workers(&root, &parent()).expect("an unread root is not an error");
@@ -849,12 +924,14 @@ fn every_worker_receives_the_full_per_worker_budget_with_no_aggregate_carve() {
 
     // The journal is the contract: every `Spawned` record carries the
     // handoff request the parent actually sent, budget included.
-    let mut journal = eve_subagents::HandoffJournal::open(
-        &root.join("handoffs"),
-        parent(),
-        BranchId::new("b").expect("static id"),
-        Default::default(),
-    )
+    let mut journal = retry_open_while_held("handoff journal reopen", || {
+        eve_subagents::HandoffJournal::open(
+            &root.join("handoffs"),
+            parent(),
+            BranchId::new("b").expect("static id"),
+            Default::default(),
+        )
+    })
     .expect("the handoff journal reopens");
     let records = journal.records().expect("records replay");
     drop(journal);
@@ -874,6 +951,175 @@ fn every_worker_receives_the_full_per_worker_budget_with_no_aggregate_carve() {
              a parent aggregate carve would have split it: {seen:?}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A completed worker reconciles its measured spend, not its
+/// reservation: the parent quota drops by exactly what the child
+/// used — brief bytes in, reply plus summary bytes out, two stream
+/// events — and the unused remainder releases.
+#[test]
+fn parent_quota_drops_by_the_childs_measured_spend() {
+    let root = root("carve-spend");
+    let parent = HandoffBudget {
+        max_input_bytes: 1000,
+        max_output_bytes: 1000,
+        max_turns: 20,
+        max_tool_calls: 20,
+        max_events: 100,
+        max_review_bytes: 100,
+    };
+    let mut fan_config = config(Duration::from_secs(30));
+    fan_config.budget = HandoffBudget {
+        max_input_bytes: 100,
+        max_output_bytes: 100,
+        max_turns: 2,
+        max_tool_calls: 2,
+        max_events: 10,
+        max_review_bytes: 10,
+    };
+    fan_config.parent_budget = Some(parent);
+    let mut fan = fanout(&root, "ok", fan_config);
+    let stop = StopFlag::new();
+    let task = "read the readme";
+    let report = retry_while_held("carved fan-out runs", || {
+        fan.run(&[spec("alpha", task)], &stop)
+    })
+    .expect("the fan-out runs");
+    assert_eq!(report.completed(), 1, "the worker completed: {report:?}");
+
+    // The echo worker's deterministic spend: the brief it was handed,
+    // the reply it sent plus the summary the output bound counts, and
+    // exactly two stream events (output, then completion).
+    let context = b"the only facts this worker gets";
+    let reply = format!("worker done: {task}\n");
+    let summary = format!("worker done: {task}");
+    let remaining = report
+        .parent_remaining
+        .expect("a carved fan-out reports its remainder");
+    assert_eq!(
+        remaining.max_input_bytes,
+        parent.max_input_bytes - (task.len() + context.len()) as u32,
+        "input reconciles the brief bytes: {remaining:?}"
+    );
+    assert_eq!(
+        remaining.max_output_bytes,
+        parent.max_output_bytes - (reply.len() + summary.len()) as u32,
+        "output reconciles reply plus summary: {remaining:?}"
+    );
+    assert_eq!(
+        remaining.max_turns, parent.max_turns,
+        "no turns ran, none charged: {remaining:?}"
+    );
+    assert_eq!(
+        remaining.max_tool_calls, parent.max_tool_calls,
+        "no tool calls ran, none charged: {remaining:?}"
+    );
+    assert_eq!(
+        remaining.max_events,
+        parent.max_events - 2,
+        "two stream events charged: {remaining:?}"
+    );
+    assert_eq!(
+        remaining.max_review_bytes, parent.max_review_bytes,
+        "the fan-out never reviews: {remaining:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A batch whose total does not fit the parent aggregate is refused
+/// before anything is journaled: no spawn records, no child journals,
+/// no worker roots, no children.
+#[test]
+fn parent_quota_refuses_a_batch_that_does_not_fit() {
+    let root = root("carve-refuse");
+    let parent = HandoffBudget {
+        max_input_bytes: 1_000_000,
+        max_output_bytes: 1_000_000,
+        max_turns: 8,
+        max_tool_calls: 1_000,
+        max_events: 10_000,
+        max_review_bytes: 1_000_000,
+    };
+    let mut fan_config = config(Duration::from_secs(30));
+    fan_config.parent_budget = Some(parent);
+    let mut fan = fanout(&root, "ok", fan_config);
+    let stop = StopFlag::new();
+    // Two workers at eight turns each need sixteen; the parent holds
+    // eight. Every other dimension fits, so the refusal names turns.
+    let error = fan
+        .run(
+            &[spec("alpha", "read the readme"), spec("beta", "read more")],
+            &stop,
+        )
+        .expect_err("the over-budget batch is refused");
+    let FanoutError::Invalid(reason) = &error else {
+        panic!("a quota refusal is invalid, not a crash: {error:?}");
+    };
+    assert!(
+        reason.contains("turns") && reason.contains('8'),
+        "the refusal names the exhausted dimension: {reason:?}"
+    );
+    assert!(
+        !root.join("handoffs").exists(),
+        "nothing journaled: the refusal precedes the journal"
+    );
+    assert!(
+        !root.join("workers").exists(),
+        "no worker roots: the refusal precedes every child"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A worker that dies unreconciled is charged its full reservation:
+/// death never mints budget back into the parent.
+#[test]
+fn parent_quota_charges_a_dead_worker_in_full() {
+    let root = root("carve-death");
+    let budget = HandoffBudget {
+        max_input_bytes: 100,
+        max_output_bytes: 100,
+        max_turns: 2,
+        max_tool_calls: 2,
+        max_events: 10,
+        max_review_bytes: 10,
+    };
+    let parent = HandoffBudget {
+        max_input_bytes: 1000,
+        max_output_bytes: 1000,
+        max_turns: 20,
+        max_tool_calls: 20,
+        max_events: 100,
+        max_review_bytes: 100,
+    };
+    let mut fan_config = config(Duration::from_secs(30));
+    fan_config.budget = budget;
+    fan_config.parent_budget = Some(parent);
+    let mut fan = fanout(&root, "exit-on-call", fan_config);
+    let stop = StopFlag::new();
+    let report = retry_while_held("carved failing fan-out runs", || {
+        fan.run(&[spec("doomed", "read the readme")], &stop)
+    })
+    .expect("the fan-out runs");
+    assert_eq!(report.completed(), 0, "the worker died: {report:?}");
+    let remaining = report
+        .parent_remaining
+        .expect("a carved fan-out reports its remainder");
+    assert_eq!(
+        remaining,
+        HandoffBudget {
+            max_input_bytes: parent.max_input_bytes - budget.max_input_bytes,
+            max_output_bytes: parent.max_output_bytes - budget.max_output_bytes,
+            max_turns: parent.max_turns - budget.max_turns,
+            max_tool_calls: parent.max_tool_calls - budget.max_tool_calls,
+            max_events: parent.max_events - budget.max_events,
+            max_review_bytes: parent.max_review_bytes - budget.max_review_bytes,
+        },
+        "the dead worker's whole reservation stands: {remaining:?}"
+    );
 
     let _ = std::fs::remove_dir_all(root);
 }

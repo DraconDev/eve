@@ -17,14 +17,14 @@ competitor was installed or run.
 - **Eve** — the shipped binary in this tree and the code behind it.
   The active key set was read from the line editor in
   `crates/eve-cli/src/plain.rs`; the command set is the registry in
-  `crates/eve-cli/src/command_registry.rs` (fifty-six commands in seven
-  groups, counted on 2026-10-29). The separately dispatched `eve tui`
+  `crates/eve-cli/src/command_registry.rs` (sixty-seven commands in seven
+  groups, counted on 2026-11-03). The separately dispatched `eve tui`
   was not a registry entry, so its retirement does not change this
   registry count. The
-  provider list from `crates/eve-provider/src/shapes.rs` (nineteen
+  provider list from `crates/eve-provider/src/shapes.rs` (twenty
   names: openai, anthropic, gemini, deepseek, xai, groq, mistral,
   openrouter, together, fireworks, cerebras, moonshot, minimax, qwen,
-  zai, nvidia, ollama, lmstudio, loopback), the `@`-mention expansion
+  zai, nvidia, ollama, lmstudio, llamacpp, loopback), the `@`-mention expansion
   from `crates/eve-cli/src/session.rs` (`expand_mentions`, on the
   submit path), the context documents from
   `crates/eve-config/src/discover.rs` (`AGENTS.md`, `CLAUDE.md`,
@@ -227,7 +227,7 @@ coding session, weighted by how cheap the fix is.
    offline-first thesis and a deliberate non-goal, but it costs reach:
    Claude Code's users work from a phone and a browser, and Codex's
    users work from an IDE.
-7. **A new provider is a code change.** Eve names nineteen
+7. **A new provider is a code change.** Eve names twenty
    providers, and a custom OpenAI-compatible endpoint is a login
    argument (`eve login <provider> [base-url]`), but a provider that
    needs its own request shape — Anthropic's and Gemini's are code —

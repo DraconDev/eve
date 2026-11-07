@@ -9,15 +9,14 @@ questions / commitments / files, then deduplicated into this list.
 Work products: `/tmp/session-audit-01a19a36/` (`full.txt`, `chunks/`,
 `index.json`, `extract.py`, draft `TASKLIST.md`).
 
-## Worktree anchor (verified Nov 2)
+## Worktree anchor (verified Nov 2, updated by execution goal)
 
-- HEAD is `1187bbc5` (pre-TUI-cut revision from the session).
-- The session's end state sits **uncommitted**: 194 changed paths,
-  187 files, +5575/−3448 (TUI cut staged, remainder unstaged).
+- HEAD is `c667ecf3` (`d158be8a` landing + tasklist follow-up).
+- The execution goal's work sits **uncommitted** (per the approved
+  plan, commits stay the operator's call): flake fixes, defects 7–8,
+  C1 fix, close-outs, P1s — see "Done in this goal" below.
 - `.pi-glla/goals/` is empty; the phase-facts goal
   `20261029085158-21gn3s` is in `.pi-glla/archive/` (completed).
-- Nearly every fix below is present in the worktree but unlanded.
-  The dominant task is therefore landing + re-verifying, not rebuilding.
 
 ## P0 — genuinely remaining work
 
@@ -27,43 +26,102 @@ Work products: `/tmp/session-audit-01a19a36/` (`full.txt`, `chunks/`,
   on the landed state (7 gates PASS + 21 negative cases; first run
   hit the known eve-fanout handoff-lock flake, clean on retry).
   Suite margin under load stays tight — headroom still wanted.
-- [ ] Defect 7: compaction's own provider call is not journalled as
-  usage (see `docs/reviews/kilo-free-model-extensive.md:407`).
-  Recorded with repro, needs an interface-level fix.
-- [ ] Defect 8: `plugin add` cannot yield an enable-acceptable plugin
-  (deriver refuses abi, dedupes by version). Recorded with repro,
-  needs interface changes beyond local repair.
-- [ ] C1 blank line: post-compaction answer present in journal but
-  stdout prints nothing (`docs/reviews/kilo-free-model-extensive.md:743`).
-  Root cause still unknown; currently an open observation.
+- [x] Defect 7: compaction usage now journalled. `CompactPolicy`
+  returns `SummaryOutcome` (summary + usage) / `SummaryFailure`
+  (reason + refused usage); `compact_range` journals usage-first;
+  `ModelPolicy` accumulates `Chunk::Usage` priced like any round.
+  Loop-level `BilledPolicy` + `RefusedPolicy` tests, ledger-None
+  sibling assert, end-to-end session test with distinctive counters.
+- [x] Defect 8: `[package.metadata.eve] abi` is now a JSON string in
+  the manifest `abi` field's shape, validated by the shared abi
+  validator; explicit metadata wins over preserved manifest blocks.
+  Fresh source trees derive enableable plugins. 4 deriver tests.
+- [x] C1 blank line: ROOT-CAUSED and fixed. Every follow-up round
+  opens its own assistant line (`session.rs:7977`); a round the
+  model answers with silence leaves it empty, and `settled_reply`
+  took the last line (blank) instead of the last thing said while
+  the journal held round 0's text. Fix skips blank trailing lines
+  (falling back to the last line, so all-silent turns are unchanged).
+  3 view tests + end-to-end silent-follow-up session test.
 - [ ] Decide the persistent free-model default (kilo-auto vs
   glyph cluster) after the harness proves it; wire only then.
+  OPERATOR DECISION — not taken by this goal.
 - [ ] Determine the free-tier 429 quota window length (no Retry-After;
-  observed closed 24 min+, then reopened).
-- [ ] Apply the kill-server guard follow-up to sibling capture scripts
-  (only `scrollbar-capture.sh` got fail-closed + own-session teardown).
-- [ ] Answer and close: is a pending approval durable, and how is the
-  journal schema versioned? (raised during TUI-cut drafting, unresolved)
-- [ ] Confirm nothing reads `EffectiveConfig` provider fields for the
-  Kilo route (no `EffectiveConfig` symbol found in `crates/eve-cli/src`;
-  close out or file the wiring gap).
-- [ ] Reviewer finding item 1 of 2 is unrecoverable (redacted/truncated
-  in transit; item 2 was the C1 rewrite, already done). Either re-run a
-  fresh read-only reviewer over the landed state or drop it explicitly.
+  observed closed 24 min+, then reopened). OBSERVATIONAL — needs a
+  live-window measurement run.
+- [x] Capture-script guard follow-up: MOOT. All capture scripts
+  (`scrollbar-capture.sh` + siblings) retired to
+  `archive/tui/retirement-20261029/scripts/` with zero references
+  from live scripts/docs.
+- [x] Approval durability + schema versioning, answered from code:
+  pending approvals are memory-only (`PendingTool`); only the
+  DECISION journals (grants → call frames + output, denials → one
+  approval record) — fail-closed, no phantom grants. Journal
+  versioning is `SchemaVersion{major, minor}` with an explicit
+  `accepts()` policy (V1 reads V0, otherwise same-major at
+  reader-minor-or-below, all else refused) plus per-record schema
+  tags (`eve/<name>-v0`) and payload versions.
+- [x] `EffectiveConfig` provider fields: NOTHING reads them. The only
+  production `.resolve()` caller is `require_plugin` (reads
+  `plugins_allow` only); live/Kilo wiring builds
+  `eve_provider::ProviderConfig` from the credentials store. The
+  base_url/model/key/timeout fields are validated but unconsumed —
+  reserved surface, not a wiring gap. Left in place.
+- [x] Fresh reviewer: ran a read-only reviewer over the goal's diff
+  (replacing unrecoverable item 1): 10 APPROVE, 2 minor CONCERNs,
+  no contract breaks — and all three follow-ups implemented
+  (refused-usage preservation, fleet unit pin, payload parsing).
 
 ## P1 — valuable follow-ups (open)
 
-- [ ] Triage top pi-gap capabilities (editor, search, keys) into queue
-  items (`docs/reviews/pi-gap-tasklist.md` is updated to 56 commands
-  but the triage queue itself is still open).
-- [ ] Decide whether Eve wants a numeric auto-compaction threshold.
-  Current state is a recorded finding, not a gate: `/compact` is
-  operator-invoked and `bytes=` counts message text only
-  (see `scripts/kilo-free-check.sh` C1).
-- [ ] Re-check the `display_width` doc finding flagged during the audit
-  pass (called out as needing a second look).
+- [x] Pi-gap triage: all 17 gaps rechecked, queue written to
+  `docs/reviews/pi-gap-queue.md` (Q1–Q8: editor, search, keys,
+  composer, images, host RPC, export formats, settings). DONE:
+  G4/G5/G6/G7/G8/G10-events/G16. MOOT: G3 (TUI retired).
+  UNVERIFIED: G17 colour behavior.
+- [x] Auto-compaction threshold: DECIDED — no numeric threshold;
+  `/compact` stays operator-invoked (reversible; revisit if a
+  proposal with a trigger rule arrives).
+- [x] `display_width` doc: confirmed stale (`eve-tui` refs post-cut),
+  fixed — plus siblings in `view.rs`/`themes.rs` repointed at the
+  archive, and the vacuous `view_ownership` terminal-crate check
+  repointed at `eve-cli` with an existence guard.
 - [ ] Confirm stale-binary vs different-eve-on-PATH diagnosis the next
   time styling looks unchanged after a rebuild (process note).
+
+## Done in this goal (uncommitted, verified per unit)
+
+Flakes (see plan's time-box rule; unreproduced items stay open):
+
+- fanout handoff-lock: FIXED. Reproduced authentically in the gate
+  run (`Held` by sibling pid at `fanout.rs:228`); fix routes both
+  post-run reopens through bounded `Held`-retry mirroring the
+  file's own `retry_while_held` precedent, plus a deterministic
+  same-process regression test. Verified: 19/19 focused, 18
+  parallel binary runs, full workspace suite, clippy/fmt clean.
+- goals quarantine: HARDENED (unreproduced). The one bare `run()`
+  among `run_stable()`s now retries own-pid lock contention like
+  every sibling verb — matches the session's lock-contention note
+  and the fanout mechanism class.
+- fleet queued-row: HARDENED (unreproduced). Proven by code reading
+  that the all-`Queued` first poll asserts a scheduling outcome
+  (async mpsc rows vs worker startup; the file's own sibling test
+  already forbids mid-run count assertions). Expectation
+  restructured to deterministic properties (4 rows, never failed,
+  queued rows carry no counts) + a load-independent unit pin of
+  the queued mapping.
+- bash cancel/reap: DIAGNOSTIC ADDED, still open (18 parallel runs
+  clean). Ruled out: pid recycling (4M pid space), stale pid.txt
+  (unique workspaces), pgid race (pre-exec `setpgid` + pid.txt
+  ordering). Join-elapsed anchor added so the next occurrence
+  separates slow round-trip from surviving grandchild.
+- sigint: OPEN, unreproduced (12 parallel runs clean). Echo-in-
+  startup theory disproven (`echo:` only comes from turn replies).
+- events follower: OPEN. Verified robust by reading: replays from
+  start, waits for missing roots, self-heals torn heads. Next step
+  needs the stderr from a failed run (the test already captures it).
+
+Defects, C1, close-outs, P1s: see the checked items above.
 
 ## Done in worktree (verified present, unlanded)
 

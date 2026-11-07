@@ -375,7 +375,11 @@ impl Queue {
 /// refused: `.` and `..` satisfy the byte rule but name the queues
 /// directory itself and its parent, so they escape it.
 pub fn valid_queue_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 64 && name.bytes().all(is_name_byte) && name != "." && name != ".."
+    !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().all(is_name_byte)
+        && name != "."
+        && name != ".."
 }
 
 /// A queue name journals under, validated as a store name.
@@ -2032,14 +2036,25 @@ mod tests {
         let garbage = b"v=1 kind=item-settled item=61 run=72756e2d31 outcome=completed reason= bytes=0 to=none rss=garbage";
         let negative = b"v=1 kind=item-settled item=61 run=72756e2d31 outcome=completed reason= bytes=0 to=none rss=-1";
         match decode_record(valid) {
-            Some(QueueRecord::ItemSettled { rss_bytes: None, .. }) => {}
+            Some(QueueRecord::ItemSettled {
+                rss_bytes: None, ..
+            }) => {}
             other => panic!("an unmeasured record decodes as absent, got {other:?}"),
         }
         match decode_record(measured) {
-            Some(QueueRecord::ItemSettled { rss_bytes: Some(4242), .. }) => {}
+            Some(QueueRecord::ItemSettled {
+                rss_bytes: Some(4242),
+                ..
+            }) => {}
             other => panic!("a measured record carries its rss, got {other:?}"),
         }
-        assert!(decode_record(garbage).is_none(), "garbage rss is corruption");
-        assert!(decode_record(negative).is_none(), "negative rss is corruption");
+        assert!(
+            decode_record(garbage).is_none(),
+            "garbage rss is corruption"
+        );
+        assert!(
+            decode_record(negative).is_none(),
+            "negative rss is corruption"
+        );
     }
 }

@@ -1667,7 +1667,10 @@ mod redaction_tests {
         let cleaned = token_clean_with_key(&text, 2048, key);
         assert!(!cleaned.contains(key), "the key never survives: {cleaned}");
         assert!(cleaned.contains("[redacted]"), "{cleaned}");
-        assert!(cleaned.contains("invalid api key"), "prose survives: {cleaned}");
+        assert!(
+            cleaned.contains("invalid api key"),
+            "prose survives: {cleaned}"
+        );
         // An empty configured key changes nothing.
         assert_eq!(token_clean_with_key("hello", 2048, ""), "hello");
     }
@@ -1683,7 +1686,7 @@ mod redaction_tests {
     #[test]
     fn a_credential_shaped_run_is_redacted() {
         for secret in [
-            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBhY0NkeXNNZmtEM0pLeVNLNHNnS05UZ3Fpa2tkRDAyalBkdTFySGI0MjJvCjgvVzk0WmVGTnFEaG5Zby9oN09tMjVDQ2ZsMXFYcnFIdG5JTlVybUJhYXcKLT4gWDI1NTE5IG9Ja203QlZ0S2I2dWh1OXA5TWtHZ0tleXNBK1E1NENpSldDdHRISWNHbGsKamxOZXNNTUszUFBDK2F1STNkdENRUURMSjFkNituRGhLMHJDbkM0NDVDTQotPiBYMjU1MTkgcUhaRWFRRzA5TmI1V29zRDJTU3lZd0JTM3dYOGliUGsvZjVaOWlvaUNRVQpHcG5KVTRiKzlDVGtaZ2RPdDVmOWRQWWlmQUpYN0N0cVZCT2t2U3BOT0k0Ci0+IFgyNTUxOSB3ZXdvMkozOUE4WU42RHNyRUNobm9IODlLU3dIRERybE41RFVYMlpRVHdRCjIrV2xiUFk2ZVo5V3F0dTFJSXFpZ3lWdUx4QVFzL3htNjM5cUNGRTFtdTQKLT4gWDI1NTE5IGgyYnI4UEtiK3FSUWFCS2FoTm0vOEl6VHJONW1hanU2N3c3emhoM2hSR00KRzgrRm52QmZpMUF0OUJKMDZjdWFNMFVoSnZXTzczdDFpWXpMaUUwaDR6UQotPiB+LWdyZWFzZSBiIVBFUCA9MzpGWWsyIFksSV0+WwpEZUVvNHZYcWQ1UG4xaUowRWtnaFhNaWh5dUlNZVV2VEFNWXVjZzB1MWd0ckp6M3JVY1lqV2VyOVNQb2d1RUVvClZObk4vUEJzUXMrMStWZjQKLS0tIE91WWxtOUQrS09qYlhJMHEyWUk3VENHdlhPbUtHdDFJWEdZVXZERHl2a0kKIuXt34otM3YwPtc2UMqsP9oenwRMLsxqnzIibWDJ6qgdshPjuUoqakJEKdOYetJA2CJlo9WXMy3P1pXDM8jQI2Ua]",
+            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSB2amw0dm9CQWx1UzZHam9UQVlZMDlQT3dUbWYyMjF6U3RMcnBSTGh4YUh3CmhQcmJuaWlhRE5nbTZOTUdMRjJpeThHT1NmdzZEWC93QndPR3FmYmRsTTgKLT4gWDI1NTE5IGxabVB3OCtRK2h2RjdGdTF3Myt4WkM1M3lDMkE3bDladXBmYTNlRldVMzAKVDEwQytKcnNFMlRmTmRGQndkNEZ5QVgySllDSi9xc1FZUFh0dXVqSTFRYwotPiBYMjU1MTkgYk5Dc3ppcW55R2t0VTV3d0VFckZIcGZadytBNlVQTW9sNzYrc3hBSmR5ZwoxdkhDU0ZxaGM2WGNGTGVjMDVUL2ViRUxQcm9CT3hUYVlyeU9Ld1B6S21vCi0+IFgyNTUxOSB2WE91TGpDQUpWdVZPYXRYQUZsNmROekNLMGE5OGRIMC94dDhIcFA3YVZjCngydWpTbW5DYXhQZEtXb1RwZXluOGFRRzN5bWYwd0F6cXRlMEdmS2p2WkkKLT4gWDI1NTE5IGZEL2hkc3pjTUZLS3NjOVpvRlNBanZCS2pBYk8zT0VuczFTR3pQS1V3RWsKOG1iMlJINm9KNkRBcEZHSmw3MmxDZWluQUtzMEZXckpQSjlZek1EenQrSQotPiBCNzFYTVUtZ3JlYXNlIC8geWY4CnJxNGxJWmNva2RUMjVHUlJ4SHFBUW9xTGI2Y1J1QWc4RHRIbmVZVmMyTmw0VEFjVnpSSGR0OG05dkFrCi0tLSAwYURyTlhpcGJyV2NVN3crWjVmcGRUTFFVOVhva2dKSlNGdFF5VXBhN3FFCo2sWaxpMk2gF6utBOj0zIPsjeukxgusAPG3IBNuuSJU/6Lpow5FoPSuzWyMYibsXtiVgHWWSuIwL+lO4YNpWyiMlw==]",
             "sk_abcdefghijklmnopqrstuvwxyz0123",
             "gsk_abcdefghijklmnopqrstuvwxyz",
             "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ123",

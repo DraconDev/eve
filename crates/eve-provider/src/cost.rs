@@ -98,7 +98,16 @@ fn apply_rate(
     prompt_per_million_micro: u64,
     completion_per_million_micro: u64,
 ) -> u64 {
-    let prompt = usage.prompt_tokens as u128 * prompt_per_million_micro as u128 / 1_000_000;
+    // Cache is priced at the prompt rate: the provider still bills
+    // cached input, and the rate table carries no cache rows yet.
+    // Pricing it at zero would have made the cache split silently
+    // cheapen every cached turn; pricing it here keeps the billed
+    // total exactly what the folded prompt count used to produce.
+    let input = usage
+        .prompt_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_write_tokens);
+    let prompt = input as u128 * prompt_per_million_micro as u128 / 1_000_000;
     let completion =
         usage.completion_tokens as u128 * completion_per_million_micro as u128 / 1_000_000;
     prompt.saturating_add(completion).min(u64::MAX as u128) as u64
@@ -247,6 +256,8 @@ mod tests {
             prompt_tokens: prompt,
             completion_tokens: completion,
             total_tokens: prompt.saturating_add(completion),
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
         }
     }
 

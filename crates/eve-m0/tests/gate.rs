@@ -61,6 +61,7 @@ fn catalog() -> ToolCatalog {
         .stage(
             eve_core::ids::PluginId::new("p-tools").unwrap(),
             vec![Contribution {
+                models: Vec::new(),
                 kind: ContributionKind::Tool,
                 name: "tool/read".to_string(),
             }],

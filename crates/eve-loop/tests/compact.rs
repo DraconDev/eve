@@ -15,8 +15,9 @@ use eve_core::segments::{AdmissionConfig, LockedSegmentWriter, SegmentConfig};
 use eve_core::writer::WriteMode;
 use eve_core::{BranchId, EventKind, SessionId};
 use eve_loop::{
-    AgentLoop, CompactPolicy, ExecutorCtx, LoopConfig, Provider, ProviderEvent, RunOutcome,
-    SummaryKind, ToolError, ToolExecutor, COMPACTION_SCHEMA,
+    AgentLoop, CallUsage, CompactPolicy, ExecutorCtx, LoopConfig, Provider, ProviderEvent,
+    RunOutcome, SummaryFailure, SummaryKind, SummaryOutcome, ToolError, ToolExecutor,
+    COMPACTION_SCHEMA,
 };
 use eve_plugin_api::approval::{ApprovalPolicy, PolicyRule, ToolCatalog};
 use std::cell::RefCell;
@@ -98,11 +99,14 @@ impl CompactPolicy for ScriptPolicy {
         covered: &[ContextEvent],
         _detail: &[u8],
         _previous: &[u8],
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<SummaryOutcome, SummaryFailure> {
         self.covered
             .borrow_mut()
             .push(covered.iter().map(|e| e.sequence.get()).collect());
-        Ok(b"covered history summarized".to_vec())
+        Ok(SummaryOutcome {
+            summary: b"covered history summarized".to_vec(),
+            usage: None,
+        })
     }
 }
 
@@ -124,8 +128,8 @@ impl CompactPolicy for FailPolicy {
         _covered: &[ContextEvent],
         _detail: &[u8],
         _previous: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        Err("hook down".to_string())
+    ) -> Result<SummaryOutcome, SummaryFailure> {
+        Err("hook down".to_string().into())
     }
 }
 
@@ -148,8 +152,11 @@ impl CompactPolicy for BigPolicy {
         _covered: &[ContextEvent],
         _detail: &[u8],
         _previous: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        Ok(vec![b'x'; 4096])
+    ) -> Result<SummaryOutcome, SummaryFailure> {
+        Ok(SummaryOutcome {
+            summary: vec![b'x'; 4096],
+            usage: None,
+        })
     }
 }
 
@@ -470,11 +477,14 @@ impl CompactPolicy for CarryPolicy {
         _covered: &[ContextEvent],
         _detail: &[u8],
         previous: &[u8],
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<SummaryOutcome, SummaryFailure> {
         self.seen.borrow_mut().push(previous.to_vec());
         let mut summary = b"account: ".to_vec();
         summary.extend_from_slice(previous);
-        Ok(summary)
+        Ok(SummaryOutcome {
+            summary,
+            usage: None,
+        })
     }
 }
 
@@ -589,14 +599,17 @@ impl CompactPolicy for LedgerPolicy {
         covered: &[ContextEvent],
         _detail: &[u8],
         previous: &[u8],
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<SummaryOutcome, SummaryFailure> {
         self.seen.borrow_mut().push(previous.to_vec());
         let bytes: u64 = covered.iter().map(|event| event.bytes).sum();
-        Ok(format!(
-            "factual coverage: {} event(s), {bytes} byte(s)",
-            covered.len()
-        )
-        .into_bytes())
+        Ok(SummaryOutcome {
+            summary: format!(
+                "factual coverage: {} event(s), {bytes} byte(s)",
+                covered.len()
+            )
+            .into_bytes(),
+            usage: None,
+        })
     }
 }
 
@@ -908,11 +921,14 @@ impl CompactPolicy for RecordingPolicy {
         covered: &[ContextEvent],
         _detail: &[u8],
         _previous: &[u8],
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<SummaryOutcome, SummaryFailure> {
         self.seen
             .borrow_mut()
             .push(covered.iter().map(|e| e.sequence.get()).collect());
-        Ok(b"covered history summarized".to_vec())
+        Ok(SummaryOutcome {
+            summary: b"covered history summarized".to_vec(),
+            usage: None,
+        })
     }
 }
 
@@ -955,6 +971,179 @@ fn the_summary_range_names_exactly_what_it_covered() {
     assert_dense_chain(&records);
     let ranges = summary_ranges(&records);
     assert_eq!(ranges, vec![(1, 4)], "the header names the covered stretch");
+}
+
+/// Policy that bills its summary call: the usage it returns must land
+/// in the journal as a `Usage` frame beside the compaction record.
+#[derive(Debug, Clone, Default)]
+struct BilledPolicy;
+
+impl CompactPolicy for BilledPolicy {
+    fn kind(&self) -> SummaryKind {
+        SummaryKind::Account
+    }
+
+    fn detail_cap(&self) -> Option<u64> {
+        Some(1 << 20)
+    }
+
+    fn summarize(
+        &mut self,
+        _covered: &[ContextEvent],
+        _detail: &[u8],
+        _previous: &[u8],
+    ) -> Result<SummaryOutcome, SummaryFailure> {
+        Ok(SummaryOutcome {
+            summary: b"covered history summarized".to_vec(),
+            usage: Some(CallUsage {
+                via: None,
+                model: "mock-model".to_string(),
+                prompt_tokens: 100,
+                completion_tokens: 25,
+                total_tokens: 125,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_usd_micro: None,
+                latency_ms: 7,
+                attempts: 1,
+                pricing_version: 0,
+            }),
+        })
+    }
+}
+
+/// The summary call's usage is journalled with its compaction.
+///
+/// A compaction that billed tokens and journalled none silently
+/// under-reports spend: turns carry usage records and the compaction
+/// that followed them carries none. The usage frame lands beside the
+/// compaction record, cost before coverage.
+#[test]
+fn the_summary_calls_usage_is_journalled_with_its_compaction() {
+    let dir = root("usage");
+    let set_dir = dir.join("run.segments");
+    let mut loopy = open_loop(
+        &set_dir,
+        branch("b"),
+        Box::new(BilledPolicy),
+        turns(&[b"one", b"two"]),
+    );
+    loopy.run(0).expect("run completes");
+    let compact = loopy.compact_range(seq(1), seq(2)).expect("the pass runs");
+    assert_eq!(compact.done, 1);
+    drop(loopy);
+
+    let records = replay_all(&set_dir);
+    assert_dense_chain(&records);
+    let usage: Vec<&Record> = records
+        .iter()
+        .filter(|record| record.kind == "usage")
+        .collect();
+    assert_eq!(
+        usage.len(),
+        1,
+        "one usage frame for the summary call: {records:?}"
+    );
+    let payload = String::from_utf8_lossy(&usage[0].payload);
+    let billed = CallUsage::parse(&payload).expect("the frame parses as usage");
+    assert_eq!(billed.model, "mock-model");
+    assert_eq!(
+        (billed.prompt_tokens, billed.completion_tokens),
+        (100, 25),
+        "the frame carries the summary call's counters: {payload}"
+    );
+    let summary_at = records
+        .iter()
+        .position(|record| record.kind == "summary")
+        .expect("the compaction record is journalled");
+    let usage_at = records
+        .iter()
+        .position(|record| record.kind == "usage")
+        .expect("the usage frame is journalled");
+    assert!(
+        usage_at < summary_at,
+        "the cost is journalled before the coverage it paid for"
+    );
+}
+
+/// Policy whose summary call fails after billing: the refusal's
+/// usage must still reach the journal, while no coverage is claimed
+/// for the call that never produced a summary.
+#[derive(Debug, Clone, Default)]
+struct RefusedPolicy;
+
+impl CompactPolicy for RefusedPolicy {
+    fn kind(&self) -> SummaryKind {
+        SummaryKind::Account
+    }
+
+    fn detail_cap(&self) -> Option<u64> {
+        Some(1 << 20)
+    }
+
+    fn summarize(
+        &mut self,
+        _covered: &[ContextEvent],
+        _detail: &[u8],
+        _previous: &[u8],
+    ) -> Result<SummaryOutcome, SummaryFailure> {
+        Err(SummaryFailure {
+            reason: "provider refused the summary".to_string(),
+            usage: Some(Box::new(CallUsage {
+                via: None,
+                model: "mock-model".to_string(),
+                prompt_tokens: 50,
+                completion_tokens: 0,
+                total_tokens: 50,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_usd_micro: None,
+                latency_ms: 3,
+                attempts: 1,
+                pricing_version: 0,
+            })),
+        })
+    }
+}
+
+/// A failed summary call journals its billed usage but claims no
+/// coverage: the spend happened, the summary did not.
+#[test]
+fn a_failed_summary_call_journals_its_usage_but_claims_no_coverage() {
+    let dir = root("refused");
+    let set_dir = dir.join("run.segments");
+    let mut loopy = open_loop(
+        &set_dir,
+        branch("b"),
+        Box::new(RefusedPolicy),
+        turns(&[b"one", b"two"]),
+    );
+    loopy.run(0).expect("run completes");
+    let compact = loopy.compact_range(seq(1), seq(2)).expect("the pass runs");
+    assert_eq!((compact.done, compact.failed), (0, 1));
+    drop(loopy);
+
+    let records = replay_all(&set_dir);
+    assert_dense_chain(&records);
+    let usage: Vec<&Record> = records
+        .iter()
+        .filter(|record| record.kind == "usage")
+        .collect();
+    assert_eq!(
+        usage.len(),
+        1,
+        "one usage frame for the refused call: {records:?}"
+    );
+    let payload = String::from_utf8_lossy(&usage[0].payload);
+    let billed = CallUsage::parse(&payload).expect("the frame parses as usage");
+    assert_eq!(
+        billed.prompt_tokens, 50,
+        "the frame carries the refused call's counters: {payload}"
+    );
+    assert!(
+        !records.iter().any(|record| record.kind == "summary"),
+        "no coverage is claimed for a summary never written: {records:?}"
+    );
 }
 
 /// Only what was said is covered.
@@ -1079,11 +1268,14 @@ impl CompactPolicy for CappedPolicy {
         covered: &[ContextEvent],
         _detail: &[u8],
         _previous: &[u8],
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<SummaryOutcome, SummaryFailure> {
         self.seen
             .borrow_mut()
             .push(covered.iter().map(|e| e.sequence.get()).collect());
-        Ok(b"covered history summarized".to_vec())
+        Ok(SummaryOutcome {
+            summary: b"covered history summarized".to_vec(),
+            usage: None,
+        })
     }
 }
 

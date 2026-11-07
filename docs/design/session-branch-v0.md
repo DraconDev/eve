@@ -85,24 +85,43 @@ payload is a header line and then the summary:
 
 ```
 turns=3..5 count=3
-turn 3 completed; you: add the parser; assistant: added the parser
-turn 4 completed; you: now the tests; assistant: tests pass
+Added the parser, then its tests; the branch was left to revisit the error paths.
 ```
 
 The header names the turns the summary covers, so a reader knows
 *what* is being described and not only that something was.
 
-The summary is a **ledger**, not a narrative. It says what was asked
-on the branch and what came back, one line per turn, and it cannot
-claim more than the journal holds. It is committed on its own: a fork
-is a deliberate act, and a summary that only reached the disk with
-the next turn would be lost if the operator closed the session there.
+The summary is **narrative the model writes**, with the ledger as
+its fallback. The fork hands the abandoned turns to the live model
+through the same compact-policy machinery `/compact` uses: the
+policy's prompt carries each turn's lines with exact byte counts, the
+session's own adapter answers, and the returned prose becomes the
+payload after the header. The ledger — one line per turn, saying what
+was asked and what came back, claiming no more than the journal
+holds — still ships underneath: when the model writes nothing (no
+live pair, a refusal, a wire failure), the ledger is the summary, and
+the strip says so. Either way the summary is committed on its own: a
+fork is a deliberate act, and a summary that only reached the disk
+with the next turn would be lost if the operator closed the session
+there. The summary turn's usage is journalled like any other; there
+is no billing hole.
 
 The summary is also **carried into the next turn's provider context**,
 in an `<abandoned-branch>` note. The journal is where the summary is
 kept; the note is what the model reads, because a fork is not a thing
 that happened to the transcript — it is what the session continues
 from.
+
+## `/clone`
+
+`/clone <path>` duplicates the session root into a fresh directory:
+segments, goals, and assets travel; the supervisor channels, the
+lock, and the checkpoints stay behind. The target must not exist — a
+clone never merges — and a failed clone removes its partial copy
+rather than keeping it. The copy opens through the normal
+`create_or_recover` path, so it continues from the shared tip (and a
+mid-turn torn tail heals the way a crash tail does); the original is
+untouched by whatever the copy does next.
 
 ## `/tree`
 

@@ -84,7 +84,7 @@ and documents **virtual models** (`docs/virtual-models.md:3`) and four
 |---|---|
 | The composer | **Well behind.** Pi's editor is a text editor — word-wise motion, word and line kills, a kill ring, snapshot undo, bracketed paste, a 100-entry history. Eve's is a line editor with a handful of chords. |
 | The keys | **Well behind.** Pi has 90 named actions, a `keybindings.json`, a disable convention, conflict detection and `/hotkeys` printing the *resolved* map. Eve has no binding file and no printable map of its own chords. |
-| The commands | **About level on reach, behind on count.** Eve's registry has 56 entries in seven groups, compared with Pi's 24 built-ins; **21 are argv-only**, so a third of the registry cannot be typed in a session. The retired standalone `eve tui` was not a registry entry and is excluded from the count. |
+| The commands | **About level on reach, behind on count.** Eve's registry has 67 entries in seven groups, compared with Pi's 24 built-ins; **24 are argv-only**, so a third of the registry cannot be typed in a session. The retired standalone `eve tui` was not a registry entry and is excluded from the count. |
 | The context window | **Behind, and behind in the way that hurts.** Both compact. Pi asks the model to write the summary; Eve's policy throws the detail away and leaves a byte count. |
 | The turn | **Behind.** Pi steers a running turn and queues a follow-up. Eve preserves what was typed and replays it after the turn ends — the code says so itself. |
 | The session | **Behind on branching, ahead on durability.** Pi's session is a tree that can fork and clone; Eve's journal is linear but is replayable, auditable and exportable. |
@@ -155,7 +155,7 @@ spawned only for the ~10% that fail or need a person.
 | 1 | **G10** the event stream *(landed — read, write and drive)* | the substrate for everything else: the state reducer, the fleet table and an external orchestrator all consume it. Nothing above it can be built without it. **Shipped:** `eve events` projects a session's journal as NDJSON, `--follow` tails it live, `eve steer` writes into the session's inbox so a supervisor can speak to a run that is already working, and `eve cmd` writes into the session's *command* inbox so a supervisor can drive one — the session's own command language, dispatched through the same handler a typed line goes through. A command that needs a human is refused by name: there is nobody at the other end to answer it. What is left of G10 is a *protocol* — Pi's JSON-lines RPC — and that is Pi's shape rather than Eve's; Eve's is a file in the session root, offline and readable with `cat`. |
 | 2 | **N1** per-worker memory telemetry *(new — landed)* | *"the most useful next diagnostic would be knowing your total physical RAM and which actual coding agents make up those 30–50 instances."* Eve measured a process tree (`eve-observe`); it is now a per-worker number in the stream: a settled item carries the resident bytes of the tree that ran it, absent when that tree could not be measured. |
 | 3 | **N2** the fleet table *(new — landed)* | one viewport, one row per worker, the state machine, and the key that promotes a worker into an interactive session. Gemini's "air-traffic control tower". Shipped: `eve fleet status --table` renders one aligned row per worker with its state, `eve fleet promote` opens the session that worker actually ran, and the table is **live** — every session is a row from the first moment (queued, running, waiting), and `eve fleet run` writes the rows file as the fleet moves, so a supervisor in another shell watches the fleet it has now. The viewport itself can be watched now too: `eve fleet status --table --follow` repaints the table in place as the fleet moves (and appends the changed tables on a pipe, where an escape would be a contract broken), and it ends on the fleet's own `done` marker rather than waiting to be interrupted. |
-| 4 | **G8** session branch | a hundred agents on one repository need worktree isolation and merge orchestration. Without a branch, "fork a task" is not expressible. **Both halves have landed**: `eve worktree add\|list\|merge\|remove` gives each agent its own working tree beside the repository, on its own `eve/<name>` branch, and merges the work back — safely, or not at all; and the *journal* half is a branch in the session itself — the turn markers carry a parent pointer, `/tree` shows the turns as a tree, and `/fork <turn>` moves the session's tip without rewriting anything, so the abandoned path keeps its turns and is summarised. What remains is the summary's *prose*: Pi writes it with the model, Eve's is a ledger of the journal's own facts. |
+| 4 | **G8** session branch | a hundred agents on one repository need worktree isolation and merge orchestration. Without a branch, "fork a task" is not expressible. **Both halves have landed**: `eve worktree add\|list\|merge\|remove` gives each agent its own working tree beside the repository, on its own `eve/<name>` branch, and merges the work back — safely, or not at all; and the *journal* half is a branch in the session itself — the turn markers carry a parent pointer, `/tree` shows the turns as a tree, and `/fork <turn>` moves the session's tip without rewriting anything, so the abandoned path keeps its turns and is summarised. The summary's *prose* has landed too: the model writes it through the compact-policy machinery, with the ledger underneath as the fallback when the model writes none — and `/clone` duplicates the root so the copy continues from the shared tip. |
 | 5 | **G4** the argv-only commands | at scale the shell *is* the control plane: `eve fleet status`, `eve goals status`, `eve queue status` must be reachable. |
 | 6 | **G6** steering and the queued follow-up *(new — landed, visible row too)* | Gemini's *"inject a steering prompt into its stdin queue"*. Shipped: the draft is separated from the execution, so what the operator types while a run works is visible while they type it; `Enter` hands it to a bounded queue that belongs to the running turn; a message past the bound is refused and handed back; a cancelled turn hands the queued messages back to the composer. **A message written during a run belongs to that run**: when the turn can carry it — a follow-up chain is alive — the message rides that turn's next model request and the model sees it mid-turn, which is steering, and the message is journalled as the user note it is. A turn that ends without carrying it runs the message as the next turn, which is the follow-up. The **recall** (`Alt+Up`, the reference implementation's `app.message.dequeue`) hands the queued messages back to the composer so they can be edited and sent again, without stopping the run — cancelling is `Esc`'s job. The queue's own visible row ships too: a row above the composer says how many messages are waiting, names the chord that takes them back, and shows the newest one's first line. |
 | 7 | **N3** a bounded-concurrency fleet *(new — landed, first slice)* | `eve fleet` today is a scripted fixture that opens every session at once. Shipped: `--concurrency` is the pool width, the briefs queue, and a worker takes the next one when it finishes — so the fleet's resident cost is the pool's and not the session count's. The **worktree** half has landed: `eve worktree` gives a worker its own working tree, and `eve fanout --worktrees` gives each of a fan-out's workers one — so a hundred agents do not fight over one `.git` and its `index.lock` (Gemini's warning, and the same fact as G8). What remains is the *fleet* using it: the fleet's own pool is a scripted fixture whose workers never touch a repository, so they have nothing to isolate yet. |
@@ -323,6 +323,16 @@ prose; there is no printable map of the effective bindings anywhere.
 (an empty list disables, `/reload` re-reads, conflicts reported), and
 `/hotkeys` printing the resolved map for **both** surfaces.
 
+**Shipped (C4, line surface only).** 23 named `line.*` actions
+(`crates/eve-cli/src/keybindings.rs`); `keybindings.json` beside the
+config file; `[]`/`""` unbinds; `/reload` re-reads with a count line;
+unknown actions, bad keys, fixed-key claims (Enter/Ctrl-C/Ctrl-D stay
+structural), and conflicts refuse the file with the name quoted; a
+broken file at open or reload keeps the working table with one notice;
+`/hotkeys` prints the resolved map, unbound actions shown. The
+fullscreen half of this gap is moot — that surface is retired, and the
+actions cover only the line editor's chords.
+
 **Cost.** Medium. A table, a file, the dispatch that reads it, and the
 printable inventory.
 
@@ -375,7 +385,7 @@ echoed, and the transcript carries no trace of it.
 
 ---
 
-### G4. Twenty-one of fifty-six commands cannot be typed in a session
+### G4. Twenty-four of sixty-seven commands cannot be typed in a session
 
 **What Pi does.** Every built-in is typed in the session: the 24 in
 `BUILTIN_SLASH_COMMANDS` (`src/core/slash-commands.ts:19-44`), plus
@@ -383,14 +393,16 @@ the extension, prompt and skill commands merged into one namespace
 with provenance.
 
 **What Eve does.** The command registry that produces help has
-**56 commands** in seven groups, each tagged with a surface. Rechecked on
-2026-10-29: **21 are `surface=argv`, 8 are `surface=argv+session`,
-27 are `surface=session`**. The removed `eve tui` was a separate top-level
+**67 commands** in seven groups, each tagged with a surface. Rechecked on
+2026-11-03 (`answer` and `ui` are the 66th and 67th, argv-only):
+**24 are `surface=argv`,
+9 are `surface=argv+session`,
+34 are `surface=session`**. The removed `eve tui` was a separate top-level
 dispatch, not a registry entry, so it does not change the gated count.
-The 21 argv-only commands are `/plugin`, `/skills`, `/auth`,
+The 24 argv-only commands are `/plugin`, `/skills`, `/auth`,
 `/logout`, `/models`, `/chat`, `/cmd`, `/eval`, `/events`, `/exec`,
-`/fleet`, `/goals`, `/list`, `/queue`, `/replay`, `/run`, `/steer`,
-`/version`, `/web`, `/worker` and `/worktree`.
+`/fleet`, `/goals`, `/list`, `/queue`, `/replay`, `/run`, `/steer`, `/completion`,
+`/version`, `/web`, `/worker`, `/worktree`, `/answer` and `/ui`.
 
 **Landed, first slice.** Every argv-only command now carries a
 **recorded decision** — why it cannot be typed in a session and where
@@ -953,6 +965,20 @@ budgets and per-model support.
 reasoning-effort setting anywhere in `crates/`; the audit's F9 already
 noted this while scoping a different fix.
 
+**Landed (2026-11-02, M1 of `cli-parity-tasklist.md`).** `/thinking
+[level]` sets one of Pi's seven levels for the live model's turns
+(a bare `/thinking` advances to the next), the level rides the next
+request — an effort name on the OpenAI shape, a thinking budget on
+Anthropic and Gemini — and the status line names it until it is off
+again. A level the model does not take is refused with the reason
+(a static family table, exact-id and prefix matched, is the
+authority — Pi's per-model map has no Eve-side source yet), a
+contributed provider refuses every level but off (the frozen
+provider protocol carries no thinking field), and a model switch
+the level does not survive drops it with a notice. Eve defaults to
+off where Pi defaults to medium, so contracted bytes keep until
+the operator opts in.
+
 **The fix.** A thinking level on the model, cycled by a chord, with
 the level visible in the status strip.
 
@@ -1070,6 +1096,12 @@ endpoint is already a login argument — `eve login <provider>
 [base-url]` — but a provider that needs its own request shape is a
 change to `crates/eve-provider`. The roadmap already wants this to be
 a config change rather than a migration (EVE-54).
+
+(**Landed 2026-11-02, M3:** the open catalog below closed — a
+provider contribution may declare a static `models` array in its
+manifest ABI block, read by `eve models`, the model picker, and
+`/model` validation without spawning the plugin; absent still
+means the model id is the plugin's business.)
 
 **The wire now carries the request.** A provider plugin is handed what
 the model is asked — the model, the turns, the tools — and writes it

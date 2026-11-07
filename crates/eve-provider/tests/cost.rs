@@ -24,6 +24,8 @@ fn usage_million_each() -> Usage {
         prompt_tokens: 1_000_000,
         completion_tokens: 1_000_000,
         total_tokens: 2_000_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
     }
 }
 
@@ -108,6 +110,8 @@ fn an_unpriced_model_is_none_rather_than_zero() {
             prompt_tokens: 0,
             completion_tokens: 0,
             total_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
         },
     );
     assert_eq!(
@@ -250,6 +254,8 @@ fn absurd_token_counts_saturate_instead_of_wrapping_into_a_refund() {
                 prompt_tokens: prompt,
                 completion_tokens: completion,
                 total_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
             },
         )
         .expect("gpt-4o is priced")
@@ -294,4 +300,38 @@ fn absurd_token_counts_saturate_instead_of_wrapping_into_a_refund() {
         );
         previous = estimate;
     }
+}
+
+/// Cache is priced at the prompt rate: the split keeps the counters
+/// apart for display, but the billed total is exactly what the folded
+/// prompt count used to produce. A cache split that silently cheapened
+/// cached turns would be a billing lie wearing a reporting fix.
+#[test]
+fn cached_input_costs_the_prompt_rate_not_zero() {
+    let split = cost_estimate_usd_micro(
+        "gpt-4o",
+        &Usage {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 0,
+            total_tokens: 0,
+            cache_read_tokens: 2_000_000,
+            cache_write_tokens: 3_000_000,
+        },
+    )
+    .expect("gpt-4o is priced");
+    let folded = cost_estimate_usd_micro(
+        "gpt-4o",
+        &Usage {
+            prompt_tokens: 6_000_000,
+            completion_tokens: 0,
+            total_tokens: 6_000_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        },
+    )
+    .expect("gpt-4o is priced");
+    assert_eq!(
+        split, folded,
+        "1M fresh + 2M read + 3M written costs what 6M folded prompt cost"
+    );
 }

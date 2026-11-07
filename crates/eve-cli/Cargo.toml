@@ -37,6 +37,10 @@ eve-fleet = { path = "../eve-fleet" }
 eve-queue = { path = "../eve-queue" }
 eve-eval = { path = "../eve-eval" }
 eve-subagents = { path = "../eve-subagents" }
+# Tool admission interposition: configured permission hooks answer
+# before the executor's dispatch arms, through the loadout's own
+# registry and supervisor.
+eve-hooks = { path = "../eve-hooks" }
 # Headless SIGINT for `eve fanout`: the keyboard cancel path lived in
 # the retired TUI driver; the CLI's only signal need is the headless
 # stop flag, and `signal-hook` is the vendor-kept crate the lock file

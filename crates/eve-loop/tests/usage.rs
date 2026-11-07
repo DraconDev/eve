@@ -498,19 +498,31 @@ fn usage_and_run_fact_parsers_fail_torn_or_junky_frames() {
         pricing_version: 7,
     };
     let enc = base.encode();
-    assert!(CallUsage::parse(&enc).is_some(), "the encoder's own line parses");
+    assert!(
+        CallUsage::parse(&enc).is_some(),
+        "the encoder's own line parses"
+    );
     let torn = enc.trim_end_matches('}');
     assert!(CallUsage::parse(torn).is_none(), "a torn tail is not usage");
-    assert!(CallUsage::parse(&format!("{enc} junk")).is_none(), "trailing bytes fail");
+    assert!(
+        CallUsage::parse(&format!("{enc} junk")).is_none(),
+        "trailing bytes fail"
+    );
     let junknum = enc.replace("\"prompt\":10", "\"prompt\":10x");
-    assert!(CallUsage::parse(&junknum).is_none(), "a junk suffix fails the number");
+    assert!(
+        CallUsage::parse(&junknum).is_none(),
+        "a junk suffix fails the number"
+    );
     let nuljunk = enc.replace("\"via\":null", "\"via\":nullx");
     assert!(CallUsage::parse(&nuljunk).is_none(), "nullx is not null");
     let mut evil = base.clone();
     evil.model = "x\",\"prompt\":999,".to_string();
     let back = CallUsage::parse(&evil.encode()).expect("the evil model round-trips");
     assert_eq!(back.model, evil.model);
-    assert_eq!(back.prompt_tokens, 10, "the needle inside the model is inert");
+    assert_eq!(
+        back.prompt_tokens, 10,
+        "the needle inside the model is inert"
+    );
 
     let fact = RunFact::Call {
         call: "c1".to_string(),
@@ -523,8 +535,14 @@ fn usage_and_run_fact_parsers_fail_torn_or_junky_frames() {
     };
     let enc = fact.encode().expect("encodes");
     assert!(RunFact::parse(&enc).is_some());
-    assert!(RunFact::parse(enc.trim_end_matches('}')).is_none(), "a torn fact fails");
-    assert!(RunFact::parse(&format!("{enc} junk")).is_none(), "a junky fact fails");
+    assert!(
+        RunFact::parse(enc.trim_end_matches('}')).is_none(),
+        "a torn fact fails"
+    );
+    assert!(
+        RunFact::parse(&format!("{enc} junk")).is_none(),
+        "a junky fact fails"
+    );
     let junknum = enc.replace("\"took_ms\":3", "\"took_ms\":3x");
     assert!(RunFact::parse(&junknum).is_none(), "a junky took_ms fails");
 }

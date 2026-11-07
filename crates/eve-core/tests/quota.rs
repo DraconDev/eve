@@ -494,7 +494,10 @@ fn image_assets_are_accounted_by_place_and_reopen() {
     std::fs::write(assets.join("image.png"), vec![9; 100]).unwrap();
     std::fs::write(assets.join("photo-2.png"), vec![9; 10]).unwrap();
     let ledger = QuotaLedger::scan(quota, &dir).expect("assets are accounted, not foreign");
-    assert_eq!(ledger.usage().assets, accounted_len(100) + accounted_len(10));
+    assert_eq!(
+        ledger.usage().assets,
+        accounted_len(100) + accounted_len(10)
+    );
     // The session reopens with its assets in place.
     let (writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
         &set_dir,
@@ -509,12 +512,18 @@ fn image_assets_are_accounted_by_place_and_reopen() {
     let nested = assets.join("sub");
     std::fs::create_dir_all(&nested).unwrap();
     std::fs::write(nested.join("deep.png"), vec![9; 4]).unwrap();
-    assert!(QuotaLedger::scan(quota, &dir).is_err(), "nested asset tree is foreign");
+    assert!(
+        QuotaLedger::scan(quota, &dir).is_err(),
+        "nested asset tree is foreign"
+    );
     std::fs::remove_dir_all(&nested).unwrap();
     // The same leaf outside assets is still foreign.
     std::fs::write(dir.join("image.png"), vec![9; 4]).unwrap();
     let err = QuotaLedger::scan(quota, &dir).unwrap_err();
-    assert!(err.to_string().contains("foreign file in session root"), "unexpected: {err}");
+    assert!(
+        err.to_string().contains("foreign file in session root"),
+        "unexpected: {err}"
+    );
 }
 
 #[test]

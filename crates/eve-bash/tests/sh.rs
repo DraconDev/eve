@@ -422,10 +422,15 @@ fn cancel_kills_inflight_call_and_plugin_survives() {
         .expect("grandchild recorded")
         .trim()
         .to_string();
+    // Diagnostic anchor for the loaded-suite flake: the 15s bound below
+    // runs from test start, so a bare failure cannot tell a slow cancel
+    // round-trip from a grandchild that genuinely survived the group
+    // kill. Recording where the join landed separates the two.
+    let join_elapsed = started.elapsed();
     while !cleaned(&pid) {
         assert!(
             started.elapsed() < Duration::from_secs(15),
-            "grandchild reaped after cancel"
+            "grandchild reaped after cancel (join settled at {join_elapsed:?})"
         );
         std::thread::yield_now();
     }

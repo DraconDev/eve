@@ -710,6 +710,7 @@ pub fn manifest() -> PluginManifest {
         contributions: METHODS
             .iter()
             .map(|name| Contribution {
+                models: Vec::new(),
                 kind: ContributionKind::Tool,
                 name: name.to_string(),
             })

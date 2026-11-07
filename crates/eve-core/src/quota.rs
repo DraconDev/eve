@@ -260,7 +260,12 @@ impl QuotaLedger {
                 .ok_or(WriterError::Journal(JournalError::Corrupt(
                     "foreign file in session root",
                 )))?;
-            classify_and_charge(name, in_assets, usage, accounted_len(entry.metadata()?.len()))?;
+            classify_and_charge(
+                name,
+                in_assets,
+                usage,
+                accounted_len(entry.metadata()?.len()),
+            )?;
         }
         Ok(())
     }

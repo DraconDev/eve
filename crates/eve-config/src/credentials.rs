@@ -187,6 +187,10 @@ impl fmt::Debug for ProviderCredentials {
 pub enum AuthSource {
     ApiKey,
     OAuth,
+    /// No credential at all: a keyless local endpoint the adapter
+    /// calls with no auth header. The CLI composes this from a
+    /// base-URL-only entry; [`resolve`] never returns it.
+    Keyless,
 }
 
 /// Offline OAuth grant record: everything a refresh needs, built
@@ -539,6 +543,53 @@ pub fn list_providers(entries: &CredentialEntries) -> Vec<String> {
     names
 }
 
+/// Provider names with a stored base URL and no stored key or
+/// token: the keyless-endpoint listing. A keyed entry never
+/// appears here — the key is the stronger credential, and the
+/// keyless set lives in the provider crate, so the CLI filters
+/// this list rather than this crate naming it.
+pub fn keyless_providers(entries: &CredentialEntries) -> Vec<String> {
+    let mut names: Vec<String> = entries
+        .names()
+        .filter_map(|key| {
+            let bare = key.strip_prefix(PROVIDER_KEY_PREFIX)?;
+            let name = bare.strip_suffix(BASE_URL_SUFFIX)?;
+            let upper = format!("{PROVIDER_KEY_PREFIX}{name}");
+            let has_key = entries
+                .get(&format!("{upper}{API_KEY_SUFFIX}"))
+                .is_some_and(|value| !value.trim().is_empty())
+                || entries
+                    .get(&format!("{upper}{ACCESS_TOKEN_SUFFIX}"))
+                    .is_some_and(|value| !value.trim().is_empty());
+            if has_key {
+                return None;
+            }
+            if !entries
+                .get(key)
+                .is_some_and(|value| !value.trim().is_empty())
+            {
+                return None;
+            }
+            Some(name.to_lowercase())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The stored base URL for one provider's keyless entry, when it
+/// has one. `None` for keyed entries is not this function's
+/// business — the CLI only asks after keyed resolution fails —
+/// so it answers the URL question alone.
+pub fn keyless_base_url(entries: &CredentialEntries, provider: &str) -> Option<String> {
+    let provider = normalize_provider(provider)?;
+    entries
+        .get(&key_name(&provider, BASE_URL_SUFFIX))
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_string())
+}
+
 /// Stores one provider, creating the file `0600` when missing and
 /// preserving existing entries. Refuses unsafe existing files.
 pub fn store(
@@ -573,6 +624,48 @@ pub fn store(
             base_url.trim().to_string(),
         );
     }
+    write_entries(path, &entries)
+}
+
+/// Stores a keyless endpoint: the base URL alone, with any
+/// previously stored key or token grant removed. A local server
+/// has no credential, so there is nothing to keep but where it
+/// listens — and a stale grant must not shadow the operator's
+/// explicit choice to connect with nothing. Empty endpoints
+/// refuse: an entry that names nowhere is undiscoverable by
+/// construction, so storing it would be a silent no-op.
+pub fn store_keyless(path: &Path, provider: &str, base_url: &str) -> Result<(), CredentialsError> {
+    let provider =
+        normalize_provider(provider).ok_or_else(|| CredentialsError::UnknownProvider {
+            name: provider.to_string(),
+        })?;
+    if base_url.trim().is_empty() {
+        return Err(CredentialsError::Io {
+            path: path.to_path_buf(),
+            message: "refusing empty keyless endpoint".to_string(),
+        });
+    }
+    if base_url.contains(['\n', '\r']) {
+        return Err(CredentialsError::Io {
+            path: path.to_path_buf(),
+            message: "credential contains line break".to_string(),
+        });
+    }
+    let mut entries = load_file(path)?;
+    for suffix in [
+        API_KEY_SUFFIX,
+        ACCESS_TOKEN_SUFFIX,
+        REFRESH_TOKEN_SUFFIX,
+        TOKEN_EXPIRES_AT_SUFFIX,
+        TOKEN_URL_SUFFIX,
+        CLIENT_ID_SUFFIX,
+    ] {
+        entries.remove(&key_name(&provider, suffix));
+    }
+    entries.insert(
+        key_name(&provider, BASE_URL_SUFFIX),
+        base_url.trim().to_string(),
+    );
     write_entries(path, &entries)
 }
 

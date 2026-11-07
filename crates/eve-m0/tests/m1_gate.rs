@@ -114,6 +114,7 @@ fn stage(registry: &mut Registry, owner: &str, kind: ContributionKind, names: &[
             names
                 .iter()
                 .map(|name| Contribution {
+                    models: Vec::new(),
                     kind,
                     name: name.to_string(),
                 })

@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eve_core::context::ContextEvent;
-use eve_provider::{CancelFlag, ChatMessage, ChatRequest, ChatRole, Chunk};
+use eve_provider::{CancelFlag, ChatMessage, ChatRequest, ChatRole, Chunk, ThinkingLevel};
 
 use crate::session::LiveProvider;
 
@@ -171,17 +171,21 @@ impl eve_loop::CompactPolicy for ModelPolicy {
         covered: &[ContextEvent],
         detail: &[u8],
         previous: &[u8],
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<eve_loop::SummaryOutcome, eve_loop::SummaryFailure> {
         let Some(mut provider) = self.live.borrow().clone() else {
             // No model to ask: the coverage is recorded and the payload
             // is elided. Nobody will read this conversation — there is
             // no model to read it — so a ledger is the honest summary.
             let bytes: u64 = covered.iter().map(|event| event.bytes).sum();
-            return Ok(format!(
+            let summary = format!(
                 "factual coverage: {} event(s), {bytes} byte(s); payload detail elided with no model to ask",
                 covered.len()
             )
-            .into_bytes());
+            .into_bytes();
+            return Ok(eve_loop::SummaryOutcome {
+                summary,
+                usage: None,
+            });
         };
         let request = ChatRequest {
             model: provider.model.clone(),
@@ -190,11 +194,18 @@ impl eve_loop::CompactPolicy for ModelPolicy {
                 content: prompt(covered, detail, previous),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             }],
             tools: Vec::new(),
+            // Summaries stay off: the account is a short write, not a
+            // turn that earns a thinking budget.
+            thinking: ThinkingLevel::Off,
         };
         let cancel = CancelFlag::new();
         let mut text = String::new();
+        let mut usage = eve_provider::Usage::default();
+        let mut usage_reported = false;
+        let started = std::time::Instant::now();
         // The summary is written by the model that reads it back, so it
         // is written by the same provider the session is on — an
         // endpoint or a contributed plugin, whichever answers.
@@ -202,18 +213,106 @@ impl eve_loop::CompactPolicy for ModelPolicy {
             &mut provider.source,
             &request,
             &cancel,
-            &mut |event: eve_provider::ProviderEvent| {
-                if let eve_provider::ProviderEvent::Chunk(Chunk::Text(fragment)) = event {
+            &mut |event: eve_provider::ProviderEvent| match event {
+                eve_provider::ProviderEvent::Chunk(Chunk::Text(fragment)) => {
                     text.push_str(&fragment);
                 }
+                eve_provider::ProviderEvent::Chunk(Chunk::Usage(report)) => {
+                    usage_reported = true;
+                    crate::turn::accumulate_usage(&mut usage, report);
+                }
+                _ => {}
             },
         )
-        .map_err(|error| format!("the summary call failed: {error}"))?;
+        .map_err(|error| {
+            summary_stream_failure(&provider, &usage, usage_reported, started, error)
+        })?;
         let summary = text.trim().to_string();
+        // The summary call billed like any round: its usage is returned
+        // for the loop to journal, not dropped with the stream. No
+        // usage chunk means no record — `None`, never a zeroed guess.
+        // One `stream` call is one attempt; the retry loop lives in
+        // `stream_turn`, which the summary path does not use.
+        let billed = if usage_reported {
+            Some(billed_call_usage(&provider, &usage, started))
+        } else {
+            None
+        };
         if summary.is_empty() {
-            return Err("the model wrote no summary".to_string());
+            return Err(eve_loop::SummaryFailure {
+                reason: "the model wrote no summary".to_string(),
+                usage: billed.map(Box::new),
+            });
         }
-        Ok(summary.into_bytes())
+        Ok(eve_loop::SummaryOutcome {
+            summary: summary.into_bytes(),
+            usage: billed,
+        })
+    }
+}
+
+/// Converts one summary call's provider-reported counters into the
+/// loop's ledger record, priced like any round.
+fn billed_call_usage(
+    provider: &LiveProvider,
+    report: &eve_provider::Usage,
+    started: std::time::Instant,
+) -> eve_loop::CallUsage {
+    let (cost_usd_micro, pricing_version) =
+        crate::session::round_cost_micro(&provider.name, &provider.model, report);
+    eve_loop::CallUsage {
+        via: None,
+        model: provider.model.clone(),
+        prompt_tokens: report.prompt_tokens,
+        completion_tokens: report.completion_tokens,
+        total_tokens: report.total_tokens,
+        cache_read_tokens: report.cache_read_tokens,
+        cache_write_tokens: report.cache_write_tokens,
+        cost_usd_micro,
+        latency_ms: started.elapsed().as_millis() as u64,
+        attempts: 1,
+        pricing_version,
+    }
+}
+
+/// Maps a failed summary stream to a failure that keeps the call's
+/// billed usage. A refusal still billed its prompt, so the refusal's
+/// usage — merged with any usage chunks the attempt streamed, like
+/// the turn path — rides along for the loop to journal; every other
+/// failure carries nothing. Usage chunks from a stream that died any
+/// other way are partial by definition — the stream never sent its
+/// final accounting — so they are dropped with it, exactly as the
+/// turn path drops them.
+fn summary_stream_failure(
+    provider: &LiveProvider,
+    usage: &eve_provider::Usage,
+    usage_reported: bool,
+    started: std::time::Instant,
+    error: eve_provider::ProviderError,
+) -> eve_loop::SummaryFailure {
+    let reason = format!("the summary call failed: {error}");
+    match error {
+        eve_provider::ProviderError::Refused {
+            usage: event_usage, ..
+        } => {
+            let merged = match (event_usage, usage_reported) {
+                (Some(event), true) => Some(crate::turn::max_usage(event, *usage)),
+                (Some(event), false) => Some(event),
+                (None, true) => Some(*usage),
+                (None, false) => None,
+            };
+            let billed = merged
+                .as_ref()
+                .map(|report| billed_call_usage(provider, report, started));
+            eve_loop::SummaryFailure {
+                reason,
+                usage: billed.map(Box::new),
+            }
+        }
+        _ => eve_loop::SummaryFailure {
+            reason,
+            usage: None,
+        },
     }
 }
 
@@ -283,10 +382,14 @@ mod tests {
             eve_loop::SummaryKind::Ledger,
             "with no model to ask there is no account to write"
         );
-        let summary = policy
+        let outcome = policy
             .summarize(&[], b"", b"")
             .expect("a ledger is written");
-        let text = String::from_utf8_lossy(&summary);
+        assert!(
+            outcome.usage.is_none(),
+            "a ledger made no call, so it bills nothing"
+        );
+        let text = String::from_utf8_lossy(&outcome.summary);
         assert!(
             text.contains("factual coverage"),
             "the ledger says what it is: {text}"

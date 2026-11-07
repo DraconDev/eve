@@ -279,43 +279,42 @@ fn argv_unknown_names_use_the_argv_wording_and_carry_suggestions() {
 /// without the session it is about — so the refusal is the behaviour,
 /// not a limitation.
 #[test]
-fn the_state_alias_resolves_on_the_session_surface_only() {
+fn state_resolves_on_both_surfaces_as_its_own_command() {
     let registry = CommandRegistry::builtins().expect("built-in registry");
 
-    // The alias, on the surface the table names.
+    // `/state` used to alias `/status`; since C9 it is the snapshot
+    // command on both surfaces, like usage. The canonical status
+    // name still resolves to the strip.
     let canonical = registry
         .resolve_session("/status")
         .expect("the canonical name resolves");
     assert_eq!(canonical.id, CommandId::Status);
     assert_eq!(canonical.source, InvocationSource::Session);
 
-    let alias = registry
+    let slash = registry
         .resolve_session("/state")
-        .expect("the alias resolves on the session surface");
+        .expect("/state resolves in session");
     assert_eq!(
-        alias.id,
-        CommandId::Status,
-        "and names the same command the canonical form does"
+        slash.id,
+        CommandId::State,
+        "and names the snapshot, not the strip"
     );
     assert_eq!(
-        alias.source, canonical.source,
+        slash.source, canonical.source,
         "a resolved invocation carries the surface it resolved on, not the \\
          one it was typed on"
     );
 
-    // And not on argv: the table's third column says `session`, and a
-    // session command reached from a shell has no session.
-    let refused = registry.resolve_argv(&["state".into()]);
-    assert!(
-        refused.is_err(),
-        "a session-only command must not resolve from argv: {refused:?}"
-    );
-    // The canonical form is refused there too, which is what makes the
-    // refusal a property of the surface rather than of the alias.
+    let shell = registry
+        .resolve_argv(&["state".into()])
+        .expect("eve state resolves at a shell");
+    assert_eq!(shell.id, CommandId::State);
+    // `/status` itself stays session-only, which is what makes the
+    // snapshot's argv reach a property of the new command rather
+    // than of the old alias.
     assert!(
         registry.resolve_argv(&["status".into()]).is_err(),
-        "and /status itself is argv-refused, so this is the surface rule, \\
-         not an alias rule"
+        "and /status itself is argv-refused"
     );
 }
 

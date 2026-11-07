@@ -39,11 +39,13 @@ fn registered(owner: &str, tools: &[&str]) -> Registry {
     let mut contributions: Vec<Contribution> = tools
         .iter()
         .map(|name| Contribution {
+            models: Vec::new(),
             kind: ContributionKind::Tool,
             name: name.to_string(),
         })
         .collect();
     contributions.push(Contribution {
+        models: Vec::new(),
         kind: ContributionKind::Provider,
         name: "prov-data".to_string(),
     });

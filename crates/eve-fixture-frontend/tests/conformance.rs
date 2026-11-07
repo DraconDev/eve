@@ -301,6 +301,7 @@ fn catalog() -> ToolCatalog {
         .stage(
             id,
             vec![Contribution {
+                models: Vec::new(),
                 kind: ContributionKind::Tool,
                 name: "tool/echo".to_string(),
             }],

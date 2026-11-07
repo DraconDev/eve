@@ -345,11 +345,19 @@ pub struct FanoutConfig {
     /// reaps the child, and the worker settles failed.
     pub call_deadline: Duration,
     /// Per-worker handoff bounds (input, output, turns, tools, events).
-    /// Applied to every worker at full strength: there is no parent
-    /// aggregate to carve from, so a fan-out of eight workers is bounded
-    /// eight times over by this one value rather than once over by an
-    /// aggregate. See the struct note.
+    /// Applied to every worker at full strength.
     pub budget: HandoffBudget,
+    /// Optional parent aggregate the per-worker budgets carve from,
+    /// in the same handoff units. `None` is the uncarved fan-out: a
+    /// fan-out of eight workers is bounded eight times over by
+    /// [`Self::budget`] rather than once over by an aggregate. `Some`
+    /// reserves every worker's full budget up front — a batch whose
+    /// total does not fit is refused before anything is journaled —
+    /// and each settle reconciles the worker's measured spend back,
+    /// leaving the remainder in
+    /// [`FanoutReport::parent_remaining`]. Never additive: the
+    /// aggregate only shrinks.
+    pub parent_budget: Option<HandoffBudget>,
     /// Journal bounds for the handoff parent and child records.
     pub journal: JournalConfig,
     /// Supervision bounds for each worker process.
@@ -380,12 +388,94 @@ impl Default for FanoutConfig {
             // and a host with a faster worker should lower it.
             call_deadline: Duration::from_secs(300),
             budget: HandoffBudget::default(),
+            parent_budget: None,
             journal: JournalConfig::default(),
             supervise: SuperviseConfig::default(),
             cancel_grace: Duration::from_secs(1),
             worktrees: false,
         }
     }
+}
+
+/// One worker's charge against the parent aggregate, in handoff
+/// units. A completed worker reconciles its measured actuals; a
+/// worker that failed, died, or never settled reconciles its full
+/// reservation — death never mints budget — and a worker that never
+/// started charges nothing, because nothing ran.
+struct ParentSpend {
+    input_bytes: u32,
+    output_bytes: u32,
+    turns: u32,
+    tool_calls: u32,
+    events: u32,
+    review_bytes: u32,
+}
+
+impl ParentSpend {
+    fn full(budget: &HandoffBudget) -> Self {
+        ParentSpend {
+            input_bytes: budget.max_input_bytes,
+            output_bytes: budget.max_output_bytes,
+            turns: budget.max_turns,
+            tool_calls: budget.max_tool_calls,
+            events: budget.max_events,
+            review_bytes: budget.max_review_bytes,
+        }
+    }
+
+    fn apply(&self, ledger: &mut HandoffBudget) {
+        ledger.max_input_bytes = ledger.max_input_bytes.saturating_sub(self.input_bytes);
+        ledger.max_output_bytes = ledger.max_output_bytes.saturating_sub(self.output_bytes);
+        ledger.max_turns = ledger.max_turns.saturating_sub(self.turns);
+        ledger.max_tool_calls = ledger.max_tool_calls.saturating_sub(self.tool_calls);
+        ledger.max_events = ledger.max_events.saturating_sub(self.events);
+        ledger.max_review_bytes = ledger.max_review_bytes.saturating_sub(self.review_bytes);
+    }
+}
+
+/// Reserves every worker's full budget up front from the parent
+/// aggregate: a batch whose total does not fit in any dimension is
+/// refused before anything is journaled and before any child exists.
+/// The arithmetic is u64 — a u32 bound times at most [`MAX_WORKERS`]
+/// cannot overflow it — so the refusal names real numbers.
+fn reserve_parent_budget(
+    parent: &HandoffBudget,
+    per_worker: &HandoffBudget,
+    workers: usize,
+) -> Result<(), FanoutError> {
+    let count = workers as u64;
+    let check = |what: &str, each: u32, have: u32| {
+        let need = count.saturating_mul(u64::from(each));
+        if need > u64::from(have) {
+            return Err(FanoutError::Invalid(format!(
+                "fan-out of {workers} workers needs {need} {what}, parent quota holds {have}"
+            )));
+        }
+        Ok(())
+    };
+    check(
+        "input bytes",
+        per_worker.max_input_bytes,
+        parent.max_input_bytes,
+    )?;
+    check(
+        "output bytes",
+        per_worker.max_output_bytes,
+        parent.max_output_bytes,
+    )?;
+    check("turns", per_worker.max_turns, parent.max_turns)?;
+    check(
+        "tool calls",
+        per_worker.max_tool_calls,
+        parent.max_tool_calls,
+    )?;
+    check("events", per_worker.max_events, parent.max_events)?;
+    check(
+        "review bytes",
+        per_worker.max_review_bytes,
+        parent.max_review_bytes,
+    )?;
+    Ok(())
 }
 
 /// Why a fan-out could not start at all. A worker that fails is not an
@@ -490,6 +580,13 @@ pub struct WorkerResult {
 pub struct FanoutReport {
     /// One result per worker, in request order.
     pub results: Vec<WorkerResult>,
+    /// The parent aggregate left after every worker's charge, in
+    /// handoff units. `None` when no parent budget was configured.
+    /// Report-only: the journal carries the same arithmetic's inputs
+    /// — per-worker budgets on `Spawned`, measured actuals on
+    /// `ChildCompleted` — so a host replays it after a crash, with
+    /// spawns that never reached a terminal charged in full.
+    pub parent_remaining: Option<HandoffBudget>,
 }
 
 impl FanoutReport {
@@ -638,6 +735,13 @@ impl Fanout {
                 self.depth + 1,
             )));
         }
+        // The parent aggregate is reserved before the journal opens:
+        // a batch that does not fit leaves no spawn records and starts
+        // no children, so the refusal itself is not journaled as work.
+        if let Some(parent) = &self.config.parent_budget {
+            reserve_parent_budget(parent, &self.config.budget, workers.len())?;
+        }
+        let mut remaining = self.config.parent_budget;
         let mut coordinator = self.open_coordinator()?;
         // Worker identity continues across runs in the same session root, so
         // a second fan-out never overwrites the first run's projected row.
@@ -769,12 +873,21 @@ impl Fanout {
                 fleet.outcome(&child),
                 Outcome::Work(WorkOutcome::UnknownAfterCancel { .. })
             );
+            // Fail-closed default: every arm below charges the full
+            // reservation unless it proves a smaller spend (a completed
+            // worker with measured actuals) or no spend at all (a
+            // worker that never started). An arm added later that
+            // forgets to set this charges in full rather than minting
+            // budget.
+            let mut spend = Some(ParentSpend::full(&self.config.budget));
             let outcome = if let Some((_, reason)) =
                 never_started.iter().find(|(id, _)| id == &child)
             {
                 // The child process never existed, so there is no stream to
                 // settle: the failure terminal is written directly, in both
-                // journals, by the same path a failed runtime takes.
+                // journals, by the same path a failed runtime takes. Nothing
+                // ran, so nothing is charged: the reservation releases.
+                spend = None;
                 let error = HandoffError::Child(reason.clone());
                 match coordinator.abandon(ticket, &error) {
                     Ok(()) => WorkerOutcome::Failed {
@@ -786,10 +899,34 @@ impl Fanout {
                 }
             } else {
                 match coordinator.settle(ticket, Box::new(runtime)) {
-                    Ok(child) => WorkerOutcome::Completed {
-                        summary: summary_of(&child.summary),
-                        output_bytes: child.output.len(),
-                    },
+                    Ok(child) => {
+                        // Reconciled actuals: the brief bytes handed at
+                        // spawn, the output bytes plus the summary the
+                        // output bound counts, and the counted stream.
+                        // The fan-out never reviews, so review spends
+                        // nothing. Every actual fits its reservation —
+                        // the coordinator enforced the same bounds —
+                        // and the unused remainder releases.
+                        let input = item
+                            .entry
+                            .spec
+                            .task
+                            .len()
+                            .saturating_add(item.entry.spec.context.len());
+                        let output = child.output.len().saturating_add(child.summary.len());
+                        spend = Some(ParentSpend {
+                            input_bytes: u32::try_from(input).unwrap_or(u32::MAX),
+                            output_bytes: u32::try_from(output).unwrap_or(u32::MAX),
+                            turns: child.turns,
+                            tool_calls: child.tool_calls,
+                            events: child.events,
+                            review_bytes: 0,
+                        });
+                        WorkerOutcome::Completed {
+                            summary: summary_of(&child.summary),
+                            output_bytes: child.output.len(),
+                        }
+                    }
                     Err(HandoffError::Child(reason)) if killed_unknown => WorkerOutcome::Unknown {
                         reason: bounded(&reason),
                     },
@@ -806,6 +943,9 @@ impl Fanout {
                     },
                 }
             };
+            if let (Some(ledger), Some(charge)) = (remaining.as_mut(), spend) {
+                charge.apply(ledger);
+            }
             settled.push(WorkerResult {
                 child_session: child.to_string(),
                 outcome,
@@ -816,7 +956,10 @@ impl Fanout {
         //    fan-out, even on the error paths above.
         drop(fleet);
         settled.sort_by_key(|result| plan.position(&result.child_session));
-        Ok(FanoutReport { results: settled })
+        Ok(FanoutReport {
+            results: settled,
+            parent_remaining: remaining,
+        })
     }
 
     fn open_coordinator(&self) -> Result<HandoffCoordinator, FanoutError> {

@@ -448,6 +448,7 @@ impl SkillCatalog {
         let contributions = descriptors
             .iter()
             .map(|descriptor| Contribution {
+                models: Vec::new(),
                 kind: ContributionKind::Tool,
                 name: descriptor.name.clone(),
             })

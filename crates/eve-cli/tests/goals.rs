@@ -253,7 +253,7 @@ fn a_mistyped_goals_line_is_a_usage_error() {
 fn the_repair_still_answers_the_reads_after_quarantine() {
     let dir = seeded_root("eve-goals-cli-repair");
     let root = root_str(&dir);
-    let output = run(&["goals", "quarantine", &root]);
+    let output = run_stable(&["goals", "quarantine", &root]);
     assert!(output.status.success(), "{output:?}");
     assert!(
         stdout_of(&output).contains("goal ledger quarantined at "),

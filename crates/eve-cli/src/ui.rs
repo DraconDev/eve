@@ -259,7 +259,10 @@ mod tests {
         assert!(shown.contains("confirm"));
         assert!(shown.contains("keep\ttab"), "tabs survive: {shown:?}");
         assert!(shown.contains("after"), "the text survives: {shown:?}");
-        assert!(!shown.contains('\u{1b}'), "no escape reaches the terminal: {shown:?}");
+        assert!(
+            !shown.contains('\u{1b}'),
+            "no escape reaches the terminal: {shown:?}"
+        );
         assert!(!shown.contains('\u{7}'), "no bell: {shown:?}");
         assert!(!shown.contains('\u{7f}'), "no DEL: {shown:?}");
         assert!(!shown.contains('\r'), "no carriage return: {shown:?}");

@@ -106,6 +106,14 @@ pub const ARGV_ONLY_DECISIONS: &[(CommandId, &str)] = &[
         "a command drives *another* session's run; the supervisor lives at a shell: run `eve cmd` there",
     ),
     (
+        CommandId::Answer,
+        "an answer settles *another* session's parked question; the supervisor lives at a shell: run `eve answer` there",
+    ),
+    (
+        CommandId::Ui,
+        "the outbox shows what *another* session is waiting on; the supervisor lives at a shell: run `eve ui` there",
+    ),
+    (
         CommandId::Worktree,
         "a worktree is made for a session, by the supervisor that owns it; the session it is made for is the thing being set up, so it is made at a shell: run `eve worktree` there",
     ),
@@ -165,6 +173,10 @@ pub const ARGV_ONLY_DECISIONS: &[(CommandId, &str)] = &[
         CommandId::Worker,
         "a worker is what a fan-out starts; typing one here would start a child nobody holds a handle to: run `eve worker` at a shell",
     ),
+    (
+        CommandId::Completion,
+        "a completion script is installed in the login shell, and the session already completes with Tab: run `eve completion <shell>` at a shell",
+    ),
 ];
 
 /// The decision recorded for an argv-only command, if there is one.
@@ -201,6 +213,7 @@ pub enum CommandId {
     Help,
     Version,
     Model,
+    Thinking,
     Docs,
     Policy,
     Trust,
@@ -209,8 +222,12 @@ pub enum CommandId {
     Restore,
     Tree,
     Fork,
+    Clone,
+    ForkTo,
+    Completion,
     Compact,
     Diff,
+    Find,
     Undo,
     Loadout,
     Tools,
@@ -222,6 +239,8 @@ pub enum CommandId {
     Copy,
     Export,
     Import,
+    Image,
+    Notify,
     Hotkeys,
     Reload,
     Session,
@@ -237,9 +256,13 @@ pub enum CommandId {
     Events,
     Steer,
     Cmd,
+    Answer,
+    Ui,
     Worktree,
     Mcp,
     Share,
+    Settings,
+    State,
 }
 
 impl CommandId {
@@ -262,6 +285,7 @@ impl CommandId {
             Self::Help => "help",
             Self::Version => "version",
             Self::Model => "model",
+            Self::Thinking => "thinking",
             Self::Docs => "docs",
             Self::Policy => "policy",
             Self::Trust => "trust",
@@ -270,8 +294,12 @@ impl CommandId {
             Self::Restore => "restore",
             Self::Tree => "tree",
             Self::Fork => "fork",
+            Self::Clone => "clone",
+            Self::ForkTo => "fork-to",
+            Self::Completion => "completion",
             Self::Compact => "compact",
             Self::Diff => "diff",
+            Self::Find => "find",
             Self::Undo => "undo",
             Self::Loadout => "loadout",
             Self::Tools => "tools",
@@ -283,6 +311,8 @@ impl CommandId {
             Self::Copy => "copy",
             Self::Export => "export",
             Self::Import => "import",
+            Self::Image => "image",
+            Self::Notify => "notify",
             Self::Hotkeys => "hotkeys",
             Self::Reload => "reload",
             Self::Session => "session",
@@ -298,9 +328,13 @@ impl CommandId {
             Self::Events => "events",
             Self::Steer => "steer",
             Self::Cmd => "cmd",
+            Self::Answer => "answer",
+            Self::Ui => "ui",
             Self::Worktree => "worktree",
             Self::Mcp => "mcp",
             Self::Share => "share",
+            Self::Settings => "settings",
+            Self::State => "state",
         }
     }
 }
@@ -886,6 +920,14 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "/model [provider] [id]",
         ),
         spec(
+            CommandId::Thinking,
+            &[],
+            CommandCategory::Provider,
+            CommandSurface::Session,
+            "show or set the thinking level for the live model",
+            "/thinking [off|minimal|low|medium|high|xhigh|max]",
+        ),
+        spec(
             CommandId::Docs,
             &[],
             CommandCategory::Coding,
@@ -950,6 +992,30 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "/fork <turn>",
         ),
         spec(
+            CommandId::Clone,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Session,
+            "duplicate the session root; the copy continues from the same tip while the original sits untouched",
+            "/clone <path>",
+        ),
+        spec(
+            CommandId::ForkTo,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Session,
+            "extract the session path up to a turn into a fresh root; the copy continues there",
+            "/fork-to <path> [turn]",
+        ),
+        spec(
+            CommandId::Completion,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Argv,
+            "print a shell completion script generated from the argv spec",
+            "eve completion <bash|zsh|fish>",
+        ),
+        spec(
             CommandId::Compact,
             &[],
             CommandCategory::Navigation,
@@ -964,6 +1030,14 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandSurface::Session,
             "show view versus journal state",
             "/diff",
+        ),
+        spec(
+            CommandId::Find,
+            &[],
+            CommandCategory::Navigation,
+            CommandSurface::Session,
+            "search the journal transcript, step with --next/--prev",
+            "/find <phrase> [--regex] | /find --next | /find --prev",
         ),
         spec(
             CommandId::Undo,
@@ -991,7 +1065,7 @@ fn builtin_specs() -> Vec<CommandSpec> {
         ),
         spec(
             CommandId::Status,
-            &["state"],
+            &[],
             CommandCategory::Session,
             CommandSurface::Session,
             "show session status",
@@ -1054,7 +1128,7 @@ fn builtin_specs() -> Vec<CommandSpec> {
             &[],
             CommandCategory::Session,
             CommandSurface::Session,
-            "export the journal as JSONL atomically (temp + rename); defaults to the session root",
+            "export the journal atomically (temp + rename); .md renders Markdown, .html renders HTML, anything else dumps JSONL",
             "/export [path]",
         ),
         spec(
@@ -1066,11 +1140,27 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "/import <path>",
         ),
         spec(
+            CommandId::Image,
+            &[],
+            CommandCategory::Provider,
+            CommandSurface::Session,
+            "generate an image through the live provider and store it under <root>/assets/",
+            "/image <model> <prompt...>",
+        ),
+        spec(
+            CommandId::Notify,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Session,
+            "publish a notice to the UI outbox for the watching supervisor",
+            "/notify <text...>",
+        ),
+        spec(
             CommandId::Reload,
             &[],
             CommandCategory::Session,
             CommandSurface::Session,
-            "re-read styles.toml and project context docs; ABI v0 freezes plugin loadouts, no hot reload",
+            "re-read keybindings, styles.toml, and project context docs; ABI v0 freezes plugin loadouts, no hot reload",
             "/reload",
         ),
         spec(
@@ -1114,7 +1204,7 @@ fn builtin_specs() -> Vec<CommandSpec> {
             // into, and status reads persisted rows, not a journal.
             CommandSurface::Argv,
             "run a headless fleet of sessions; render its text rows",
-            "eve fleet run --dir <dir> [--sessions N] [--concurrency C] [--turns M] [--tools a,b] | eve fleet status --dir <dir> [--table] [--follow] [--poll-ms <milliseconds>] | eve fleet promote --dir <dir> <session>",
+            "eve fleet run --dir <dir> [--sessions N] [--concurrency C] [--turns M] [--tools a,b] [--project <repo>] | eve fleet status --dir <dir> [--table] [--follow] [--poll-ms <milliseconds>] | eve fleet promote --dir <dir> <session>",
         ),
         spec(
             CommandId::Cancel,
@@ -1203,7 +1293,30 @@ fn builtin_specs() -> Vec<CommandSpec> {
             // from outside.
             CommandSurface::Argv,
             "send a command into a session that is already running",
-            "eve cmd --dir <session-root> --session <id> <command>",
+            "eve cmd --dir <session-root> --session <id> [--wait [secs]] <command>",
+        ),
+        spec(
+            CommandId::Answer,
+            &[],
+            CommandCategory::Session,
+            // Argv-only on purpose: an answer settles a question
+            // parked in a session that is already running, and the
+            // session that would take it is the very thing a
+            // supervisor is watching from outside.
+            CommandSurface::Argv,
+            "answer a session's parked question by request id",
+            "eve answer --dir <session-root> --session <id> <qid> <y|n>",
+        ),
+        spec(
+            CommandId::Ui,
+            &[],
+            CommandCategory::Session,
+            // Argv-only on purpose: the outbox shows what a session
+            // that is already running is waiting on, and the reader
+            // is the supervisor watching from outside.
+            CommandSurface::Argv,
+            "show what a running session is waiting on",
+            "eve ui --dir <session-root> --session <id> [--follow]",
         ),
         spec(
             CommandId::Worktree,
@@ -1239,6 +1352,25 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandSurface::Both,
             "share signed tool catalogs with peer operators",
             "eve share keygen|export|verify|import|trust-add|trust-list|trust-remove ...; /share export|import|verify <file>",
+        ),
+        spec(
+            CommandId::Settings,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Session,
+            "show the effective settings; switch the theme",
+            "/settings [theme [<name>]|policy|trust]",
+        ),
+        spec(
+            CommandId::State,
+            &[],
+            CommandCategory::Session,
+            // Both, like usage: the shell form reads any finished
+            // run's root, and the session form reads *this* run —
+            // the one the operator is looking at when they ask.
+            CommandSurface::Both,
+            "report the session, live pair, spend, and context fill",
+            "eve state [session-root]; /state",
         ),
     ]
 }
@@ -1280,12 +1412,21 @@ fn spec(
         CommandId::Resume => ("[session-id]", CommandTrust::Builtin, false),
         CommandId::Help | CommandId::Version => ("", CommandTrust::Builtin, false),
         CommandId::Model => ("[id]", CommandTrust::Builtin, false),
+        CommandId::Thinking => ("[level]", CommandTrust::Builtin, false),
         CommandId::Styles => ("[show|reload|reset|list|<name>]", CommandTrust::Builtin, false),
+        CommandId::Settings => (
+            "[theme [<name>]|policy|trust]",
+            CommandTrust::Builtin,
+            false,
+        ),
+        CommandId::State => ("[session-root]", CommandTrust::Builtin, false),
         CommandId::New => ("", CommandTrust::Builtin, false),
         CommandId::Name => ("[name]", CommandTrust::Builtin, false),
         CommandId::Copy => ("", CommandTrust::Builtin, false),
         CommandId::Export => ("[path]", CommandTrust::Builtin, false),
         CommandId::Import => ("<path>", CommandTrust::Builtin, false),
+        CommandId::Image => ("<model> <prompt...>", CommandTrust::Builtin, false),
+        CommandId::Notify => ("<text...>", CommandTrust::Builtin, false),
         CommandId::Hotkeys => ("", CommandTrust::Builtin, false),
         CommandId::Reload => ("", CommandTrust::Builtin, false),
         CommandId::Session => ("", CommandTrust::Builtin, false),
@@ -1298,8 +1439,16 @@ fn spec(
         CommandId::Restore => ("<name>", CommandTrust::Approval, true),
         CommandId::Tree => ("", CommandTrust::Builtin, false),
         CommandId::Fork => ("<turn>", CommandTrust::Builtin, false),
+        CommandId::Clone => ("<path>", CommandTrust::Builtin, false),
+        CommandId::ForkTo => ("<path> [turn]", CommandTrust::Builtin, false),
+        CommandId::Completion => ("<bash|zsh|fish>", CommandTrust::Builtin, false),
         CommandId::Compact => ("", CommandTrust::Approval, true),
         CommandId::Diff => ("", CommandTrust::Builtin, false),
+        CommandId::Find => (
+            "<phrase> [--regex] | --next | --prev",
+            CommandTrust::Builtin,
+            false,
+        ),
         CommandId::Undo => ("", CommandTrust::Builtin, true),
         CommandId::Loadout => ("[default|coding]", CommandTrust::Builtin, false),
         CommandId::Tools | CommandId::Status | CommandId::Report => ("", CommandTrust::Builtin, false),
@@ -1365,6 +1514,22 @@ fn spec(
         // that ask a question or cannot be taken back are refused.
         CommandId::Cmd => (
             "--dir <session-root> --session <id> <command>",
+            CommandTrust::Builtin,
+            false,
+        ),
+        // Builtin, and not destructive to anything but the park: the
+        // answer file is the session's own channel, and an answer
+        // settles only the question whose id it carries. The grant
+        // itself runs through the session's own gate.
+        CommandId::Answer => (
+            "--dir <session-root> --session <id> <qid> <y|n>",
+            CommandTrust::Builtin,
+            false,
+        ),
+        // Builtin, and read-only: the outbox is rendered, never
+        // written.
+        CommandId::Ui => (
+            "--dir <session-root> --session <id> [--follow]",
             CommandTrust::Builtin,
             false,
         ),
@@ -1677,9 +1842,30 @@ mod tests {
         assert_eq!(
             argv_only,
             [
-                "auth", "chat", "cmd", "eval", "events", "exec", "fleet", "goals", "list",
-                "logout", "models", "plugin", "queue", "replay", "run", "skills", "steer",
-                "version", "web", "worker", "worktree",
+                "answer",
+                "auth",
+                "chat",
+                "cmd",
+                "completion",
+                "eval",
+                "events",
+                "exec",
+                "fleet",
+                "goals",
+                "list",
+                "logout",
+                "models",
+                "plugin",
+                "queue",
+                "replay",
+                "run",
+                "skills",
+                "steer",
+                "ui",
+                "version",
+                "web",
+                "worker",
+                "worktree",
             ],
             "the argv-only set is exact: a command added here must have a \
              session-side handler, and flipping one in must update this \

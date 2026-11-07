@@ -66,6 +66,7 @@ fn fleet_runs_on_imported_catalog() {
             turns_each: 8,
             tools,
             scripts: vec![call_script("shared-echo"), call_script("shared-echo")],
+            project: None,
         },
     )
     .expect("spawn");
@@ -102,6 +103,7 @@ fn fleet_tampered_import_runs_local_only() {
             turns_each: 8,
             tools: vec!["local-only".to_string()],
             scripts: vec![call_script("shared-echo"), call_script("shared-echo")],
+            project: None,
         },
     )
     .expect("spawn");

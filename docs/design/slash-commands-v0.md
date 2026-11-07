@@ -206,11 +206,18 @@ execution — approval is not executability
   keeps its own turns in the journal, so the original path is still
   reachable and the tree can describe both branches. Forking back
   abandons what came after; forking *into* an abandoned branch
-  resumes it. The branch that is left is summarised — the turns it
-  covers, and what was asked on them and what came back — and the
-  summary rides the next turn's provider context, so the model knows
-  what the session walked away from. A turn number that is not a turn
-  is refused by name. (`docs/design/session-branch-v0.md`.)
+  resumes it. The branch that is left is summarised — the model
+  writes the narrative, with the ledger underneath when it writes
+  none — and the summary rides the next turn's provider context, so
+  the model knows what the session walked away from. A turn number
+  that is not a turn is refused by name.
+  (`docs/design/session-branch-v0.md`.)
+- `/clone <path>` — duplicate the session root into a fresh
+  directory. Segments, goals, and assets travel; the supervisor
+  channels, the lock, and the checkpoints stay behind; the target
+  must not exist, and a failed clone removes its partial copy. The
+  copy opens normally and continues from the shared tip.
+  (`docs/design/session-branch-v0.md`.)
 - `/import <path>` — read a JSONL file inside the session
   root and replace the visible transcript with its lines,
   but only after the operator confirms with `y`. Three

@@ -264,10 +264,15 @@ model that reads it back, so a contributed provider writes it too.
 - No `https`, no retries, no multi-turn provider memory:
   each `SubprocessProvider` serves one turn sequence; the
   host constructs a fresh driver per run.
-- A contributed provider has no **catalog**: the model id is the
-  plugin's business, so `/model <provider> <id>` names it and the
-  provider's own name is the default. The endpoint paths
-  (`eve models`, the model picker) describe endpoints only.
+- ~~A contributed provider has no **catalog**~~ — landed 2026-11-02
+  (M3): a provider contribution may declare a static `models` array
+  in its manifest ABI block, and `eve models <provider>`, the model
+  picker, and `/model` validation read it without spawning the
+  plugin. Absent still means the model id is the plugin's business
+  (`/model <provider> <id>` names it, the provider's own name is the
+  default). A live `provider/models` query stays a possible post-v0
+  extension — additive, so the ABI rules already allow it — for a
+  plugin whose models change faster than its manifest.
 - The **provider protocol** stays frozen: the bridge changed the
   *host's* use of it (a new `poll_event`, a new `for_plugin`), not
   the wire. An old plugin still answers the same methods.

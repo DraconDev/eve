@@ -219,6 +219,11 @@ impl TurnSource for PluginProvider {
                         prompt_tokens: usage.prompt,
                         completion_tokens: usage.completion,
                         total_tokens: usage.total,
+                        // The plugin protocol reports no cache
+                        // split, so contributed turns carry their
+                        // prompt count whole, like OpenAI/Gemini.
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
                     })));
                     return plugin_finish(driver.last_finish(), driver.turn_outcome());
                 }
@@ -258,6 +263,7 @@ mod tests {
     #[test]
     fn the_neutral_request_carries_the_model_the_turns_and_the_tools() {
         let request = ChatRequest {
+            thinking: eve_provider::ThinkingLevel::Off,
             model: "fixture-model".to_string(),
             messages: vec![
                 ChatMessage {
@@ -265,18 +271,21 @@ mod tests {
                     content: "the account".to_string(),
                     tool_call_id: None,
                     tool_calls: Vec::new(),
+                    images: Vec::new(),
                 },
                 ChatMessage {
                     role: ChatRole::User,
                     content: "the question".to_string(),
                     tool_call_id: None,
                     tool_calls: Vec::new(),
+                    images: Vec::new(),
                 },
                 ChatMessage {
                     role: ChatRole::Tool,
                     content: "the output".to_string(),
                     tool_call_id: Some("call-1".to_string()),
                     tool_calls: Vec::new(),
+                    images: Vec::new(),
                 },
             ],
             tools: vec![ToolDef {
@@ -309,12 +318,14 @@ mod tests {
     #[test]
     fn a_message_that_answers_no_call_carries_no_call() {
         let request = ChatRequest {
+            thinking: eve_provider::ThinkingLevel::Off,
             model: "m".to_string(),
             messages: vec![ChatMessage {
                 role: ChatRole::Assistant,
                 content: "the answer".to_string(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             }],
             tools: Vec::new(),
         };
@@ -422,12 +433,14 @@ mod tests {
             "fixture-provider".to_string(),
         );
         let request = ChatRequest {
+            thinking: eve_provider::ThinkingLevel::Off,
             model: "fixture-model".to_string(),
             messages: vec![ChatMessage {
                 role: ChatRole::User,
                 content: "the question".to_string(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
             }],
             tools: vec![ToolDef {
                 name: "fs/read".to_string(),
@@ -442,6 +455,7 @@ mod tests {
             request.messages,
             1 << 20,
             &request.tools,
+            eve_provider::ThinkingLevel::Off,
             &cancel,
             &mut |_| {},
         )

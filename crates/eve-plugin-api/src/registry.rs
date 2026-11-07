@@ -34,10 +34,18 @@ pub enum HookClass {
 }
 
 /// One staged contribution: a validated name plus its class.
+///
+/// A provider contribution may carry its static model catalog: the
+/// model ids the plugin answers for, declared in its manifest. The
+/// picker and `eve models` read them without spawning the plugin;
+/// an empty catalog means the model id is the plugin's business
+/// and stays operator-typed. Tool and hook contributions carry no
+/// models.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contribution {
     pub kind: ContributionKind,
     pub name: String,
+    pub models: Vec<String>,
 }
 
 /// Validated registration manifest: one plugin, unique contribution
@@ -375,6 +383,28 @@ impl Registry {
     /// one needs the owner it resolves to.
     pub fn provider_names(&self) -> impl Iterator<Item = &String> {
         self.providers.keys()
+    }
+
+    /// The static model catalog a committed provider declared, in
+    /// manifest order. Empty when the provider declared none or is
+    /// unknown: both mean the model id stays operator-typed, and
+    /// unregister drops the catalog with the plugin because the
+    /// contributions go with it.
+    pub fn provider_models(&self, name: &str) -> Vec<String> {
+        let Some(owner) = self.providers.get(name) else {
+            return Vec::new();
+        };
+        let Some(committed) = self.plugins.get(owner) else {
+            return Vec::new();
+        };
+        committed
+            .contributions
+            .iter()
+            .find(|contribution| {
+                contribution.kind == ContributionKind::Provider && contribution.name == name
+            })
+            .map(|contribution| contribution.models.clone())
+            .unwrap_or_default()
     }
 
     /// Owning plugin of a committed hook subscription, if any.

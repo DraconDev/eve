@@ -15324,8 +15324,8 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
                     "mentions exceed {MAX_MENTION_TOTAL_BYTES} bytes: @{token} refused"
                 ));
             }
-            let bytes =
-                read_bounded(&target, MAX_MENTION_TOTAL_BYTES).map_err(|_| format!("@{token}: cannot read file"))?;
+            let bytes = read_bounded(&target, MAX_MENTION_TOTAL_BYTES)
+                .map_err(|_| format!("@{token}: cannot read file"))?;
             seen.insert(token.clone(), mentions.len());
             images.push(ImageMention {
                 path: token,
@@ -15334,8 +15334,8 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
             });
             continue;
         }
-        let bytes =
-            read_bounded(&target, MAX_MENTION_FILE_BYTES).map_err(|_| format!("@{token}: cannot read file"))?;
+        let bytes = read_bounded(&target, MAX_MENTION_FILE_BYTES)
+            .map_err(|_| format!("@{token}: cannot read file"))?;
         if bytes.contains(&0) {
             return Err(format!("@{token}: binary file, not inlined"));
         }
@@ -18452,10 +18452,19 @@ mod tests {
             .text
             .split_once('\n')
             .expect("outcome and report");
-        assert_eq!(outcome, "refused", "parked /thinking is refused: {report:?}");
-        assert!(report.contains("live provider"), "the reason rides: {report:?}");
+        assert_eq!(
+            outcome, "refused",
+            "parked /thinking is refused: {report:?}"
+        );
+        assert!(
+            report.contains("live provider"),
+            "the reason rides: {report:?}"
+        );
         let notes = command_notes(&chat);
-        assert_eq!(notes, vec![("c-think-parked".to_string(), "refused".to_string())]);
+        assert_eq!(
+            notes,
+            vec![("c-think-parked".to_string(), "refused".to_string())]
+        );
 
         let dir = scratch();
         let mut chat = session(&dir, Some(live_named("openai", "gpt-5-mini")));

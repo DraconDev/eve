@@ -430,6 +430,25 @@ fn a_piped_bare_eve_with_eof_quits_quietly() {
 /// runs needs a moment the output says the turn is under way. The
 /// marker is that moment; a step whose marker never appears fails
 /// the run rather than sending its keys into the dark.
+/// The bytes a stepped script sends: `\n` in a step's keys means
+/// Enter, and Enter on a real terminal is CR, not LF. The line editor
+/// reads raw bytes, and since the multiline composer LF (Ctrl-J)
+/// inserts a newline instead of submitting — so a step that sent LF
+/// would grow the draft instead of running it. Masked reads take
+/// their own helper and their own terminator; this translation is the
+/// editor's.
+fn enter_bytes(keys: &str) -> Vec<u8> {
+    keys.bytes()
+        .map(|byte| if byte == b'\n' { b'\r' } else { byte })
+        .collect()
+}
+
+#[test]
+fn step_keys_send_enter_as_cr() {
+    assert_eq!(enter_bytes("!touch x\n/quit\n"), b"!touch x\r/quit\r");
+    assert_eq!(enter_bytes("abc"), b"abc");
+}
+
 fn run_on_a_terminal_stepping(
     args: &[&str],
     dir: &Path,
@@ -496,7 +515,7 @@ fn run_on_a_terminal_stepping(
             so_far.contains(marker),
             "the terminal never showed {marker:?}: {so_far:?}"
         );
-        stdin.write_all(keys.as_bytes()).expect("send keys");
+        stdin.write_all(&enter_bytes(keys)).expect("send keys");
         stdin.flush().expect("flush keys");
     }
     let status = wait_bounded(&mut child);

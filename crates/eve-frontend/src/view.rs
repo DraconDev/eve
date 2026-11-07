@@ -1463,6 +1463,9 @@ pub struct StatusSnapshot {
     pub loadout: String,
     pub provider: String,
     pub model: String,
+    /// Thinking level name, empty when off. Empty renders no field,
+    /// so a session that never thought reads exactly as before.
+    pub thinking: String,
     pub trust: String,
     pub policy: String,
     pub phase: String,
@@ -1531,6 +1534,11 @@ impl StatusSnapshot {
         };
         if !pair.is_empty() {
             fields.push((6, pair));
+        }
+        // Ranked with the pair it qualifies: dropped before the
+        // pair, after everything else.
+        if !self.thinking.is_empty() {
+            fields.push((5, format!("thinking {}", self.thinking)));
         }
         fields
     }
@@ -1602,9 +1610,9 @@ fn fit_fields(fields: &[(u8, String)], keep: &[bool], width: usize) -> String {
 
 /// Display width of one Unicode code point in terminal columns.
 ///
-/// `eve-frontend` does not depend on `unicode-width` (only `eve-core`)
-/// and cannot import `eve_tui::layout`, so the column count is
-/// computed locally against the UAX-11 East Asian Wide + Fullwidth
+/// `eve-frontend` does not depend on `unicode-width` (only `eve-core`),
+/// so the column count is computed locally against the UAX-11 East
+/// Asian Wide + Fullwidth
 /// ranges the audit names. The set covers CJK Unified Ideographs
 /// (U+4E00–U+9FFF) and the common extension blocks, Hangul Jamo +
 /// Syllables, Hiragana, Katakana, CJK Compatibility Ideographs,
@@ -1614,7 +1622,7 @@ fn fit_fields(fields: &[(u8, String)], keep: &[bool], width: usize) -> String {
 /// future audit that runs into one of those should swap this for
 /// `unicode-width`. The audit's reachable trigger — a provider name
 /// or model id containing a CJK ideograph — is covered, and the
-/// regression test pins the exact set the strip depends on.
+/// regression test pins the exact set.
 fn char_width(c: char) -> usize {
     let cp = c as u32;
     if is_wide(cp) {
@@ -1645,13 +1653,13 @@ fn is_wide(cp: u32) -> bool {
 }
 
 /// Display width of a string in terminal columns. Wide code points
-/// count as two, narrow as one — the same column count `eve-tui`
-/// uses elsewhere, so the strip and the renderer that draws it
-/// agree on what "fits" means.
+/// count as two, narrow as one — the column count the line editor
+/// and the paint board share, so measuring and drawing agree on
+/// what "fits" means.
 ///
 /// Public because the plain line editor measures the same thing: a
 /// caret placed by character count lands in the wrong cell as soon
-/// as the line holds a wide glyph, and the editor and the strip have
+/// as the line holds a wide glyph, and the editor and the board have
 /// to agree on what a column is.
 pub fn display_width(text: &str) -> usize {
     text.chars().map(char_width).sum()
@@ -2333,9 +2341,10 @@ impl SessionView {
     ///
     /// Not `insert_char('\n')`: the composer holds a caret, and a
     /// line break typed into the middle of a draft belongs where the
-    /// caret is, not at the end. The renderer already wraps a
-    /// multi-row draft (`draw_input` in `eve-tui`), so a newline is
-    /// a renderable character rather than a second mode.
+    /// caret is, not at the end. A newline is a renderable character
+    /// rather than a second mode; each surface decides how it draws
+    /// a multi-row draft (the retired fullscreen renderer wrapped
+    /// them — its sources live under `archive/tui/retirement-20261029`).
     pub fn insert_newline(&mut self) {
         let mut chars: Vec<char> = self.input.chars().collect();
         let at = self.cursor.min(chars.len());
@@ -3462,10 +3471,19 @@ impl SessionView {
     /// assistant lines follow.
     pub fn settled_reply(&self, since: usize) -> Option<String> {
         let lines = self.lines.get(since..).unwrap_or_default();
-        lines
+        // A round that streamed nothing — a follow-up the model
+        // answered with silence after its tool result — still leaves
+        // its line behind, empty. The answer is the last thing
+        // *said*, not the last line opened, so blank lines do not
+        // shadow earlier text. A turn whose every line is blank keeps
+        // its blank reply: nothing was said at all.
+        let spoken = lines
             .iter()
             .rev()
-            .find(|line| line.role == Role::Assistant)
+            .find(|line| line.role == Role::Assistant && !line.text.trim().is_empty());
+        let assistant = lines.iter().rev().find(|line| line.role == Role::Assistant);
+        spoken
+            .or(assistant)
             .map(|line| line.text.clone())
             .or_else(|| self.last_result_text(since).map(str::to_string))
             .or_else(|| {
@@ -4265,6 +4283,7 @@ mod export_tests {
             loadout: "default".into(),
             provider: "local".into(),
             model: "none".into(),
+            thinking: String::new(),
             trust: "trusted".into(),
             policy: "ask".into(),
             phase: "run".into(),
@@ -4506,6 +4525,7 @@ mod export_tests {
                 loadout: source.into(),
                 provider: String::new(),
                 model: String::new(),
+                thinking: source.into(),
                 trust: String::new(),
                 policy: String::new(),
                 phase: String::new(),
@@ -4944,7 +4964,8 @@ mod diff_view_tests {
     /// `truncate_rows` shrinks the row list, but the audit found it
     /// left `scroll` untouched. A scroll the caller set against the
     /// old, longer row list now points past the end of the new list,
-    /// and `draw_diff`'s `.skip(scroll)` (`crates/eve-tui/src/render.rs:91`)
+    /// and `draw_diff`'s `.skip(scroll)` (retired renderer, now at
+    /// `archive/tui/retirement-20261029/crates/eve-tui/src/render.rs:91`)
     /// turns the stale offset into a blank body and a nonsense
     /// position label. The fix resets `scroll` to 0 alongside the
     /// truncation, matching `show` and `open` (`view.rs:2214, 2231`).

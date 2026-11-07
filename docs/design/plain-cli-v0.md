@@ -20,8 +20,18 @@ its source, tests, captures, and design artifacts are preserved under
   kills an operator's fingers reach for: `Alt-B`/`Alt-F` and
   `Ctrl-Left`/`Ctrl-Right` move by word, `Ctrl-W` and `Alt-Backspace`
   kill the word before the caret, and `Alt-D` kills the word after it.
-  `/hotkeys` lists them. Terminal mode is entered only while a line is
-  read and is restored before execution. Pipes and scripts
+  Kills feed a kill ring (`Ctrl-Y` yanks, `Alt-Y` cycles after a yank),
+  `Ctrl--` undoes the last edit, and `Ctrl-J`/`Alt-Enter` insert
+  newlines for multiline drafts that `Enter` submits whole (arrows
+  move by row inside one; history recalls multiline drafts with
+  newlines escaped). Pastes arrive bracketed and insert as one undo
+  unit. Every chord is a named `line.*` action (23 of them) remappable
+  through `keybindings.json` beside the config file — one key, a list
+  of keys, or `[]` to unbind — with unknown actions, bad keys,
+  fixed-key claims (Enter, Ctrl-C, Ctrl-D stay structural), and
+  conflicts refusing the file loudly; `/reload` re-reads it and
+  `/hotkeys` prints the resolved map. Terminal mode is entered only while a
+  line is read and is restored before execution. Pipes and scripts
   use plain line discipline and emit no terminal styling. If approval is
   pending, the next input line is consumed as its `y`/`n` answer—not as a
   second prompt—and EOF refuses. On a terminal, settled output may use the

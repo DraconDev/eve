@@ -56,8 +56,10 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 /// line wrapping. The OSC 52 escape is short — the worst-case copy
 /// is an answer that fills a screen — so the `Vec` allocation is
 /// bounded by the input size and there is no streaming story to
-/// design.
-fn encode_base64(input: &[u8]) -> String {
+/// design. Shared with image attach, which encodes stored files
+/// for the wire: one encoder, one alphabet, no second copy to
+/// drift.
+pub fn encode_base64(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let mut chunks = input.chunks_exact(3);
     for chunk in &mut chunks {

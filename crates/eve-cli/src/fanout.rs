@@ -309,6 +309,7 @@ mod tests {
                     },
                 },
             ],
+            parent_remaining: None,
         };
         let lines = report_lines(&report);
         assert_eq!(lines[0], "worker worker-w1-1 — read the readme (24 bytes)");

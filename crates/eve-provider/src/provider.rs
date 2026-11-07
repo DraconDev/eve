@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::thinking::ThinkingLevel;
+
 /// Default idle-read deadline: a stream silent longer than this fails
 /// with [`ProviderError::Timeout`].
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -76,6 +78,20 @@ pub struct WireToolCall {
     pub arguments: String,
 }
 
+/// One image riding a chat message, ready for the wire.
+///
+/// The payload is base64 text, not bytes: the CLI encodes the
+/// stored file (via `eve_core`'s encoder) and the shapes embed
+/// the string verbatim. Base64's alphabet is JSON-safe, so no
+/// escaping layer sits between here and the request body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatImage {
+    /// Media type, one of the [`crate::images::IMAGE_MEDIA_TYPES`].
+    pub media_type: String,
+    /// The file's bytes as standard base64 (`=` padded).
+    pub data_base64: String,
+}
+
 /// One message in a chat request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -87,6 +103,12 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     /// Assistant-originated calls echoed in follow-up history.
     pub tool_calls: Vec<WireToolCall>,
+    /// Images attached to the turn. Empty everywhere except the
+    /// user's current message: history never re-sends bytes, and
+    /// a non-user role carrying images is a caller bug the wire
+    /// builders refuse. Empty renders byte-identical bodies to a
+    /// request without images.
+    pub images: Vec<ChatImage>,
 }
 
 /// A callable tool advertised to the provider. `parameters_json` is
@@ -110,6 +132,11 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     /// Tools the model may call (empty = none advertised).
     pub tools: Vec<ToolDef>,
+    /// Thinking level for the turn. [`ThinkingLevel::Off`] sends
+    /// exactly the bytes a request without thinking sends; any other
+    /// level renders the shape's thinking parameter, and is refused
+    /// for a model that does not take one.
+    pub thinking: ThinkingLevel,
 }
 
 /// One streamed chunk. Tool calls arrive as per-index deltas and are
@@ -169,12 +196,24 @@ pub enum FinishReason {
 /// Billing counters. Missing fields decode as zero, never an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Usage {
-    /// Prompt tokens consumed.
+    /// Fresh prompt tokens consumed, excluding cache below. Only the
+    /// Anthropic path populates the cache split today: its wire
+    /// reports `input_tokens` apart from the cache fields, so the
+    /// split cannot double-count. OpenAI and Gemini report their
+    /// cached tokens inside the prompt count, and Eve carries that
+    /// count whole until their inclusion semantics get conformance
+    /// coverage of their own.
     pub prompt_tokens: u64,
     /// Completion tokens generated.
     pub completion_tokens: u64,
     /// Provider-reported total (not recomputed).
     pub total_tokens: u64,
+    /// Prompt tokens served from the provider's cache (Anthropic
+    /// `cache_read_input_tokens`).
+    pub cache_read_tokens: u64,
+    /// Prompt tokens written to the provider's cache (Anthropic
+    /// `cache_creation_input_tokens`).
+    pub cache_write_tokens: u64,
 }
 
 /// Cooperative cancellation flag. Cloneable across threads; the read

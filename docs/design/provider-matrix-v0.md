@@ -15,7 +15,7 @@ chat time (`eve_provider::shape_for_provider`).
 | DeepSeek | OpenAi | Bearer | same (`{p}` = `/v1`) | same |
 | xAI Grok (`xai`, `grok`) | OpenAi | Bearer | same (`{p}` = `/v1`) | same |
 | Groq, Mistral, Cerebras, Fireworks, Together, OpenRouter, Moonshot/Kimi, MiniMax, Qwen, ZAI, NVIDIA NIM | OpenAi | Bearer | same (each vendor's `{p}`, see Default endpoints) | same |
-| Ollama, LM Studio | OpenAi | Bearer (dummy key accepted) | same (loopback `{p}`) | same |
+| Ollama, LM Studio, llama.cpp | OpenAi | Bearer (dummy key accepted) | same (loopback `{p}`) | same |
 | Anthropic | Anthropic | `x-api-key` + `anthropic-version: 2023-06-01` | `POST {p}/v1/messages`, `max_tokens: 4096`, `stream:true` | `GET {p}/v1/models`, `data[].id` |
 | Gemini (`gemini`, `google`) | Gemini | `x-goog-api-key` | `POST {p}/v1beta/models/{model}:streamGenerateContent?alt=sse` | `GET {p}/v1beta/models`, `models[].name` (`models/` stripped) |
 | anything else | OpenAi | Bearer | OpenAI-compatible custom endpoint | `data[].id` |
@@ -43,6 +43,17 @@ loudly if the guess is wrong.
   request with zero messages is the degenerate case and cannot
   tell "at least one non-system message" apart from "at least
   one message".
+- Image parts ride user messages only, in each shape's own
+  vocabulary: OpenAI `{"type":"image_url","image_url":{"url":
+  "data:<mime>;base64,<data>"}}`, Anthropic `{"type":"image",
+  "source":{"type":"base64","media_type":…,"data":…}}`, Gemini
+  `{"inline_data":{"mime_type":…,"data":…}}`. Media allowlist is
+  `png`/`jpeg`/`gif`/`webp`, matched by extension at the mention
+  and re-checked at the wire; payloads must be base64 text. A
+  model outside the `image_supported` family table — or an
+  unknown id — refuses before any byte is sent, and a request
+  without images renders byte-identical bodies to before
+  (`image_parts_render_per_shape_and_incapable_models_refuse`).
 - Gemini: roles map `user`→`user`, `assistant`→`model`;
   `system` messages become `system_instruction`. The model id is
   path-embedded and validated to `[A-Za-z0-9._-]` (≤128 chars)
@@ -89,8 +100,12 @@ by `documented_blocked_finish_reasons_are_refused_not_protocol`,
 - Anthropic: typed events dispatched on the last `event:`
   value — `message_start` (carries `message.usage.input_tokens`
   and the prompt-cache fields `cache_creation_input_tokens` /
-  `cache_read_input_tokens`; all three fold into
-  `Usage::prompt_tokens`),
+  `cache_read_input_tokens`; `input_tokens` alone is
+  `Usage::prompt_tokens`, and the cache fields land in
+  `Usage::cache_read_tokens` / `Usage::cache_write_tokens` —
+  a cache read is reported as cache, not as fresh prompt input;
+  billing prices all three at the prompt rate, so the billed
+  total is unchanged),
   `content_block_delta` (`text_delta.text` → text),
   `message_delta` (`stop_reason`: `end_turn`/`stop_sequence`→
   `Stop`, `max_tokens`→`Length`, `tool_use`→`ToolCalls`;
@@ -163,6 +178,7 @@ URL and says so.
 | `nvidia`, `nim` | `https://integrate.api.nvidia.com/v1` | `EVE_PROVIDER_NVIDIA_API_KEY` |
 | `ollama` | `http://localhost:11434/v1` (loopback) | `EVE_PROVIDER_OLLAMA_API_KEY` (dummy accepted) |
 | `lmstudio` (`lm-studio`) | `http://localhost:1234/v1` (loopback) | `EVE_PROVIDER_LM_STUDIO_API_KEY` (dummy accepted) |
+| `llamacpp` (`llama`, `llama-server`) | `http://localhost:8080/v1` (loopback) | `EVE_PROVIDER_LLAMACPP_API_KEY` (dummy accepted) |
 
 Names normalize before matching (case, `-`/`_` ignored), and the
 same normalization names credential keys and catalog files, so

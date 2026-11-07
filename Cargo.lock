@@ -405,6 +405,7 @@ dependencies = [
  "eve-fs",
  "eve-git",
  "eve-goals",
+ "eve-hooks",
  "eve-install",
  "eve-loop",
  "eve-mcp",
@@ -442,6 +443,7 @@ name = "eve-config"
 version = "0.1.0"
 dependencies = [
  "eve-core",
+ "eve-plugin-api",
 ]
 
 [[package]]
@@ -494,6 +496,8 @@ name = "eve-fleet"
 version = "0.1.0"
 dependencies = [
  "eve-core",
+ "eve-fs",
+ "eve-git",
  "eve-loop",
  "eve-plugin-api",
  "eve-share",
