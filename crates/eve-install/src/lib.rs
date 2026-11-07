@@ -37,6 +37,14 @@ const PINS_DIR: &str = ".pins";
 pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Most files one manifest may name.
 pub const MAX_FILES: usize = 1024;
+/// Aggregate bytes one install may stage: the per-file and
+/// file-count caps alone multiply to an 8 GiB tree, and staging
+/// duplicates the source footprint, so without an aggregate
+/// bound one install could consume ~2x that on disk.
+/// The source is operator-trusted and local, but the cap is
+/// cheap: a plugin over it is refused before stage, naming the
+/// file that crossed it.
+pub const MAX_INSTALL_BYTES: u64 = 256 * 1024 * 1024;
 /// Largest manifest accepted.
 pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 /// Longest relative file path accepted.
@@ -1714,6 +1722,11 @@ impl Installer {
         tar_binary: &Path,
         opts: &InstallOpts,
     ) -> Result<InstallOutcome, InstallError> {
+        // The store-name gate runs before any name is joined to
+        // disk: without it, a manifest name like `../../../x` passes
+        // the id check and the staged-tarball copy, the scratch dir,
+        // and their cleanups all happen outside the store.
+        validate_store_name(name)?;
         let scratch = self.extract_prebuilt(name, tarball, expected_sha256, tar_binary)?;
         let manifest = self
             .read_source_manifest(name, &scratch)
@@ -1779,6 +1792,11 @@ impl Installer {
         tar_binary: &Path,
         opts: &UpgradeOpts,
     ) -> Result<UpgradeOutcome, InstallError> {
+        // The store-name gate runs before any name is joined to
+        // disk: without it, a manifest name like `../../../x` passes
+        // the id check and the staged-tarball copy, the scratch dir,
+        // and their cleanups all happen outside the store.
+        validate_store_name(name)?;
         let scratch = self.extract_prebuilt(name, tarball, expected_sha256, tar_binary)?;
         let manifest = self
             .read_source_manifest(name, &scratch)
@@ -1984,6 +2002,9 @@ impl Installer {
         cargo_binary: &Path,
         opts: &InstallOpts,
     ) -> Result<InstallOutcome, InstallError> {
+        // Gate before the cargo build scratch dir is built from
+        // `name` (see install_prebuilt for the same ordering).
+        validate_store_name(name)?;
         let (manifest, scratch) = self.build_cargo(name, project_dir, cargo_binary)?;
         let outcome = self.install_parsed(name, &manifest, &scratch, opts, false);
         fs::remove_dir_all(&scratch).ok();
@@ -2000,6 +2021,7 @@ impl Installer {
         cargo_binary: &Path,
         opts: &UpgradeOpts,
     ) -> Result<UpgradeOutcome, InstallError> {
+        validate_store_name(name)?;
         let (manifest, scratch) = self.build_cargo(name, project_dir, cargo_binary)?;
         let old = self.upgrade_gate(name, &manifest, opts.allow_downgrade)?;
         let inner = InstallOpts {
@@ -2192,6 +2214,7 @@ impl Installer {
         staging: &Path,
         opts: &InstallOpts,
     ) -> Result<(), InstallError> {
+        let mut staged_bytes: u64 = 0;
         for (index, file) in manifest.files.iter().enumerate() {
             if let Some(limit) = opts.fail_after_files {
                 if index >= limit {
@@ -2212,6 +2235,13 @@ impl Installer {
                 });
             }
             if meta.len() > MAX_FILE_BYTES {
+                return Err(InstallError::TooLarge {
+                    name: name.to_string(),
+                    path: file.path.clone(),
+                });
+            }
+            staged_bytes = staged_bytes.saturating_add(meta.len());
+            if staged_bytes > MAX_INSTALL_BYTES {
                 return Err(InstallError::TooLarge {
                     name: name.to_string(),
                     path: file.path.clone(),
@@ -2324,6 +2354,19 @@ impl Installer {
         if let Some(build) = &manifest.build {
             if !build.approved || !build.ran {
                 return Err(InstallError::BuildPending {
+                    name: name.to_string(),
+                });
+            }
+            // The recorded hash must still match the script: if the
+            // installed manifest's script was edited after approval,
+            // activation will refuse forever with BuildDenied, so
+            // enabling it would report Enabled for a plugin that
+            // can never load. Reject here with the same verdict
+            // activation will give, rather than masking it.
+            let mut hasher = Sha256::new();
+            hasher.update(build.script.as_bytes());
+            if hex_bytes(&hasher.finalize()) != build.script_sha256 {
+                return Err(InstallError::BuildDenied {
                     name: name.to_string(),
                 });
             }
@@ -2488,6 +2531,23 @@ fn render_manifest(manifest: &Manifest) -> String {
             out.push_str(&esc(contribution_kind(contribution.kind)));
             out.push_str(",\"name\":");
             out.push_str(&esc(&contribution.name));
+            // A provider's declared catalog must survive the install:
+            // the installed manifest is what every re-read parses, and
+            // dropping `models` here undeclares it. Emitted only when
+            // non-empty — absent means undeclared, while a
+            // present-but-empty list is an author error at parse.
+            if contribution.kind == eve_plugin_api::registry::ContributionKind::Provider
+                && !contribution.models.is_empty()
+            {
+                out.push_str(",\"models\":[");
+                for (model_index, model) in contribution.models.iter().enumerate() {
+                    if model_index > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&esc(model));
+                }
+                out.push(']');
+            }
             out.push('}');
         }
         out.push_str("],\"tools\":[");
@@ -2595,6 +2655,34 @@ mod tests {
     fn manifest_rejects() {
         let bad = parse_manifest("p", b"{}");
         assert!(matches!(bad, Err(InstallError::Manifest { .. })));
+    }
+
+    /// A provider's declared catalog survives the install: the
+    /// installed manifest is rendered, not copied, so a field the
+    /// renderer drops is undeclared on every re-read.
+    #[test]
+    fn render_keeps_a_providers_declared_models() {
+        let source = br#"{"name":"atlas","version":"0.1.0","entry":"bin/plugin","files":[{"path":"bin/plugin","sha256":"abababababababababababababababababababababababababababababababab"}],"abi":{"protocol":"v0","contributions":[{"kind":"provider","name":"atlas","models":["atlas-1","atlas-2"]}],"tools":[],"args":[]}}"#;
+        let manifest = parse_source_manifest("atlas", source).expect("source parses");
+        let rendered = render_manifest(&manifest);
+        let installed = parse_manifest("atlas", rendered.as_bytes()).expect("render re-parses");
+        let abi = installed.abi.expect("abi survives");
+        assert_eq!(abi.contributions.len(), 1);
+        assert_eq!(
+            abi.contributions[0].models,
+            vec!["atlas-1".to_string(), "atlas-2".to_string()],
+            "the declared catalog round-trips: {rendered}"
+        );
+        // An undeclared provider renders no models key: absent means
+        // undeclared, and a present-but-empty list would refuse.
+        let bare = br#"{"name":"bare","version":"0.1.0","entry":"bin/plugin","files":[{"path":"bin/plugin","sha256":"abababababababababababababababababababababababababababababababab"}],"abi":{"protocol":"v0","contributions":[{"kind":"provider","name":"bare"}],"tools":[],"args":[]}}"#;
+        let manifest = parse_source_manifest("bare", bare).expect("source parses");
+        let rendered = render_manifest(&manifest);
+        assert!(
+            !rendered.contains("models"),
+            "no models key for an undeclared catalog: {rendered}"
+        );
+        parse_manifest("bare", rendered.as_bytes()).expect("bare render re-parses");
     }
 
     /// The source copy never follows symlinks: a linked dir would

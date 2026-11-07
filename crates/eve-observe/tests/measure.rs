@@ -710,6 +710,61 @@ fn a_process_whose_fd_dir_is_unreadable_is_reported_not_counted_zero() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// A child whose `/proc/<pid>/stat` is unparseable marks the
+/// stat-derived metrics missing: the old guard asked whether the
+/// pid was in the owned set, but that set only grows from pids
+/// with readable stats, so the check was structurally
+/// unreachable and a partial tree published with missing empty.
+#[test]
+fn a_child_with_an_unparseable_stat_marks_the_tree_partial() {
+    let root = scratch_root("stat-missing-child");
+    let proc = root.join("proc");
+    let pid = current_pid();
+    let entry = proc.join(pid.to_string());
+    std::fs::create_dir_all(&entry).expect("fake proc entry");
+    std::fs::write(entry.join("comm"), "partial").expect("comm");
+    let mut fields = vec![0u64; 22];
+    fields[1] = 1;
+    fields[11] = 3;
+    fields[12] = 4;
+    fields[17] = 5;
+    fields[21] = 1024;
+    let after_comm: Vec<String> = fields
+        .iter()
+        .enumerate()
+        .map(|(index, value)| match index {
+            0 => "S".to_string(),
+            _ => value.to_string(),
+        })
+        .collect();
+    std::fs::write(
+        entry.join("stat"),
+        format!("{} (partial) {}\n", pid, after_comm.join(" ")),
+    )
+    .expect("root stat");
+    // A child with a malformed stat: present, unparseable, and
+    // still on disk (so it is not the exited-pid race).
+    let child = proc.join("424242");
+    std::fs::create_dir_all(&child).expect("child entry");
+    std::fs::write(child.join("comm"), "mystery").expect("child comm");
+    std::fs::write(child.join("stat"), "not a stat line\n").expect("child stat");
+
+    let snapshot = snapshot_tree_with_proc(pid, &proc);
+    for metric in ["threads", "rss_bytes", "cpu_ticks"] {
+        assert!(
+            snapshot.missing.iter().any(|name| *name == metric),
+            "{metric} is named missing: {:?}",
+            snapshot.missing
+        );
+    }
+    assert!(
+        snapshot.processes.iter().all(|p| p.pid != 424242),
+        "the unparseable child is not sampled: {:?}",
+        snapshot.processes
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// A non-owned process with an unreadable `/proc/<pid>/fd` does
 /// not poison the soak gate. The owned-tree filter is what the
 /// audit asks the missing-probe set to be scoped to: the

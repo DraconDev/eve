@@ -92,12 +92,12 @@ fn parse_stat(body: &str) -> Option<(u32, u64, u64, u64)> {
     // A field this function cannot read makes the caller record the
     // metric as missing instead.
     let rss_pages = match fields[21].parse::<i64>() {
-        Ok(pages) if pages > 0 => pages as u64,
+        Ok(pages) if pages >= 0 => pages as u64,
         // The kernel reports a negative rss for a zombie; that is a
         // real observation of "no resident memory", not a parse
-        // failure, so it stays a genuine 0.
-        Ok(0) => 0,
-        Ok(_) => return None,
+        // failure, so it stays a genuine 0 (the recorded contract
+        // for this arm), and only an unparseable field is missing.
+        Ok(_) => 0,
         Err(_) => return None,
     };
     Some((ppid, threads, utime.saturating_add(stime), rss_pages))
@@ -180,7 +180,19 @@ pub fn snapshot_tree_with_proc(root_pid: u32, proc_dir: &Path) -> TreeSnapshot {
         );
     }
     let mut any_stat = false;
-    for entry in entries.expect("proc dir readable").flatten() {
+    let mut enumeration_failed = false;
+    for entry in entries.expect("proc dir readable") {
+        let entry = match entry {
+            Ok(entry) => entry,
+            // A readdir error (a mid-stream I/O failure, not a
+            // per-pid race) must not be silently dropped: the
+            // tree walk would publish an exact-looking partial
+            // tree. It marks the tree missing instead.
+            Err(_) => {
+                enumeration_failed = true;
+                continue;
+            }
+        };
         let pid: u32 = match entry.file_name().to_string_lossy().parse() {
             Ok(pid) => pid,
             Err(_) => continue,
@@ -189,7 +201,13 @@ pub fn snapshot_tree_with_proc(root_pid: u32, proc_dir: &Path) -> TreeSnapshot {
         let body = match std::fs::read_to_string(&stat_path) {
             Ok(body) => body,
             Err(_) => {
-                stat_missing_pids.insert(pid);
+                // A pid that vanished between the directory
+                // listing and the stat read is a scan race, not
+                // a missing measurement: only a still-present
+                // pid with an unreadable stat counts.
+                if std::fs::metadata(proc_dir.join(pid.to_string())).is_ok() {
+                    stat_missing_pids.insert(pid);
+                }
                 continue;
             }
         };
@@ -259,15 +277,24 @@ pub fn snapshot_tree_with_proc(root_pid: u32, proc_dir: &Path) -> TreeSnapshot {
         // all-missing emission is the only honest signal.
         missing.extend(["tree", "threads", "fds", "rss_bytes", "cpu_ticks"]);
     } else {
+        if enumeration_failed {
+            // The listing itself failed mid-stream: the walk
+            // cannot vouch for the tree it published.
+            missing.insert("tree");
+        }
         if fds_missing_pids.iter().any(|pid| owned.contains(pid)) {
             missing.insert("fds");
         }
-        if stat_missing_pids.iter().any(|pid| owned.contains(pid)) {
-            // The three stat-derived fields come from the same
-            // call; a per-pid stat failure means none of them
-            // is trustworthy for that pid. Marking all three
-            // is what makes the gate honest about which
-            // measurement went missing.
+        if !stat_missing_pids.is_empty() {
+            // A live pid whose stat is unreadable: its ppid is
+            // unknown, so it can be neither attributed nor
+            // cleared, and its descendants' chains are broken.
+            // The old guard asked whether the pid was in the
+            // owned set — structurally unreachable, since the
+            // pid never entered the map the set grows from — so
+            // a partial tree published with missing empty.
+            // The exited-pid race is already filtered above, so
+            // whatever remains is a genuinely partial tree.
             missing.insert("threads");
             missing.insert("rss_bytes");
             missing.insert("cpu_ticks");

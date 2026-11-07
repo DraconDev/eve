@@ -53,12 +53,17 @@ fn write_frame(out: &mut std::io::StdoutLock<'_>, frame: &Frame) {
 /// fallback: unencodable handler output still settles the call,
 /// here as `-32603 invalid_handler_output`.
 fn reply(out: &mut std::io::StdoutLock<'_>, id: String, outcome: Result<Vec<u8>, RpcError>) {
+    let fallback_id = id.clone();
     let frame = Frame::new(FrameKind::Response, Payload::Result { id, outcome });
     let frame = frame.unwrap_or_else(|_| {
+        // The fallback keeps the REQUEST id: a literal "bad-output"
+        // id is a frame the supervisor cannot correlate, so under a
+        // future un-tokenized error message the fallback would settle
+        // nothing and the call would time out instead of answering.
         Frame::new(
             FrameKind::Response,
             Payload::Result {
-                id: "bad-output".to_string(),
+                id: fallback_id,
                 outcome: Err(RpcError {
                     code: -32603,
                     message: "invalid_handler_output".into(),
@@ -166,10 +171,25 @@ fn main() {
             Msg::Done { id, result } => {
                 reply(&mut out, id, result);
                 busy = None;
+                // After EOF the host is gone: queued calls are
+                // answered as cancelled and the process exits,
+                // rather than spawning commands whose replies
+                // have no reader.
+                if eof {
+                    while let Some((id, _, _)) = pending.pop_front() {
+                        reply(
+                            &mut out,
+                            id,
+                            Err(RpcError {
+                                code: -32022,
+                                message: "cancelled: supervisor requested cancel".into(),
+                            }),
+                        );
+                    }
+                    std::process::exit(0);
+                }
                 if let Some((id, method, params)) = pending.pop_front() {
                     busy = Some(start_worker(tx.clone(), id, method, params));
-                } else if eof {
-                    std::process::exit(0);
                 }
             }
             Msg::Eof => {

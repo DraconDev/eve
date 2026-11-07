@@ -500,12 +500,17 @@ pub fn run_git(
             // Lock-free group kill: the waiter thread holds the `Child`
             // lock across `wait()`, so a lock-based kill would only run
             // once the child exited — after the deadline it is there to
-            // enforce.
+            // enforce. The group signal already reaches the child (it
+            // leads its own process group); the direct kill below is a
+            // best-effort backup via try_lock, so a stuck waiter can
+            // never re-block the deadline path.
             #[cfg(unix)]
             if let Some(pid) = Pid::from_raw(pid as i32) {
                 let _ = kill_process_group(pid, Signal::KILL);
             }
-            let _ = child.lock().expect("kill lock").kill();
+            if let Ok(mut guarded) = child.try_lock() {
+                let _ = guarded.kill();
+            }
             // Bound the status wait, and detach the pumps instead of
             // joining them: a helper that outlived the group kill can still
             // hold these pipes open, and each pump reads a bounded number
@@ -814,7 +819,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
     vec![
         ToolDescriptor {
             name: "git/status".to_string(),
-            description: "read-only working tree status with conflict count; the project working directory when repo is omitted".to_string(),
+            description: "read-only working tree status with conflict count; the project working directory when repo is omitted; an absolute repo path outside the project is accepted".to_string(),
             params: ParamSchema {
                 required: vec![],
                 optional: vec![field("repo", ParamKind::String), field("timeout_ms", ParamKind::Integer)],
@@ -822,7 +827,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         },
         ToolDescriptor {
             name: "git/diff".to_string(),
-            description: "read-only unified diff of unstaged or staged changes; the project working directory when repo is omitted".to_string(),
+            description: "read-only unified diff of unstaged or staged changes; the project working directory when repo is omitted; an absolute repo path outside the project is accepted".to_string(),
             params: ParamSchema {
                 required: vec![],
                 optional: vec![
@@ -835,7 +840,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         },
         ToolDescriptor {
             name: "git/log".to_string(),
-            description: "read-only recent commit list; the project working directory when repo is omitted".to_string(),
+            description: "read-only recent commit list; the project working directory when repo is omitted; an absolute repo path outside the project is accepted".to_string(),
             params: ParamSchema {
                 required: vec![],
                 optional: vec![

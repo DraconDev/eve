@@ -877,6 +877,27 @@ fn spawn_reporting(
     };
     let (status_tx, status_rx) = std::sync::mpsc::channel();
     let waiter_child = Arc::clone(&child_arc);
+/// Joins one output pump with a bounded grace.
+///
+/// A command that backgrounds a detached descendant inheriting
+/// the pipe write ends (e.g. `sleep 9999 &`) keeps those ends
+/// open after the child exits, so EOF never arrives and an
+/// unbounded join hangs the tool call forever — wedging the
+/// plugin, since `reaped` is already set and even `cancel()`
+/// cannot unstick it. The child is reaped by the time this runs,
+/// so the output collected up to the grace is the call's output;
+/// a pump still blocked on a descendant's pipe is detached, not
+/// joined.
+fn join_pump_bounded(handle: std::thread::JoinHandle<()>) {
+    let started = std::time::Instant::now();
+    while !handle.is_finished() && started.elapsed() < std::time::Duration::from_millis(100) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
+}
+
     let reaped_flag = cancel.reaped();
     std::thread::spawn(move || {
         // Poll `try_wait` instead of blocking in `wait()`.
@@ -909,8 +930,8 @@ fn spawn_reporting(
     });
     match status_rx.recv_timeout(timeout) {
         Ok(Ok(status)) => {
-            let _ = out_pump.join();
-            let _ = err_pump.join();
+            join_pump_bounded(out_pump);
+            join_pump_bounded(err_pump);
             let guard = shared.lock().expect("result lock");
             if cancel.is_cancelled() {
                 return Err(cancelled());
@@ -939,8 +960,8 @@ fn spawn_reporting(
             ))
         }
         Ok(Err(error)) => {
-            let _ = out_pump.join();
-            let _ = err_pump.join();
+            join_pump_bounded(out_pump);
+            join_pump_bounded(err_pump);
             Err(io(error))
         }
         Err(_) => {
@@ -967,8 +988,8 @@ fn spawn_reporting(
             if reaped.is_err() {
                 return Err(err(-32015, "io: reap failed after kill"));
             }
-            let _ = out_pump.join();
-            let _ = err_pump.join();
+            join_pump_bounded(out_pump);
+            join_pump_bounded(err_pump);
             let guard = shared.lock().expect("timeout lock");
             if cancel.is_cancelled() {
                 return Err(cancelled());
@@ -1049,6 +1070,7 @@ pub fn manifest() -> PluginManifest {
         contributions: METHODS
             .iter()
             .map(|name| Contribution {
+                models: Vec::new(),
                 kind: ContributionKind::Tool,
                 name: name.to_string(),
             })

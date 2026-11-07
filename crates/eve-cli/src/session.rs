@@ -1230,6 +1230,21 @@ fn apply_edit(edit: &Edit) -> Result<AppliedEdit, String> {
             edit.path
         ));
     }
+    // A symlinked target is refused outright: the read would go
+    // through the link but the rename would replace the link
+    // itself, so the pointed-to file would stay unchanged while
+    // the tool reported success. (Workspace mode canonicalizes
+    // first, so this arm only fires for raw paths.)
+    match std::fs::symlink_metadata(&edit.path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "tool/edit {}: target is a symlink; refusing to edit through it",
+                edit.path
+            ))
+        }
+        Err(_) => return Err(format!("tool/edit {}: cannot read file", edit.path)),
+        Ok(_) => {}
+    }
     match std::fs::metadata(&edit.path) {
         Err(_) => return Err(format!("tool/edit {}: cannot read file", edit.path)),
         Ok(meta) if meta.is_dir() => {
@@ -2416,6 +2431,19 @@ fn stage_edit(edit: &Edit) -> Result<(String, String), String> {
             "tool/edit {}: old and new are identical",
             edit.path
         ));
+    }
+    // Same symlink refusal as the executor's apply_edit: a
+    // preview of an edit that would replace the link itself
+    // would show a diff that never lands.
+    match std::fs::symlink_metadata(&edit.path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "tool/edit {}: target is a symlink; refusing to edit through it",
+                edit.path
+            ))
+        }
+        Err(_) => return Err(format!("tool/edit {}: cannot read file", edit.path)),
+        Ok(_) => {}
     }
     match std::fs::metadata(&edit.path) {
         Err(_) => return Err(format!("tool/edit {}: cannot read file", edit.path)),
@@ -15193,6 +15221,19 @@ struct Expanded {
 /// or out of the root: mention content ships to the provider with no
 /// approval prompt, so bearer-shaped files are never inlined.
 fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, String> {
+    /// Reads at most `cap + 1` bytes from `path`: the cap bounds
+    /// the read itself, not just the kept prefix. A same-name
+    /// file that grew between a size check and a whole-file read
+    /// could otherwise pull gigabytes into RAM under a 32 KiB cap.
+    fn read_bounded(path: &std::path::Path, cap: usize) -> Result<Vec<u8>, String> {
+        use std::io::Read as _;
+        let file = std::fs::File::open(path).map_err(|_| "cannot read file".to_string())?;
+        let mut bytes = Vec::new();
+        file.take((cap + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "cannot read file".to_string())?;
+        Ok(bytes)
+    }
     let tokens = mention_tokens(line);
     // No mentions: the project root stays untouched, so a missing or
     // unavailable root can never refuse a turn that names no file.
@@ -15262,14 +15303,29 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
         // crate's, matched by extension; anything else stays a
         // text mention and binary stays refused.
         if let Some(media_type) = image_media_type(&token) {
-            let bytes =
-                std::fs::read(&target).map_err(|_| format!("@{token}: cannot read file"))?;
-            if bytes.len() > MAX_IMAGE_BYTES {
+            // Images count against the turn's aggregate budget
+            // like text does: the doc promises refusal when
+            // inlined bytes would pass it, and the per-image cap
+            // alone let N images ride N x 8 MiB into one turn.
+            // The size is known from metadata before reading, so
+            // the memory taken is bounded by the budget, not the
+            // file's own size.
+            let size = std::fs::metadata(&target)
+                .map(|meta| meta.len() as usize)
+                .unwrap_or(0);
+            if size > MAX_IMAGE_BYTES {
                 return Err(format!(
-                    "@{token}: image is {} bytes, over the {MAX_IMAGE_BYTES}-byte cap",
-                    bytes.len()
+                    "@{token}: image is {size} bytes, over the {MAX_IMAGE_BYTES}-byte cap"
                 ));
             }
+            total += size;
+            if total > MAX_MENTION_TOTAL_BYTES {
+                return Err(format!(
+                    "mentions exceed {MAX_MENTION_TOTAL_BYTES} bytes: @{token} refused"
+                ));
+            }
+            let bytes =
+                read_bounded(&target, MAX_MENTION_TOTAL_BYTES).map_err(|_| format!("@{token}: cannot read file"))?;
             seen.insert(token.clone(), mentions.len());
             images.push(ImageMention {
                 path: token,
@@ -15278,7 +15334,8 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
             });
             continue;
         }
-        let bytes = std::fs::read(&target).map_err(|_| format!("@{token}: cannot read file"))?;
+        let bytes =
+            read_bounded(&target, MAX_MENTION_FILE_BYTES).map_err(|_| format!("@{token}: cannot read file"))?;
         if bytes.contains(&0) {
             return Err(format!("@{token}: binary file, not inlined"));
         }
