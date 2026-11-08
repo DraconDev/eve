@@ -777,6 +777,114 @@ fn rollback_reaches_the_backup_left_by_an_earlier_process() {
     assert_eq!(out, "v1", "the rolled-back tree is the one that runs");
 }
 
+/// A refused or failed install never destroys the retained
+/// backup: the supersede runs at the commit point, so
+/// `AlreadyCurrent`, `Conflict`, and a staged `ChecksumMismatch`
+/// after an upgrade all leave the backup in place and `rollback()`
+/// still lands the previously upgraded-away version.
+#[test]
+fn refused_installs_keep_the_retained_backup_for_rollback() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("refused-keeps-backup");
+    let plugins = root.join("plugins");
+    let v1 = make_source(
+        &root,
+        "rk-v1",
+        "rk",
+        "1.0.0",
+        &[("tool.sh", "#!/bin/sh\necho v1\n")],
+        None,
+        None,
+    );
+    let v2 = make_source(
+        &root,
+        "rk-v2",
+        "rk",
+        "2.0.0",
+        &[("tool.sh", "#!/bin/sh\necho v2\n")],
+        None,
+        None,
+    );
+    let mut installer = open(&plugins);
+    installer
+        .install_local("rk", &v1, &opts(false))
+        .expect("v1 installs");
+    installer
+        .upgrade_local("rk", &v2, &upgrade_opts())
+        .expect("v2 upgrades, retaining v1");
+    assert!(plugins.join(".backup").join("rk").is_dir());
+
+    let retained = || plugins.join(".backup").join("rk").is_dir();
+
+    // No-op reinstall of the same version.
+    assert_eq!(
+        installer
+            .install_local("rk", &v2, &opts(true))
+            .expect("reinstall of v2 is a no-op"),
+        InstallOutcome::AlreadyCurrent {
+            version: "2.0.0".to_string()
+        }
+    );
+    assert!(retained(), "AlreadyCurrent keeps the one-generation backup");
+
+    // Different version without replace.
+    let v3 = make_source(
+        &root,
+        "rk-v3",
+        "rk",
+        "3.0.0",
+        &[("tool.sh", "#!/bin/sh\necho v3\n")],
+        None,
+        None,
+    );
+    let err = installer
+        .install_local("rk", &v3, &opts(false))
+        .unwrap_err();
+    assert!(
+        matches!(err, InstallError::Conflict { .. }),
+        "replace:false over a different version conflicts: {err:?}"
+    );
+    assert!(retained(), "Conflict keeps the retained backup");
+
+    // A staged checksum lie aborts before the commit point.
+    let lyedir = root.join("src-rk-lye");
+    std::fs::create_dir_all(&lyedir).unwrap();
+    std::fs::write(lyedir.join("tool.sh"), "#!/bin/sh\necho v3\n").unwrap();
+    std::fs::write(
+        lyedir.join("eve-plugin.json"),
+        format!(
+            "{{\"name\":\"rk\",\"version\":\"3.0.0\",\"entry\":\"tool.sh\",\"files\":[{{\"path\":\"tool.sh\",\"sha256\":\"{}\"}}]}}",
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    let err = installer
+        .install_local("rk", &lyedir, &opts(true))
+        .unwrap_err();
+    assert!(
+        matches!(err, InstallError::ChecksumMismatch { .. }),
+        "staged checksum lie refused: {err:?}"
+    );
+    assert!(retained(), "ChecksumMismatch keeps the retained backup");
+
+    // Rollback still reaches v1.
+    let back = installer
+        .rollback("rk")
+        .expect("rollback survives refused and failed installs");
+    assert_eq!(
+        back,
+        eve_install::RollbackOutcome::RolledBack {
+            version: "1.0.0".to_string()
+        }
+    );
+    assert_eq!(installer.status("rk").expect("status").version, "1.0.0");
+    let out = run_entry(
+        &find_binary("sh"),
+        &[installed_entry(&plugins, "rk", "tool.sh").to_str().unwrap()],
+    );
+    assert_eq!(out, "v1", "the rolled-back v1 tree runs");
+}
+
 #[test]
 fn rollback_unavailable_without_upgrade() {
     let _serial = SERIAL.lock().unwrap();

@@ -123,9 +123,15 @@ content and `replace:false` → `Conflict` naming both versions.
 2. **Verify**: re-hash staged files against the manifest;
    any mismatch → abort (staging removed), `ChecksumMismatch`
    naming the path (`checksum_mismatch_aborts_and_keeps_old_tree`).
-3. **Commit**: `rename <name> → .backup/<name>` (if present),
-   `rename staging → <name>`, fsync parent, drop the backup unless
-   this call keeps it (upgrades do). **There is no commit marker.**
+3. **Commit**: first the retained backup is superseded (exactly
+   one generation survives), immediately before
+   `rename <name> → .backup/<name>` — after pin/idempotence/
+   conflict checks and staged verification have all passed, so a
+   refused or failed install never destroys rollback material
+   (`refused_installs_keep_the_retained_backup_for_rollback`).
+   Then `rename staging → <name>`, fsync parent, drop the backup
+   unless this call keeps it (upgrades do). **There is no commit
+   marker.**
    *This corrects an earlier draft of this document*, which described
    writing one and said a failure "leaves `.backup/<name>` + no commit
    marker": the implementation has no such marker, and recovery keys

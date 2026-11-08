@@ -2113,22 +2113,21 @@ impl Installer {
         let _guard = self.lock()?;
         self.check_pin(name, &manifest.version)?;
         if self.dir.join(BACKUP_DIR).join(name).exists() {
-            // A retained backup belongs to one generation only: the
-            // install that parks the current tree as the new
-            // backup supersedes it, so upgrades keep working while
-            // `rollback` always points at the tree last installed
-            // from. A backup without a live current is an
-            // unrestored crash leftover — `Installer::open` is the
-            // only thing allowed to resolve it, and installing
-            // over it would discard recovery material.
+            // A backup without a live current is an unrestored
+            // crash leftover — `Installer::open` is the only thing
+            // allowed to resolve it, and installing over it would
+            // discard recovery material. A retained backup
+            // beside a live current is never removed here: the
+            // deletion happens at the commit point, just before
+            // the current tree is parked as the new backup, so a
+            // refused or failed install (AlreadyCurrent, Conflict,
+            // checksum abort...) keeps the rollback material it
+            // did not supersede.
             if self.installed_manifest(name).is_none() {
                 return Err(InstallError::StagingBusy {
                     name: name.to_string(),
                 });
             }
-            fs::remove_dir_all(self.dir.join(BACKUP_DIR).join(name))
-                .map_err(|e| self.io("supersede retained backup", e))?;
-            sync_dir(&self.dir.join(BACKUP_DIR));
         }
         // Conflict / idempotence against the current install.
         let old = self.installed_manifest(name);
@@ -2199,6 +2198,19 @@ impl Installer {
         let had_current = current.exists();
         let backup = self.dir.join(BACKUP_DIR).join(name);
         if had_current {
+            // Supersede the retained backup exactly here, at the
+            // point of no return: everything before this (pin,
+            // idempotence, conflict, staging, verify) can still
+            // refuse and must not destroy rollback material.
+            // One generation only — the parked current becomes the
+            // new backup. A crash between the removal and the
+            // rename leaves a valid current with no backup, which
+            // reopen reports on only by statement of rollback
+            // absence, never by deleting the working tree.
+            if backup.exists() {
+                fs::remove_dir_all(&backup).map_err(|e| self.io("supersede retained backup", e))?;
+                sync_dir(&self.dir.join(BACKUP_DIR));
+            }
             fs::rename(&current, &backup).map_err(|e| self.io("park current", e))?;
         }
         let committed = fs::rename(&staging, &current);
@@ -2214,8 +2226,11 @@ impl Installer {
         sync_dir(&self.dir);
         if backup.exists() && !keep_backup {
             // Best-effort: the commit above already succeeded, so a
-            // cleanup failure must not report the install as failed
-            // (the next open() sweeps a backup whose current is valid).
+            // cleanup failure must not report the install as failed.
+            // The survivor is a parseable retained backup (the next
+            // open() keeps it for rollback and the next supersede
+            // or remove() at the commit point clears it), never a
+            // half-removed tree.
             fs::remove_dir_all(&backup).ok();
             sync_dir(&self.dir);
         }
