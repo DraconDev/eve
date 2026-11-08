@@ -92,6 +92,7 @@ fn usage() -> ! {
     eprintln!("       eve login --oauth <provider> --device-url <u> --token-url <u> --client-id <id> [--scope <s>]");
     eprintln!("       eve auth check [provider]");
     eprintln!("       eve models <provider> [--refresh]");
+    eprintln!("       eve default <provider> <model>");
     eprintln!("       eve logout <provider>");
     eprintln!("       eve skills list [skill-root]");
     eprintln!("       eve skills install <local-dir> [skill-root] [--replace]");
@@ -285,6 +286,13 @@ fn main() {
                 ["check", provider] => run_auth_check(Some(provider)),
                 _ => usage(),
             }
+        }
+        CommandId::Default => {
+            let (provider, model, extra) = (args.next(), args.next(), args.next());
+            let (Some(provider), Some(model), None) = (provider, model, extra) else {
+                usage();
+            };
+            run_default(&provider, &model);
         }
         CommandId::Logout => {
             let (provider, extra) = (args.next(), args.next());
@@ -2262,7 +2270,7 @@ fn select_live_provider(
             .collect::<Vec<_>>()
             .join(", ");
         return Err(format!(
-            "live provider selection is ambiguous: {names}; configure exactly one provider as the session default (`/model save` in a running session, or `eve logout <provider>` to remove one)"
+            "live provider selection is ambiguous: {names}; configure exactly one provider as the session default (`eve default <provider> <model>`, or `eve logout <provider>` to remove one)"
         ));
     }
     if let Some(provider) = ready.pop() {
@@ -2639,6 +2647,65 @@ fn run_login(provider: &str, base_url: Option<&str>) {
         }
     } else {
         println!("logged in as {provider} ({})", path.display());
+    }
+}
+
+/// Pure validation for `eve default <provider> <model>`: the
+/// provider normalized, the model id held to the same shape
+/// `/model` accepts — non-empty, bounded, no whitespace (model
+/// ids never contain spaces, so the argv split is unambiguous).
+/// Catalog membership is deliberately not required: a default
+/// naming a model ahead of the next TTL refresh is exactly the
+/// MiniMax-M3.1-Flash case, and startup applies it unverified
+/// just like a remembered pair. A provider that is not logged
+/// in is refused by the caller, never written.
+fn validate_default(provider: &str, model: &str) -> Result<String, String> {
+    let provider = eve_config::credentials::normalize_provider(provider)
+        .ok_or_else(|| format!("unknown provider {provider:?}"))?;
+    if model.is_empty() || model.len() > 128 || model.chars().any(char::is_whitespace) {
+        return Err(format!("invalid model id {model:?}"));
+    }
+    Ok(provider)
+}
+
+/// `eve default <provider> <model>`: persist the startup
+/// default — the same per-project last-model file `/model
+/// save` writes — without starting a session, so an ambiguous
+/// credential list is broken by the operator's explicit choice
+/// instead of forcing a logout. The root is the bare-`eve`
+/// default session root (`.eve-chat` in the cwd), which is the
+/// file startup reads back.
+fn run_default(provider: &str, model: &str) {
+    let provider = validate_default(provider, model).unwrap_or_else(|error| {
+        eprintln!("eve default: {error}");
+        std::process::exit(1);
+    });
+    if !eve_provider::key_optional(&provider) {
+        let path = eve_config::credentials::default_path().unwrap_or_else(|error| {
+            eprintln!("credentials path: {error}");
+            std::process::exit(1);
+        });
+        let entries = eve_config::credentials::load_file(&path).unwrap_or_else(|error| {
+            eprintln!("credentials: {error}");
+            std::process::exit(1);
+        });
+        if eve_config::credentials::resolve(&entries, &provider).is_err() {
+            eprintln!(
+                "eve default: {provider} is not logged in — run `eve login {provider}` first"
+            );
+            std::process::exit(1);
+        }
+    }
+    let root = Path::new(".eve-chat");
+    session::remember_model(root, &provider, model);
+    match session::recall_model(root) {
+        Some((saved, saved_model)) if saved == provider && saved_model == model => {
+            println!("default model saved: {provider}/{model}");
+        }
+        _ => {
+            eprintln!("eve default: could not persist the default (no catalog dir)");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -3786,7 +3853,7 @@ mod registry_tests {
     use super::{
         deliver_report_text, dollars_per_million_to_micro, extract_overlay_rates,
         extract_overlay_windows, parse_registry_ids, registry_cache_fresh, registry_url,
-        select_live_provider, session,
+        select_live_provider, session, validate_default,
     };
 
     #[test]
@@ -3930,7 +3997,7 @@ mod registry_tests {
             };
         assert!(error.contains("ambiguous"), "{error}");
         assert!(error.contains("alpha, zeta"), "{error}");
-        assert!(error.contains("/model save"), "{error}");
+        assert!(error.contains("eve default"), "{error}");
     }
 
     /// The tiebreak every other CLI offers the operator: a saved
@@ -3963,6 +4030,27 @@ mod registry_tests {
         };
         assert!(error.contains("ambiguous"), "{error}");
         assert!(error.contains("alpha, zeta"), "{error}");
+    }
+
+    #[test]
+    fn default_validation_normalizes_and_bounds_the_pair() {
+        assert_eq!(
+            validate_default("MiniMax", "MiniMax-M3.1-Flash"),
+            Ok("minimax".to_string())
+        );
+        assert!(validate_default("!", "m").is_err(), "bad provider refused");
+        assert!(
+            validate_default("minimax", "").is_err(),
+            "empty model refused"
+        );
+        assert!(
+            validate_default("minimax", "has space").is_err(),
+            "model ids never contain spaces"
+        );
+        assert!(
+            validate_default("minimax", &"x".repeat(129)).is_err(),
+            "overlong model refused"
+        );
     }
 
     #[test]

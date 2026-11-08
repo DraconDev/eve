@@ -170,6 +170,16 @@ pub const ARGV_SPEC: &[ArgvCommand] = &[
         values: &[],
     },
     ArgvCommand {
+        name: "default",
+        verbs: &[],
+        flags: &[],
+        positionals: &[ArgvPositional {
+            index: 1,
+            candidates: PROVIDERS,
+        }],
+        values: &[],
+    },
+    ArgvCommand {
         name: "eval",
         verbs: &[ArgvVerb {
             name: "run",

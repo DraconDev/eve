@@ -9286,6 +9286,7 @@ impl ChatSession {
             | CommandId::Chat
             | CommandId::Exec
             | CommandId::Auth
+            | CommandId::Default
             | CommandId::Logout
             | CommandId::Models
             | CommandId::Skills
@@ -20966,6 +20967,7 @@ mod tests {
                 "chat",
                 "cmd",
                 "completion",
+                "default",
                 "eval",
                 "events",
                 "exec",
