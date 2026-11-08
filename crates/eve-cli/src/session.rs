@@ -4177,6 +4177,10 @@ pub(crate) struct ChatSession {
     /// claims a liveness a failure disproved. `None` means untested
     /// this process or freshly working — both honest.
     live_failure: Option<ProviderLiveness>,
+    /// Providers whose stale model catalog was already refreshed
+    /// this session. A failed fetch must not be retried on every
+    /// picker open — one honest attempt, then the stale list.
+    catalog_refreshed: std::collections::HashSet<String>,
     /// A provider the operator chose in the provider picker but has
     /// not logged in yet. The next picker open checks whether
     /// credentials resolve now and, if so, fetches that provider's
@@ -4637,6 +4641,7 @@ impl ChatSession {
             live_handle: Rc::clone(&live_handle),
             providers,
             live_failure: None,
+            catalog_refreshed: std::collections::HashSet::new(),
             pending_provider: None,
             start_snapshot: None,
             completion: None,
@@ -11982,6 +11987,7 @@ impl ChatSession {
                         ));
                         return;
                     }
+                    write_catalog_meta(&provider, now_unix(), "vendor");
                 }
                 Some(ids) => {
                     self.view.show_error(&format!(
@@ -12502,7 +12508,43 @@ impl ChatSession {
             .collect()
     }
 
+    /// Refresh-on-open for stale model catalogs, so a cache
+    /// that predates a new release (the MiniMax M3.1-Flash gap)
+    /// stops freezing the picker the moment a picker opens —
+    /// no Ctrl+L, no hand edit. Offline-first: a provider that
+    /// cannot be reached keeps its stale list, and each
+    /// provider is attempted at most once per session, so the
+    /// picker never pays the same dead fetch twice.
+    fn refresh_stale_catalogs(&mut self) {
+        let ttl = catalog_ttl_secs();
+        let names: Vec<String> = self
+            .authed_catalogs()
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| {
+                !self.catalog_refreshed.contains(name) && provider_catalog_is_stale(name, ttl)
+            })
+            .collect();
+        for name in names {
+            self.catalog_refreshed.insert(name.clone());
+            if let Some(ids) = Self::refetch_catalog(&name) {
+                if !ids.is_empty() {
+                    // A failed cache write is not worth a view
+                    // line: the picker reads what is on disk, and
+                    // the next open tries again next session.
+                    let _ = write_model_cache(&name, &ids);
+                    write_catalog_meta(&name, now_unix(), "vendor");
+                    self.view.push_system(&format!(
+                        "refreshed model catalog for {name} ({} model(s))",
+                        ids.len()
+                    ));
+                }
+            }
+        }
+    }
+
     fn open_model_or_providers(&mut self) -> KeyResult {
+        self.refresh_stale_catalogs();
         let mut catalogs = self.authed_catalogs();
         catalogs.extend(self.contributed_catalogs());
         let live = match self.live.as_ref() {
@@ -14379,6 +14421,15 @@ fn rebuild_view_from_journal(
 /// or the working directory when that is unavailable. Everything
 /// here lives outside the session root, which the loop writer
 /// guards against foreign files.
+/// Unix seconds, shared with `now_ms` (wired for the catalog
+/// freshness stamps — one clock, one arithmetic).
+pub(crate) fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|dur| dur.as_secs())
+        .unwrap_or(0)
+}
+
 fn catalog_dir() -> std::path::PathBuf {
     let creds = eve_config::credentials::default_path()
         .unwrap_or_else(|_| std::path::PathBuf::from("credentials.env"));
@@ -14391,6 +14442,61 @@ fn catalog_dir() -> std::path::PathBuf {
 
 /// Catalog cache: last-known model ids per provider, written by
 /// `eve models`, read by the web greeting and `/model`.
+/// Vendor model-catalog TTL, the same knob as the registry
+/// pull: `EVE_CATALOG_TTL_SECS` overrides the 24h default;
+/// unparsable means default, `0` means always stale. A cache
+/// file written before a new model hits the wire is otherwise
+/// frozen until someone presses Ctrl+L — and `/model` refuses
+/// ids that miss it, however real they are.
+pub(crate) const DEFAULT_CATALOG_TTL_SECS: u64 = 24 * 3600;
+
+pub(crate) fn catalog_ttl_secs() -> u64 {
+    std::env::var("EVE_CATALOG_TTL_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CATALOG_TTL_SECS)
+}
+
+/// True when the cached catalog at `path` is stale at `now`:
+/// a missing file reads as stale (fetch proceeds), a read
+/// error reads as stale, a future mtime counts fresh (skew
+/// must not cause a refetch loop), and `ttl == 0` never
+/// counts fresh — the registry's rule, so one knob means one
+/// thing everywhere.
+pub(crate) fn catalog_file_is_stale(path: &std::path::Path, now: u64, ttl: u64) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return true;
+    };
+    let Ok(modified) = meta.modified() else {
+        return true;
+    };
+    let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) else {
+        // `modified` before the epoch: maximally stale.
+        return true;
+    };
+    let modified = dur.as_secs();
+    if ttl == 0 {
+        return true;
+    }
+    if modified > now {
+        return false;
+    }
+    now - modified >= ttl
+}
+
+/// Staleness of the provider's cached model catalog, measured
+/// from the cache file's write time (a registry fetch stamps
+/// the meta; a vendor fetch is the file itself). Missing
+/// metadata reads as stale — fetch proceeds; the offline
+/// fallback keeps whatever the cache holds.
+fn provider_catalog_is_stale(provider: &str, ttl: u64) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|dur| dur.as_secs())
+        .unwrap_or(0);
+    catalog_file_is_stale(&catalog_path(provider), now, ttl)
+}
+
 pub(crate) fn catalog_path(provider: &str) -> std::path::PathBuf {
     // The filename uses the credential-normalized provider name
     // (`lm-studio` → `lm_studio`), so the file `eve models` writes and
@@ -26456,16 +26562,289 @@ mod tests {
 
         type_line(&mut chat, "/model mock without-such-model");
         assert!(
-            system_lines(&chat)
-                .iter()
-                .any(|line| line.contains("not in the cached catalog for mock (m1)")),
-            "the cached refusal names what was cached: {:?}",
-            system_lines(&chat)
+            matches!(chat.view.banner(), Some(Banner::Error(text))
+                if text.contains("not in the cached catalog for mock (m1)")),
+            "the cached refusal names what was cached on the banner: {:?}",
+            chat.view.banner()
         );
         assert_eq!(
             chat.live.as_ref().map(|live| live.model.as_str()),
             Some("m1"),
             "the failed switch never moved the live pair"
+        );
+    }
+
+    /// A cache older than the TTL refreshes the first time a
+    /// picker opens, without the operator pressing Ctrl+L:
+    /// first the stale file is backdated two days, then a
+    /// loopback mock serves a newer list — the picker opens on
+    /// the fresh ids and the cache file itself carries them.
+    #[test]
+    fn a_stale_catalog_refreshes_at_picker_open() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let home = scratch();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_server = Arc::clone(&hits);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock binds loopback");
+        let base_url = format!("http://{}/", listener.local_addr().expect("mock has addr"));
+        let server = std::thread::spawn(move || {
+            for _ in 0..1 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                hits_for_server.fetch_add(1, Ordering::SeqCst);
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+                    .expect("timeout");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(count) => raw.extend_from_slice(&buf[..count]),
+                    }
+                }
+                assert!(
+                    String::from_utf8_lossy(&raw).contains("GET /models"),
+                    "the refresh asks for the models list"
+                );
+                let body = r#"{"data":[{"id":"m-new"},{"id":"m1"}]}"#;
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                home.join("credentials.env"),
+                format!("EVE_PROVIDER_MOCK_API_KEY=k\nEVE_PROVIDER_MOCK_BASE_URL={base_url}\n"),
+            )
+            .expect("credentials write");
+            std::fs::set_permissions(
+                home.join("credentials.env"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .expect("0600 so credentials resolve");
+        }
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1"]}"#)
+            .expect("catalog writes");
+        let cache_path = home.join("catalog-mock.json");
+        std::fs::File::options()
+            .write(true)
+            .open(&cache_path)
+            .expect("cache opens")
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600))
+            .expect("cache backdated");
+
+        let mut chat = session(&dir, Some(mock_live("m1")));
+        type_line(&mut chat, "/model");
+        server.join().expect("server drains");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the stale cache triggered exactly one models fetch"
+        );
+        assert!(
+            chat.view.palette_is_open(),
+            "the picker opened on the refreshed catalog"
+        );
+        let cached = std::fs::read_to_string(&cache_path).expect("cache reads back");
+        assert!(
+            cached.contains("m-new") && cached.contains("m1"),
+            "the cache file carries the fresh ids: {cached}"
+        );
+        assert!(
+            system_lines(&chat)
+                .iter()
+                .any(|line| line.contains("refreshed model catalog for mock")),
+            "the refresh is reported, not silent: {:?}",
+            system_lines(&chat)
+        );
+    }
+
+    /// A cache inside the TTL is not refetched at picker open:
+    /// the network stays out of the picker for a recent list,
+    /// so the fast path is the file's contents, not a fetch's.
+    #[test]
+    fn a_fresh_catalog_is_not_refetched_at_picker_open() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let home = scratch();
+
+        // A listener that counts but also answers, so even a
+        // surprise fetch would not hang; the counter is the
+        // pin that no fetch happened.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_server = Arc::clone(&hits);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock binds loopback");
+        let base_url = format!("http://{}/", listener.local_addr().expect("mock has addr"));
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            for _ in 0..1 {
+                listener.set_nonblocking(true).expect("nonblocking");
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_for_server.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let body = r#"{"data":[{"id":"m1"}]}"#;
+                        let _ = stream.write_all(
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len())
+                                .as_bytes(),
+                        );
+                        let _ = stream.write_all(body.as_bytes());
+                    }
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => return,
+                }
+            }
+        });
+
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                home.join("credentials.env"),
+                format!("EVE_PROVIDER_MOCK_API_KEY=k\nEVE_PROVIDER_MOCK_BASE_URL={base_url}\n"),
+            )
+            .expect("credentials write");
+            std::fs::set_permissions(
+                home.join("credentials.env"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .expect("0600 so credentials resolve");
+        }
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1"]}"#)
+            .expect("fresh catalog writes");
+
+        let mut chat = session(&dir, Some(mock_live("m1")));
+        type_line(&mut chat, "/model");
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        server.join().expect("server drains");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "a fresh catalog never touches the network at picker open"
+        );
+        assert!(
+            chat.view.palette_is_open(),
+            "the picker opened for a recent catalog without fetching"
+        );
+    }
+
+    /// A typed id the cache predates subscribes to the fresh
+    /// list instead of being refused: `/model minimax
+    /// MiniMax-M3.1-Flash` against a cache frozen before the
+    /// model shipped refetches once, switches, and rewrites the
+    /// cache — while the no-fetch-miss pin above keeps a typo
+    /// refused against any list.
+    #[test]
+    fn a_typed_id_missing_from_the_cache_refetches_and_switches() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let home = scratch();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_server = Arc::clone(&hits);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock binds loopback");
+        let base_url = format!("http://{}/", listener.local_addr().expect("mock has addr"));
+        let server = std::thread::spawn(move || {
+            for _ in 0..1 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                hits_for_server.fetch_add(1, Ordering::SeqCst);
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+                    .expect("timeout");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(count) => raw.extend_from_slice(&buf[..count]),
+                    }
+                }
+                let body = r#"{"data":[{"id":"MiniMax-M3.1-Flash"},{"id":"m1"}]}"#;
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                home.join("credentials.env"),
+                format!("EVE_PROVIDER_MOCK_API_KEY=k\nEVE_PROVIDER_MOCK_BASE_URL={base_url}\n"),
+            )
+            .expect("credentials write");
+            std::fs::set_permissions(
+                home.join("credentials.env"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .expect("0600 so credentials resolve");
+        }
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1"]}"#)
+            .expect("catalog writes");
+        let cache_path = home.join("catalog-mock.json");
+        let mut chat = session(&dir, Some(mock_live("m1")));
+
+        type_line(&mut chat, "/model mock MiniMax-M3.1-Flash");
+        server.join().expect("server drains");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the miss refetched exactly once"
+        );
+        assert_eq!(
+            chat.live.as_ref().map(|live| live.model.as_str()),
+            Some("MiniMax-M3.1-Flash"),
+            "the operator's typed id switched after the fresh fetch"
+        );
+        let cached = std::fs::read_to_string(&cache_path).expect("cache reads back");
+        assert!(
+            cached.contains("MiniMax-M3.1-Flash"),
+            "the cache itself now carries the new model: {cached}"
         );
     }
 
