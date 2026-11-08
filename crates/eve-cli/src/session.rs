@@ -5665,6 +5665,7 @@ impl ChatSession {
             self.poll_commands(&mut draw, &mut pump);
         }
         let calls_before = self.calls.borrow().len();
+        let first_line = self.view.lines().len();
         // Same fork as the Enter branch: slash lines run commands,
         // everything else submits a turn. `/quit` is a session-surface
         // request that has no meaning headless, so it is refused here
@@ -5694,6 +5695,10 @@ impl ChatSession {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
             while self.fanout_is_running() {
                 if std::time::Instant::now() >= deadline {
+                    // Cancel before reporting, exactly like the
+                    // interactive drain: leaving the workers running
+                    // lets the next queue item re-drain the same run.
+                    self.cancel_running_fanout();
                     return Err("fan-out: drain timed out after 900s".to_string());
                 }
                 self.poll_fanout();
@@ -5719,8 +5724,16 @@ impl ChatSession {
         // and the call's result is what the operator was shown — so
         // the result answers, between the two. The rule is the
         // view's, because the line surface asks the same one.
+        // The baseline is captured before this turn's dispatch, so a
+        // silent headless turn cannot echo an earlier turn's reply
+        // as this turn's success.
+        let first_line = if self.view.lines().len() < first_line {
+            0
+        } else {
+            first_line
+        };
         self.view
-            .settled_reply(0)
+            .settled_reply(first_line)
             .ok_or_else(|| "no reply recorded".to_string())
     }
 
@@ -16342,6 +16355,40 @@ mod tests {
             "the answer is a provider message, not a bare string: {facts:?}"
         );
         assert!(!answer.is_empty(), "and the turn really ran: {answer:?}");
+    }
+
+    /// A headless turn reports its own reply, never an earlier
+    /// turn's. `exec_turn` used to settle from line 0, so a second
+    /// run in one session echoed the first turn's answer as its own
+    /// success.
+    #[test]
+    fn a_second_headless_turn_answers_with_its_own_reply() {
+        // One scripted server for two headless turns: the first
+        // answers text, the second is silent. A silent turn must
+        // not echo the first turn's answer as this turn's success.
+        let dir = scratch();
+        let (base_url, _bodies, server) =
+            script_server(vec![sse_text_turn("first answer"), sse_silent_turn()]);
+        let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let first = session
+            .exec_turn("first prompt")
+            .expect("first turn answers");
+        assert!(first.contains("first answer"), "{first:?}");
+        let second = session.exec_turn("second prompt");
+        match second {
+            Ok(reply) if !reply.contains("first answer") => {
+                assert!(
+                    reply.trim().is_empty(),
+                    "the silent turn's own reply is blank, not stale: {reply:?}"
+                );
+            }
+            Err(error) if error.contains("no reply recorded") => {}
+            Err(error) => panic!("a silent turn fails with no reply, not {error:?}"),
+            Ok(reply) => {
+                panic!("a silent turn must not echo the previous turn's text, got {reply:?}")
+            }
+        }
+        server.join().expect("server drains");
     }
 
     /// A settled call carries how long it took.
