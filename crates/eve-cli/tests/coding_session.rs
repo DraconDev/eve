@@ -175,8 +175,8 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         requests[0]
     );
     assert!(
-        requests[0].contains("bash/run"),
-        "request tools: {}",
+        !requests[0].contains("bash/run"),
+        "the hard-denied executor is not offered: {}",
         requests[0]
     );
     assert!(
@@ -313,8 +313,8 @@ fn production_hard_deny_blocks_bash_run_with_executor_available() {
         "initial call plus denied-result follow-up"
     );
     assert!(
-        requests[0].contains("bash/run"),
-        "executor tool was offered"
+        !requests[0].contains("bash/run"),
+        "the hard-denied executor is not offered — the call comes from the scripted fixture, not the schema"
     );
     assert!(
         requests[1].contains("\"role\":\"tool\"") && requests[1].contains("call-denied"),
@@ -664,8 +664,8 @@ fn configured_deny_tools_blocks_a_valid_edit_without_dispatch() {
         "initial call plus denied-result follow-up"
     );
     assert!(
-        requests[0].contains("fs/edit"),
-        "the valid tool was offered"
+        !requests[0].contains("fs/edit"),
+        "the configured-denied tool is not offered"
     );
     assert!(
         requests[1].contains("\"role\":\"tool\"") && requests[1].contains("call-config-denied"),

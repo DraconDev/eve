@@ -205,9 +205,20 @@ fn command_line(text: &str) -> &str {
     text.trim_start()
 }
 
-fn provider_tools(catalog: &ToolCatalog) -> Vec<eve_provider::ToolDef> {
+/// Converts the active validated catalog into provider tool schemas,
+/// minus every tool the approval gate will never grant the model
+/// use of (`deny` peeks the gate's rule per tool). Advertising a
+/// hard-denied shell route only taught the model a word Eve would
+/// never execute — every attempt ended as a denial fed back as a
+/// tool result, so a greeting could consume the whole follow-up
+/// chain before the bound refused it.
+fn provider_tools(
+    catalog: &ToolCatalog,
+    deny: &impl Fn(&str) -> bool,
+) -> Vec<eve_provider::ToolDef> {
     catalog
         .iter()
+        .filter(|(name, _)| !deny(name))
         .map(|(_, entry)| {
             let descriptor = &entry.descriptor;
             let mut properties = String::from("{");
@@ -4531,7 +4542,7 @@ impl ChatSession {
                     .unwrap_or_default(),
             )
             .map_err(|error| format!("chat/loadout catalog merge failed: {error}"))?;
-        let tool_defs = provider_tools(&tool_catalog);
+        let tool_defs = provider_tools(&tool_catalog, &|name: &str| hard_deny_tools.contains(name));
         let loadout_status = active_loadout
             .as_ref()
             .map(|active| active.status().clone())
@@ -5134,6 +5145,12 @@ impl ChatSession {
     fn apply_policy_rule(&mut self, rule: PolicyRule) {
         self.agent_loop.set_approval_default(rule);
         self.policy_rule = rule;
+        // The offered schemas follow the rule: a fresh deny must
+        // un-offer tools the model could still name and watch
+        // refused, one round at a time.
+        self.tool_defs = provider_tools(self.agent_loop.catalog(), &|name: &str| {
+            self.agent_loop.approval_rule(name) == PolicyRule::Deny
+        });
     }
 
     /// Applies the stored project-trust decision to the loaded docs:
@@ -6151,7 +6168,9 @@ impl ChatSession {
                 // The provider offers exactly what the new loop
                 // gates: re-derive the schemas from the live catalog
                 // rather than trusting the pre-reopen list.
-                self.tool_defs = provider_tools(self.agent_loop.catalog());
+                self.tool_defs = provider_tools(self.agent_loop.catalog(), &|name: &str| {
+                    self.agent_loop.approval_rule(name) == PolicyRule::Deny
+                });
                 // A fresh loop is built Allow, so the operator's rule
                 // is re-applied the way every other reopen does.
                 self.apply_policy_rule(rule);
@@ -10008,7 +10027,9 @@ impl ChatSession {
         self.apply_policy_rule(self.policy_rule);
         // Connected MCP servers follow the session object across
         // `/new`; the offered schemas follow the live catalog.
-        self.tool_defs = provider_tools(self.agent_loop.catalog());
+        self.tool_defs = provider_tools(self.agent_loop.catalog(), &|name: &str| {
+            self.agent_loop.approval_rule(name) == PolicyRule::Deny
+        });
         self.view.push_system(&format!(
             "new session {session} in {root}; {previous} left on disk",
             session = plan.session,
@@ -13329,7 +13350,9 @@ impl ChatSession {
                 // Re-apply the restored mutable default to the new loop;
                 // the immutable hard-deny names are installed on open.
                 self.apply_policy_rule(rule);
-                self.tool_defs = provider_tools(self.agent_loop.catalog());
+                self.tool_defs = provider_tools(self.agent_loop.catalog(), &|name: &str| {
+                    self.agent_loop.approval_rule(name) == PolicyRule::Deny
+                });
             }
             Err(reason) => {
                 // The replacement may have failed after partially
@@ -13616,7 +13639,9 @@ impl ChatSession {
         self.root = entry.root.clone();
         // Connected MCP servers follow the switch; the offered
         // schemas follow the live catalog.
-        self.tool_defs = provider_tools(self.agent_loop.catalog());
+        self.tool_defs = provider_tools(self.agent_loop.catalog(), &|name: &str| {
+            self.agent_loop.approval_rule(name) == PolicyRule::Deny
+        });
         self.goals = Some(fresh_goals);
         self.checkpoints = fresh_checkpoints;
         // Per-session accumulators reset onto the new journal, as
@@ -28694,6 +28719,30 @@ mod tests {
             "chat is unaffected by a missing project root"
         );
     }
+    /// Hard-denied tools never reach the provider's schema list:
+    /// `tool/shell` is in the host catalog but in the builtin
+    /// hard-deny set, so offering it only taught the model a word
+    /// the gate refuses forever — the follow-up chain would burn
+    /// its whole bound on denials for one greeting. The editable
+    /// tool beside it is still offered.
+    #[test]
+    fn offered_schemas_skip_hard_denied_tools() {
+        let offered: Vec<String> = provider_tools(&chat_catalog(), &|name: &str| {
+            BUILTIN_HARD_DENY_TOOLS.contains(&name)
+        })
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+        assert!(
+            !offered.iter().any(|name| name == SHELL_TOOL),
+            "the hard-denied shell route is not offered: {offered:?}"
+        );
+        assert!(
+            offered.iter().any(|name| name == EDIT_TOOL),
+            "the grantable edit tool still is: {offered:?}"
+        );
+    }
+
     /// The four `goal/*` descriptors stay unwired, per
     /// `docs/design/goal-ledger-v0.md`. This is the host half of that
     /// decision: no catalog a session can offer a model carries a goal
