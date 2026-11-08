@@ -14540,7 +14540,23 @@ pub(crate) fn catalog_path(provider: &str) -> std::path::PathBuf {
 /// Best-effort identity only — a collision offers the wrong model
 /// first, which single-key confirm then overrides.
 fn project_tag(root: &std::path::Path) -> String {
-    let abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    // The tag must not depend on whether the root exists yet:
+    // `eve default` runs before the first session creates
+    // `.eve-chat`, while `run_plain` creates the root before
+    // discovery — a tag derived from `canonicalize()` on the
+    // existing root but the raw relative spelling on a missing
+    // one would write the default to one file and read it from
+    // another. Joining an absolute root onto the canonical cwd
+    // gives the same string in both states (canonicalize of an
+    // existing root is exactly canonical-cwd + root).
+    let abs = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .ok()
+            .and_then(|cwd| cwd.canonicalize().ok().map(|cwd| cwd.join(root)))
+            .unwrap_or_else(|| root.to_path_buf())
+    };
     let text = abs.to_string_lossy();
     let kept: String = text.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let tail = if kept.len() > 56 {
@@ -25983,6 +25999,29 @@ mod tests {
     /// `""id""`, which `read_catalog` rejects and `discover_live`
     /// silently drops — echo fallback forever, with a cache file sitting
     /// right there claiming otherwise.
+    /// `eve default` runs before the first session creates the
+    /// project root; startup discovery runs after. The per-project
+    /// memory tag must be the same in both states, or the saved
+    /// default is written to one file and read from another.
+    #[test]
+    fn project_tag_does_not_depend_on_the_root_existing() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.as_path().join("credentials.env"),
+        );
+        let root = home.as_path().join("session-root");
+        let before = project_tag(&root);
+        std::fs::create_dir_all(&root).expect("the pre-creation root now exists");
+        let after = project_tag(&root);
+        assert_eq!(before, after, "a root that does not exist yet tags like the same root once created");
+        // End to end: a default saved before creation is found
+        // after it.
+        remember_model(&root, "zeta", "mz");
+        assert_eq!(recall_model(&root), Some(("zeta".to_string(), "mz".to_string())));
+    }
+
     #[test]
     fn model_cache_written_by_eve_models_reads_back_in_session() {
         let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());

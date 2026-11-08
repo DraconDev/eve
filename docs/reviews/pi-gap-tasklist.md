@@ -84,7 +84,7 @@ and documents **virtual models** (`docs/virtual-models.md:3`) and four
 |---|---|
 | The composer | **Well behind.** Pi's editor is a text editor — word-wise motion, word and line kills, a kill ring, snapshot undo, bracketed paste, a 100-entry history. Eve's is a line editor with a handful of chords. |
 | The keys | **Well behind.** Pi has 90 named actions, a `keybindings.json`, a disable convention, conflict detection and `/hotkeys` printing the *resolved* map. Eve has no binding file and no printable map of its own chords. |
-| The commands | **About level on reach, behind on count.** Eve's registry has 67 entries in seven groups, compared with Pi's 24 built-ins; **24 are argv-only**, so a third of the registry cannot be typed in a session. The retired standalone `eve tui` was not a registry entry and is excluded from the count. |
+| The commands | **About level on reach, behind on count.** Eve's registry has 68 entries in seven groups, compared with Pi's 24 built-ins; **25 are argv-only**, so a third of the registry cannot be typed in a session. The retired standalone `eve tui` was not a registry entry and is excluded from the count. |
 | The context window | **Behind, and behind in the way that hurts.** Both compact. Pi asks the model to write the summary; Eve's policy throws the detail away and leaves a byte count. |
 | The turn | **Behind.** Pi steers a running turn and queues a follow-up. Eve preserves what was typed and replays it after the turn ends — the code says so itself. |
 | The session | **Behind on branching, ahead on durability.** Pi's session is a tree that can fork and clone; Eve's journal is linear but is replayable, auditable and exportable. |
@@ -393,14 +393,14 @@ the extension, prompt and skill commands merged into one namespace
 with provenance.
 
 **What Eve does.** The command registry that produces help has
-**67 commands** in seven groups, each tagged with a surface. Rechecked on
-2026-11-03 (`answer` and `ui` are the 66th and 67th, argv-only):
-**24 are `surface=argv`,
+**68 commands** in seven groups, each tagged with a surface. Rechecked on
+2026-11-08 (`default` is the 68th, argv-only; `answer` and `ui` are the 66th and 67th):
+**25 are `surface=argv`,
 9 are `surface=argv+session`,
 34 are `surface=session`**. The removed `eve tui` was a separate top-level
 dispatch, not a registry entry, so it does not change the gated count.
-The 24 argv-only commands are `/plugin`, `/skills`, `/auth`,
-`/logout`, `/models`, `/chat`, `/cmd`, `/eval`, `/events`, `/exec`,
+The 25 argv-only commands are `/plugin`, `/skills`, `/auth`,
+`/logout`, `/default`, `/models`, `/chat`, `/cmd`, `/eval`, `/events`, `/exec`,
 `/fleet`, `/goals`, `/list`, `/queue`, `/replay`, `/run`, `/steer`, `/completion`,
 `/version`, `/web`, `/worker`, `/worktree`, `/answer` and `/ui`.
 

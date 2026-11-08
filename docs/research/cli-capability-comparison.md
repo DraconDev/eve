@@ -17,7 +17,7 @@ competitor was installed or run.
 - **Eve** — the shipped binary in this tree and the code behind it.
   The active key set was read from the line editor in
   `crates/eve-cli/src/plain.rs`; the command set is the registry in
-  `crates/eve-cli/src/command_registry.rs` (sixty-seven commands in seven
+  `crates/eve-cli/src/command_registry.rs` (sixty-eight commands in seven
   groups, counted on 2026-11-03). The separately dispatched `eve tui`
   was not a registry entry, so its retirement does not change this
   registry count. The

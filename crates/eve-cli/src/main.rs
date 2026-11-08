@@ -686,7 +686,7 @@ fn run_worker(args: &[String]) {
     if let Some(name) = worktree {
         worktree::enter(&name);
     }
-    let live = discover_live(None).unwrap_or_else(|error| {
+    let live = discover_live(Some(root)).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(1);
     });
@@ -2242,27 +2242,37 @@ fn replay(dir: &Path, session: &str) {
 
 /// Selects exactly one ready provider without silently choosing an
 /// arbitrary credential. An empty discovery is the intentional local
-/// echo mode; multiple ready providers are ambiguous, and any named
-/// failure alongside a ready provider is surfaced rather than hidden.
+/// echo mode. The operator's saved choice (`/model save`) always
+/// wins — with one ready provider it is the model that gets used,
+/// with several it breaks the tie. When it does not match, several
+/// ready providers are ambiguous, and any named failure alongside
+/// a ready provider is surfaced rather than hidden.
 fn select_live_provider(
     mut ready: Vec<session::LiveProvider>,
     failures: &[String],
     preferred: Option<(&str, &str)>,
 ) -> Result<Option<session::LiveProvider>, String> {
-    if ready.len() > 1 {
-        // The operator's saved choice (`/model save`) breaks the
-        // tie — a big credential list must not be a dead end, and
-        // no other CLI refuses to start for having two keys.
-        if let Some((index, model)) = preferred.and_then(|(name, model)| {
-            ready
-                .iter()
-                .position(|entry| entry.name == name)
-                .map(|index| (index, model))
-        }) {
-            let mut chosen = ready.remove(index);
-            chosen.model = model.to_string();
-            return Ok(Some(chosen));
+    // The saved default applies at any provider count: reporting
+    // "default saved" while running the first catalog model
+    // anyway is the bug this branch order exists to avoid.
+    if let Some((index, model)) = preferred.and_then(|(name, model)| {
+        ready
+            .iter()
+            .position(|entry| entry.name == name)
+            .map(|index| (index, model))
+    }) {
+        let mut chosen = ready.remove(index);
+        chosen.model = model.to_string();
+        if !failures.is_empty() {
+            return Err(format!(
+                "live provider configuration is partially unavailable; chosen provider: {}; failed provider(s): {}; fix or remove the failed configuration before starting",
+                chosen.name,
+                failures.join("; ")
+            ));
         }
+        return Ok(Some(chosen));
+    }
+    if ready.len() > 1 {
         ready.sort_by(|left, right| left.name.cmp(&right.name));
         let names = ready
             .iter()
@@ -2452,7 +2462,7 @@ fn run_exec(root: &Path, level: session::SandboxLevel, prompt: &str) {
         eprintln!("cannot create session root {}: {error}", root.display());
         std::process::exit(1);
     });
-    let live = discover_live(None).unwrap_or_else(|error| {
+    let live = discover_live(Some(root)).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(1);
     });
@@ -4111,6 +4121,36 @@ mod registry_tests {
             "the first report stands"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_saved_default_applies_with_exactly_one_ready_provider() {
+        let selected = select_live_provider(
+            vec![fake_live("zeta")],
+            &[],
+            Some(("zeta", "mz")),
+        )
+        .expect("a resolvable default selects");
+        let selected = selected.expect("a selection is made");
+        assert_eq!(selected.name, "zeta", "the single ready provider is used");
+        assert_eq!(
+            selected.model, "mz",
+            "the saved model replaces the first catalog model"
+        );
+    }
+
+    #[test]
+    fn a_saved_default_match_does_not_hide_broken_providers() {
+        let error = match select_live_provider(
+            vec![fake_live("zeta"), fake_live("alpha")],
+            &["broken: bad key".to_string()],
+            Some(("zeta", "mz")),
+        ) {
+            Ok(_) => panic!("a broken credential must not be silently skipped"),
+            Err(error) => error,
+        };
+        assert!(error.contains("partially unavailable"), "{error}");
+        assert!(error.contains("broken: bad key"), "{error}");
     }
 
     #[test]
