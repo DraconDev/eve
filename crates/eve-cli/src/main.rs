@@ -2239,8 +2239,22 @@ fn replay(dir: &Path, session: &str) {
 fn select_live_provider(
     mut ready: Vec<session::LiveProvider>,
     failures: &[String],
+    preferred: Option<(&str, &str)>,
 ) -> Result<Option<session::LiveProvider>, String> {
     if ready.len() > 1 {
+        // The operator's saved choice (`/model save`) breaks the
+        // tie — a big credential list must not be a dead end, and
+        // no other CLI refuses to start for having two keys.
+        if let Some((index, model)) = preferred.and_then(|(name, model)| {
+            ready
+                .iter()
+                .position(|entry| entry.name == name)
+                .map(|index| (index, model))
+        }) {
+            let mut chosen = ready.remove(index);
+            chosen.model = model.to_string();
+            return Ok(Some(chosen));
+        }
         ready.sort_by(|left, right| left.name.cmp(&right.name));
         let names = ready
             .iter()
@@ -2248,7 +2262,7 @@ fn select_live_provider(
             .collect::<Vec<_>>()
             .join(", ");
         return Err(format!(
-            "live provider selection is ambiguous: {names}; configure exactly one provider before starting"
+            "live provider selection is ambiguous: {names}; configure exactly one provider as the session default (`/model save` in a running session, or `eve logout <provider>` to remove one)"
         ));
     }
     if let Some(provider) = ready.pop() {
@@ -2354,7 +2368,14 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
             source: session::LiveSource::Http(adapter),
         });
     }
-    select_live_provider(ready, &failures)
+    let remembered = remember_root.and_then(session::recall_model);
+    select_live_provider(
+        ready,
+        &failures,
+        remembered
+            .as_ref()
+            .map(|(name, model)| (name.as_str(), model.as_str())),
+    )
 }
 
 /// Non-interactive single turn for CI: opens the session, applies
@@ -3902,18 +3923,51 @@ mod registry_tests {
 
     #[test]
     fn multiple_ready_live_providers_fail_actionably() {
-        let error = match select_live_provider(vec![fake_live("zeta"), fake_live("alpha")], &[]) {
-            Ok(_) => panic!("ambiguous selection must not fall back to echo"),
+        let error =
+            match select_live_provider(vec![fake_live("zeta"), fake_live("alpha")], &[], None) {
+                Ok(_) => panic!("ambiguous selection must not fall back to echo"),
+                Err(error) => error,
+            };
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("alpha, zeta"), "{error}");
+        assert!(error.contains("/model save"), "{error}");
+    }
+
+    /// The tiebreak every other CLI offers the operator: a saved
+    /// selection wins over an ambiguous ready set, and the
+    /// remembered model comes with it. A default naming a
+    /// provider that is not ready keeps the ambiguity error —
+    /// the startup gate must not resurrect a logged-out key.
+    #[test]
+    fn a_saved_default_breaks_ambiguity() {
+        let selected = select_live_provider(
+            vec![fake_live("zeta"), fake_live("alpha")],
+            &[],
+            Some(("zeta", "mz")),
+        )
+        .expect("a resolvable default selects");
+        let selected = selected.expect("a selection is made");
+        assert_eq!(selected.name, "zeta", "the saved provider wins");
+        assert_eq!(selected.model, "mz", "and so does the saved model");
+    }
+
+    #[test]
+    fn a_saved_default_naming_absent_provider_keeps_ambiguity() {
+        let error = match select_live_provider(
+            vec![fake_live("zeta"), fake_live("alpha")],
+            &[],
+            Some(("ghost", "mg")),
+        ) {
+            Ok(_) => panic!("a dead default must not look like a solution"),
             Err(error) => error,
         };
         assert!(error.contains("ambiguous"), "{error}");
         assert!(error.contains("alpha, zeta"), "{error}");
-        assert!(error.contains("exactly one"), "{error}");
     }
 
     #[test]
     fn no_ready_live_provider_keeps_local_echo() {
-        assert!(select_live_provider(Vec::new(), &[])
+        assert!(select_live_provider(Vec::new(), &[], None)
             .expect("empty discovery is intentional echo")
             .is_none());
     }
@@ -3976,6 +4030,7 @@ mod registry_tests {
         let error = match select_live_provider(
             vec![fake_live("ready")],
             &["stale: no cached model".to_string()],
+            None,
         ) {
             Ok(_) => panic!("partial configuration must be actionable"),
             Err(error) => error,
