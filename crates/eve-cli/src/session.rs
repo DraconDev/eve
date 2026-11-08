@@ -4450,6 +4450,11 @@ pub(crate) struct ChatSession {
     /// rollback tests. Production has no fault-injection state.
     restore_open_failures: usize,
     #[cfg(test)]
+    /// Number of deliberate catalog-reopen real-root open failures,
+    /// so the rollback/last-resort paths are reachable in a test.
+    /// Production has no fault-injection state.
+    catalog_open_failures: usize,
+    #[cfg(test)]
     /// Number of deliberate recovery-root materialization failures, so the
     /// last-resort park path is reachable in a test. Production has no
     /// fault-injection state.
@@ -4708,6 +4713,8 @@ impl ChatSession {
             call_cursor: 0,
             #[cfg(test)]
             restore_open_failures: 0,
+            #[cfg(test)]
+            catalog_open_failures: 0,
             #[cfg(test)]
             restore_fallback_failures: 0,
         };
@@ -6101,6 +6108,38 @@ impl ChatSession {
     /// The journal is never rewritten — only the approving catalog,
     /// the executor dispatch maps (shared, so clients survive), and
     /// the provider-facing tool schemas change.
+    /// One open of the live root for a catalog-change reopen,
+    /// with the same fault-injection hook the restore path uses.
+    fn catalog_reopen_open(
+        &mut self,
+        root: &std::path::Path,
+        session_id: &eve_core::SessionId,
+    ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
+        #[cfg(test)]
+        if root == self.root && self.catalog_open_failures > 0 {
+            self.catalog_open_failures -= 1;
+            return Err("injected catalog reopen open failure".to_string());
+        }
+        Self::open_loop_settled(
+            root,
+            session_id,
+            &self.queue,
+            &self.calls,
+            &self.call_rows,
+            &self.shell_limits,
+            &self.shell_output,
+            &self.last_failure,
+            &self.applied_edits,
+            &self.sandbox,
+            &self.hard_deny_tools,
+            &self.hooks,
+            Some(&self.project_dir),
+            &self.mcp,
+            &self.share,
+            &self.live_handle,
+        )
+    }
+
     fn reopen_loop_for_catalog_change(&mut self) -> Result<(), String> {
         let session_id = self.agent_loop.session_id().clone();
         let root = self.root.clone();
@@ -6143,25 +6182,7 @@ impl ChatSession {
         };
         let old_loop = std::mem::replace(&mut self.agent_loop, parked);
         drop(old_loop);
-        let fresh = Self::open_loop_settled(
-            &root,
-            &session_id,
-            &self.queue,
-            &self.calls,
-            &self.call_rows,
-            &self.shell_limits,
-            &self.shell_output,
-            &self.last_failure,
-            &self.applied_edits,
-            &self.sandbox,
-            &self.hard_deny_tools,
-            &self.hooks,
-            Some(&self.project_dir),
-            &self.mcp,
-            &self.share,
-            &self.live_handle,
-        );
-        let _ = std::fs::remove_dir_all(&park);
+        let fresh = self.catalog_reopen_open(&root, &session_id);
         match fresh {
             Ok(fresh) => {
                 self.agent_loop = fresh;
@@ -6174,9 +6195,42 @@ impl ChatSession {
                 // A fresh loop is built Allow, so the operator's rule
                 // is re-applied the way every other reopen does.
                 self.apply_policy_rule(rule);
+                let _ = std::fs::remove_dir_all(&park);
                 Ok(())
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                // Roll back exactly the way /restore does: try the
+                // live root once more. A transient failure (the root
+                // lock briefly held) recovers transparently. The
+                // park directory is removed only after the new loop
+                // holds the root — deleting it under the parked loop
+                // still installed would strand the session journaling
+                // into a removed directory.
+                let rollback = self.catalog_reopen_open(&root, &session_id);
+                match rollback {
+                    Ok(loop_) => {
+                        self.agent_loop = loop_;
+                        self.apply_policy_rule(rule);
+                        let _ = std::fs::remove_dir_all(&park);
+                        Err(error)
+                    }
+                    Err(rollback_reason) => {
+                        // The real root cannot be reopened. Keep
+                        // the parked loop AND its directory as the
+                        // live session, and let the configured root
+                        // follow the loop, so a later restart
+                        // targets the journal the session is still
+                        // writing — mirroring /restore's last-resort
+                        // rather than leaving the loop journaling
+                        // into a deleted temp dir.
+                        self.move_root(park.clone());
+                        Err(format!(
+                            "{error}; the session now journals at {} ({rollback_reason})",
+                            park.display()
+                        ))
+                    }
+                }
+            }
         }
     }
 
@@ -26015,11 +26069,17 @@ mod tests {
         let before = project_tag(&root);
         std::fs::create_dir_all(&root).expect("the pre-creation root now exists");
         let after = project_tag(&root);
-        assert_eq!(before, after, "a root that does not exist yet tags like the same root once created");
+        assert_eq!(
+            before, after,
+            "a root that does not exist yet tags like the same root once created"
+        );
         // End to end: a default saved before creation is found
         // after it.
         remember_model(&root, "zeta", "mz");
-        assert_eq!(recall_model(&root), Some(("zeta".to_string(), "mz".to_string())));
+        assert_eq!(
+            recall_model(&root),
+            Some(("zeta".to_string(), "mz".to_string()))
+        );
     }
 
     #[test]
@@ -33076,6 +33136,71 @@ mod tests {
         assert!(
             lines.iter().any(|line| line.contains("no active goal")),
             "the root still opens with no goal: {lines:?}"
+        );
+    }
+
+    /// A catalog-change reopen whose fresh open fails rolls back to
+    /// the live root: the session keeps its own root, its journal is
+    /// untouched, and a later turn still works. Regression for a
+    /// failure that used to strand the session on the parked loop
+    /// whose journal had just been deleted.
+    #[test]
+    fn a_failed_catalog_reopen_restores_the_live_root() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "before the failing reopen");
+        session.catalog_open_failures = 1;
+        let error = session
+            .reopen_loop_for_catalog_change()
+            .expect_err("the injected open failure surfaces");
+        assert!(
+            error.contains("injected catalog reopen open failure"),
+            "{error}"
+        );
+        assert_eq!(
+            session.root,
+            dir.as_path().to_path_buf(),
+            "the rollback keeps the live root"
+        );
+        type_line(&mut session, "after the rollback a turn works");
+        // The rollback loop journaled under the live root.
+        assert!(
+            dir.join("segments/seg-000001.evej").is_file(),
+            "the journal is under the root it names"
+        );
+    }
+
+    /// When the live root itself cannot be reopened after a catalog
+    /// change, the session keeps the parked loop as the last-resort
+    /// writable session and names its directory in the error — the
+    /// configured root follows the loop, mirroring /restore.
+    #[test]
+    fn a_failed_catalog_reopen_without_a_rollback_parks_the_session() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "before the failing reopen");
+        // One failure for the fresh open and one for the rollback open.
+        session.catalog_open_failures = 2;
+        let error = session
+            .reopen_loop_for_catalog_change()
+            .expect_err("both injected open failures surface");
+        assert!(
+            error.contains("injected catalog reopen open failure"),
+            "{error}"
+        );
+        assert_ne!(
+            session.root,
+            dir.as_path().to_path_buf(),
+            "the last-resort park took over"
+        );
+        assert!(
+            error.contains(&session.root.display().to_string()),
+            "the error names where the session journals now: {error}"
+        );
+        type_line(&mut session, "after the park a turn works");
+        assert!(
+            session.root.join("segments/seg-000001.evej").is_file(),
+            "the park journal is under the park root"
         );
     }
 
