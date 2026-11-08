@@ -11877,7 +11877,12 @@ impl ChatSession {
     /// switches within the live provider; provider plus id switches
     /// providers too. Against a non-empty catalog the id must be
     /// listed; with no cached catalog any non-empty id is accepted
-    /// (marked unverified). A switch is session-only: it journals as
+    /// (marked unverified). A cached catalog that predates a new
+    /// model locks it out of the picker, so a miss below that can be
+    /// resolved against a reachable provider is refetched once
+    /// before refusing — a typo still fails against the fresh
+    /// list, a real new model succeeds. A switch is session-only:
+    /// it journals as
     /// its own turn — the next turn's usage record carries the new
     /// model id, which is the durable proof (see `/diff`, `eve usage`)
     /// — but it never rewrites the project default. `/model save`
@@ -11961,11 +11966,38 @@ impl ChatSession {
                 return;
             }
         } else if !cached.is_empty() && !cached.iter().any(|known| known == id) {
-            self.view.show_error(&format!(
-                "/model {id} is not in the cached catalog for {provider} ({})",
-                cached.join(", ")
-            ));
-            return;
+            // A cached catalog predating a new model (the
+            // MiniMax M3.1-Flash gap) must not lock the model
+            // out for good: one fresh fetch before refusing.
+            // Only for HTTP-backed providers — a contributed
+            // plugin's declared catalog is authoritative and
+            // was checked above. A typo still fails, against the
+            // fresh list; a fetch failure leaves the cached
+            // refusal standing.
+            match Self::refetch_catalog(&provider) {
+                Some(ids) if ids.iter().any(|known| known == id) => {
+                    if let Err(error) = write_model_cache(&provider, &ids) {
+                        self.view.show_error(&format!(
+                            "models fetch succeeded for {provider} but cache write                              failed: {error} — check the key with `eve auth check                              {provider}` and disk space in `~/.config/eve`"
+                        ));
+                        return;
+                    }
+                }
+                Some(ids) => {
+                    self.view.show_error(&format!(
+                        "/model {id} is not in the catalog for {provider} ({})",
+                        ids.join(", ")
+                    ));
+                    return;
+                }
+                None => {
+                    self.view.show_error(&format!(
+                        "/model {id} is not in the cached catalog for {provider} ({})",
+                        cached.join(", ")
+                    ));
+                    return;
+                }
+            }
         }
         // Captured before the swap below: after it, `live.name` is the
         // target either way. A provider switch names both sides in the
@@ -12367,6 +12399,22 @@ impl ChatSession {
 
     /// A provider-picker row was chosen. Logged in: fetch its models
     /// into the cache and land in the model picker (the "fetch then
+    /// One fresh `GET /models` for a provider, returning the
+    /// cached-free ids. `None` when there is no HTTP adapter
+    /// (local/contributed) or the fetch failed: the caller then
+    /// falls back to the cached-catalog refusal without changing
+    /// what it says.
+    fn refetch_catalog(provider: &str) -> Option<Vec<String>> {
+        let adapter = Self::adapter_for(provider).ok()?;
+        let models = adapter.list_models().ok()?;
+        Some(
+            models
+                .into_iter()
+                .map(|model| model.id)
+                .collect::<Vec<String>>(),
+        )
+    }
+
     /// pick" half). Not logged in: print the exact login command and
     /// remember the choice, so the next picker open closes the loop.
     /// The key itself is never asked for here — stdin secret entry
@@ -26383,6 +26431,41 @@ mod tests {
             journaled.contains("switched model m1 -> m2")
                 && journaled.contains("switched model m2 -> m1"),
             "both session moves journaled: {journaled:?}"
+        );
+    }
+
+    /// A cache miss that cannot be resolved against a reachable
+    /// provider keeps the cached-catalog refusal: the refetch
+    /// attempt is best-effort, and an unreachable or
+    /// credential-less provider must not turn a miss into a
+    /// different failure (or, worse, silence). In test worlds
+    /// the loopback mock builds no HTTP adapter at all, so the
+    /// cached list is what the refusal names.
+    #[test]
+    fn a_cache_miss_refuses_with_the_cached_list_when_no_fetch_is_possible() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1"]}"#)
+            .expect("catalog writes");
+        let mut chat = session(&dir, Some(mock_live("m1")));
+
+        type_line(&mut chat, "/model mock without-such-model");
+        assert!(
+            system_lines(&chat)
+                .iter()
+                .any(|line| line.contains("not in the cached catalog for mock (m1)")),
+            "the cached refusal names what was cached: {:?}",
+            system_lines(&chat)
+        );
+        assert_eq!(
+            chat.live.as_ref().map(|live| live.model.as_str()),
+            Some("m1"),
+            "the failed switch never moved the live pair"
         );
     }
 

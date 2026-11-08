@@ -2645,3 +2645,83 @@ fn image_gen_refuses_unknown_models_and_shapes() {
         "non-OpenAI shape refused"
     );
 }
+
+/// An OpenAI-shape content stream that carries reasoning as an
+/// inline `<think>` span (MiniMax M-series) must not reach the
+/// turn assembler as text: the reasoning is not answer text, and
+/// the tags are not prose. The spans are stripped across chunk
+/// boundaries, including a tag that itself may straddle two lines.
+#[test]
+fn openai_shape_content_strips_inline_think_spans_when_composed() {
+    use eve_provider::SseStreamState;
+
+    let shape = shape_for_provider("minimax");
+    let mut state = SseStreamState::default();
+    let mut seen = String::new();
+    let lines = [
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"<think>We need \"},\"finish_reason\":null}]}".as_slice(),
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"to respond greetingly</thi\"},\"finish_reason\":null}]}".as_slice(),
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"nk>\"},\"finish_reason\":null}]}".as_slice(),
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi! How can I \"},\"finish_reason\":null}]}".as_slice(),
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"help?\"},\"finish_reason\":\"stop\"}]}".as_slice(),
+        b"data: [DONE]".as_slice(),
+    ];
+    for line in lines {
+        for chunk in shape.line_chunks(&mut state, line).expect("line parses") {
+            if let Chunk::Text(text) = chunk {
+                seen.push_str(&text);
+            }
+        }
+    }
+    assert_eq!(seen, "Hi! How can I help?");
+}
+
+/// A think open tag split across two chunks (`<thi` then `nk>`)
+/// is still detected, and the bytes before it flush verbatim.
+/// Content that merely begins with `<` and never forms a tag
+/// keeps its characters (the held-back tail flushes on finish,
+/// never disappears).
+#[test]
+fn openai_shape_think_filter_holds_back_split_tags_and_flushes_tail() {
+    use eve_provider::SseStreamState;
+
+    let shape = shape_for_provider("openai");
+    let mut state = SseStreamState::default();
+    let mut seen = String::new();
+    let lines = [
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"a <\"},\"finish_reason\":null}]}".as_slice(),
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"b <thi\"},\"finish_reason\":null}]}".as_slice(),
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"nk>internal</think>answer\"},\"finish_reason\":\"stop\"}]}".as_slice(),
+    ];
+    for line in lines {
+        for chunk in shape.line_chunks(&mut state, line).expect("line parses") {
+            if let Chunk::Text(text) = chunk {
+                seen.push_str(&text);
+            }
+        }
+    }
+    assert_eq!(
+        seen, "a <b answer",
+        "the split `<think>` still opens (its `</think>`-less payload \
+         is dropped), the `<` before it is literal text, and the tail \
+         before the finish is the answer's own characters"
+    );
+    // A literal trailing partial tag flushes as text on finish:
+    // it was never a span, so it is answer text, not reasoning.
+    let mut state = SseStreamState::default();
+    let mut seen = String::new();
+    let lines = [
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"left a <\"},\"finish_reason\":null}]}"
+            .as_slice(),
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"length\"}]}"
+            .as_slice(),
+    ];
+    for line in lines {
+        for chunk in shape.line_chunks(&mut state, line).expect("line parses") {
+            if let Chunk::Text(text) = chunk {
+                seen.push_str(&text);
+            }
+        }
+    }
+    assert_eq!(seen, "left a <", "the held `<` emits on finish");
+}

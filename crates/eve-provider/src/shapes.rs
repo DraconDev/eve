@@ -216,6 +216,14 @@ pub struct SseStreamState {
     /// INCREMENT keeps the accumulator correct for both a single delta
     /// and a stream of them.
     anthropic_output_seen: u64,
+    /// Whether the OpenAI-shape content stream is inside an
+    /// inline `<think>` reasoning span (MiniMax M-series streams
+    /// reasoning that way, inside `delta.content`), after which
+    /// think spans are dropped before they reach the transcript.
+    openai_in_think: bool,
+    /// Trailing bytes held back because they might be the start
+    /// of a `<think>`/`</think>` tag split across two chunks.
+    openai_think_tail: String,
 }
 
 impl ApiShape {
@@ -417,7 +425,7 @@ impl ApiShape {
         line: &[u8],
     ) -> Result<Vec<Chunk>, ProviderError> {
         match self {
-            ApiShape::OpenAi => openai_chunks(line),
+            ApiShape::OpenAi => openai_chunks(state, line),
             ApiShape::Anthropic => {
                 if state.last_event != "message_start"
                     && state.last_event != "content_block_start"
@@ -1424,7 +1432,15 @@ fn openai_body(model: &str, request: &ChatRequest) -> Result<String, ProviderErr
 
 /// OpenAI `data:` line → chunks (delta content, tool deltas,
 /// finish reasons, usage). Shared with the adapter's old path.
-fn openai_chunks(line: &[u8]) -> Result<Vec<Chunk>, ProviderError> {
+///
+/// Content deltas carry one hazard the other shapes do not: some
+/// reasoning models (MiniMax M-series) stream their chain of
+/// thought as inline `<think>...</think>` text inside
+/// `delta.content` rather than as a separate reasoning channel.
+/// That is reasoning, not answer text, and Eve drops it —
+/// statefully, since a tag can straddle two `data:` lines (see
+/// [`SseStreamState::openai_in_think`]).
+fn openai_chunks(state: &mut SseStreamState, line: &[u8]) -> Result<Vec<Chunk>, ProviderError> {
     if line.is_empty() || line[0] == b':' {
         return Ok(Vec::new());
     }
@@ -1447,8 +1463,9 @@ fn openai_chunks(line: &[u8]) -> Result<Vec<Chunk>, ProviderError> {
     if let Some(choice) = value.get("choices").and_then(|c| c.nth(0)) {
         if let Some(delta) = choice.get("delta") {
             if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
-                if !content.is_empty() {
-                    chunks.push(Chunk::Text(content.to_string()));
+                let visible = strip_openai_think(state, content);
+                if !visible.is_empty() {
+                    chunks.push(Chunk::Text(visible));
                 }
             }
             if let Some(raw_calls) = delta.get("tool_calls") {
@@ -1552,6 +1569,14 @@ fn openai_chunks(line: &[u8]) -> Result<Vec<Chunk>, ProviderError> {
                         cache_write_tokens: 0,
                     })
                 });
+                // A finish can end the stream with held-back
+                // bytes that only looked like a split tag; the
+                // text tail flushes before the finish (a held
+                // partial think span does not — it is reasoning
+                // that never closed).
+                if let Some(tail) = flush_openai_think(state) {
+                    chunks.push(Chunk::Text(tail));
+                }
                 chunks.push(Chunk::Finish(match reason {
                     "stop" => FinishReason::Stop,
                     "length" => FinishReason::Length,
@@ -1589,6 +1614,74 @@ fn openai_chunks(line: &[u8]) -> Result<Vec<Chunk>, ProviderError> {
         }
     }
     Ok(chunks)
+}
+
+/// The longest suffix of `text` that is a proper prefix of
+/// `tag` — so a tag split across two chunks is held back and
+/// never emitted as half a tag. `tag` is ASCII, so every hold
+/// boundary is a char boundary.
+fn partial_tag_suffix_len(text: &str, tag: &str) -> usize {
+    let mut best = 0;
+    for len in 1..tag.len() {
+        if text.ends_with(&tag[..len]) && len > best {
+            best = len;
+        }
+    }
+    best
+}
+
+/// Pulls the visible answer text out of one OpenAI-shape content
+/// fragment, dropping `<think>...</think>` spans. The state
+/// carries the span across fragment boundaries, so a `<think>`
+/// or `</think>` split at any byte is filtered rather than
+/// mangled, and a split closer emits exactly the tail text that
+/// follows it.
+fn strip_openai_think(state: &mut SseStreamState, content: &str) -> String {
+    let mut buf = std::mem::take(&mut state.openai_think_tail);
+    buf.push_str(content);
+    let mut out = String::new();
+    let mut rest = buf.as_str();
+    loop {
+        if state.openai_in_think {
+            match rest.find("</think>") {
+                Some(pos) => {
+                    rest = &rest[pos + "</think>".len()..];
+                    state.openai_in_think = false;
+                }
+                None => {
+                    let keep = partial_tag_suffix_len(rest, "</think>");
+                    state.openai_think_tail = rest[rest.len() - keep..].to_string();
+                    return out;
+                }
+            }
+        } else {
+            match rest.find("<think>") {
+                Some(pos) => {
+                    out.push_str(&rest[..pos]);
+                    rest = &rest[pos + "<think>".len()..];
+                    state.openai_in_think = true;
+                }
+                None => {
+                    let keep = partial_tag_suffix_len(rest, "<think>");
+                    out.push_str(&rest[..rest.len() - keep]);
+                    state.openai_think_tail = rest[rest.len() - keep..].to_string();
+                    return out;
+                }
+            }
+        }
+    }
+}
+
+/// The held-back tail for a `Finish`: literal text that only
+/// resembled a split tag. Bytes held while inside a think span
+/// are reasoning and are dropped, never flushed as answer text.
+fn flush_openai_think(state: &mut SseStreamState) -> Option<String> {
+    let tail = std::mem::take(&mut state.openai_think_tail);
+    if state.openai_in_think || tail.is_empty() {
+        None
+    } else {
+        Some(tail)
+    }
 }
 
 /// SSE field value for `name:` lines (`event: message_stop` →
