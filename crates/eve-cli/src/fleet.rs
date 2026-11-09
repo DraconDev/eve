@@ -322,6 +322,7 @@ fn outcome_word(outcome: &Option<RunOutcome>) -> &'static str {
         Some(RunOutcome::Cancelled) => "Cancelled",
         Some(RunOutcome::TurnLimit) => "TurnLimit",
         Some(RunOutcome::QuotaExhausted) => "QuotaExhausted",
+        Some(RunOutcome::Failed) => "Failed",
     }
 }
 
@@ -332,6 +333,7 @@ fn parse_outcome(word: &str) -> Result<Option<RunOutcome>, String> {
         "Cancelled" => Ok(Some(RunOutcome::Cancelled)),
         "TurnLimit" => Ok(Some(RunOutcome::TurnLimit)),
         "QuotaExhausted" => Ok(Some(RunOutcome::QuotaExhausted)),
+        "Failed" => Ok(Some(RunOutcome::Failed)),
         other => Err(format!("fleet status: bad outcome {other:?}")),
     }
 }

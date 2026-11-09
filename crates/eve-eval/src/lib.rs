@@ -481,6 +481,7 @@ fn outcome_tag(outcome: Option<RunOutcome>) -> u8 {
         Some(RunOutcome::Cancelled) => 2,
         Some(RunOutcome::TurnLimit) => 3,
         Some(RunOutcome::QuotaExhausted) => 4,
+        Some(RunOutcome::Failed) => 5,
     }
 }
 

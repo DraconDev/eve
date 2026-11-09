@@ -2808,24 +2808,3 @@ fn header_framing_violations_are_protocol() {
         );
     }
 }
-
-/// A tool-call-only stream that closes without a finish marker is a
-/// marker-less finish, not truncation: the tool-call deltas are
-/// delivered content the turn can act on.
-#[test]
-fn a_tool_call_only_close_is_a_marker_less_finish() {
-    let sse = concat!(
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}}]},\"finish_reason\":null}]}\n\n",
-    );
-    let mock = serve(move |_, stream| {
-        stream.write_all(&sse_response(sse)).unwrap();
-        stream.flush().unwrap();
-    });
-    let adapter = shaped(&mock, "openai", "/v1");
-    let (_, outcome) = collect(&adapter, &request());
-    assert_eq!(
-        outcome,
-        Ok(FinishReason::Stop),
-        "a close after tool-call deltas is a finish, not truncation"
-    );
-}

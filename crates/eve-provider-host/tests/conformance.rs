@@ -361,7 +361,12 @@ fn transport_death_ends_turn_unknown() {
             .expect("registered");
     assert_eq!(provider.poll(0), ProviderEvent::TextChunk(b"a".to_vec()));
     assert_eq!(provider.poll(0), ProviderEvent::TextChunk(b"b".to_vec()));
-    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    // The transport death is a failed turn — never a `TurnEnd` the
+    // loop would journal `Completed`.
+    assert!(matches!(
+        provider.poll(0),
+        ProviderEvent::TurnFailed(ref reason) if reason.contains("ExitedDuringCall")
+    ));
     assert_eq!(provider.turn_outcome(), TurnOutcome::Unknown);
     let error = provider.take_error().expect("death latches");
     match error {
@@ -390,7 +395,10 @@ fn exhaustion_without_finish_is_unknown() {
     assert_eq!(provider.poll(0), ProviderEvent::TextChunk(b"only".to_vec()));
     // The idle budget (50) burns with no sleeps: scripted idles
     // answer instantly, then the liveness bound fires.
-    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    assert_eq!(
+        provider.poll(0),
+        ProviderEvent::TurnFailed("provider stalled on idle".to_string())
+    );
     assert_eq!(provider.turn_outcome(), TurnOutcome::Unknown);
     assert_eq!(provider.take_error(), Some(DriverError::Stalled));
     supervisor.shutdown_all();
@@ -420,7 +428,10 @@ fn idle_wall_budget_stalls_before_the_count_budget() {
     )
     .expect("registered");
     assert_eq!(provider.poll(0), ProviderEvent::TextChunk(b"only".to_vec()));
-    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    assert_eq!(
+        provider.poll(0),
+        ProviderEvent::TurnFailed("provider stalled on idle".to_string())
+    );
     assert_eq!(provider.turn_outcome(), TurnOutcome::Unknown);
     assert_eq!(provider.take_error(), Some(DriverError::Stalled));
     supervisor.shutdown_all();
@@ -600,7 +611,10 @@ fn oversize_event_refuses_without_phantom_finish() {
     let mut provider =
         SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
             .expect("registered");
-    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    assert!(matches!(
+        provider.poll(0),
+        ProviderEvent::TurnFailed(ref reason) if reason.contains("CallOutputLimit")
+    ));
     assert_eq!(provider.turn_outcome(), TurnOutcome::Unknown);
     let error = provider.take_error().expect("budget latches");
     match error {
@@ -785,8 +799,12 @@ fn second_turn_failure_reports_unknown() {
     assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
     assert_eq!(provider.turn_outcome(), TurnOutcome::Complete);
     // The next poll starts a new turn (outcome resets), then the
-    // plugin dies mid-turn: Unknown with a latched error.
-    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    // plugin dies mid-turn: Unknown with a latched error, read as
+    // a failed turn, never a completed one.
+    assert!(matches!(
+        provider.poll(0),
+        ProviderEvent::TurnFailed(ref reason) if reason.contains("ExitedDuringCall")
+    ));
     assert_eq!(provider.turn_outcome(), TurnOutcome::Unknown);
     assert!(provider.take_error().is_some());
     // The last seen finish is still the first turn's.
@@ -796,15 +814,14 @@ fn second_turn_failure_reports_unknown() {
 }
 
 #[test]
-fn provider_death_through_loop_journals_completed_until_turn_limit() {
-    // Known v0 limitation, pinned: the `Provider` trait has no
-    // error signal, so a driver-failure `TurnEnd` is
-    // indistinguishable from a clean one at the loop layer. The
-    // failed turns journal as `Completed` and the drained
-    // `TurnEnd`s repeat until `TurnLimit`. Hosts MUST consult
-    // the driver's `turn_outcome()`/`take_error()` side-channel;
-    // the journal alone cannot tell a failed provider turn from
-    // a clean one.
+fn provider_death_through_loop_journals_failed_and_stops() {
+    // A provider death is journaled as a `Failed` turn and ends
+    // the run — honest at the loop layer without consulting the
+    // driver's `take_error()` side-channel. Before the error
+    // channel, a driver-failure `TurnEnd` was indistinguishable
+    // from a clean one, so the failed turns journaled as
+    // `Completed` and the drained `TurnEnd`s repeated until
+    // `TurnLimit`.
     let plug_dir = scratch("loop-death-plug");
     let script = vec![text_line("x")];
     let (mut supervisor, registry, _plugin) = launch(
@@ -854,10 +871,17 @@ fn provider_death_through_loop_journals_completed_until_turn_limit() {
     )
     .expect("loop opens");
     let report = agent_loop.run(0).expect("run completes");
-    // Bounded but misleading: three journaled turns, all marked
-    // completed, ending at the turn limit — never Completed.
-    assert_eq!(report.outcome, Some(eve_loop::RunOutcome::TurnLimit));
-    assert_eq!(report.turns_completed, 3);
+    // The failure ends the run immediately: one journaled `Failed`
+    // turn, never the old completed-turn churn to the turn limit.
+    assert_eq!(report.outcome, Some(eve_loop::RunOutcome::Failed));
+    assert_eq!(report.turns_completed, 1);
+    let mut markers = agent_loop.turn_markers().expect("markers replay");
+    assert_eq!(markers.len(), 1, "markers: {markers:?}");
+    assert_eq!(
+        markers.remove(0).outcome,
+        eve_loop::TurnOutcome::Failed,
+        "the failed turn journals `failed`, not `completed`"
+    );
     supervisor.shutdown_all();
 }
 

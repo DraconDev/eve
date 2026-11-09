@@ -225,6 +225,12 @@ pub enum ProviderEvent {
         args: Vec<u8>,
     },
     TurnEnd,
+    /// The provider's stream failed with this detail (already
+    /// token-cleaned by the provider): the loop journals the turn
+    /// `Failed` and ends the run, instead of journaling it
+    /// `Completed` and keeping ending empty turns until
+    /// `max_turns`.
+    TurnFailed(String),
     RunEnd,
     /// One provider call's billed usage. Journaled as an
     /// `EventKind::Usage` frame; marks the turn dirty so a
@@ -687,6 +693,10 @@ pub enum RunOutcome {
     /// An admission refused `QuotaExceeded`: no new turns, the
     /// refused call journaled nothing.
     QuotaExhausted,
+    /// The provider's own stream failed: the run ended on a driver
+    /// failure, and the failing turn is journaled `Failed`, not
+    /// `Completed`.
+    Failed,
 }
 
 /// Loop-observed counts: journaled facts plus approval-log denials.
@@ -720,6 +730,13 @@ pub enum TurnOutcome {
     OutputBound,
     Cancelled,
     QuotaHalted,
+    /// The provider's own stream failed: the turn ended on a driver
+    /// failure (transport death, plugin error, or stall), not on a
+    /// clean completion. Journaling this as `Completed` used to put
+    /// empty, dishonestly-marked turns in the journal until
+    /// `max_turns`, because the loop-facing provider contract had
+    /// no error channel.
+    Failed,
 }
 
 impl TurnOutcome {
@@ -730,6 +747,7 @@ impl TurnOutcome {
             Self::OutputBound => "output-bound",
             Self::Cancelled => "cancelled",
             Self::QuotaHalted => "quota-halted",
+            Self::Failed => "failed",
         }
     }
 
@@ -740,6 +758,7 @@ impl TurnOutcome {
             "output-bound" => Some(Self::OutputBound),
             "cancelled" => Some(Self::Cancelled),
             "quota-halted" => Some(Self::QuotaHalted),
+            "failed" => Some(Self::Failed),
             _ => None,
         }
     }
@@ -1325,10 +1344,14 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             Err(failure) => {
                 // A failed summary call journals its billed usage, if
                 // the provider reported any, and never its coverage:
-                // the spend happened, the summary did not.
+                // the spend happened, the summary did not. A usage
+                // write failure is the failure: the pass reports
+                // failed, exactly like the success path.
                 if let Some(usage) = failure.usage {
                     let payload = usage.encode().into_bytes();
-                    let _ = self.append_frame(EventKind::Usage, None, payload);
+                    if self.append_frame(EventKind::Usage, None, payload).is_err() {
+                        return Ok(CompactReport { done: 0, failed: 1 });
+                    }
                 }
                 return Ok(CompactReport { done: 0, failed: 1 });
             }
@@ -1608,6 +1631,17 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
                         return Ok(report);
                     }
                 }
+                ProviderEvent::TurnFailed(_reason) => {
+                    // The provider's own stream failed: the turn is
+                    // failed, not completed, and the run ends here.
+                    // The loop has no other failure channel, so this
+                    // event is what a driver yields instead of a
+                    // fake `TurnEnd` that would be journaled as a
+                    // completed (then again and again: empty) turn.
+                    self.end_turn(TurnOutcome::Failed, &mut report)?;
+                    report.outcome = Some(RunOutcome::Failed);
+                    return Ok(report);
+                }
                 ProviderEvent::Usage(record) => {
                     let payload = record.encode().into_bytes();
                     self.append_frame(EventKind::Usage, None, payload)?;
@@ -1702,6 +1736,41 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         // one malformed id. The call settles failed and the turn
         // continues to its own terminal.
         let Some(call_id) = CallId::new(id).ok() else {
+            // A call that failed to be keyed still leaves a durable
+            // record: the run fact names the raw id and the tool
+            // even though no call frame can be keyed to it. An
+            // unrecorded failure was a run report with a count but
+            // no journal resolution.
+            let fact = RunFact::Call {
+                call: id.to_string(),
+                tool: name.to_string(),
+                subject: String::new(),
+                arguments: String::from_utf8_lossy(args).into_owned(),
+                status: "failed".to_string(),
+                took_ms: 0,
+                reason: "malformed call id".to_string(),
+            };
+            let payload = fact
+                .encode()
+                .map_err(|_reason| DispatchHalt::Writer(WriterError::InvalidMetadata))?;
+            let mut tagged = RUN_FACT_SCHEMA.as_bytes().to_vec();
+            tagged.push(b'\n');
+            tagged.extend_from_slice(payload.as_bytes());
+            let sequence = self.peek_sequence().map_err(DispatchHalt::Writer)?;
+            let event = EventEnvelope {
+                session: self.session.clone(),
+                branch: self.branch.clone(),
+                sequence,
+                parent: self.parent,
+                kind: EventKind::Custom,
+                call: None,
+                plugin: Some(PluginId::new(LOOP_PLUGIN).expect("loop plugin id is valid")),
+                schema: SchemaVersion::V0,
+                payload: tagged,
+            };
+            let raw = encode_envelope(&event).into_bytes();
+            self.writer.append(&raw).map_err(DispatchHalt::Writer)?;
+            self.sync_parent();
             return Ok(SettledAs::Failed);
         };
         if self.gate.check(name, args).is_err() {

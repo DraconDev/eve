@@ -213,6 +213,15 @@ impl TurnSource for PluginProvider {
                     }));
                     index += 1;
                 }
+                Ok(Some(LoopEvent::TurnFailed(reason))) => {
+                    // A failed driver turn reached `poll_event` as an
+                    // event (the transport died and `fail()` produced it):
+                    // it is a failed turn, not a completed one.
+                    return Err(ProviderError::Protocol(format!(
+                        "{}: {reason}",
+                        self.name()
+                    )));
+                }
                 Ok(Some(LoopEvent::TurnEnd)) | Ok(Some(LoopEvent::RunEnd)) => {
                     let usage = driver.usage();
                     on_event(ProviderEvent::Chunk(Chunk::Usage(Usage {

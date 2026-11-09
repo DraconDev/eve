@@ -111,7 +111,14 @@ facts stay replayable; uncommitted tails follow the crash rule.
 
 `run()` returns a `RunReport { turns_completed, outcome,
 calls_settled, calls_failed, calls_unknown, calls_denied }` where
-`outcome` is `Completed | Cancelled | TurnLimit |
-QuotaExhausted`. Counts are loop-observed (journaled facts plus
+`outcome` is `Completed | Cancelled | TurnLimit | QuotaExhausted |
+Failed`. Counts are loop-observed (journaled facts plus
 approval-log denials); the journal remains the authority on what is
 durable.
+
+`Failed` is a provider-side failure: a driver that dies
+(transport, plugin error, stalled) ends its stream, and the loop
+journals that turn `failed` rather than `Completed` and ends the
+run as `Failed`. An in-process provider event is not silent text
+polling — `TurnFailed` is the failure the driver yields instead of
+the fake `TurnEnd` a failure used to be journaled as.

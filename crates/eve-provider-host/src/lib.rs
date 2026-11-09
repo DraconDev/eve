@@ -319,7 +319,7 @@ impl<'a> SubprocessProvider<'a> {
 
     fn fail(&mut self, error: DriverError) -> ProviderEvent {
         if self.error.is_none() {
-            self.error = Some(error);
+            self.error = Some(error.clone());
         }
         // Only the driver's own cancel() sets Cancelled; every
         // other terminal path without a finish is Unknown.
@@ -327,7 +327,12 @@ impl<'a> SubprocessProvider<'a> {
             self.outcome = TurnOutcome::Unknown;
         }
         self.finished = true;
-        ProviderEvent::TurnEnd
+        // The loop-facing contract has no error channel, so the
+        // failure rides `ProviderEvent::TurnFailed` and journals
+        // the turn (and run) `Failed` — never a fake `TurnEnd`
+        // that would be journaled `Completed`, turn after empty
+        // turn, until `max_turns`.
+        ProviderEvent::TurnFailed(error.to_string())
     }
 
     fn poll_once(&mut self, now_ms: u64) -> Result<PollStep, DriverError> {
@@ -407,8 +412,14 @@ enum PollStep {
 impl Provider for SubprocessProvider<'_> {
     fn poll(&mut self, _now_ms: u64) -> ProviderEvent {
         // Drained states never touch the plugin again: our own
-        // cancel, a seen `run_end`, or a latched failure.
+        // cancel, a seen `run_end`, or a latched failure. After a
+        // failure the answer stays the failure (never a fake
+        // `TurnEnd` journals as `Completed`); a cleanly drained
+        // stream still ends its turns the old way.
         if self.cancelled || self.finished {
+            if let Some(error) = &self.error {
+                return ProviderEvent::TurnFailed(error.to_string());
+            }
             return ProviderEvent::TurnEnd;
         }
         // A delivered finish with an open stream: this poll

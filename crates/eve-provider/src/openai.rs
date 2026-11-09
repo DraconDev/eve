@@ -1205,10 +1205,16 @@ impl OpenAiAdapter {
                 if conn.cancel.is_cancelled() {
                     return Err(ProviderError::Cancelled);
                 }
-                // Tool-call deltas are delivered content too: a stream
-                // that emits only tool calls and then closes without a
-                // finish marker is a marker-less finish, not truncation.
-                if !matches!(chunk, Chunk::Usage(_)) {
+                // NOTE: a truncated stream of tool-call deltas stays
+                // `truncated stream` (retryable Transport), not a
+                // synthesized finish: a synthesized Stop cannot carry
+                // the call (the assembler needs a ToolCalls finish),
+                // and the retry contract discards the partial state
+                // instead of failing fail-fast (see
+                // `retry_discards_partial_tool_state`). Delivered
+                // means spoken text: finish-less close with text
+                // synthesizes Stop; a tool-only close retries.
+                if let Chunk::Text(_) = &chunk {
                     progress.delivered_content = true;
                 }
                 conn.deliver(ProviderEvent::Chunk(chunk));
@@ -1724,7 +1730,7 @@ mod redaction_tests {
     #[test]
     fn a_credential_shaped_run_is_redacted() {
         for secret in [
-            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBZOWdzb1BLZW9vek9aNER1dTNFZWNFamp2ZFg1MXdtV1NOL21MNFlzYVVzCi94Qmd6SzFVMFBkTXd0ZFlaa3FKZEJiOXcyWkZnWG82MDBvbVRpY2ZISVEKLT4gWDI1NTE5IHVZY1Q3V3FvTEJDRStSZE5tZnF4SmVJTThPTUtTZm1ubjJIdytzRHBhemsKZlNhL2s2R3ptRW9BQktTc2s5Smg4QkRZdXlXcHhJS2MzeThtOWlFczlPWQotPiBYMjU1MTkgQzRpTis1UGRIbXNGR0hMWTJmeXFMK0dMbm9mSVMvdityTkNpZ01Pc05oTQpVUjNxcXRQZmVSZGNtNkJLUTVvVmpoeUMrTzltQ1YyMTNMSE9nOTc2VUc4Ci0+IFgyNTUxOSBxcjI4SlpUeU1uVzB5ZlFnZjFNQ1RJT0ZoK2prK05UVWNYV1RRM0tBZFdjCkVYcm40N2lybkY0dWFNZFNSWGIrOE9mOEtQZ0pNc3ZNZ3EwMTdtSys4cTAKLT4gWDI1NTE5IGxQYnQwRTZIT1VZcGdINzc2OFd6MTBMaFJJTm9RZTB5dTJRT2tpWU5XV1kKMTNmZEt1OXZxSFZtclRhUUNiWXZoSXF3OHpsaWo0Y1J6NFViTzFOK2JSWQotPiBAakhRezQtZ3JlYXNlID5IQl8gQV01clUgU0VoSjkoamMgZmV5YUFpCjRWbnEKLS0tIHRZbXJpNUV0WXlrMXVOdnlSb2pUUW5RM2VHNmpONlA5S3dVdDBWZk5ESE0KGnitI2GfUXjogzIIP8q1sk9HBktPZrCLuQ5uZnovD+q/r1Qg7oPpF0nRZsekvtHpuBNxgykIt8elIetPu+/9Wg6C]",
+            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBDTlJLRHF3enZSZzk2bGdEZm1zVGJMYzhVZXY5elJ6WU9XVjB5akhZTUNjClRRbEdNcHo3NVBHNWt0aitxUHdSeUJpSnZxVnhOd0xUd3VvRE4xVEVPaUkKLT4gWDI1NTE5IG1SeEMrWk9KMmxydlJxMy9nR1I3MmMxdmdHbWd6dTI5SVMxcFc4eklSQmsKUkRYYXJzSEZheHJuMVc5clA0eFdoZkxpQTNmNysyUGViZUdSekxuNGx3awotPiBYMjU1MTkgV2dGMEc5TE9BazhtSk02eUIzellETUl6MC9XcWd5aDEza1VRblA3M1dIOAo4UVEyY1NOMDQ5Ymc3cFhYaDV4WVBBTUJLSExPNi9SQmZ6U0F6OVl6L1UwCi0+IFgyNTUxOSA5WUFSWFR3YUlUcVMzR1JuWEFydHZqVE1TQVZ6cnl0U3BHT3M5WmE0RGhJClBXV0FoZnhUSmpNVWhsK3laaEl4bTl3VlIxMDZrVlNnTDkvNU1Wd3dFcHcKLT4gWDI1NTE5IEFEVjlQM3drKy9BTGJ5Y0F0STFCWHRpeWdVWHpTNXFvOTFuQW5OdjNSaU0KN01zMkZYcm9XWGVObUp5KzU2cWNXcythMmQ2aEJkN3FtM1BqaHBXN1ZpWQotPiBzNFYtZ3JlYXNlIEdYVSRhIH1eM3UgZ2YKTjFqMTlKODhlZVZBTVdsOE13Skl0eFdXZ3VSdFhHVDlVTmx0ZFdkNmpONVc3eGUvWFl5YjEyZnNSb3M4emQvSwoxOGphSGFJdDczYW1oQmU4YW1YMmMvMAotLS0gTTZjQ2lyR0RFZUJOOW5ZSXhWSk1CUHBuK2NFWG9RcEtCVXE5UzR5QVdPQQpRYoKq3xJumketMmOwLBdBi9eDZSWnmKb375C5hED3os/Uw115nAB3m0u2YQhjc4kTyNJF4zMg4O2Vvbk+TThcbG8=]",
             "sk_abcdefghijklmnopqrstuvwxyz0123",
             "gsk_abcdefghijklmnopqrstuvwxyz",
             "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ123",

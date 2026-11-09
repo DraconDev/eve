@@ -10,7 +10,7 @@ use eve_core::segments::{AdmissionConfig, LockedSegmentWriter, SegmentConfig};
 use eve_core::writer::WriteMode;
 use eve_core::{EventKind, SessionId};
 use eve_loop::{
-    AgentLoop, ExecutorCtx, LoopConfig, Provider, ProviderEvent, RunOutcome, SessionPhase,
+    AgentLoop, ExecutorCtx, LoopConfig, Provider, ProviderEvent, RunFact, RunOutcome, SessionPhase,
     ToolError, ToolExecutor, TURN_MARKER_SCHEMA,
 };
 use eve_plugin_api::approval::{
@@ -484,6 +484,46 @@ fn a_malformed_provider_call_id_fails_one_call_and_the_turn_continues() {
     let report = loopy.run(0).expect("run completes");
     assert_eq!(report.outcome, Some(RunOutcome::Completed));
     assert_eq!((report.calls_failed, report.calls_settled), (1, 1));
+    drop(loopy);
+
+    // The malformed id cannot be a journal call key, but the failed
+    // call still leaves a durable record: a run fact naming the raw
+    // id, the tool, and the reason.
+    let mut writer = reopen(&set_dir, budget);
+    let records = replay_all(&mut writer);
+    let mut found_fact = false;
+    let mut found_settle = false;
+    for (_, kind, _call, payload) in &records {
+        if kind == "custom" && payload.starts_with(b"eve/run-fact-v0\n") {
+            let body = &payload[b"eve/run-fact-v0\n".len()..];
+            let fact =
+                RunFact::parse(std::str::from_utf8(body).expect("fact text")).expect("parses");
+            match fact {
+                RunFact::Call {
+                    call,
+                    tool,
+                    status,
+                    reason,
+                    ..
+                } => {
+                    if call.starts_with("xxx") && tool == "tool/read" {
+                        assert_eq!(status, "failed");
+                        assert_eq!(reason, "malformed call id");
+                        found_fact = true;
+                    }
+                }
+                RunFact::Approval { .. } => {}
+            }
+        }
+        if kind == "settled" {
+            found_settle = true;
+        }
+    }
+    assert!(
+        found_fact,
+        "the rejected call's fact reaches the journal: {records:?}"
+    );
+    assert!(found_settle, "the valid call still settles: {records:?}");
 }
 
 #[test]
