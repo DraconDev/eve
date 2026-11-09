@@ -765,7 +765,6 @@ impl Fanout {
                 context: entry.spec.context.clone(),
                 review_prompt: Vec::new(),
                 budget: self.config.budget,
-                depth: self.depth + 1,
             };
             let child_dir = self.child_journal_dir(&entry.child);
             let started = ensure_dir(&child_dir)
@@ -969,7 +968,11 @@ impl Fanout {
             self.branch.clone(),
             self.config.journal,
         )?;
-        Ok(HandoffCoordinator::new(parent, self.config.journal))
+        Ok(HandoffCoordinator::new(
+            parent,
+            self.config.journal,
+            self.depth,
+        ))
     }
 
     fn child_journal_dir(&self, child: &SessionId) -> PathBuf {

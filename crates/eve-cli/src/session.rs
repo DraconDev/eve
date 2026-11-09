@@ -33850,6 +33850,7 @@ mod tests {
         let mut coordinator = eve_subagents::HandoffCoordinator::new(
             parent_journal,
             eve_subagents::JournalConfig::default(),
+            depth.saturating_sub(1),
         );
         let child_session = eve_core::SessionId::new(child).expect("child id");
         // Production creates the child journal dir before `begin`
@@ -33866,7 +33867,6 @@ mod tests {
                     context: Vec::new(),
                     review_prompt: Vec::new(),
                     budget: eve_subagents::HandoffBudget::default(),
-                    depth,
                 },
             )
             .expect("begin stamps the child");

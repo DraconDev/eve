@@ -163,6 +163,10 @@ impl HandoffBudget {
 }
 
 /// Request written to the parent before a child is opened.
+///
+/// The request carries no depth: the coordinator stamps
+/// `parent_depth + 1` itself, because the caller's arithmetic is
+/// exactly what would restart nesting if it forgot the `+ 1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoffRequest {
     /// New durable identity for the child session.
@@ -177,9 +181,6 @@ pub struct HandoffRequest {
     pub review_prompt: Vec<u8>,
     /// Child/reviewer bounds.
     pub budget: HandoffBudget,
-    /// Nesting depth stamped on the spawn record (1 for a
-    /// session-run fan-out; refused past [`MAX_HANDOFF_DEPTH`]).
-    pub depth: u32,
 }
 
 impl HandoffRequest {
@@ -189,11 +190,6 @@ impl HandoffRequest {
         if &self.child_session == parent {
             return Err(HandoffError::Invalid(
                 "child must have a fresh session identity",
-            ));
-        }
-        if self.depth > MAX_HANDOFF_DEPTH {
-            return Err(HandoffError::Invalid(
-                "handoff depth exceeds the nesting cap",
             ));
         }
         self.budget.validate()?;
@@ -613,14 +609,25 @@ impl ChildTicket {
 pub struct HandoffCoordinator {
     parent: HandoffJournal,
     child_config: JournalConfig,
+    /// This session's own nesting depth (0 for a user session). The
+    /// coordinator stamps `parent_depth + 1` on every spawn itself:
+    /// the caller's arithmetic on this value is exactly what would
+    /// restart nesting if it forgot the `+ 1`.
+    parent_depth: u32,
 }
 
 impl HandoffCoordinator {
     /// Creates a coordinator around an already-open parent session.
-    pub fn new(parent: HandoffJournal, child_config: JournalConfig) -> Self {
+    ///
+    /// `parent_depth` is the parent session's own nesting depth —
+    /// 0 for a user session, or the stamp its own parent wrote into
+    /// its `ChildStarted` record. Every child this coordinator
+    /// begins is stamped `parent_depth + 1`.
+    pub fn new(parent: HandoffJournal, child_config: JournalConfig, parent_depth: u32) -> Self {
         Self {
             parent,
             child_config,
+            parent_depth,
         }
     }
 
@@ -643,12 +650,18 @@ impl HandoffCoordinator {
         request: HandoffRequest,
     ) -> Result<ChildTicket, HandoffError> {
         request.validate(self.parent.session())?;
+        let depth = self.parent_depth.saturating_add(1);
+        if depth > MAX_HANDOFF_DEPTH {
+            return Err(HandoffError::Invalid(
+                "handoff depth exceeds the nesting cap",
+            ));
+        }
         self.parent.append(&HandoffRecord::Spawned {
             child_session: request.child_session.clone(),
             task: request.task.clone(),
             context: request.context.clone(),
             budget: request.budget,
-            depth: request.depth,
+            depth,
         })?;
 
         let mut child = match HandoffJournal::open(
@@ -666,7 +679,7 @@ impl HandoffCoordinator {
         if let Err(error) = child.append(&HandoffRecord::ChildStarted {
             child_session: request.child_session.clone(),
             parent_session: self.parent.session().clone(),
-            depth: request.depth,
+            depth,
         }) {
             self.record_parent_failure(&request.child_session, FailureStage::Spawn, &error)?;
             return Err(error);
@@ -1287,7 +1300,6 @@ mod tests {
             context: b"only these facts".to_vec(),
             review_prompt: b"reject missing evidence".to_vec(),
             budget: HandoffBudget::default(),
-            depth: 1,
         }
     }
 
@@ -1346,7 +1358,7 @@ mod tests {
             JournalConfig::default(),
         )
         .unwrap();
-        HandoffCoordinator::new(parent, JournalConfig::default())
+        HandoffCoordinator::new(parent, JournalConfig::default(), 0)
     }
 
     #[test]
@@ -1964,14 +1976,16 @@ mod tests {
             }
             other => panic!("legacy record must decode, got {other:?}"),
         }
-        // Depth past the cap is refused at validation, before any
-        // journal write.
-        let mut over = request();
-        over.depth = MAX_HANDOFF_DEPTH + 1;
+        // A coordinator whose own depth is at the cap stamps past it
+        // and is refused at begin, before any journal write.
+        let over_root = temp("wire-depth-cap");
+        let mut over = coordinator(&over_root);
+        over.parent_depth = MAX_HANDOFF_DEPTH;
         assert!(matches!(
-            over.validate(&id("parent-1")),
+            over.begin(&over_root.join("over"), request()),
             Err(HandoffError::Invalid(_))
         ));
+        fs::remove_dir_all(over_root).unwrap();
     }
 
     /// A handoff fact this plugin wrote that cannot be read is
