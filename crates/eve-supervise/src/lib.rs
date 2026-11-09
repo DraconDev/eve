@@ -422,11 +422,12 @@ impl ChildControl {
         let Some(stdin) = self.stdin.as_ref() else {
             return false;
         };
-        // Fail fast when the writer is busy, like before: the
-        // bounded write below is for a free pipe that is full.
-        if stdin.try_lock().is_err() {
-            return false;
-        }
+        // Fail fast when the writer is busy, like before: `write_
+        // request_try` takes the lock on the writer thread with
+        // `try_lock`, so busy reads as an immediate `false` with no
+        // TOCTOU window between a separate busy check and the write
+        // request (a check-then-drop guard let two notifies both
+        // pass and contend on the same mutex).
         let frame = match Frame::new(
             FrameKind::Notification,
             Payload::Event {
@@ -442,7 +443,7 @@ impl ChildControl {
             Err(_) => return false,
         };
         matches!(
-            write_request(Some(stdin), line.into_bytes(), NOTIFY_DEADLINE),
+            write_request_try(Some(stdin), line.into_bytes(), NOTIFY_DEADLINE),
             RequestWrite::Complete(Ok(()))
         )
     }
@@ -1425,6 +1426,30 @@ fn write_request(
     bytes: Vec<u8>,
     deadline: Duration,
 ) -> RequestWrite {
+    write_request_with_lock(stdin, bytes, deadline, false)
+}
+
+/// Like [`write_request`], but fails fast instead of queueing: the
+/// writer thread takes the stdin lock with `try_lock` and reports
+/// `Err` when anything owns it at that instant. `try_notify`
+/// relies on this: a bounded wait behind the call path's own write
+/// would contradict its fire-and-forget contract, and a check-then-
+/// drop dance can only race (two notifies both pass, then contend
+/// on the same lock).
+fn write_request_try(
+    stdin: Option<&Arc<Mutex<ChildStdin>>>,
+    bytes: Vec<u8>,
+    deadline: Duration,
+) -> RequestWrite {
+    write_request_with_lock(stdin, bytes, deadline, true)
+}
+
+fn write_request_with_lock(
+    stdin: Option<&Arc<Mutex<ChildStdin>>>,
+    bytes: Vec<u8>,
+    deadline: Duration,
+    try_only: bool,
+) -> RequestWrite {
     let Some(stdin) = stdin else {
         return RequestWrite::Complete(Ok(()));
     };
@@ -1433,10 +1458,19 @@ fn write_request(
     let spawned = thread::Builder::new()
         .name("eve-request-writer".to_string())
         .spawn(move || {
-            let result = {
-                let mut guard = lock(&stdin);
+            let result = (|| {
+                let mut guard = if try_only {
+                    match stdin.try_lock() {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            return Err(std::io::Error::other("stdin lock is busy"));
+                        }
+                    }
+                } else {
+                    lock(&stdin)
+                };
                 guard.write_all(&bytes).and_then(|()| guard.flush())
-            };
+            })();
             let _ = tx.send(result);
         });
     if spawned.is_err() {

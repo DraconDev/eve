@@ -896,16 +896,21 @@ impl std::error::Error for ReadEnabledError {
     }
 }
 
-/// Fallback for the READ-ONLY call sites only (`list`, `status`,
-/// `enabled_runtime`): on a `ReadEnabledError`, log a one-line warning
+/// Fallback for the READ-ONLY call sites only (`list`, `status`):
+/// on a `ReadEnabledError`, log a one-line warning
 /// and return the empty set so those stay infallible. The set is the
 /// right answer for `status`-shaped questions that only ask "is *this*
 /// plugin enabled?" because the manifest is still the source of truth.
 ///
-/// It must NEVER feed a write. Every read-modify-write path uses the
-/// fallible `Installer::enabled_set` instead: writing back a
-/// fallback-suppressed empty set would erase every other plugin's
-/// enablement, turning an unreadable file into a store-wide unfence.
+/// It must NEVER feed a write, and never feed the session load
+/// either: `enabled_runtime` used to load the session's plugin set
+/// through this fallback, so an unreadable `enabled` file at startup
+/// silently launched with zero plugins. Every read-modify-write path
+/// — and every load — uses the fallible `Installer::enabled_set`
+/// instead: writing back a fallback-suppressed empty set would erase
+/// every other plugin's enablement, turning an unreadable file into
+/// a store-wide unfence, and an unloaded plugin set is its
+/// less-destructive cousin.
 fn read_enabled_set_or_warn(dir: &Path) -> BTreeSet<String> {
     read_enabled_set(dir).unwrap_or_else(|error| {
         eprintln!("warning: {error}");
@@ -1098,6 +1103,9 @@ impl PluginInspector {
 
     /// Verify and return enabled + explicitly allowlisted plugins in
     /// deterministic name order. This performs no spawn and no write.
+    /// The read is fallible: a session that loads through here must
+    /// never silently run with zero plugins because the enabled-set
+    /// file was unreadable. `list`/`status` keep the warn-fallback.
     pub fn enabled_runtime(
         &self,
         allow: &BTreeSet<String>,
@@ -1105,7 +1113,8 @@ impl PluginInspector {
         if allow.is_empty() {
             return Ok(Vec::new());
         }
-        let enabled = read_enabled_set_or_warn(&self.dir);
+        let enabled = read_enabled_set(&self.dir)
+            .map_err(|e| InstallError::Io(format!("read enabled: {e}")))?;
         let mut names: Vec<String> = enabled
             .into_iter()
             .filter(|name| allow.contains(name))
@@ -1268,7 +1277,18 @@ impl Installer {
             let is_crash_scratch = [".cargobuild-", ".preextract-", ".rollback-"]
                 .iter()
                 .any(|prefix| tag.starts_with(prefix));
-            if path.join(INTENT_NAME).is_file() || tag.starts_with(".gitfetch-") || is_crash_scratch
+            // And the install staging dirs themselves: `{name}.{pid}`
+            // (the `install_parsed` shape) left by a crash between the
+            // `create_dir` and the intent write carries no intent
+            // file to find — it leaked forever (or blocked a later
+            // same-pid install as `StagingBusy`).
+            let is_install_staging = tag.rsplit_once('.').is_some_and(|(base, pid)| {
+                !base.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
+            });
+            if path.join(INTENT_NAME).is_file()
+                || tag.starts_with(".gitfetch-")
+                || is_crash_scratch
+                || is_install_staging
             {
                 fs::remove_dir_all(&path).map_err(io)?;
                 report.discarded_staging.push(tag);
@@ -3116,11 +3136,16 @@ mod tests {
     }
 }
 
-/// `open` sweeps all three crash-scratch dot families, not just
-/// intent dirs: a killed cargo build, prebuilt extract, or
-/// rollback leaves a full project copy that no later healthy
-/// path removes, so the lock-holding open must reclaim it and
-/// report every tag.
+/// `open` sweeps all crash-scratch dot families plus intent dirs
+/// and `{name}.{pid}` install staging dirs (a crash between the
+/// `create_dir` and the intent write leaves one with no intent
+/// file to find, but the install lock held over the sweep proves
+/// no live owner can hold it): a killed cargo build, prebuilt
+/// extract, rollback, or bind crash leaves a full project copy
+/// that no later healthy path removes, so the lock-holding open
+/// must reclaim it and report every tag. A dir that matches no
+/// known crash shape survives — the sweep never invents a claim
+/// over unknown content.
 #[test]
 fn open_sweeps_crash_scratch_families() {
     let root = std::env::temp_dir().join(format!(
@@ -3143,14 +3168,19 @@ fn open_sweeps_crash_scratch_families() {
         std::fs::write(staging.join(tag).join("payload"), b"leftover").expect("leftover");
     }
     std::fs::write(staging.join("delta.4245").join("install.intent"), b"{}").expect("intent");
-    // A live staging dir the sweep must not touch.
-    std::fs::create_dir_all(staging.join("epsilon.4246")).expect("live dir");
+    // Unmarked but exactly the install-staging shape: a crash
+    // between `create_dir` and the intent write left it.
+    std::fs::create_dir_all(staging.join("eta.4247")).expect("pre-intent staging");
+    // A dir answering to no known crash shape: the sweep must not
+    // invent a claim over unknown content, intent or not.
+    std::fs::create_dir_all(staging.join("unknown-blob")).expect("unclaimed dir");
     let (_installer, report) = Installer::open(&root).expect("open works");
     for tag in [
         ".cargobuild-alpha.4242",
         ".preextract-beta.4243",
         ".rollback-gamma.4244",
         "delta.4245",
+        "eta.4247",
     ] {
         assert!(!staging.join(tag).exists(), "crash scratch {tag} is swept");
         assert!(
@@ -3159,8 +3189,8 @@ fn open_sweeps_crash_scratch_families() {
         );
     }
     assert!(
-        staging.join("epsilon.4246").is_dir(),
-        "a staging dir with no intent and no scratch prefix survives"
+        staging.join("unknown-blob").is_dir(),
+        "a dir matching no known crash shape survives"
     );
     let _ = std::fs::remove_dir_all(&root);
 }

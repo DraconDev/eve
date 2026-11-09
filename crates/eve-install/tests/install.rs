@@ -1400,3 +1400,49 @@ fn an_unreadable_enabled_file_never_unfences_other_plugins() {
         "alpha is still enabled"
     );
 }
+
+/// The session load path must never silently run with zero
+/// plugins because the enabled-set file is unreadable.
+///
+/// `enabled_runtime` feeds the loadout preflight; through the
+/// warn-fallback it returned an empty set on an unreadable
+/// `enabled` file, so the session started hollow. The read is
+/// now fallible and the load fails loudly. `list`/`status`
+/// keep the warn-fallback (read-only questions).
+#[cfg(unix)]
+#[test]
+fn an_unreadable_enabled_file_fails_the_session_load_not_silently() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("enabled-load");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    let source = make_source(&root, "alpha", "0.1.0", &[("bin/tool", "tool v1\n")], None);
+    assert_eq!(
+        installer.install_local("alpha", &source, &opts(false)),
+        Ok(InstallOutcome::Installed {
+            version: "0.1.0".to_string()
+        })
+    );
+    installer.enable("alpha").expect("enables");
+    let enabled_path = plugins.join("enabled");
+
+    std::fs::set_permissions(&enabled_path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let readable = std::fs::read_to_string(&enabled_path).is_ok();
+    if readable {
+        std::fs::set_permissions(&enabled_path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod back");
+        eprintln!("skipping: this uid can read a 0o000 file (running as root)");
+        return;
+    }
+    let inspector = PluginInspector::new(&plugins);
+    let allow = ["alpha".to_string()].into_iter().collect();
+    let outcome = inspector.enabled_runtime(&allow);
+    std::fs::set_permissions(&enabled_path, std::fs::Permissions::from_mode(0o644))
+        .expect("chmod back");
+    assert!(
+        outcome.is_err(),
+        "an unreadable enabled set fails the load, never silently empties the loadout: {outcome:?}"
+    );
+}
