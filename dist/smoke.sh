@@ -6,12 +6,19 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The package dir is caller-relative: resolve it against the
+# caller's cwd BEFORE cd'ing to the repo root.
+CALLER_PWD="$PWD"
+OUT="${1:?usage: smoke.sh <package-out-dir>}"
+case "$OUT" in
+  /*) ;;
+  *) OUT="$CALLER_PWD/$OUT" ;;
+esac
 cd "$ROOT"
 # GNU sha256sum, stat and tar: macOS ships BSD ones and Homebrew
 # installs the GNU ones under a `g` prefix.
 # shellcheck source=dist/gnu-tools.sh
 source "$ROOT/dist/gnu-tools.sh"
-OUT="${1:?usage: smoke.sh <package-out-dir>}"
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
 TARGET="$(rustc -vV | sed -n 's/^host: //p')"

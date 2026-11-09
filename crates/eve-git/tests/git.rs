@@ -514,10 +514,12 @@ fn every_verb_caps_its_output_at_max_output_bytes() {
     .expect("an oversize log is a truncated success, not a failure");
     // A single oversized subject has no interior newline to cut back
     // to, so this is the doc's "capped prefix" in the strict sense:
-    // byte-for-byte the head of what git printed, then the marker. A
-    // cap that dropped, grew, cut from the wrong end, or emitted a
-    // marker at a different size all break this equality.
-    let mut expected = raw.as_bytes()[..MAX_OUTPUT_BYTES].to_vec();
+    // byte-for-byte the head of what git printed, then the marker
+    // (the marker is budgeted inside the cap, so the total never
+    // exceeds it). A cap that dropped, grew, cut from the wrong
+    // end, or emitted a marker at a different size all break this
+    // equality.
+    let mut expected = raw.as_bytes()[..MAX_OUTPUT_BYTES - marker.len()].to_vec();
     expected.extend_from_slice(marker.as_bytes());
     assert_eq!(log, expected, "log is the capped prefix plus the marker");
 }

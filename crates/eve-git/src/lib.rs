@@ -303,17 +303,19 @@ pub fn parse_params(raw: &[u8]) -> Result<Params, RpcError> {
 
 /// Caps composed output at `MAX_OUTPUT_BYTES`, cutting back to the
 /// last newline so the truncation marker starts on its own line.
+/// The marker itself is budgeted inside the cap: truncating to
+/// the cap and then appending would ship `cap + marker` bytes
+/// under a documented per-call cap.
 fn cap_output(mut out: Vec<u8>) -> Vec<u8> {
     if out.len() <= MAX_OUTPUT_BYTES {
         return out;
     }
-    out.truncate(MAX_OUTPUT_BYTES);
+    let marker = format!("\n[eve-git: output truncated at {MAX_OUTPUT_BYTES} bytes]\n");
+    out.truncate(MAX_OUTPUT_BYTES.saturating_sub(marker.len()));
     if let Some(line) = out.iter().rposition(|b| *b == b'\n') {
         out.truncate(line + 1);
     }
-    out.extend_from_slice(
-        format!("\n[eve-git: output truncated at {MAX_OUTPUT_BYTES} bytes]\n").as_bytes(),
-    );
+    out.extend_from_slice(marker.as_bytes());
     out
 }
 

@@ -540,7 +540,7 @@ fn a_oom_denial_on_one_call_does_not_poison_the_classification_of_the_next_call(
         cap
     );
 
-    // Call 2: the guest does `core::hint::unreachable_unchecked()`.
+    // Call 2: the guest hits `unreachable!()`, the safe trap macro.
     // The host trap is `Trap::Unreachable` (or the
     // component-model equivalent), which the classifier
     // does not recognise as OutOfFuel or Interrupt. Without the

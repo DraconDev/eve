@@ -7,8 +7,15 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
+# The log file is caller-relative: resolve it against the
+# caller's cwd BEFORE cd'ing to the repo root.
+CALLER_PWD="$PWD"
 LOG="${1:?usage: soak-8h.sh <log-file>}"
+case "$LOG" in
+  /*) ;;
+  *) LOG="$CALLER_PWD/$LOG" ;;
+esac
+cd "$ROOT"
 # `debug` is a reserved profile name on current cargo; `dev` is the
 # same default development profile, which still emits into
 # `target/debug/`.

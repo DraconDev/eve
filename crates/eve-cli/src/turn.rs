@@ -545,7 +545,6 @@ fn run_turn(
                         assembly_error = Some(ProviderError::Protocol(format!(
                             "provider streamed more than {MAX_STREAMED_TEXT_BYTES} bytes of text"
                         )));
-                        return;
                     }
                 }
                 Chunk::Usage(report) => {

@@ -82,8 +82,8 @@ provoke a refresh.
   The prefix is a prefix of the rendered body, so the header line is
   first and always survives, and the cut stops at a line boundary:
   a capped status drops a whole porcelain entry rather than half a
-  filename. The delivered body is therefore at most the cap plus
-  the marker, never the cap alone
+  filename. The delivered body is therefore at most the cap,
+  with the marker budgeted inside it,
   (`every_verb_caps_its_output_at_max_output_bytes`, which pins the
   constant, floods `status` with untracked files, and checks the
   capped prefix against it).

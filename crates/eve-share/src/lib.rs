@@ -442,7 +442,7 @@ pub fn verify(
             expires,
         });
     }
-    if now_secs + MAX_SKEW_SECS < issued {
+    if now_secs.saturating_add(MAX_SKEW_SECS) < issued {
         return Err(ShareError::NotYetValid {
             now: now_secs,
             issued,

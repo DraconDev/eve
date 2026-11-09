@@ -5,18 +5,27 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
-# GNU sha256sum, stat and tar: macOS ships BSD ones and Homebrew
-# installs the GNU ones under a `g` prefix.
-# shellcheck source=dist/gnu-tools.sh
-source "$ROOT/dist/gnu-tools.sh"
+# The out-dir is caller-relative: resolve it against the caller's
+# cwd BEFORE cd'ing to the repo root, so a relative path keeps
+# meaning what the caller meant. (dist/notices.sh never cd's; the
+# templates refuse relative paths outright.)
+CALLER_PWD="$PWD"
 PROFILE="dev"
 if [[ "${1:-}" == "--release" ]]; then
   PROFILE="release"
   shift
 fi
 OUT="${1:?usage: package.sh [--release] <out-dir>}"
+case "$OUT" in
+  /*) ;;
+  *) OUT="$CALLER_PWD/$OUT" ;;
+esac
 mkdir -p "$OUT"
+cd "$ROOT"
+# GNU sha256sum, stat and tar: macOS ships BSD ones and Homebrew
+# installs the GNU ones under a `g` prefix.
+# shellcheck source=dist/gnu-tools.sh
+source "$ROOT/dist/gnu-tools.sh"
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
 TARGET="$(rustc -vV | sed -n 's/^host: //p')"

@@ -49,7 +49,7 @@ impl exports::eve::plugin::invocation::Guest for Fixture {
             // consulted. Kept here so the cross-call contamination
             // test in `eve-plugin-wasm/tests/failures.rs` has a real
             // trap to drive.
-            "trap" => unsafe { core::hint::unreachable_unchecked() },
+            "trap" => unreachable!(),
             "hog" => {
                 if params.len() != 8 {
                     return Err("hog needs an 8-byte little-endian count".to_string());
