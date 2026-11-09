@@ -299,10 +299,8 @@ substrate is experimental; no authoring tier implies sandboxing:
 member set is named by the shipped manifest alone
 (`dist/loadout/default.json`, which `eve plugin loadout` reads): this guide
 deliberately does not restate the list, so a manifest change cannot make the
-guide stale. The subprocess
-members (fs, bash, git) speak the same v0 ABI you use; the library
-members (core, provider, skills) are linked into the `eve` binary
-and are not replaceable through the protocol. Your tools run
+guide stale. The subprocess members speak the same v0 ABI you use; the library
+members are linked into the `eve` binary and are not replaceable through the protocol. Your tools run
 under the host's policy seam (§1 layer 3): Allow/Ask/Deny per tool, with headless callers denying Ask
 instead of prompting. The host safety posture (YOLO default, the
 shell gate, project trust, and the absence of shipped sandboxing)
