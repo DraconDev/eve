@@ -1155,6 +1155,36 @@ mod tests {
         assert_eq!(outcome.tool_calls[0].name, "b");
     }
 
+    /// A tool-only close whose calls are complete synthesizes a
+    /// `ToolCalls` finish instead of retrying as truncated: the
+    /// call arrived whole, only the finish marker is missing. The
+    /// mirror of the retry case above — completeness is what
+    /// separates a clean marker-less close from a truncated
+    /// stream, and one attempt suffices.
+    #[test]
+    fn complete_tool_call_close_synthesizes_tool_calls_finish() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let only = sse_data(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"good","function":{"name":"b","arguments":"{}"}}]},"finish_reason":null}]}"#,
+        );
+        let base = serve_multi(1, Arc::clone(&hits), move |_, stream| reply(stream, &only));
+        let outcome = stream_turn_with_tools(
+            &mut adapter(&base),
+            "mock",
+            "x",
+            1 << 20,
+            &[],
+            ThinkingLevel::Off,
+            &CancelFlag::new(),
+            &mut |_| {},
+        )
+        .expect("the complete call succeeds without a retry");
+        assert_eq!(outcome.attempts, 1);
+        assert_eq!(outcome.tool_calls.len(), 1);
+        assert_eq!(outcome.tool_calls[0].id, "good");
+        assert_eq!(outcome.tool_calls[0].name, "b");
+    }
+
     /// A provider streaming unbounded text is refused in-flight:
     /// the assembled text is bounded while the stream runs, so a
     /// provider cannot grow the turn buffer without limit until

@@ -16,6 +16,7 @@ use crate::provider::{
     DEFAULT_POLL_INTERVAL, MAX_IDLE_TIMEOUT,
 };
 use crate::shapes::{ApiShape, SseStreamState};
+use crate::{parse_json, JVal};
 
 /// Total response body ceiling (headers excluded).
 pub const MAX_RESPONSE_BYTES: usize = 1 << 20;
@@ -398,13 +399,24 @@ fn cancel_wins(error: ProviderError, cancel: &CancelFlag) -> ProviderError {
 /// terminal marker): synthesize `Stop` so the call returns
 /// cleanly. Truly empty streams (no deltas, no finish) still
 /// error as truncated.
+///
+/// A close whose streamed tool calls are all complete
+/// (`calls_complete`) synthesizes `ToolCalls` instead: the call
+/// arrived whole, only the finish marker is missing. A close with
+/// an incomplete call (arguments cut mid-flight) is truncation,
+/// not a finish — the retry contract discards partial state and
+/// a second attempt wins (`retry_discards_partial_tool_state`).
 fn synthesize_marker_less_close(
     finish: Option<FinishReason>,
     delivered: bool,
+    tool_calls_complete: bool,
     marker_less_shape: bool,
 ) -> Result<FinishReason, ProviderError> {
     if let Some(reason) = finish {
         return Ok(reason);
+    }
+    if tool_calls_complete {
+        return Ok(FinishReason::ToolCalls);
     }
     if !marker_less_shape && delivered {
         return Ok(FinishReason::Stop);
@@ -1052,6 +1064,7 @@ impl OpenAiAdapter {
                         return synthesize_marker_less(
                             progress.finish,
                             progress.delivered_content,
+                            progress.calls_complete(),
                             self.shape.finish_then_close(),
                         );
                     }
@@ -1085,6 +1098,7 @@ impl OpenAiAdapter {
                             return synthesize_marker_less(
                                 progress.finish,
                                 progress.delivered_content,
+                                progress.calls_complete(),
                                 self.shape.finish_then_close(),
                             );
                         }
@@ -1100,15 +1114,22 @@ impl OpenAiAdapter {
                 // unless content was already delivered, in which
                 // case the close is a marker-less finish.
                 self.flush_tail(conn, &mut progress);
+                let tool_calls_complete = progress.calls_complete();
                 progress.parser.finish()?;
                 if self.shape.finish_then_close() {
                     return synthesize_marker_less(
                         progress.finish,
                         progress.delivered_content,
+                        tool_calls_complete,
                         true,
                     );
                 }
-                return synthesize_marker_less(progress.finish, progress.delivered_content, false);
+                return synthesize_marker_less(
+                    progress.finish,
+                    progress.delivered_content,
+                    tool_calls_complete,
+                    false,
+                );
             }
             // Content-Length declared N, EOF after <N: the framing
             // signal (the complete declared payload) was not
@@ -1127,16 +1148,27 @@ impl OpenAiAdapter {
             }
         }
         self.flush_tail(conn, &mut progress);
+        let tool_calls_complete = progress.calls_complete();
         progress.parser.finish()?;
         if self.shape.finish_then_close() {
             // Marker-less shapes (Gemini) end by close after the
             // finish reason; close without one is truncation.
-            return synthesize_marker_less(progress.finish, progress.delivered_content, true);
+            return synthesize_marker_less(
+                progress.finish,
+                progress.delivered_content,
+                tool_calls_complete,
+                true,
+            );
         }
         // EOF without a terminal marker: peer vanished mid-stream,
         // unless content was already delivered — a marker-less
         // finish from a provider that signals completion by close.
-        synthesize_marker_less(progress.finish, progress.delivered_content, false)
+        synthesize_marker_less(
+            progress.finish,
+            progress.delivered_content,
+            tool_calls_complete,
+            false,
+        )
     }
 
     /// The think-tag tail to deliver at a terminal close or a
@@ -1205,17 +1237,17 @@ impl OpenAiAdapter {
                 if conn.cancel.is_cancelled() {
                     return Err(ProviderError::Cancelled);
                 }
-                // NOTE: a truncated stream of tool-call deltas stays
-                // `truncated stream` (retryable Transport), not a
-                // synthesized finish: a synthesized Stop cannot carry
-                // the call (the assembler needs a ToolCalls finish),
-                // and the retry contract discards the partial state
-                // instead of failing fail-fast (see
-                // `retry_discards_partial_tool_state`). Delivered
-                // means spoken text: finish-less close with text
-                // synthesizes Stop; a tool-only close retries.
                 if let Chunk::Text(_) = &chunk {
                     progress.delivered_content = true;
+                }
+                if let Chunk::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                } = &chunk
+                {
+                    progress.note_tool_call(*index, id, name, arguments);
                 }
                 conn.deliver(ProviderEvent::Chunk(chunk));
             }
@@ -1240,6 +1272,26 @@ struct SseProgress {
     finish: Option<FinishReason>,
     total: usize,
     delivered_content: bool,
+    /// Tool calls assembled from `Chunk::ToolCallDelta`, keyed by
+    /// index — the provider-side mirror of what the turn-layer
+    /// assembler validates. The marker-less close synthesis needs
+    /// it: a close whose calls are all complete synthesizes a
+    /// `ToolCalls` finish, while a close whose arguments stopped
+    /// mid-flight stays the retryable `truncated stream` the
+    /// retry contract discards partial state for.
+    tool_calls: std::collections::BTreeMap<u32, ToolAssembly>,
+    /// Set when an assembly bound trips; an over-bound call can
+    /// never be complete, so its close remains truncation.
+    tool_assembly_overflow: bool,
+}
+
+/// One streamed call's pieces, as they arrived. Bounds mirror the
+/// turn-layer assembler's per-call caps so the mirror cannot outrun
+/// what the turn layer would accept.
+struct ToolAssembly {
+    id: String,
+    name: String,
+    arguments: String,
 }
 
 impl SseProgress {
@@ -1250,9 +1302,68 @@ impl SseProgress {
             finish: None,
             total: 0,
             delivered_content: false,
+            tool_calls: std::collections::BTreeMap::new(),
+            tool_assembly_overflow: false,
         }
     }
+
+    fn note_tool_call(&mut self, index: u32, id: &str, name: &str, arguments: &str) {
+        if self.tool_calls.len() >= MAX_ASSEMBLED_TOOL_CALLS
+            && !self.tool_calls.contains_key(&index)
+        {
+            self.tool_assembly_overflow = true;
+            return;
+        }
+        let call = self
+            .tool_calls
+            .entry(index)
+            .or_insert_with(|| ToolAssembly {
+                id: String::new(),
+                name: String::new(),
+                arguments: String::new(),
+            });
+        if !id.is_empty() {
+            call.id = id.to_string();
+        }
+        if !name.is_empty() {
+            call.name = name.to_string();
+        }
+        if call.arguments.len().saturating_add(arguments.len()) > MAX_ASSEMBLED_TOOL_ARGUMENT_BYTES
+        {
+            self.tool_assembly_overflow = true;
+            return;
+        }
+        call.arguments.push_str(arguments);
+    }
+
+    /// Whether every streamed call is complete: indexes contiguous
+    /// from 0, each with an id, a name, and arguments that parse as
+    /// a JSON object — the same validity bar the turn-layer
+    /// assembler enforces at a `ToolCalls` finish. A close with
+    /// completeness synthesizes that finish; anything less stays
+    /// the retryable truncation.
+    fn calls_complete(&self) -> bool {
+        if self.tool_calls.is_empty() || self.tool_assembly_overflow {
+            return false;
+        }
+        for (expected, (index, call)) in self.tool_calls.iter().enumerate() {
+            if *index != expected as u32 || call.id.is_empty() || call.name.is_empty() {
+                return false;
+            }
+            match parse_json(call.arguments.as_bytes()) {
+                Ok(JVal::Obj(_)) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
 }
+
+/// The provider-side mirror of the turn-layer assembler's bounds
+/// (`MAX_TOOL_CALLS` / `MAX_TOOL_ARGUMENT_BYTES` in eve-cli): the
+/// close synthesis must not grow memory the caller would refuse.
+const MAX_ASSEMBLED_TOOL_CALLS: usize = 32;
+const MAX_ASSEMBLED_TOOL_ARGUMENT_BYTES: usize = 64 << 10;
 
 /// One completed HTTP/1.1 exchange: status plus full body bytes.
 /// Non-2xx statuses are data, not errors — OAuth device polling
@@ -1730,7 +1841,7 @@ mod redaction_tests {
     #[test]
     fn a_credential_shaped_run_is_redacted() {
         for secret in [
-            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBDTlJLRHF3enZSZzk2bGdEZm1zVGJMYzhVZXY5elJ6WU9XVjB5akhZTUNjClRRbEdNcHo3NVBHNWt0aitxUHdSeUJpSnZxVnhOd0xUd3VvRE4xVEVPaUkKLT4gWDI1NTE5IG1SeEMrWk9KMmxydlJxMy9nR1I3MmMxdmdHbWd6dTI5SVMxcFc4eklSQmsKUkRYYXJzSEZheHJuMVc5clA0eFdoZkxpQTNmNysyUGViZUdSekxuNGx3awotPiBYMjU1MTkgV2dGMEc5TE9BazhtSk02eUIzellETUl6MC9XcWd5aDEza1VRblA3M1dIOAo4UVEyY1NOMDQ5Ymc3cFhYaDV4WVBBTUJLSExPNi9SQmZ6U0F6OVl6L1UwCi0+IFgyNTUxOSA5WUFSWFR3YUlUcVMzR1JuWEFydHZqVE1TQVZ6cnl0U3BHT3M5WmE0RGhJClBXV0FoZnhUSmpNVWhsK3laaEl4bTl3VlIxMDZrVlNnTDkvNU1Wd3dFcHcKLT4gWDI1NTE5IEFEVjlQM3drKy9BTGJ5Y0F0STFCWHRpeWdVWHpTNXFvOTFuQW5OdjNSaU0KN01zMkZYcm9XWGVObUp5KzU2cWNXcythMmQ2aEJkN3FtM1BqaHBXN1ZpWQotPiBzNFYtZ3JlYXNlIEdYVSRhIH1eM3UgZ2YKTjFqMTlKODhlZVZBTVdsOE13Skl0eFdXZ3VSdFhHVDlVTmx0ZFdkNmpONVc3eGUvWFl5YjEyZnNSb3M4emQvSwoxOGphSGFJdDczYW1oQmU4YW1YMmMvMAotLS0gTTZjQ2lyR0RFZUJOOW5ZSXhWSk1CUHBuK2NFWG9RcEtCVXE5UzR5QVdPQQpRYoKq3xJumketMmOwLBdBi9eDZSWnmKb375C5hED3os/Uw115nAB3m0u2YQhjc4kTyNJF4zMg4O2Vvbk+TThcbG8=]",
+            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBwaThyTm9EZzNEVmtFdVBiQzA4Z0NSa3hKSS9SbmpjODZBSEhaeTR5ZXdJCm9hR2xLa1FsWFcvSWhmeDZrbWdScE9vVlE3NFk0OHVZVlJ0eVNYU0xocXcKLT4gWDI1NTE5IElGUHhqOGpzN3YzWkw5RW9zSU1IYnh2d2ZZbXRUTFZIRFpTN045QW5iVkEKNFpxblczNExrTVdFbExjZU9meDVxRUpPajN2cWRTQ3RGeTdzNnpUbituVQotPiBYMjU1MTkgTW1yV2djeWg5TitSSEZTT2R5WTV1SHBsTnVzbjdzQmlyMmNENDUxaHAwNAozS2NOSElvQlB4SjdyNk1vRkFlZUxISkNvS3hvaWhURFhJcHlkTUsrdlZVCi0+IFgyNTUxOSBmVDg1UHZobEdQcDBiUkRrVGp6c1BIQTZaUncwdEVxWThGaHA3NkR6RGhJCnRVZGFFQXhyTHM0WkRZZis3NjJSUHZTMW9qcitTMG9RYVhKeE5pQmtzWUEKLT4gWDI1NTE5IEd5RmRPUjloRElYQW5JN1BOeGZjMjBNT1MyY3JYNzA5RDc3NzJLdHdwalkKSzZManZkMWcrSElYNFpyQjBJRVpMNnpJZ3k3eVZxdytMcXlWS1JZMWZNbwotPiBGLkRbJno2LWdyZWFzZSBkM2Vmc1QgS2JUIEVFNm0gX30KZU0wUkJ1amVYTnJoVTdORVBMQ1BHZEJ1dmlUZ1h6MDRjcTI5UkR0WVlLSElXRWpveWZTNXNFazlhek05TzVBVAoxWk9OTlpTZUNkRVp3RTFONyttVlRrVDMzM0d2eHNiV2hRCi0tLSAxancwQ2FzeW9QWVdxMmZSdDZ4UWtQYkRqQVFoNVVQRkN2RUlOYmFSN2R3Cp5xBJUjrME6SBmD5xdqBWNsiCLaGqMlJtOcbGTVjHttujrD56P05flV1QKty2E/NFrVnt4+CX2rQjMiT5Wdwwd+Fg==]",
             "sk_abcdefghijklmnopqrstuvwxyz0123",
             "gsk_abcdefghijklmnopqrstuvwxyz",
             "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ123",
