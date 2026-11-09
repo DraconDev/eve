@@ -754,7 +754,8 @@ impl OpenAiAdapter {
 
     fn read_headers(conn: &mut Conn) -> Result<(u16, bool, Option<usize>), ProviderError> {
         let raw = Self::read_until(conn, b"\r\n\r\n", MAX_HEADER_BYTES)?;
-        let text = std::str::from_utf8(&raw).map_err(|_| transport("non-UTF8 headers"))?;
+        let text = std::str::from_utf8(&raw)
+            .map_err(|_| ProviderError::Protocol("non-UTF8 headers".to_string()))?;
         let mut lines = text.split("\r\n");
         let status = lines.next().unwrap_or("");
         let code = parse_status(status)?;
@@ -764,7 +765,9 @@ impl OpenAiAdapter {
             let lower = line.to_lowercase();
             if let Some(value) = lower.strip_prefix("transfer-encoding:") {
                 if transfer_coding.is_some() {
-                    return Err(transport("duplicate transfer-encoding"));
+                    return Err(ProviderError::Protocol(
+                        "duplicate transfer-encoding".to_string(),
+                    ));
                 }
                 // Exact-token match only: `chunked` decodes,
                 // `identity` is a no-op, anything else (including
@@ -773,32 +776,42 @@ impl OpenAiAdapter {
                 // honor, so it fails closed.
                 let mut tokens = value.split(',').map(str::trim).filter(|t| !t.is_empty());
                 let (Some(first), None) = (tokens.next(), tokens.next()) else {
-                    return Err(transport("unsupported transfer-encoding"));
+                    return Err(ProviderError::Protocol(
+                        "unsupported transfer-encoding".to_string(),
+                    ));
                 };
                 transfer_coding = Some(match first {
                     "chunked" => true,
                     "identity" => false,
-                    _ => return Err(transport("unsupported transfer-encoding")),
+                    _ => {
+                        return Err(ProviderError::Protocol(
+                            "unsupported transfer-encoding".to_string(),
+                        ))
+                    }
                 });
             } else if let Some(value) = lower.strip_prefix("content-length:") {
                 if content_length.is_some() {
-                    return Err(transport("duplicate content-length"));
+                    return Err(ProviderError::Protocol(
+                        "duplicate content-length".to_string(),
+                    ));
                 }
                 // Plain digits only: `usize` parsing would also
                 // accept a leading `+`.
                 let digits = value.trim();
                 if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(transport("bad content-length"));
+                    return Err(ProviderError::Protocol("bad content-length".to_string()));
                 }
                 let n: usize = digits
                     .parse()
-                    .map_err(|_| transport("bad content-length"))?;
+                    .map_err(|_| ProviderError::Protocol("bad content-length".to_string()))?;
                 content_length = Some(n);
             }
         }
         let chunked = transfer_coding.unwrap_or(false);
         if chunked && content_length.is_some() {
-            return Err(transport("transfer-encoding conflicts with content-length"));
+            return Err(ProviderError::Protocol(
+                "transfer-encoding conflicts with content-length".to_string(),
+            ));
         }
         Ok((code, chunked, content_length))
     }
@@ -927,10 +940,11 @@ impl OpenAiAdapter {
             let mut body = Vec::new();
             loop {
                 let line = Self::read_until(conn, b"\r\n", 256)?;
-                let line = std::str::from_utf8(&line).map_err(|_| transport("bad chunk size"))?;
+                let line = std::str::from_utf8(&line)
+                    .map_err(|_| ProviderError::Protocol("bad chunk size".to_string()))?;
                 let size_text = line.split(';').next().unwrap_or("").trim();
                 let size = usize::from_str_radix(size_text, 16)
-                    .map_err(|_| transport("bad chunk size"))?;
+                    .map_err(|_| ProviderError::Protocol("bad chunk size".to_string()))?;
                 if size == 0 {
                     // Consume the trailing CRLF (trailers ignored).
                     let crlf = conn.take_exact(2)?;
@@ -1014,10 +1028,11 @@ impl OpenAiAdapter {
                 // turn the operator stopped.
                 let line = Self::read_until(conn, b"\r\n", 256)
                     .map_err(|error| cancel_wins(error, cancel))?;
-                let line = std::str::from_utf8(&line).map_err(|_| transport("bad chunk size"))?;
+                let line = std::str::from_utf8(&line)
+                    .map_err(|_| ProviderError::Protocol("bad chunk size".to_string()))?;
                 let size_text = line.split(';').next().unwrap_or("").trim();
                 let size = usize::from_str_radix(size_text, 16)
-                    .map_err(|_| transport("bad chunk size"))?;
+                    .map_err(|_| ProviderError::Protocol("bad chunk size".to_string()))?;
                 if size == 0 {
                     let crlf = conn
                         .take_exact(2)
@@ -1084,6 +1099,7 @@ impl OpenAiAdapter {
                 // else is the peer stopping early (retryable) —
                 // unless content was already delivered, in which
                 // case the close is a marker-less finish.
+                self.flush_tail(conn, &mut progress);
                 progress.parser.finish()?;
                 if self.shape.finish_then_close() {
                     return synthesize_marker_less(
@@ -1110,6 +1126,7 @@ impl OpenAiAdapter {
                 )));
             }
         }
+        self.flush_tail(conn, &mut progress);
         progress.parser.finish()?;
         if self.shape.finish_then_close() {
             // Marker-less shapes (Gemini) end by close after the
@@ -1120,6 +1137,17 @@ impl OpenAiAdapter {
         // unless content was already delivered — a marker-less
         // finish from a provider that signals completion by close.
         synthesize_marker_less(progress.finish, progress.delivered_content, false)
+    }
+
+    /// The think-tag tail to deliver at a terminal close or a
+    /// marker-less close: bytes the parser held behind a possible
+    /// think tag are answer text once the stream ends with neither
+    /// a finish reason nor a terminal marker carrying it.
+    fn flush_tail(&self, conn: &mut Conn, progress: &mut SseProgress) {
+        if let Some(tail) = self.shape.flush_tail(&mut progress.state) {
+            progress.delivered_content = true;
+            conn.deliver(ProviderEvent::Chunk(Chunk::Text(tail)));
+        }
     }
 
     /// Feeds one piece through the parser; `true` when the shape's
@@ -1147,6 +1175,13 @@ impl OpenAiAdapter {
                 .shape
                 .is_terminal_line(&mut progress.state, &line, conn.cancel)?
             {
+                // The think-tag tail flushes here too, not only on
+                // finish-reason lines: a `[DONE]` with no finish
+                // ends the turn with the held bytes still unspoken.
+                if let Some(tail) = self.shape.flush_tail(&mut progress.state) {
+                    progress.delivered_content = true;
+                    conn.deliver(ProviderEvent::Chunk(Chunk::Text(tail)));
+                }
                 return Ok(true);
             }
             for chunk in self.shape.line_chunks(&mut progress.state, &line)? {
@@ -1170,7 +1205,10 @@ impl OpenAiAdapter {
                 if conn.cancel.is_cancelled() {
                     return Err(ProviderError::Cancelled);
                 }
-                if let Chunk::Text(_) = &chunk {
+                // Tool-call deltas are delivered content too: a stream
+                // that emits only tool calls and then closes without a
+                // finish marker is a marker-less finish, not truncation.
+                if !matches!(chunk, Chunk::Usage(_)) {
                     progress.delivered_content = true;
                 }
                 conn.deliver(ProviderEvent::Chunk(chunk));
@@ -1686,7 +1724,7 @@ mod redaction_tests {
     #[test]
     fn a_credential_shaped_run_is_redacted() {
         for secret in [
-            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSB2amw0dm9CQWx1UzZHam9UQVlZMDlQT3dUbWYyMjF6U3RMcnBSTGh4YUh3CmhQcmJuaWlhRE5nbTZOTUdMRjJpeThHT1NmdzZEWC93QndPR3FmYmRsTTgKLT4gWDI1NTE5IGxabVB3OCtRK2h2RjdGdTF3Myt4WkM1M3lDMkE3bDladXBmYTNlRldVMzAKVDEwQytKcnNFMlRmTmRGQndkNEZ5QVgySllDSi9xc1FZUFh0dXVqSTFRYwotPiBYMjU1MTkgYk5Dc3ppcW55R2t0VTV3d0VFckZIcGZadytBNlVQTW9sNzYrc3hBSmR5ZwoxdkhDU0ZxaGM2WGNGTGVjMDVUL2ViRUxQcm9CT3hUYVlyeU9Ld1B6S21vCi0+IFgyNTUxOSB2WE91TGpDQUpWdVZPYXRYQUZsNmROekNLMGE5OGRIMC94dDhIcFA3YVZjCngydWpTbW5DYXhQZEtXb1RwZXluOGFRRzN5bWYwd0F6cXRlMEdmS2p2WkkKLT4gWDI1NTE5IGZEL2hkc3pjTUZLS3NjOVpvRlNBanZCS2pBYk8zT0VuczFTR3pQS1V3RWsKOG1iMlJINm9KNkRBcEZHSmw3MmxDZWluQUtzMEZXckpQSjlZek1EenQrSQotPiBCNzFYTVUtZ3JlYXNlIC8geWY4CnJxNGxJWmNva2RUMjVHUlJ4SHFBUW9xTGI2Y1J1QWc4RHRIbmVZVmMyTmw0VEFjVnpSSGR0OG05dkFrCi0tLSAwYURyTlhpcGJyV2NVN3crWjVmcGRUTFFVOVhva2dKSlNGdFF5VXBhN3FFCo2sWaxpMk2gF6utBOj0zIPsjeukxgusAPG3IBNuuSJU/6Lpow5FoPSuzWyMYibsXtiVgHWWSuIwL+lO4YNpWyiMlw==]",
+            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBZOWdzb1BLZW9vek9aNER1dTNFZWNFamp2ZFg1MXdtV1NOL21MNFlzYVVzCi94Qmd6SzFVMFBkTXd0ZFlaa3FKZEJiOXcyWkZnWG82MDBvbVRpY2ZISVEKLT4gWDI1NTE5IHVZY1Q3V3FvTEJDRStSZE5tZnF4SmVJTThPTUtTZm1ubjJIdytzRHBhemsKZlNhL2s2R3ptRW9BQktTc2s5Smg4QkRZdXlXcHhJS2MzeThtOWlFczlPWQotPiBYMjU1MTkgQzRpTis1UGRIbXNGR0hMWTJmeXFMK0dMbm9mSVMvdityTkNpZ01Pc05oTQpVUjNxcXRQZmVSZGNtNkJLUTVvVmpoeUMrTzltQ1YyMTNMSE9nOTc2VUc4Ci0+IFgyNTUxOSBxcjI4SlpUeU1uVzB5ZlFnZjFNQ1RJT0ZoK2prK05UVWNYV1RRM0tBZFdjCkVYcm40N2lybkY0dWFNZFNSWGIrOE9mOEtQZ0pNc3ZNZ3EwMTdtSys4cTAKLT4gWDI1NTE5IGxQYnQwRTZIT1VZcGdINzc2OFd6MTBMaFJJTm9RZTB5dTJRT2tpWU5XV1kKMTNmZEt1OXZxSFZtclRhUUNiWXZoSXF3OHpsaWo0Y1J6NFViTzFOK2JSWQotPiBAakhRezQtZ3JlYXNlID5IQl8gQV01clUgU0VoSjkoamMgZmV5YUFpCjRWbnEKLS0tIHRZbXJpNUV0WXlrMXVOdnlSb2pUUW5RM2VHNmpONlA5S3dVdDBWZk5ESE0KGnitI2GfUXjogzIIP8q1sk9HBktPZrCLuQ5uZnovD+q/r1Qg7oPpF0nRZsekvtHpuBNxgykIt8elIetPu+/9Wg6C]",
             "sk_abcdefghijklmnopqrstuvwxyz0123",
             "gsk_abcdefghijklmnopqrstuvwxyz",
             "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ123",

@@ -323,6 +323,30 @@ fn output_limit_boundary_cumulative_overflow_and_dispatch() {
         }
     ));
 }
+/// A handshake echo with an unknown protocol must not leave the
+/// connection marked ready: `Frame::new` refuses the response with
+/// `VersionMismatch`, and readiness follows the successful response,
+/// not the order the state was set in.
+#[test]
+fn a_failed_handshake_response_does_not_mark_the_connection_ready() {
+    let mut plugin = PluginProtocol::default();
+    let request = Frame {
+        kind: FrameKind::HandshakeRequest,
+        payload: Payload::Handshake {
+            id: "h1".into(),
+            protocol: "future".into(),
+        },
+    };
+    assert_eq!(
+        plugin.receive(&request, &[], |_, _| panic!("handshake isn't a call")),
+        Err(FrameError::VersionMismatch("future".into()))
+    );
+    // Not ready: calls are refused until a handshake completes.
+    assert!(plugin
+        .receive(&call("m", vec![]), &[], |_, _| unreachable!())
+        .is_err());
+}
+
 #[test]
 fn handshake_version_order_and_correlation() {
     let (_, request) = HostHandshake::begin("h").unwrap();

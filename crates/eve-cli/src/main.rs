@@ -4125,12 +4125,8 @@ mod registry_tests {
 
     #[test]
     fn a_saved_default_applies_with_exactly_one_ready_provider() {
-        let selected = select_live_provider(
-            vec![fake_live("zeta")],
-            &[],
-            Some(("zeta", "mz")),
-        )
-        .expect("a resolvable default selects");
+        let selected = select_live_provider(vec![fake_live("zeta")], &[], Some(("zeta", "mz")))
+            .expect("a resolvable default selects");
         let selected = selected.expect("a selection is made");
         assert_eq!(selected.name, "zeta", "the single ready provider is used");
         assert_eq!(

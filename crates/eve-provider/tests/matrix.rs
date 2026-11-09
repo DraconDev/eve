@@ -1086,41 +1086,27 @@ fn gemini_shape_chat_and_models() {
     );
 }
 
-/// A function call that arrives across two SSE lines must keep the
-/// same tool index and synthesized id across the fragments, so
-/// `run_turn`'s assembler concatenates only the arguments (a
-/// well-defined merge) and never doubles the name (which would
-/// leave the call unrouted) or duplicates the id (which would
-/// collapse two distinct calls into one). The defect this pins
-/// (caught in the audit's structural pass on
-/// `crates/eve-provider/src/shapes.rs:455-490`): the old
-/// `line_chunks` declared `let mut tool_index = 0u32;` per
-/// `data:` line, so every line's first `functionCall` claimed
-/// index 0 and id `gemini-<name>-0`; the assembler's
-/// `call.name.push_str(&name)` then doubled the name and
-/// concatenated the argument text into one entry, producing
-/// invalid JSON that no tool bridge can execute. The fix moves
-/// the counter into `SseStreamState` and detects a continuation
-/// by name (the structural key available offline), emitting a
-/// continuation delta with empty `id`/`name` and the
-/// fragment's arguments — the symmetric shape to Anthropic's
-/// `content_block_start`/`input_json_delta` pair. The `id` is
-/// set once on the first fragment and never re-emitted, so the
-/// assembler's id check on a second fragment with a different
-/// id is not reached.
+/// Two function calls to the same tool on consecutive SSE lines
+/// are two distinct calls, never a continuation of one: Gemini
+/// delivers complete `functionCall` parts and does not fragment
+/// arguments (the module doc's contract), so each part gets a
+/// fresh tool index and its own complete argument string.
+///
+/// The earlier design merged them by name (`is_continuation`),
+/// concatenating `{"x":1}{"y":2}` into invalid JSON and losing
+/// both calls — the assembler could never execute a call whose
+/// arguments are not one JSON document. The turn-level counter
+/// in `SseStreamState` gives each part a fresh index and its
+/// synthesized id (`gemini-<name>-<index>`), so two same-name
+/// calls stay two calls.
 #[test]
-fn gemini_function_call_spanning_two_sse_lines_keeps_stable_index_and_id() {
+fn gemini_same_tool_calls_on_consecutive_lines_are_two_calls() {
     use eve_provider::SseStreamState;
 
     let shape = shape_for_provider("gemini");
     let mut state = SseStreamState::default();
 
-    // First line: the call's first fragment. Allocates the
-    // synthesized id `gemini-echo-0` and tool index 0; the
-    // arguments here are a complete JSON document, so the
-    // realistic case is a single-line call. The structural
-    // invariant — a call that arrives across two lines must
-    // keep the same index and id — is what the fix defends.
+    // First line: one complete call.
     let line_one = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"echo\",\"args\":{\"x\":1}}}],\"role\":\"model\"}}]}";
     let chunks_one = shape
         .line_chunks(&mut state, line_one)
@@ -1137,19 +1123,15 @@ fn gemini_function_call_spanning_two_sse_lines_keeps_stable_index_and_id() {
             _ => None,
         })
         .expect("first line emits one ToolCallDelta");
-    assert_eq!(delta_one.0, 0, "first fragment gets tool index 0");
-    assert_eq!(delta_one.1, "gemini-echo-0", "first fragment id is set");
-    assert_eq!(delta_one.2, "echo", "first fragment name is set");
-    assert_eq!(delta_one.3, r#"{"x":1}"#, "first fragment args are full");
+    assert_eq!(delta_one.0, 0, "first call gets tool index 0");
+    assert_eq!(delta_one.1, "gemini-echo-0", "first call id is set");
+    assert_eq!(delta_one.2, "echo", "first call name is set");
+    assert_eq!(delta_one.3, r#"{"x":1}"#, "first call args are complete");
 
-    // Second line: a functionCall part with the same name and
-    // (hypothetically) a continuation of the call. The fix
-    // detects this by name, reuses the existing tool index,
-    // reuses the same id *implicitly* (by not re-emitting it),
-    // and emits the arguments only. The assembler will then
-    // concatenate the name and the arguments correctly (empty
-    // name push is a no-op, arguments concatenate to whatever
-    // the provider actually intended across the two lines).
+    // Second line: another complete call to the SAME tool. It is a
+    // second call, not a continuation: Gemini does not fragment
+    // arguments, so merging them would concatenate two JSON
+    // documents into invalid JSON and lose both calls.
     let line_two = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"echo\",\"args\":{\"y\":2}}}],\"role\":\"model\"}}]}";
     let chunks_two = shape
         .line_chunks(&mut state, line_two)
@@ -1165,22 +1147,19 @@ fn gemini_function_call_spanning_two_sse_lines_keeps_stable_index_and_id() {
             } => Some((*index, id.clone(), name.clone(), arguments.clone())),
             _ => None,
         })
-        .expect("second line emits one ToolCallDelta (continuation)");
+        .expect("second line emits one ToolCallDelta (a second call)");
     assert_eq!(
-        delta_two.0, 0,
-        "continuation reuses the same tool index (the structural invariant)"
+        delta_two.0, 1,
+        "the second same-name call gets a fresh tool index"
     );
     assert_eq!(
-        delta_two.1, "",
-        "continuation delta carries an empty id (the assembler's id check is not reached)"
+        delta_two.1, "gemini-echo-1",
+        "and a fresh id, not an implicit continuation"
     );
-    assert_eq!(
-        delta_two.2, "",
-        "continuation delta carries an empty name (the assembler's name push is a no-op)"
-    );
+    assert_eq!(delta_two.2, "echo", "its name is set, not merged");
     assert_eq!(
         delta_two.3, r#"{"y":2}"#,
-        "continuation delta carries only the fragment's arguments"
+        "its arguments are its own complete JSON"
     );
 
     // A new call with a different name on the third line
@@ -1202,18 +1181,17 @@ fn gemini_function_call_spanning_two_sse_lines_keeps_stable_index_and_id() {
             _ => None,
         })
         .expect("third line emits one ToolCallDelta (new call)");
-    assert_eq!(delta_three.0, 1, "a new call gets the next tool index");
+    assert_eq!(delta_three.0, 2, "a third call gets a fresh tool index");
     assert_eq!(
-        delta_three.1, "gemini-ls-1",
-        "a new call's id uses the fresh tool ordinal"
+        delta_three.1, "gemini-ls-2",
+        "a third call's id uses its own tool ordinal"
     );
-    assert_eq!(delta_three.2, "ls", "a new call's name is set");
-    assert_eq!(delta_three.3, "{}", "a new call's arguments are full");
+    assert_eq!(delta_three.2, "ls", "a third call's name is set");
+    assert_eq!(delta_three.3, "{}", "a third call's arguments are full");
 
-    // A second-line occurrence of the new call would be a
-    // continuation: same tool index, empty id/name, arguments
-    // only. This pins the symmetric "re-detection" path after a
-    // fresh call.
+    // A second same-name call after that is likewise its own
+    // call: every part keeps its own index, id, name, and
+    // complete arguments.
     let line_four = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"ls\",\"args\":{\"path\":\"/\"}}}],\"role\":\"model\"}}]}";
     let chunks_four = shape
         .line_chunks(&mut state, line_four)
@@ -1229,13 +1207,13 @@ fn gemini_function_call_spanning_two_sse_lines_keeps_stable_index_and_id() {
             } => Some((*index, id.clone(), name.clone(), arguments.clone())),
             _ => None,
         })
-        .expect("fourth line emits one ToolCallDelta (continuation of ls)");
-    assert_eq!(delta_four.0, 1, "second `ls` reuses the ls tool index");
-    assert_eq!(delta_four.1, "", "second `ls` carries an empty id");
-    assert_eq!(delta_four.2, "", "second `ls` carries an empty name");
+        .expect("fourth line emits one ToolCallDelta (a second `ls` call)");
+    assert_eq!(delta_four.0, 3, "the second `ls` gets a fresh tool index");
+    assert_eq!(delta_four.1, "gemini-ls-3", "and its own id");
+    assert_eq!(delta_four.2, "ls", "and its own name");
     assert_eq!(
         delta_four.3, r#"{"path":"/"}"#,
-        "second `ls` carries only the fragment's arguments"
+        "and its own complete arguments"
     );
 }
 
@@ -2724,4 +2702,130 @@ fn openai_shape_think_filter_holds_back_split_tags_and_flushes_tail() {
         }
     }
     assert_eq!(seen, "left a <", "the held `<` emits on finish");
+}
+
+/// A mid-stream provider error on an Anthropic stream surfaces its
+/// type and message as the turn failure — it is not dropped into
+/// the void by the allow-list gate, where the turn would then end
+/// as truncation.
+#[test]
+fn anthropic_mid_stream_error_surfaces() {
+    let shape = shape_for_provider("anthropic");
+    let mut state = SseStreamState::default();
+    // Stream a little text first, then the provider errors.
+    let mut seen = String::new();
+    let lines = [
+        (
+            "event: message_start",
+            "data: {\"message\":{\"usage\":{\"input_tokens\":3}}}",
+        ),
+        (
+            "event: content_block_start",
+            "data: {\"content_block\":{\"type\":\"text\"}}",
+        ),
+        (
+            "event: content_block_delta",
+            "data: {\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}",
+        ),
+    ];
+    for (event, data) in lines {
+        for chunk in
+            parse_line_pair(&shape, &mut state, Some(event), data).expect("preamble parses")
+        {
+            if let Chunk::Text(text) = chunk {
+                seen.push_str(&text);
+            }
+        }
+    }
+    assert_eq!(seen, "hi");
+    let error = parse_line_pair(
+        &shape,
+        &mut state,
+        Some("event: error"),
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"capacity busy\"}}",
+    )
+    .expect_err("a mid-stream error ends the turn");
+    assert!(matches!(error, ProviderError::Protocol(_)), "got {error:?}");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("overloaded_error") && rendered.contains("capacity busy"),
+        "the provider's own detail surfaces: {rendered}"
+    );
+}
+
+/// A stream that ends with `[DONE]` (or a marker-less close)
+/// without a finish-reason line does not drop the think-tag held
+/// tail: the bytes held behind a possible split tag flush as
+/// answer text at the close, exactly as they do on a finish line.
+#[test]
+fn think_tail_flushes_at_stream_end_without_a_finish_line() {
+    use eve_provider::SseStreamState;
+
+    let shape = shape_for_provider("openai");
+    let mut state = SseStreamState::default();
+    let lines = [
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"left a <\"},\"finish_reason\":null}]}"
+            .as_slice(),
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"b <thi\"},\"finish_reason\":null}]}"
+            .as_slice(),
+    ];
+    for line in lines {
+        // No finish_reason ever reaches these chunks.
+        for chunk in shape.line_chunks(&mut state, line).expect("line parses") {
+            if let Chunk::Finish(_) = chunk {
+                panic!("no finish line was fed");
+            }
+        }
+    }
+    let tail = shape
+        .flush_tail(&mut state)
+        .expect("the held tail flushes at the close");
+    assert_eq!(tail, "<thi", "the literal held bytes come out");
+}
+
+/// Duplicate and conflicting transfer framing is `Protocol`, not
+/// `Transport`: a well-formed peer that writes bad headers has
+/// misbehaved, and the verdict is never retried.
+#[test]
+fn header_framing_violations_are_protocol() {
+    for headers in [
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+    ] {
+        let mock = {
+            let body = headers.to_string();
+            serve(move |_, stream| {
+                stream.write_all(body.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            })
+        };
+        let adapter = shaped(&mock, "openai", "/v1");
+        let (_, outcome) = collect(&adapter, &request());
+        assert!(
+            matches!(outcome, Err(ProviderError::Protocol(_))),
+            "framing violation reads Protocol, got {outcome:?}"
+        );
+    }
+}
+
+/// A tool-call-only stream that closes without a finish marker is a
+/// marker-less finish, not truncation: the tool-call deltas are
+/// delivered content the turn can act on.
+#[test]
+fn a_tool_call_only_close_is_a_marker_less_finish() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}}]},\"finish_reason\":null}]}\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "openai", "/v1");
+    let (_, outcome) = collect(&adapter, &request());
+    assert_eq!(
+        outcome,
+        Ok(FinishReason::Stop),
+        "a close after tool-call deltas is a finish, not truncation"
+    );
 }

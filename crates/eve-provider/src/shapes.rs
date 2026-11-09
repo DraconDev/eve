@@ -163,19 +163,11 @@ pub fn known_providers() -> Vec<(&'static str, Option<&'static str>)> {
 /// The Anthropic `last_event` field is the most recent `event:`
 /// value; the `tool_blocks` map is the content-block index →
 /// tool-call index translation the Anthropic path needs. The
-/// Gemini `gemini_tool_index` and `gemini_last_tool_name` fields
-/// are the symmetric counterpart: Gemini has no `event:` lines
-/// and no server-assigned per-call index, so a per-line
-/// `tool_index` declared inside `line_chunks` would let a
-/// function call that spans two SSE lines collide on the same
-/// index and synthesized id (`gemini-<name>-0`). The
-/// `run_turn` assembler in `eve-cli` then concatenates the
-/// name and arguments (invalid JSON, call cannot execute).
-/// A turn-level counter plus the last-seen call's name lets
-/// the parser detect a continuation (same name as the most
-/// recent functionCall part) and emit a continuation delta
-/// (empty `id`/`name`, arguments only), exactly mirroring
-/// Anthropic's `content_block_start`/`input_json_delta` pair.
+/// Gemini `gemini_tool_index` field
+/// is the symmetric counterpart: Gemini has no `event:` lines and no
+/// server-assigned per-call index, so each functionCall part is its
+/// own turn-level tool index (Gemini does not fragment arguments
+/// across SSE lines).
 #[derive(Debug, Default)]
 pub struct SseStreamState {
     /// Last `event:` value (`""` = bare `data:` stream).
@@ -192,13 +184,6 @@ pub struct SseStreamState {
     /// even when the previous call's arguments are still being
     /// streamed.
     gemini_tool_index: u32,
-    /// Gemini name of the most recent functionCall part. A new
-    /// functionCall part with the same name is treated as a
-    /// continuation of the most recent call (its arguments are
-    /// the same call's arguments, just on a later SSE line);
-    /// a different name allocates a fresh tool index. `None`
-    /// before the first functionCall part of the turn.
-    gemini_last_tool_name: Option<String>,
     /// Cumulative Anthropic usage reported so far. Prompt/cache tokens
     /// arrive on `message_start`; completion tokens arrive as a running
     /// total on `message_delta`. Keeping the snapshot here lets a refusal
@@ -400,6 +385,18 @@ impl ApiShape {
         }
     }
 
+    /// The think-tag tail to deliver at a terminal close: bytes
+    /// held back behind a possible think tag, which are answer
+    /// text once the stream ends without a finish-reason line
+    /// (`[DONE]` with none, or a marker-less close). Only the
+    /// OpenAI shape thinks in tags.
+    pub fn flush_tail(&self, state: &mut SseStreamState) -> Option<String> {
+        match self {
+            ApiShape::OpenAi => flush_openai_think(state),
+            _ => None,
+        }
+    }
+
     /// True when EOF may end the turn cleanly once a finish reason
     /// arrived (Gemini only: the server closes after
     /// `finishReason`, with no terminal marker).
@@ -431,6 +428,7 @@ impl ApiShape {
                     && state.last_event != "content_block_start"
                     && state.last_event != "content_block_delta"
                     && state.last_event != "message_delta"
+                    && state.last_event != "error"
                 {
                     return Ok(Vec::new());
                 }
@@ -445,6 +443,28 @@ impl ApiShape {
                 let value = json::parse(text.as_bytes())
                     .map_err(|e| ProviderError::Protocol(format!("bad SSE JSON: {e}")))?;
                 let mut chunks = Vec::new();
+                // A mid-stream provider error is a turn failure,
+                // not a quiet close: surface its type and message as
+                // the turn's verdict instead of letting the turn end
+                // as truncation.
+                if state.last_event == "error" {
+                    let detail = value
+                        .get("error")
+                        .map(|error| {
+                            let error_type = error
+                                .get("type")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("error");
+                            let message =
+                                error.get("message").and_then(|m| m.as_str()).unwrap_or("");
+                            format!("{error_type}: {message}")
+                        })
+                        .unwrap_or_else(|| "stream error".to_string());
+                    return Err(ProviderError::Protocol(format!(
+                        "anthropic stream error {}",
+                        sanitize(&detail)
+                    )));
+                }
                 // A refusal is an error, so the `?` that reports it
                 // discards this line's chunks. Keep cumulative usage in
                 // the stream state and attach that snapshot to the error.
@@ -690,86 +710,37 @@ impl ApiShape {
                                         .and_then(|n| n.as_str())
                                         .unwrap_or("")
                                         .to_string();
-                                    // Continuation is per PART INDEX
-                                    // within this line, not per name.
-                                    // Keying on the name alone collapsed
-                                    // two DISTINCT parallel calls to the
-                                    // same tool: a real Gemini turn with
-                                    // two `lookup` parts emitted the
-                                    // second as a continuation with empty
-                                    // id/name, so the assembler
-                                    // concatenated `{"a":1}{"b":2}` —
-                                    // invalid JSON, and the turn failed
-                                    // "arguments are not valid JSON".
-                                    // Gemini sends each call in its own
-                                    // part with complete arguments, so
-                                    // parts of one line are independent
-                                    // calls; only a REPEATED part index
-                                    // across lines is a continuation.
-                                    //
-                                    // `gemini_last_tool_name` advances
-                                    // only when a NEW call is allocated,
-                                    // so it names the call still open at
-                                    // the previous line's end. A part in
-                                    // THIS line continuing that open call
-                                    // is the cross-line fragment case;
-                                    // every other part here is a
-                                    // distinct call with its own args.
-                                    let is_continuation = state
-                                        .gemini_last_tool_name
-                                        .as_deref()
-                                        .is_some_and(|last| last == name.as_str())
-                                        && local_tool_count == 0;
+                                    // Every functionCall part carries a
+                                    // complete call: Gemini does not
+                                    // fragment arguments across SSE lines,
+                                    // so a part (even one repeating the
+                                    // last tool's name) is never a
+                                    // continuation — concatenating two
+                                    // distinct calls' argument strings
+                                    // (e.g. `{"a":1}{"b":2}`) produces
+                                    // invalid JSON and loses the call.
                                     let mut arguments = String::new();
                                     if let Some(args) = call.get("args") {
                                         write_json_value(&mut arguments, args);
                                     } else {
                                         arguments.push_str("{}");
                                     }
-                                    // A functionCall part whose name
-                                    // matches the most recent part's
-                                    // name is a continuation of the
-                                    // same call across SSE lines.
-                                    // (Gemini's docs claim arguments
-                                    // are atomic, but the structural
-                                    // invariant must hold regardless
-                                    // — a per-line `tool_index`
-                                    // would let the assembler in
-                                    // `run_turn` concatenate the name
-                                    // and arguments under a
-                                    // duplicated id.) Continuation
-                                    // deltas mirror the Anthropic
-                                    // `content_block_delta` /
-                                    // `input_json_delta` shape:
-                                    // empty `id` and `name`, the
-                                    // full `arguments` payload.
-                                    if is_continuation {
-                                        let tool_index = state.gemini_tool_index - 1;
-                                        chunks.push(Chunk::ToolCallDelta {
-                                            index: tool_index,
-                                            id: String::new(),
-                                            name: String::new(),
-                                            arguments,
-                                        });
-                                    } else {
-                                        let tool_index = state.gemini_tool_index;
-                                        state.gemini_tool_index += 1;
-                                        state.gemini_last_tool_name = Some(name.clone());
-                                        // Gemini issues no call id;
-                                        // the synthesized id is
-                                        // stable for the turn (name +
-                                        // tool ordinal) and
-                                        // round-trips through history,
-                                        // where functionResponse
-                                        // matches by name via the
-                                        // announced map.
-                                        chunks.push(Chunk::ToolCallDelta {
-                                            index: tool_index,
-                                            id: format!("gemini-{name}-{tool_index}"),
-                                            name,
-                                            arguments,
-                                        });
-                                    }
+                                    let tool_index = state.gemini_tool_index;
+                                    state.gemini_tool_index += 1;
+                                    // Gemini issues no call id;
+                                    // the synthesized id is
+                                    // stable for the turn (name +
+                                    // tool ordinal) and
+                                    // round-trips through history,
+                                    // where functionResponse
+                                    // matches by name via the
+                                    // announced map.
+                                    chunks.push(Chunk::ToolCallDelta {
+                                        index: tool_index,
+                                        id: format!("gemini-{name}-{tool_index}"),
+                                        name,
+                                        arguments,
+                                    });
                                     local_tool_count += 1;
                                 }
                             }

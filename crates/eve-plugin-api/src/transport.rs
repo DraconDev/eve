@@ -119,14 +119,19 @@ impl PluginProtocol {
             Payload::Handshake { id, protocol }
                 if frame.kind == FrameKind::HandshakeRequest && !self.ready =>
             {
-                self.ready = true;
-                Ok(Some(Frame::new(
+                // Build the response first: an unknown protocol makes
+                // `Frame::new` fail with `VersionMismatch`, and the
+                // connection must not be left claiming readiness for a
+                // handshake it never completed.
+                let reply = Frame::new(
                     FrameKind::HandshakeResponse,
                     Payload::Handshake {
                         id: id.clone(),
                         protocol: protocol.clone(),
                     },
-                )?))
+                )?;
+                self.ready = true;
+                Ok(Some(reply))
             }
             Payload::Call { id, method, params } if self.ready => {
                 let outcome = if !supported.contains(&method.as_str()) {
