@@ -72,7 +72,8 @@ fn closing_fence(body: &str) -> String {
 
 fn render_call(out: &mut String, view: &SessionView, row: usize, text: &str) {
     let Some(call) = view.calls().iter().find(|call| call.row == row) else {
-        out.push_str(&format!("### Tool call\n\n```text\n{text}\n```\n"));
+        let fence = closing_fence(text);
+        out.push_str(&format!("### Tool call\n\n{fence}text\n{text}\n{fence}\n"));
         return;
     };
     out.push_str(&format!("### Tool: {}\n\n", call.name));

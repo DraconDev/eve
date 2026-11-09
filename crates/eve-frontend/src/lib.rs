@@ -421,33 +421,64 @@ impl Session {
     /// Folds durable history through the consumer's reducer exactly
     /// once per sequence (EVE-14 cursor semantics) and advances the
     /// cursor to the durable top.
+    ///
+    /// Events fold one at a time, exactly as `Cursor::catch_up`
+    /// folds a replay list: the previous implementation collected
+    /// the whole history into `replayed` first, so a long session
+    /// was fully materialized in memory before the first fold —
+    /// while `replay()` already caps its result at
+    /// [`MAX_REPLAY_EVENTS`]. Folding per event bounds memory to
+    /// one event with identical semantics: the per-event fold takes
+    /// the same gap/foreign-session checks the cursor always did.
     pub fn catch_up<R: ResyncReducer>(
         &mut self,
         reducer: &mut R,
     ) -> Result<CatchUpReport, HostError> {
         self.require(Capability::History)?;
-        let mut replayed: Vec<EventEnvelope> = Vec::new();
+        let mut applied: usize = 0;
+        let mut high: Option<Sequence> = None;
         let mut notices = Vec::new();
-        replay_session_dir(&self.dir, &self.session, |item| {
-            match item {
-                ReplayItem::Record(record) => replayed.push(record.event().clone()),
-                ReplayItem::RecoveredTail(tail) => notices.push(tail),
+        let mut fold_error: Option<HostError> = None;
+        let dir = &self.dir;
+        let session = &self.session;
+        let cursor = &mut self.cursor;
+        replay_session_dir(dir, session, |item| match item {
+            ReplayItem::Record(record) => {
+                let event = record.event().clone();
+                match cursor
+                    .catch_up(
+                        reducer,
+                        std::iter::once(event.clone()),
+                        Some(event.sequence),
+                    )
+                    .map_err(|error| match error {
+                        eve_core::resync::ResyncError::ForeignSession => {
+                            HostError::HistoryCorrupt("foreign session in history")
+                        }
+                        eve_core::resync::ResyncError::Gap { .. } => {
+                            HostError::HistoryCorrupt("gap in replayed history")
+                        }
+                    }) {
+                    Ok(n) => {
+                        applied += n;
+                        high = Some(event.sequence);
+                        true
+                    }
+                    Err(error) => {
+                        fold_error = Some(error);
+                        false
+                    }
+                }
             }
-            true
+            ReplayItem::RecoveredTail(tail) => {
+                notices.push(tail);
+                true
+            }
         })
         .map_err(map_storage)?;
-        let high = replayed.last().map(|e| e.sequence);
-        let applied =
-            self.cursor
-                .catch_up(reducer, replayed, high)
-                .map_err(|error| match error {
-                    eve_core::resync::ResyncError::ForeignSession => {
-                        HostError::HistoryCorrupt("foreign session in history")
-                    }
-                    eve_core::resync::ResyncError::Gap { .. } => {
-                        HostError::HistoryCorrupt("gap in replayed history")
-                    }
-                })?;
+        if let Some(error) = fold_error {
+            return Err(error);
+        }
         let recovery_notices = notices
             .into_iter()
             .filter(|notice| !self.seen_recovery.iter().any(|seen| seen == notice))

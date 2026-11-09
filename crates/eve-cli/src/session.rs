@@ -14717,7 +14717,29 @@ pub(crate) fn write_model_cache(provider: &str, ids: &[String]) -> std::io::Resu
     if let Some(parent) = cache.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&cache, cached)?;
+    // Atomic temp-plus-rename, like `remember_model`: `fs::write`
+    // truncates in place, so a concurrent `eve models`/picker
+    // refresh or a crash mid-write left a truncated file that
+    // `read_catalog` rejects as empty. A torn write must read
+    // back as the previous cache, never as nothing.
+    let tmp = cache.with_extension("json.tmp");
+    let wrote = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(cached.as_bytes())
+                .and_then(|()| file.sync_all())
+        });
+    if wrote.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return wrote;
+    }
+    if let Err(error) = std::fs::rename(&tmp, &cache) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
     Ok(())
 }
 

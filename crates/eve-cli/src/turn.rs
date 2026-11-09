@@ -58,10 +58,19 @@ pub const MAX_CHAT_INPUT_BYTES: usize = 1 << 18;
 /// Assembled tool-call plan bounds. These are deliberately separate
 /// from provider response limits: a provider must not make the loop
 /// allocate an unbounded number of calls or argument strings.
+/// Tool-call assembly bounds (EVE-13): per-slot shape and size.
 pub const MAX_TOOL_CALLS: usize = 32;
 pub const MAX_TOOL_ID_BYTES: usize = eve_core::ids::MAX_ID_LEN;
 pub const MAX_TOOL_NAME_BYTES: usize = 128;
 pub const MAX_TOOL_ARGUMENT_BYTES: usize = 64 << 10;
+/// Accumulated streamed text cap (EVE-13, text side): one attempt's
+/// text is garbage until the turn completes, so it is bounded while
+/// the stream is still in flight — the tool-call assembly is
+/// bounded the same way, so no unbounded growth path remains.
+/// The loop's own admission bound (1 MiB) converges on the same
+/// number, so a provider streaming past either fails with the same
+/// deterministic refusal rather than a quarter-billion of text.
+const MAX_STREAMED_TEXT_BYTES: usize = 1 << 20;
 
 /// Extended input ceiling for known long-window model families.
 /// v0 policy, deliberately conservative: input only, never a
@@ -517,9 +526,27 @@ fn run_turn(
             }
             ProviderEvent::Chunk(chunk) => match chunk {
                 Chunk::Text(fragment) => {
+                    // Once an error is recorded, stop touching the
+                    // text buffer entirely: a provider could keep
+                    // sending fragments and grow an already-rejected
+                    // turn without limit while the transport drains.
+                    if assembly_error.is_some() {
+                        return;
+                    }
                     text.push_str(&fragment);
                     chunks += 1;
                     on_event(TurnEvent::Fragment(&fragment));
+                    if text.len() > MAX_STREAMED_TEXT_BYTES {
+                        // Same assembly-error contract as the
+                        // tool-call bounds above: stop handing the
+                        // assembler more text, fail the turn with a
+                        // protocol error rather than growing memory
+                        // without limit until the turn ends.
+                        assembly_error = Some(ProviderError::Protocol(format!(
+                            "provider streamed more than {MAX_STREAMED_TEXT_BYTES} bytes of text"
+                        )));
+                        return;
+                    }
                 }
                 Chunk::Usage(report) => {
                     attempt_usage_reported = true;
@@ -1127,6 +1154,44 @@ mod tests {
         assert_eq!(outcome.attempts, 2);
         assert_eq!(outcome.tool_calls[0].id, "good");
         assert_eq!(outcome.tool_calls[0].name, "b");
+    }
+
+    /// A provider streaming unbounded text is refused in-flight:
+    /// the assembled text is bounded while the stream runs, so a
+    /// provider cannot grow the turn buffer without limit until
+    /// finish the way tool-call assembly is bounded.
+    #[test]
+    fn unbounded_streamed_text_is_bounded_in_flight() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        // One chunk of a megabyte of 'a's: the cap is 1 << 20, so two
+        // such chunks already breach it without dozens of round trips.
+        let base = serve_multi(1, Arc::clone(&hits), move |_, stream| {
+            let mut body = String::new();
+            for _ in 0..2 {
+                body.push_str("data: {\"choices\":[{\"delta\":{\"content\":\"");
+                body.push_str(&"a".repeat(1 << 20));
+                body.push_str("\"},\"finish_reason\":null}]}\n\n");
+            }
+            body.push_str(&sse_data(
+                "{\"choices\":[{\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}]}",
+            ));
+            body.push_str("data: [DONE]\n\n");
+            reply(stream, &body);
+        });
+        let error = stream_turn(
+            &mut adapter(&base),
+            "mock",
+            "x",
+            1 << 20,
+            ThinkingLevel::Off,
+            &mut |_| {},
+        )
+        .expect_err("unbounded text fails deterministically");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "never retried");
+        assert!(
+            matches!(error, ProviderError::Protocol(_)),
+            "bound errors are protocol, not transport: {error:?}"
+        );
     }
 
     #[test]

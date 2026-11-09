@@ -133,7 +133,9 @@ fn wait_ui_answer(
     )
     .map_err(|e| format!("write question: {e}"))?;
     let path = root.join(eve_core::inbox::UI_ANSWER_FILE);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let deadline = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(secs))
+        .ok_or_else(|| format!("EVE_UI_ANSWER_WAIT_SECS: cannot represent a {secs}s deadline"))?;
     let mut offset = 0u64;
     loop {
         let (answers, next) = eve_core::inbox::read_ui_answers_from(&path, offset)
