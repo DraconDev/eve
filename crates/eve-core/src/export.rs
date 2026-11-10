@@ -252,14 +252,23 @@ pub fn publish_export(
     // than silently overwriting. The `BufWriter` cuts the
     // syscall count; the journal can be thousands of records
     // and each one is a small write.
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)
-        .map_err(|error| ExportError::Io {
-            path: temp_path.clone(),
-            message: error.to_string(),
-        })?;
+    // The mode is set at create, not after: an export carries tool
+    // output and provider material, so a transcript left with the
+    // process umask is readable by every user on the host for the
+    // whole write window — and the published link keeps the temp's
+    // mode, so a later chmod of the target would be a race. This is
+    // the same rule the credential store follows.
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(&temp_path).map_err(|error| ExportError::Io {
+        path: temp_path.clone(),
+        message: error.to_string(),
+    })?;
     let mut writer = BufWriter::new(file);
     write(&mut writer, &temp_path)?;
 

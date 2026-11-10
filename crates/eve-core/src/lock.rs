@@ -145,9 +145,15 @@ impl SessionLock {
         self.poisoned = true;
         let mut owner = self.owner.clone();
         owner.heartbeat_nanos = heartbeat_nanos;
-        write_owner(&mut self.file, &owner)?;
-        self.owner = owner;
+        // The poison flag is a re-entrancy guard, not a sticky failure
+        // state: a write error must not disable every later renewal,
+        // or the owner record stops advancing and a host that judges
+        // liveness by the heartbeat reaps a live session. The lock
+        // stays kernel-held either way — only the record is stale.
+        let written = write_owner(&mut self.file, &owner);
         self.poisoned = false;
+        written?;
+        self.owner = owner;
         Ok(())
     }
 }
@@ -313,6 +319,30 @@ mod tests {
         assert!(status.success());
         let guard = SessionLock::acquire(path.clone()).unwrap();
         assert_ne!(guard.replaced_owner().unwrap().pid, std::process::id());
+        drop(guard);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A failed renewal is not a sticky failure: the guard flag stops
+    /// a re-entrant renewal, but a write error must not disable every
+    /// later renewal. The owner record would stop advancing, and a
+    /// host that judges liveness by the heartbeat would reap a live
+    /// session.
+    #[test]
+    fn a_failed_renewal_does_not_disable_the_next_one() {
+        let path = path("renew-failure");
+        let mut guard = SessionLock::acquire(path.clone()).unwrap();
+        // A read-only handle cannot be written: the renewal fails the
+        // way a full disk or a revoked handle fails.
+        guard.file = std::fs::File::open(&path).unwrap();
+        assert!(guard.renew(1).is_err(), "the write fails");
+        let error = guard
+            .renew(2)
+            .expect_err("the handle still refuses the write");
+        assert!(
+            !matches!(error, LockError::Poisoned),
+            "the guard flag must not become a sticky failure state: {error:?}"
+        );
         drop(guard);
         std::fs::remove_file(path).unwrap();
     }

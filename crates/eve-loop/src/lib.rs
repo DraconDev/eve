@@ -499,6 +499,54 @@ fn esc(raw: &str) -> String {
     out
 }
 
+/// Largest escaped byte count one free-text run-fact field may carry.
+///
+/// The malformed-call-id path journals provider-supplied text, and a
+/// provider can send megabytes of arguments: a fact that overflows
+/// `MAX_RUN_FACT_BYTES` turns one bad call into a run abort, and the
+/// branch's own promise — this call fails, not the turn — is lost.
+/// Three bounded fields plus the fixed JSON stay under the cap.
+const RUN_FACT_TEXT_BUDGET: usize = 1024;
+
+/// Escaped width of one character, mirroring [`esc`] exactly.
+fn escaped_width(ch: char) -> usize {
+    match ch {
+        '"' | '\\' => 2,
+        '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        _ => 1,
+    }
+}
+
+/// Cuts free text so its ESCAPED form fits `budget` bytes.
+///
+/// The budget is measured on the escaped form because the encoder
+/// expands a control character into six bytes: a raw budget alone
+/// would not bound the encoded line. The cut is marked, never
+/// silent — a truncated record that claims to be whole is a lie
+/// about the run.
+fn bound_fact_text(text: &str, budget: usize) -> String {
+    const MARKER: &str = "...[cut]";
+    let marker_len = MARKER.len();
+    if text.chars().map(escaped_width).sum::<usize>() <= budget {
+        return text.to_string();
+    }
+    let mut cut = 0usize;
+    let mut escaped = 0usize;
+    for (index, ch) in text.char_indices() {
+        let width = escaped_width(ch);
+        if escaped + width + marker_len > budget {
+            break;
+        }
+        escaped += width;
+        cut = index + ch.len_utf8();
+    }
+    let mut out = String::with_capacity(cut + marker_len);
+    out.push_str(&text[..cut]);
+    out.push_str(MARKER);
+    out
+}
+
 /// Number following the first occurrence of `key`, or `None`.
 /// Frame check for the hand-rolled field readers below: the payload
 /// must be exactly one JSON object line. A torn tail (no closing
@@ -1742,10 +1790,10 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             // unrecorded failure was a run report with a count but
             // no journal resolution.
             let fact = RunFact::Call {
-                call: id.to_string(),
-                tool: name.to_string(),
+                call: bound_fact_text(id, RUN_FACT_TEXT_BUDGET),
+                tool: bound_fact_text(name, RUN_FACT_TEXT_BUDGET),
                 subject: String::new(),
-                arguments: String::from_utf8_lossy(args).into_owned(),
+                arguments: bound_fact_text(&String::from_utf8_lossy(args), RUN_FACT_TEXT_BUDGET),
                 status: "failed".to_string(),
                 took_ms: 0,
                 reason: "malformed call id".to_string(),

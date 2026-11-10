@@ -24,6 +24,17 @@ use std::path::{Path, PathBuf};
 /// admission can never overshoot the budget. Actuals settle the difference.
 const MAX_SEGMENT_HEADER_BYTES: u64 = 256;
 
+/// Largest number of bytes an envelope adds around its base64 payload.
+///
+/// A settlement charges the FRAME — the envelope plus its payload —
+/// so an admission that sized the output earmark on the payload alone
+/// could refuse a frame it had already promised to hold: the frame
+/// also carries the envelope's own bytes (ids, kind, sequence,
+/// parent, plugin, schema). The bound covers the worst case: four
+/// 128-byte ids, the longest kind tag, a parent, a sequence, and the
+/// JSON punctuation.
+const MAX_ENVELOPE_OVERHEAD_BYTES: u64 = 1024;
+
 /// Floor for [`SegmentConfig::max_segment_bytes`]: room for a v2 header plus
 /// a small test frame. A single frame larger than the configured maximum is
 /// still admitted whole (into the current head when it is empty, otherwise
@@ -790,7 +801,12 @@ impl SegmentSet {
                 "duplicate call admission",
             )));
         }
-        let intent_earmark = round_earmark(intent_frame_worst)
+        // The length prefix (4 bytes) rides inside the rounding, not
+        // outside it: the settlement asks for `frame + 4`, so an
+        // earmark rounded on the bare frame could refuse the very
+        // frame it admitted whenever the frame length sat within 4
+        // bytes of an allocation boundary.
+        let intent_earmark = round_earmark(intent_frame_worst.saturating_add(4))
             .saturating_add(crate::quota::accounted_len(MAX_SEGMENT_HEADER_BYTES));
         // Output can trigger rollover too: its earmark carries the same
         // fresh-header allowance, or an in-bound output would be refused.
@@ -804,9 +820,13 @@ impl SegmentSet {
             .saturating_add(2)
             .saturating_div(3)
             .saturating_mul(4);
-        let output_earmark = round_earmark(encoded_worst.saturating_add(4))
-            .saturating_add(crate::quota::accounted_len(MAX_SEGMENT_HEADER_BYTES));
-        let terminal_earmark = round_earmark(MAX_TERMINAL_FRAME_BYTES)
+        let output_earmark = round_earmark(
+            encoded_worst
+                .saturating_add(MAX_ENVELOPE_OVERHEAD_BYTES)
+                .saturating_add(4),
+        )
+        .saturating_add(crate::quota::accounted_len(MAX_SEGMENT_HEADER_BYTES));
+        let terminal_earmark = round_earmark(MAX_TERMINAL_FRAME_BYTES.saturating_add(4))
             .saturating_add(crate::quota::accounted_len(MAX_SEGMENT_HEADER_BYTES));
         let total = intent_earmark
             .saturating_add(output_earmark)

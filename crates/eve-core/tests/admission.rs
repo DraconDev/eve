@@ -1104,3 +1104,56 @@ fn output_past_its_reservation_bound_fails_closed() {
         writer.quota_total()
     );
 }
+
+/// An admitted call must be able to settle: the reservation covers
+/// the FRAME the settlement charges — the envelope plus its base64
+/// payload — not the payload alone. A payload that landed within an
+/// envelope's worth of bytes of an allocation boundary fell outside
+/// the reservation, and the settle was refused with RecordSize: the
+/// call was lost on a size the admission had already accepted, and a
+/// rollover turned that refusal into a dead call.
+#[test]
+fn a_settled_output_at_the_allocation_boundary_is_not_refused() {
+    let dir = root("boundary-window");
+    let set_dir = dir.join("set.segments");
+    let mut writer = open(&set_dir, 1 << 22, 8192);
+    // Fill the active segment so the output frame rolls over: the
+    // rollover branch charges a fresh header on top of the frame, and
+    // that is the branch that refused the frame it had admitted.
+    writer
+        .append(&envelope(1, EventKind::Message, None, vec![3; 3900]))
+        .unwrap();
+    let call_id = call("c-boundary");
+    // 3068 raw bytes encode to 4092 base64 bytes: the payload sits
+    // exactly on the allocation boundary, where the envelope's own
+    // bytes used to push the frame past the reservation.
+    let max_output_bytes = 3068u64;
+    let token = writer
+        .admit_call(
+            call_id.clone(),
+            branch(),
+            200,
+            AdmissionConfig { max_output_bytes },
+        )
+        .unwrap();
+    writer
+        .dispatch_intent(
+            &token,
+            &envelope(
+                2,
+                EventKind::CallAdmitted,
+                Some(call_id.clone()),
+                vec![1; 16],
+            ),
+        )
+        .unwrap();
+    let output = envelope(
+        3,
+        EventKind::Message,
+        Some(call_id),
+        vec![7; max_output_bytes as usize],
+    );
+    writer
+        .settle_output(&token, &output)
+        .expect("the reservation covers the frame it admitted");
+}

@@ -1043,3 +1043,77 @@ fn the_summary_of_an_abandoned_branch_is_journalled() {
         "the summary says what the branch was doing: {summaries:?}"
     );
 }
+
+/// A malformed provider call id fails that call, not the whole turn —
+/// even when the provider's arguments are large enough that the run
+/// fact recording the failure would overflow its cap. The fact cuts
+/// the arguments at a marked boundary instead of refusing to be
+/// written, so the run still closes Completed and the valid call
+/// still settles.
+#[test]
+fn a_malformed_provider_call_id_with_huge_arguments_fails_one_call() {
+    let dir = root("badid-big");
+    let set_dir = dir.join("run.segments");
+    let budget = 1 << 20;
+    let provider = ScriptedProvider::new(vec![
+        ProviderEvent::ToolCall {
+            id: "x".repeat(129),
+            name: "tool/read".to_string(),
+            args: vec![b'x'; 64 * 1024],
+        },
+        ProviderEvent::ToolCall {
+            id: "c-2".to_string(),
+            name: "tool/write".to_string(),
+            args: read_args("b"),
+        },
+        ProviderEvent::TurnEnd,
+        ProviderEvent::RunEnd,
+    ]);
+    let mut loopy = open_loop(
+        &set_dir,
+        budget,
+        generous(),
+        allow_all(),
+        ScriptedExecutor::succeed(&["tool/read", "tool/write"], b"wrote"),
+        provider,
+    );
+    let report = loopy.run(0).expect("run completes");
+    assert_eq!(report.outcome, Some(RunOutcome::Completed));
+    assert_eq!((report.calls_failed, report.calls_settled), (1, 1));
+    drop(loopy);
+    // The failed call's fact reaches the journal, with the arguments
+    // cut at a marked boundary rather than dropped.
+    let mut writer = reopen(&set_dir, budget);
+    let records = replay_all(&mut writer);
+    let mut found_fact = false;
+    for (_, kind, _, payload) in &records {
+        if kind == "custom" && payload.starts_with(b"eve/run-fact-v0\n") {
+            let body = &payload[b"eve/run-fact-v0\n".len()..];
+            let fact =
+                RunFact::parse(std::str::from_utf8(body).expect("fact text")).expect("parses");
+            if let RunFact::Call {
+                call,
+                tool,
+                status,
+                reason,
+                arguments,
+                ..
+            } = fact
+            {
+                if call.starts_with("xxx") && tool == "tool/read" {
+                    assert_eq!(status, "failed");
+                    assert_eq!(reason, "malformed call id");
+                    assert!(
+                        arguments.ends_with("...[cut]"),
+                        "the arguments are cut at a marked boundary: {arguments}"
+                    );
+                    found_fact = true;
+                }
+            }
+        }
+    }
+    assert!(
+        found_fact,
+        "the rejected call's fact reaches the journal: {records:?}"
+    );
+}
