@@ -90,7 +90,9 @@ provoke a refresh.
 
 `git/diff {repo, staged?, path?} -> unified diff`
 
-- Runs `git diff --no-color --no-ext-diff [--cached] [-- path]`.
+- Runs `git diff --no-color --no-ext-diff --no-textconv [--cached]
+  [-- path]`. `--no-textconv` is load-bearing: without it a
+  repository-configured textconv driver would run as code.
   `staged` defaults false; `path`, when given, is one literal
   pathspec. The plugin emits `--` before it, so a caller-supplied
   value that looks like an option is inert — `--stat` or `--cached`
@@ -144,7 +146,6 @@ told the absolute path, so the default and the relative form are the only
 spellings it can produce; a path that does not exist is `-32010`
 not-found.
 | -32010 | not-found, two distinguishable causes (see above)     |
-| -32013 | too-large (param over its bound)                     |
 | -32015 | io (spawn/kill/reap failure)                         |
 | -32020 | git-failed (`git failed(N): <token-safe head>`)      |
 | -32021 | timeout (child killed, bounded reap)                 |

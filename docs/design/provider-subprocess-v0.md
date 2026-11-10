@@ -7,8 +7,11 @@ lifecycle as every tool plugin — supervised spawn, handshake,
 framed `call`, `eve/cancel` notify, death reaping — and the SAME
 public provider contract the loop polls (`eve_loop::Provider`).
 No provider-specific branch exists in `eve-core`,
-`eve-supervise`, `eve-plugin-api`, or `eve-loop` (all four
-untouched; the reviewer verifies by reading).
+`eve-supervise`, or `eve-plugin-api` (all three untouched; the
+reviewer verifies by reading). `eve-loop` grew one narrow branch
+after this was written: a provider turn that FAILS is now its own
+event, so a failed turn is journaled `Failed` instead of
+`Completed` (see "Loop-level failure visibility" below).
 
 ## New crate: `eve-provider-host`
 
@@ -96,8 +99,8 @@ Host-side driver + scripted fixture + conformance tests:
   outcome `Unknown` (liveness bound, never a hang);
   `run_end` → latch finished, outcome `Complete`, return the
   loop's `RunEnd`. Any failed poll (transport OR `CallFailure`
-  OR oversize-output refusal) → latch error, `TurnEnd`, outcome
-  `Unknown`.
+  OR oversize-output refusal) → latch error, `TurnFailed`, outcome
+  `Unknown`: the turn failed, and the event says so.
 - `cancel`: latch cancelled; best-effort `try_notify`
   (`eve/cancel`); best-effort short-deadline `provider/cancel`.
   Outcome `Cancelled`. Later polls drain `TurnEnd`. The notify
@@ -126,20 +129,20 @@ Host-side driver + scripted fixture + conformance tests:
   plugin provides this name"; a caller that already answered that
   must not answer it again on every turn.
 
-## Known v0 limitation: loop-level failure visibility
+## Loop-level failure visibility
 
-The `Provider` trait carries no error signal by design (the
-loop stays provider-agnostic — no provider branch in
-`eve-loop`). A driver-failure `TurnEnd` is therefore
-indistinguishable from a clean one at the loop layer: a
-failed provider turn plugged into `AgentLoop` journals as
-`Completed`, and drained `TurnEnd`s repeat until `TurnLimit`
-(never `Completed`). Hosts MUST consult the driver's
-`turn_outcome()`/`take_error()` side-channel; the journal
-alone cannot tell a failed provider turn from a clean one.
-`provider_death_through_loop_journals_completed_until_turn_limit`
-pins this behavior. Lifting it (an error-bearing provider
-event) is post-v0 work.
+The `Provider` trait now carries an error signal: a driver
+failure is `ProviderEvent::TurnFailed(reason)`, not a `TurnEnd`
+that looks clean. The loop stays provider-agnostic — the branch is
+one arm over an event every provider already produces — and a
+failed provider turn plugged into `AgentLoop` is journaled
+`Failed`, not `Completed`.
+`provider_death_through_loop_journals_failed_and_stops` pins this
+behavior.
+
+Hosts still consult the driver's `turn_outcome()`/`take_error()`
+side-channel for the reason: the journal records that the turn
+failed, and the driver carries why.
 
 ## The six fixture groups
 

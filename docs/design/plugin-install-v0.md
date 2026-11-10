@@ -31,7 +31,12 @@ bundle before invoking the installer.
   .install.lock            # exclusive install lock (fail-fast)
   <name>/                  # current install: eve-plugin.json + files
   .staging/<name>.<pid>/   # in-progress copy + install.intent
-  .backup/<name>/          # previous current, during commit only
+  .staging/.cargobuild-<name>.<pid>/   # cargo build scratch
+  .staging/.preextract-<name>.<pid>/   # prebuilt extraction scratch
+  .staging/.tarball-<name>.<pid>       # staged tarball copy
+  .staging/.owner-<scratch>            # that scratch's owner lock
+  .backup/<name>/          # previous current, retained for rollback
+  .pins/                   # version pins
   enabled                  # newline names, atomic replace, fsync
 ```
 
@@ -109,7 +114,7 @@ content and `replace:false` → `Conflict` naming both versions.
 ## Atomicity: stage → verify → commit
 
 1. **Stage**: create `.staging/<name>.<pid>/`, write
-   `install.intent` (`{name, version, source}`) + fsync file and
+   `install.intent` (`{name, version}`) + fsync file and
    staging dir. Copy + hash every manifest file (streaming
    reads, 8 KiB chunks; files larger than `MAX_FILE_BYTES`
    (8 MiB) refused before copy). "Before copy" is the source-side

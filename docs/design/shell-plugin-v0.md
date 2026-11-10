@@ -82,8 +82,9 @@ documented intent rather than as a checked fact.
 
 ## Execution model
 
-- The shell spawns as a **process-group leader** (`setsid` in
-  `pre_exec`, the only `unsafe` in the crate). Timeout and
+- The shell spawns as a **process-group leader** (the safe
+  `CommandExt::process_group(0)`; the crate contains no `unsafe`
+  block at all). Timeout and
   saturation kills target the negative pgid, so grandchildren
   (`sleep & wait` style) die with the shell. Killing only the
   direct child would orphan them; v0 does the full group kill
@@ -171,8 +172,9 @@ it explicitly rather than infer it.
   boundary; containment is explicitly out of scope.
 - Not a TTY: no pty, no interactive input, no signal forwarding
   past the group kill.
-- Unix-only: group cleanup needs setsid; elsewhere the kill is
-  best-effort and the post-kill reap is bounded by the call's own
+- The group kill is Unix-only; elsewhere it is a counted no-op, so
+  the timeout arm answers `-32015 "reap failed after kill"` instead
+  of `-32021`, and the post-kill reap is bounded by the call's own
   timeout instead of hanging.
 - Tests execute only controlled local fixtures (`echo`, `exit`,
   `sleep`, `yes`-style floods); they never run untrusted

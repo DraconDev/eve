@@ -313,29 +313,21 @@ impl WorkerProgram {
 
 /// Fan-out bounds. Every one of them is checked before a child exists.
 ///
-/// There is deliberately **no fan-out-wide aggregate budget**. One field
-/// carrying a parent quota that workers carve from would be a second,
-/// looser bound on the same spend, and
-/// [`docs/design/subagent-fanout-v0.md`](../docs/design/subagent-fanout-v0.md)
-/// states the contract directly under "Stamped depth, no budget carving, no
-/// streaming": *"A child's spend is not carved from a parent quota"*, and
-/// names aggregate budgeting a deferred follow-up in
-/// [`orchestration-v0.md`](../docs/design/orchestration-v0.md) rather than
-/// shipped behavior. So N workers each receive the full
+/// A fan-out MAY carry a **parent quota** that the workers carve
+/// from: [`FanoutConfig::parent_budget`] arms it, the fan-out
+/// reserves each worker's share of the parent's remaining budget
+/// before the worker starts, and the settle reconciles the actual
+/// spend. Without one, N workers each receive the full
 /// [`HandoffBudget`] below, never `budget / N`.
 ///
-/// An audit scout once reported a `parent_budget` field here as "implemented
-/// but inert — no host can ever set it". That field never existed in this
-/// crate: `git log -S parent_budget -- crates/` is empty across the whole
-/// history, the survey tree it claimed to read (`682552379`) contains zero
-/// occurrences of `parent_budget` *or* the `carved_budget` helper its
-/// evidence quoted, and the doc sentence it quoted ("A parent field too small
-/// to give every worker at least 1 refuses the fan-out before journaling")
-/// exists nowhere in `crates/`, `docs/`, or `dist/`. The finding was a
-/// hallucination built from the design doc's *deferred* follow-up. This note
-/// is the durable record, so the same survey cannot re-derive it: if you
-/// are looking for an aggregate budget to fix, the fix is to read this
-/// comment and stop.
+/// This note used to say the opposite — that no aggregate budget
+/// existed here at all, and that an audit scout had invented one. The
+/// field and its reserve helper ship, and
+/// [`docs/design/subagent-fanout-v0.md`](../docs/design/subagent-fanout-v0.md)
+/// states the contract under "Stamped depth, carved budgets, no
+/// streaming": *"A child's spend is carved from a parent quota when
+/// the fan-out configures one"*. The claim was wrong, and a reader
+/// who trusted it would skip the shipped path.
 #[derive(Debug, Clone)]
 pub struct FanoutConfig {
     /// How many worker calls may be in flight at once. Always clamped to

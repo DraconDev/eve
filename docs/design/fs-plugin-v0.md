@@ -78,8 +78,11 @@ an ambiguous edit, and leaves a stray byte behind.
 
 ## Path scoping (not a sandbox)
 
-- The plugin takes one absolute root argv. Every `path` must be
-  absolute and is reduced to a relative path under the root.
+- The plugin takes one absolute root argv. A `path` may be given
+  either way: a relative path is joined onto the root, and an
+  absolute path must already be inside it (outside is refused with
+  the `-32011` hint that names the relative spelling). Both are
+  reduced to a relative path under the root.
 - On Linux, operations open relative to a held root directory with
   `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` and perform
   writes/renames relative to the opened parent directory. This closes

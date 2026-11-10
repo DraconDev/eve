@@ -47,19 +47,17 @@ rollback toggles back (documented, fixture-pinned); there is
 exactly one generation of backup, never a history.
 
 **A rollback is a one-shot token, and that has an operator-visible
-consequence.** Holding a backup makes the store refuse the next
-install or upgrade with `StagingBusy` — "stale staging/backup busy;
-reopen swept it or remove by hand" — so the toggle has to be resolved
-before the plugin can move again. Reopening the store sweeps the
-backup and reports it as `dropped_backup`, which both clears the block
-and drops the toggled-forward tree for good. That is the mechanism
-behind "never a history": a second upgrade's backup is the
-*immediately previous* tree, and the tree a rollback toggled *away*
-from is unreachable afterwards
-(`a_rollback_arms_a_one_shot_toggle_and_never_keeps_a_history` — the
-refusal names both the plugin and the repair, the reopen reports the
-sweep, and the later rollback lands on 1.0.0 rather than the older
-2.0.0 a stack would have kept). The plain toggle path is
+consequence.** The tree a rollback toggled *away* from is unreachable
+afterwards: there is exactly one generation of backup, and a second
+upgrade's backup is the *immediately previous* tree. A retained backup
+does NOT block the next install — the store keeps the newest parseable
+backup beside a valid current so `rollback()` works in a later
+process, and an upgrade supersedes that backup at the commit point
+rather than being refused
+(`a_rollback_arms_a_toggle_and_the_next_upgrade_supersedes_the_stale_backup`
+— the upgrade succeeds, the reopen reports no sweep, and the later
+rollback lands on 1.0.0 rather than the older 2.0.0 a stack would have
+kept). The plain toggle path is
 `rollback_flow`.
 
 ## Failure preservation

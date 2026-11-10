@@ -68,10 +68,11 @@ loudly if the guess is wrong.
   segment is `..:streamGenerateContent?alt=sse`, never a bare `..`,
   so it cannot name the parent directory. Reading "can never escape
   the path" as "dots are rejected" is wrong about the first half.
-- v0 text-turn scope: advertising tools to Anthropic/Gemini is a
-  loud `Protocol` error, never a silent drop. Anthropic
-  `input_json` deltas and Gemini `functionCall` parts are
-  ignored by the parsers (documented, not surfaced as text).
+- Tool calling is live on all three shapes. Anthropic
+  `input_json` deltas and Gemini `functionCall` parts are parsed
+  into tool-call deltas, the schemas are rendered in the request,
+  and the streamed calls are executed — the request-shaping notes
+  below describe the native blocks each shape gets.
 
 ## SSE dialects and terminal conditions
 
@@ -237,6 +238,7 @@ at login, fetch, and picker time.
 
 - No client certs, no custom cipher policy, no proxy
   (`CONNECT`) support, no IPv6 literals.
-- Anthropic/Gemini tool calling is out of scope (loud refusal).
+- Anthropic/Gemini tool calling is live (the native blocks, not a
+  refusal).
 - Per-model chat input budgets still follow the EVE-53 table;
   server-side context windows are not modeled.

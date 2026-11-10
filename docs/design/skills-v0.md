@@ -139,4 +139,5 @@ rolls the registry entries back rather than leaving a half-built catalog
 frontmatter, scalar and structured inline tools, file
 tools, local install/replacement, deterministic collision handling, malformed
 boundary isolation, ancestor and direct symlink refusal, and catalog ownership.
-No network or subprocess is used.
+No network is used. A skill's `run:` target is executed as a local
+subprocess under a deadline (see `docs/design/skills-scripts-v0.md`).
