@@ -164,6 +164,29 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
     })
 }
 
+/// Writes one JSON line to stdout, and says whether the consumer is
+/// still there.
+///
+/// Rust ignores SIGPIPE, so a write to a closed stdout fails with
+/// EPIPE and `println!` panics ("failed printing to stdout: Broken
+/// pipe"). A supervisor that pipes this stream into `head`, `jq -e`
+/// or any short-circuiting consumer got a panic and exit 101 instead
+/// of the documented clean exit, and the JSONL stream stopped
+/// mid-line. A broken pipe here means the consumer has what it
+/// wanted: the stream ends, and the command exits 0.
+fn emit(line: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let stdout = std::io::stdout();
+    let mut stdout = stdout.lock();
+    writeln!(stdout, "{line}")?;
+    stdout.flush()
+}
+
+/// True when a write failed because the consumer went away.
+fn consumer_gone(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::BrokenPipe
+}
+
 /// Writes the session's events, one JSON object per line, to stdout.
 ///
 /// The replay is bounded, so this pages: it reads a page, writes it,
@@ -200,7 +223,12 @@ fn stream(plan: &Plan) -> Result<(), String> {
             .map_err(|error| format!("events: read {}: {error}", segments.display()))?;
         let mut last = after;
         for event in &page.events {
-            println!("{}", event_to_json(event));
+            if let Err(error) = emit(&event_to_json(event)) {
+                if consumer_gone(&error) {
+                    return Ok(());
+                }
+                return Err(format!("events: write: {error}"));
+            }
             if event.sequence > 0 {
                 last = Some(event.sequence);
             }
@@ -299,7 +327,12 @@ fn follow(plan: &Plan) -> Result<(), String> {
                 shape = Some(now);
                 let before = cursor;
                 for event in &page.events {
-                    println!("{}", event_to_json(event));
+                    if let Err(error) = emit(&event_to_json(event)) {
+                        if consumer_gone(&error) {
+                            return Ok(());
+                        }
+                        return Err(format!("events: write: {error}"));
+                    }
                     if event.sequence > 0 {
                         cursor = Some(
                             Sequence::new(event.sequence).expect("a non-zero sequence is valid"),

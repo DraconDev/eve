@@ -4072,7 +4072,14 @@ impl SteerChannel {
             // session runs on a message's say-so: the operator's own
             // line is the operator's authority, and a supervisor's line
             // is an instruction, not a command.
-            if message.text.starts_with('/') || message.text.starts_with('!') {
+            //
+            // The comparison is against the TRIMMED line, because the
+            // dispatcher trims first: a guard that only looked at the
+            // raw prefix was defeated by one leading space, and " !rm
+            // -rf ..." then ran as a shell escape with ambient user
+            // authority.
+            let line = command_line(&message.text);
+            if line.starts_with('/') || line.starts_with('!') {
                 poll.refused.push(format!(
                     "steered message ignored (a steered message is a prompt, not a command): {}",
                     message.text.lines().next().unwrap_or_default()
@@ -36015,6 +36022,48 @@ mod tests {
             "the fixture really is unrepresentable"
         );
     }
+
+/// A steered message is a prompt, not a command — whatever the
+/// leading whitespace.
+///
+/// The guard compared the raw prefix while the dispatcher trims
+/// first, so " /quit" and " !echo hi" ran as a command and as a shell
+/// escape: another process that can write the session's steer inbox
+/// could end the session, or run a shell command with ambient user
+/// authority.
+#[test]
+fn a_steered_command_shaped_message_is_refused_whatever_the_whitespace() {
+    let scratch = scratch();
+    let path = scratch.as_path().join("steer.inbox");
+    let mut channel = SteerChannel {
+        path: path.clone(),
+        session: "s1".to_string(),
+        offset: 0,
+        seen: BTreeSet::new(),
+        queued: Vec::new(),
+    };
+    let shapes = ["/quit", " /quit", "  /quit", " !echo hi", "!"];
+    for (index, text) in shapes.iter().enumerate() {
+        let message = eve_core::inbox::InboxMessage {
+            token: format!("t{index}"),
+            session: "s1".to_string(),
+            text: (*text).to_string(),
+        };
+        eve_core::inbox::append(&path, &message).expect("the steer message is written");
+    }
+    let poll = channel.poll();
+    assert_eq!(
+        poll.refused.len(),
+        shapes.len(),
+        "every command-shaped steered message is refused: {:?}",
+        poll.refused
+    );
+    assert!(
+        poll.taken.is_empty(),
+        "no command-shaped steered message is carried into a turn: {:?}",
+        poll.taken
+    );
+}
 
 /// Read-only refuses a mutating or executing loadout tool by SHAPE.
 ///

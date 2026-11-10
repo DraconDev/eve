@@ -814,3 +814,43 @@ fn a_follower_pages_through_a_session_longer_than_one_page() {
 
     follower.interrupt();
 }
+
+/// A consumer that goes away ends the stream cleanly.
+///
+/// Rust ignores SIGPIPE, so a write to a closed stdout fails with
+/// EPIPE and `println!` panics: a supervisor that piped `eve events`
+/// into `head` or `jq -e` saw a panic and exit 101 instead of the
+/// documented clean exit, and the JSONL stream stopped mid-line.
+#[test]
+fn a_closed_consumer_ends_the_event_stream_cleanly() {
+    let dir = scratch("closed-consumer");
+    let root = dir.join("root");
+    let run = headless_run(&dir, &root, "s-pipe");
+    assert!(
+        run.status.success() || !run.stderr.is_empty(),
+        "the headless run produced a session to read: {:?}",
+        run.stderr
+    );
+    let mut command = Command::new(eve());
+    command
+        .current_dir(&dir)
+        .arg("events")
+        .arg("--dir")
+        .arg(&root)
+        .arg("--session")
+        .arg("s-pipe");
+    command.env("EVE_CREDENTIALS_FILE", dir.join("no-credentials.env"));
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("eve events runs");
+    // The consumer goes away before the stream can be read: the pipe
+    // has no reader, so the next write fails with EPIPE.
+    drop(child.stdout.take());
+    let status = child.wait().expect("eve events exits");
+    assert!(
+        status.success(),
+        "a consumer that went away ends the stream with a clean exit: {status:?}"
+    );
+}
