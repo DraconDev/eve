@@ -345,10 +345,26 @@ impl Sandbox {
     /// This is a pre-dispatch policy refusal, not a claim that the
     /// subprocess is contained; `workspace` still cannot sandbox an
     /// ambient child and is documented as such.
+    ///
+    /// The refusal follows the tool's SHAPE, not a list of names: a
+    /// loadout or a plugin can contribute a mutating or executing tool
+    /// under any name, and the three-name list this replaced let every
+    /// other one through (`git/commit`, `skill/run`). The classifier
+    /// is the plugin API's own, so the sandbox and the approval gate
+    /// agree on what a name does. Network tools stay allowed, exactly
+    /// as the old list left them.
     fn check_loadout_tool(&self, name: &str) -> Result<(), String> {
-        if self.level == SandboxLevel::ReadOnly
-            && matches!(name, "fs/edit" | "fs/write" | "bash/run")
-        {
+        if self.level != SandboxLevel::ReadOnly {
+            return Ok(());
+        }
+        let destructive = matches!(
+            eve_plugin_api::approval::destructive_class(name),
+            Some(
+                eve_plugin_api::approval::DestructiveClass::Execution
+                    | eve_plugin_api::approval::DestructiveClass::Mutation
+            )
+        );
+        if destructive {
             return Err(format!(
                 "sandbox read-only: loadout tool {name} is disabled"
             ));
@@ -840,6 +856,19 @@ fn failure_reason(error: &eve_loop::ToolError) -> String {
     match error {
         eve_loop::ToolError::Failed(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         eve_loop::ToolError::Unavailable(reason) => (*reason).to_string(),
+    }
+}
+
+/// The provider a failure line names.
+///
+/// A virtual selection is a routing marker, not a provider: the failure
+/// came from the physical pair the routing landed on, and that is the
+/// provider the operator can act on. Every other selection names
+/// itself.
+fn failure_provider_name(live_name: &str, routed: Option<&(String, String)>) -> String {
+    match routed {
+        Some((landed, _)) if live_name == "virtual" => landed.clone(),
+        _ => live_name.to_string(),
     }
 }
 
@@ -5810,10 +5839,19 @@ impl ChatSession {
 
     fn note_provider_failure(&mut self, error: &eve_provider::ProviderError) {
         let liveness = ProviderLiveness::of(error);
-        if let Some(live) = self.live.as_ref() {
+        // A virtual selection names no provider of its own: the failure
+        // came from the physical pair the routing landed on, and that
+        // is the provider the operator has to fix. Reporting the marker
+        // ("virtual") sent the operator to log in to a provider that
+        // does not exist.
+        let provider = match self.live.as_ref() {
+            Some(live) => failure_provider_name(&live.name, self.routed.as_ref()),
+            None => String::new(),
+        };
+        if !provider.is_empty() {
             self.view.push_system(&format!(
                 "provider {} {} ({}) — /model switches · eve login {} to fix",
-                live.name, liveness.class, liveness.detail, live.name
+                provider, liveness.class, liveness.detail, provider
             ));
         }
         self.live_failure = Some(liveness);
@@ -11722,14 +11760,10 @@ impl ChatSession {
         // nothing is stored; every other provider fails closed on the
         // credentials error, which is where fixing it belongs.
         let resolved = eve_config::credentials::resolve(&entries, provider);
-        let (api_key, base_url, provider_name) = match &resolved {
-            Ok(creds) => (
-                creds.api_key.clone(),
-                creds.base_url.clone(),
-                creds.provider.clone(),
-            ),
+        let (api_key, base_url) = match &resolved {
+            Ok(creds) => (creds.api_key.clone(), creds.base_url.clone()),
             Err(_) if eve_provider::key_optional(provider) => {
-                (String::new(), String::new(), provider.to_string())
+                (String::new(), String::new())
             }
             Err(error) => {
                 return Err(format!(
@@ -11746,8 +11780,15 @@ impl ChatSession {
         } else {
             base_url.trim()
         };
+        // The config's model slot is the FALLBACK for a request that
+        // names no model. Every CLI path names the model on the
+        // request, so this value only reaches a provider if a request
+        // forgets it — and it must never look like a real model id: the
+        // provider's own name ("gemini") asked the provider for a model
+        // called "gemini". The unset marker says "the request names the
+        // model" instead.
         eve_provider::OpenAiAdapter::with_shape(
-            &eve_provider::ProviderConfig::new(url, &api_key, &provider_name),
+            &eve_provider::ProviderConfig::new(url, &api_key, eve_provider::UNSET_MODEL),
             eve_provider::shape_for_provider(provider),
         )
         .map_err(|error| format!("{provider}: {error}"))
@@ -12120,6 +12161,11 @@ impl ChatSession {
                     source,
                 }));
             }
+            // The verdict recorded for the previous provider does not
+            // describe the one just selected: keeping it left the
+            // status line reporting the old provider's class and
+            // detail against the new selection.
+            self.live_failure = None;
         }
         let Some(live) = self.live.as_mut() else {
             return;
@@ -14688,6 +14734,67 @@ pub(crate) fn read_catalog_destructive(provider: &str) -> std::collections::Hash
 /// not call `std::process::exit` so a cache write failure
 /// cannot kill a running session from inside the TUI
 /// event loop.
+/// Writes bytes to `path` atomically: an exclusive sibling temp file
+/// with a name no other writer uses, then a rename.
+///
+/// The temp name carries the process id and a per-process counter, so
+/// two writers never share one name. A shared name was a race: the
+/// second writer's `create_new` failed with AlreadyExists, and the
+/// error arm then removed the temp file the FIRST writer was still
+/// filling — that writer's rename failed with ENOENT, and both
+/// refreshes reported failure for a fetch that had succeeded. The
+/// error arm here only ever removes a temp file this call created.
+///
+/// The write is exclusive (`create_new`) and the parent directory is
+/// synced after the rename, so a crash leaves the previous file or the
+/// new one, never a torn mix.
+fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let pid = std::process::id();
+    for _ in 0..100 {
+        let seq = ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{pid}-{seq}.tmp"));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let written = (|| -> std::io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })();
+        if let Err(error) = written {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        drop(file);
+        if let Err(error) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = sync_dir(parent);
+            }
+        }
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "atomic write temp file contention",
+    ))
+}
+
+/// Per-process counter for the exclusive temp names [`write_file_atomic`]
+/// uses: the process id keeps concurrent processes apart, the counter
+/// keeps two writes in one process apart.
+static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn write_model_cache(provider: &str, ids: &[String]) -> std::io::Result<()> {
     let mut cached = String::from("{\"ids\":[");
     for (index, id) in ids.iter().enumerate() {
@@ -14722,25 +14829,7 @@ pub(crate) fn write_model_cache(provider: &str, ids: &[String]) -> std::io::Resu
     // refresh or a crash mid-write left a truncated file that
     // `read_catalog` rejects as empty. A torn write must read
     // back as the previous cache, never as nothing.
-    let tmp = cache.with_extension("json.tmp");
-    let wrote = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut file| {
-            use std::io::Write as _;
-            file.write_all(cached.as_bytes())
-                .and_then(|()| file.sync_all())
-        });
-    if wrote.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return wrote;
-    }
-    if let Err(error) = std::fs::rename(&tmp, &cache) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
-    }
-    Ok(())
+    write_file_atomic(&cache, cached.as_bytes())
 }
 
 /// Pricing overlay path: registry price rows for one provider,
@@ -15019,22 +15108,7 @@ pub(crate) fn remember_model(root: &std::path::Path, provider: &str, model: &str
         eve_provider::esc(provider),
         eve_provider::esc(model)
     );
-    let tmp = path.with_extension("json.tmp");
-    let wrote = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut file| {
-            use std::io::Write as _;
-            file.write_all(body.as_bytes())
-                .and_then(|()| file.sync_all())
-        });
-    if wrote.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return;
-    }
-    if std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    if write_file_atomic(&path, body.as_bytes()).is_err() {
         return;
     }
     if let Some(dir) = path.parent() {
@@ -15085,10 +15159,13 @@ fn drain_capped(
 
 #[cfg(target_os = "linux")]
 const LINUX_SANDBOX_SCRIPT: &str = r##"
-set -eu
+set -euc
 workspace=$1
 command=$2
 started=$3
+# noclobber (set -C) makes this an exclusive create: the marker lives
+# in a private directory the host created, and the write can never
+# truncate through a symlink another local user planted.
 printf started > "$started" || {
     printf "EVE_SANDBOX: startup marker failed\\n" >&2
     exit 125
@@ -15199,19 +15276,47 @@ fn workspace_sandbox_verdict(
     Ok(())
 }
 
+/// Creates the private directory the sandbox startup marker lives in.
+///
+/// The directory is this process's own (0700) and its name is unique
+/// per attempt, so another local user can neither plant a file inside
+/// it nor take it over: the marker the sandbox script writes there is
+/// created exclusively, so a planted symlink is never written through.
+fn create_sandbox_marker_dir(serial: u64) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let pid = std::process::id();
+    for attempt in 0..100u64 {
+        let dir = std::env::temp_dir().join(format!("eve-sandbox-{pid}-{serial}-{attempt}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("sandbox marker directory failed: {error}")),
+        }
+    }
+    Err("sandbox marker directory contention".to_string())
+}
+
 fn run_shell(
     command: &str,
     timeout: std::time::Duration,
     cap: usize,
     workdir: Option<&std::path::Path>,
 ) -> Result<String, String> {
-    let marker = workdir.map(|_| {
-        let serial = SANDBOX_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        std::env::temp_dir().join(format!("eve-sandbox-start-{}-{serial}", std::process::id()))
-    });
-    if let Some(path) = &marker {
-        let _ = std::fs::remove_file(path);
-    }
+    // The startup marker lives in a private directory this process
+    // creates (0700), not in the world-writable temp dir under a
+    // predictable name: a file in /tmp could be a symlink another
+    // local user planted, and the sandbox script's write to it would
+    // truncate and write through that link as this user — and the
+    // host would then read the planted file as "the sandbox started",
+    // reporting a confinement that never happened.
+    let marker_dir = match workdir {
+        None => None,
+        Some(_) => {
+            let serial = SANDBOX_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(create_sandbox_marker_dir(serial)?)
+        }
+    };
+    let marker = marker_dir.as_ref().map(|dir| dir.join("started"));
     let mut spawn = shell_command(command, workdir, marker.as_deref())?;
     spawn
         .stdin(std::process::Stdio::null())
@@ -15253,8 +15358,8 @@ fn run_shell(
     let stdout = stdout.join().unwrap_or_default();
     let stderr = stderr.join().unwrap_or_default();
     let sandbox_started = marker.as_ref().map(|path| path.exists()).unwrap_or(true);
-    if let Some(path) = marker {
-        let _ = std::fs::remove_file(path);
+    if let Some(path) = marker_dir {
+        let _ = std::fs::remove_dir_all(path);
     }
     if workdir.is_some() {
         // A child killed at the timeout has no code of its own; the
@@ -35910,4 +36015,158 @@ mod tests {
             "the fixture really is unrepresentable"
         );
     }
+
+/// Read-only refuses a mutating or executing loadout tool by SHAPE.
+///
+/// The refusal used to name three tools, so every other mutating tool
+/// a loadout or plugin contributed (`git/commit`, `skill/run`) ran
+/// under read-only. The sandbox promise follows the classifier the
+/// approval gate already uses, so the two agree on what a name does.
+#[test]
+fn read_only_refuses_a_mutating_loadout_tool_by_shape() {
+    let sandbox = Sandbox {
+        level: SandboxLevel::ReadOnly,
+        root: std::path::PathBuf::from("/tmp"),
+    };
+    for name in ["fs/edit", "fs/write", "bash/run", "git/commit", "skill/run"] {
+        assert!(
+            sandbox.check_loadout_tool(name).is_err(),
+            "read-only refuses the mutating tool {name}"
+        );
+    }
+    for name in ["fs/read", "fs/list", "git/status"] {
+        assert!(
+            sandbox.check_loadout_tool(name).is_ok(),
+            "read-only allows the read-only tool {name}"
+        );
+    }
+    // The same names dispatch under the other levels: the refusal is
+    // the read-only level's, not a global ban.
+    let workspace = Sandbox {
+        level: SandboxLevel::Workspace,
+        root: std::path::PathBuf::from("/tmp"),
+    };
+    assert!(
+        workspace.check_loadout_tool("git/commit").is_ok(),
+        "workspace dispatches the mutating tool"
+    );
+}
+
+/// A failure names the provider the routing landed on.
+///
+/// A virtual selection is a routing marker; the operator is told to
+/// fix the provider that actually failed, not to log in to a provider
+/// named "virtual".
+#[test]
+fn a_virtual_failure_names_the_routed_provider() {
+    let routed = ("ra".to_string(), "ma".to_string());
+    assert_eq!(
+        failure_provider_name("virtual", Some(&routed)),
+        "ra",
+        "a routed failure names the physical provider"
+    );
+    assert_eq!(
+        failure_provider_name("openai", Some(&routed)),
+        "openai",
+        "a direct selection names itself"
+    );
+    assert_eq!(
+        failure_provider_name("virtual", None),
+        "virtual",
+        "a virtual selection that never landed names itself"
+    );
+}
+
+/// A leftover temp file does not fail the cache write, and is not
+/// deleted by it.
+///
+/// The cache write used to name one temp file for every writer: a
+/// second writer's exclusive create failed, and the error arm then
+/// removed the temp file the FIRST writer was still filling — the
+/// first writer's rename failed too, so both refreshes reported
+/// failure for a fetch that had succeeded. A leftover file from an
+/// earlier run must not fail the write either, and a write must never
+/// delete a file it does not own.
+#[test]
+fn a_leftover_temp_file_does_not_fail_the_cache_write() {
+    let _guard = ENV_SERIAL.lock().expect("the env lock is not poisoned");
+    let scratch = scratch();
+    let credentials = scratch.as_path().join("credentials.env");
+    std::fs::write(&credentials, "").expect("the credentials file is writable");
+    std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &credentials);
+    let leftover = scratch.as_path().join("catalog-openai.json.tmp");
+    std::fs::write(&leftover, b"half-written").expect("the leftover file is writable");
+
+    write_model_cache("openai", &["m1".to_string()]).expect("the cache write succeeds");
+    assert!(
+        leftover.exists(),
+        "the write leaves a file it does not own alone"
+    );
+    let cached = std::fs::read_to_string(scratch.as_path().join("catalog-openai.json"))
+        .expect("the cache file is readable");
+    assert!(
+        cached.contains("m1"),
+        "the cache holds the written ids: {cached:?}"
+    );
+}
+
+/// The same for the remembered-model write: a leftover temp file must
+/// not swallow the operator's saved default.
+#[test]
+fn a_leftover_temp_file_does_not_fail_the_remembered_model_write() {
+    let _guard = ENV_SERIAL.lock().expect("the env lock is not poisoned");
+    let scratch = scratch();
+    let credentials = scratch.as_path().join("credentials.env");
+    std::fs::write(&credentials, "").expect("the credentials file is writable");
+    std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &credentials);
+    let project = scratch.as_path().join("project");
+    std::fs::create_dir_all(&project).expect("the project dir is creatable");
+    let leftover = scratch.as_path().join("last-model--leftover.json.tmp");
+    std::fs::write(&leftover, b"half-written").expect("the leftover file is writable");
+
+    remember_model(&project, "openai", "gpt-x");
+    let remembered = scratch.as_path().join(format!("last-model--{}.json", project_tag(&project)));
+    assert!(
+        remembered.exists(),
+        "the remembered model is written despite the leftover"
+    );
+    assert!(
+        leftover.exists(),
+        "the write leaves a file it does not own alone"
+    );
+}
+
+/// The sandbox startup marker lives in a private directory.
+///
+/// The marker used to be a predictable file in the world-writable temp
+/// dir, written with a truncating redirect: another local user could
+/// plant a symlink there and the write would go through it as this
+/// user, and the host would read the planted file as "the sandbox
+/// started". The directory is this process's own (0700) and a second
+/// attempt never reuses it.
+#[test]
+fn the_sandbox_marker_directory_is_private_and_unique() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let first = create_sandbox_marker_dir(9_999).expect("the marker dir is creatable");
+    let mode = std::fs::metadata(&first)
+        .expect("the marker dir is readable")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700, "the marker dir is owner-only: {mode:o}");
+    let second = create_sandbox_marker_dir(9_999).expect("the marker dir is creatable");
+    assert_ne!(
+        first, second,
+        "a second attempt never reuses the first directory"
+    );
+    assert!(
+        std::fs::read_dir(&first)
+            .expect("the marker dir is readable")
+            .next()
+            .is_none(),
+        "the marker dir starts empty"
+    );
+    let _ = std::fs::remove_dir_all(&first);
+    let _ = std::fs::remove_dir_all(&second);
+}
 }

@@ -2370,8 +2370,13 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
         } else {
             creds.base_url.trim()
         };
+        // The config's model slot is the FALLBACK for a request that
+        // names no model; the discovery below resolves the model from
+        // the catalogue and names it on the request. "chat" was a
+        // placeholder that looked like a real model id — a provider
+        // that ever received it answered for a model called "chat".
         let adapter = match eve_provider::OpenAiAdapter::with_shape(
-            &eve_provider::ProviderConfig::new(url, &creds.api_key, "chat"),
+            &eve_provider::ProviderConfig::new(url, &creds.api_key, eve_provider::UNSET_MODEL),
             eve_provider::shape_for_provider(&name),
         ) {
             Ok(adapter) => adapter,

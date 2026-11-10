@@ -352,6 +352,17 @@ pub struct ProviderConfig {
     pub idle_timeout: Duration,
 }
 
+/// The config model that means "the request names the model".
+///
+/// A [`ProviderConfig`] carries a fallback model for a request that
+/// leaves the model to the config. Every EVE path names the model on
+/// the request, so the fallback only ever reaches a provider if a
+/// request forgets it — and a fallback that looks like a real model id
+/// turns that mistake into a provider answering for the wrong model
+/// (or for a model named after the provider). This marker says "no
+/// fallback model" instead, and it is not a name any provider has.
+pub const UNSET_MODEL: &str = "unset";
+
 impl ProviderConfig {
     /// Config with default timeouts.
     pub fn new(base_url: &str, api_key: &str, model: &str) -> Self {
