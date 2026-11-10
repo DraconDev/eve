@@ -515,17 +515,19 @@ const RUN_FACT_FIXED_BYTES: usize = MAX_RUN_FACT_BYTES / 4;
 /// Escaped width of one character, mirroring [`esc`] exactly.
 ///
 /// `esc` writes every control character below 0x20 as the six-byte
-/// `\u00xx` form, except the three it spells out (`\n`, `\r`, `\t`).
-/// A hand-written width table claimed two bytes for a backspace and a
-/// form feed, so a fact bounded on that width overflowed the cap and
-/// aborted the run; the table below mirrors `esc`, and a unit test
-/// holds the two in step.
+/// `\u00xx` form, except the three it spells out (`\n`, `\r`, `\t`),
+/// and copies every other character through as its UTF-8 bytes. A
+/// hand-written width table claimed two bytes for a backspace and a
+/// form feed, and then one byte for every multi-byte character, so a
+/// fact bounded on that width overflowed the cap and aborted the
+/// run; the table below mirrors `esc`, and a unit test holds the two
+/// in step across the whole Unicode range.
 fn escaped_width(ch: char) -> usize {
     match ch {
         '"' | '\\' => 2,
         '\n' | '\r' | '\t' => 2,
         c if (c as u32) < 0x20 => 6,
-        _ => 1,
+        _ => ch.len_utf8(),
     }
 }
 
@@ -2424,19 +2426,31 @@ mod run_fact_bound_tests {
 
     /// The escaped width must equal what [`esc`] actually emits. A
     /// hand-written table claimed two bytes for a backspace and a
-    /// form feed while `esc` writes the six-byte `\u00xx` form, and a
-    /// fact bounded on the wrong width overflowed the cap and
-    /// aborted the run.
+    /// form feed while `esc` writes the six-byte `\u00xx` form, and
+    /// then one byte for every multi-byte character while `esc`
+    /// copies those through as their UTF-8 bytes; a fact bounded on
+    /// the wrong width overflowed the cap and aborted the run.
     #[test]
     fn escaped_width_mirrors_esc_for_every_character() {
-        for code in 0u32..=0x7f {
-            let ch = char::from_u32(code).expect("ascii");
-            assert_eq!(
-                escaped_width(ch),
-                esc(&ch.to_string()).len(),
-                "width mismatch for {code:#04x}"
-            );
+        // Every BMP character, and a stride through the astral planes:
+        // the width has to count the multi-byte forms too.
+        for code in 0u32..=0xffff {
+            check_escaped_width(code);
         }
+        for code in (0x1_0000u32..=0x10_ffff).step_by(37) {
+            check_escaped_width(code);
+        }
+    }
+
+    fn check_escaped_width(code: u32) {
+        let Some(ch) = char::from_u32(code) else {
+            return; // a surrogate is not a character
+        };
+        assert_eq!(
+            escaped_width(ch),
+            esc(&ch.to_string()).len(),
+            "width mismatch for {code:#06x}"
+        );
     }
 
     /// Whatever the provider sends, the malformed-call fact stays
@@ -2444,7 +2458,7 @@ mod run_fact_bound_tests {
     /// worst case the bound has to survive.
     #[test]
     fn the_malformed_call_fact_always_fits_the_cap() {
-        let hostile = "\u{8}\u{c}\u{1}".repeat(4096);
+        let hostile = "\u{8}\u{c}\u{1}\u{1f642}\u{e9}".repeat(4096);
         let fact = malformed_call_fact(&hostile, &hostile, hostile.as_bytes());
         assert!(
             fact.len() <= MAX_RUN_FACT_BYTES,

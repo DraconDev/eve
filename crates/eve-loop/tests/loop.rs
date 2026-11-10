@@ -1061,13 +1061,13 @@ fn a_malformed_provider_call_id_with_huge_arguments_fails_one_call() {
             // control byte escapes to six bytes, so the bound has to
             // be measured on the escaped width or the fact overflows
             // the cap and aborts the run.
-            id: "\u{8}".repeat(129),
-            name: "\u{c}".repeat(64),
-            args: {
-                let mut args = vec![b'x'; 64 * 1024];
-                args.fill(0x08);
-                args
-            },
+            // The same mix in all three fields: a control byte
+            // escapes to six bytes and an emoji to four, so a width
+            // table that counts either of them short overflows the
+            // cap and the run fact cannot be written.
+            id: "🙂\u{8}".repeat(4096),
+            name: "🙂\u{8}".repeat(4096),
+            args: "🙂\u{8}".repeat(4096).into_bytes(),
         },
         ProviderEvent::ToolCall {
             id: "c-2".to_string(),
@@ -1108,7 +1108,7 @@ fn a_malformed_provider_call_id_with_huge_arguments_fails_one_call() {
                 ..
             } = fact
             {
-                if call.starts_with('\u{8}') && tool.starts_with('\u{c}') {
+                if call.starts_with('🙂') && tool.starts_with('🙂') {
                     assert_eq!(status, "failed");
                     assert_eq!(reason, "malformed call id");
                     assert!(
