@@ -664,11 +664,8 @@ fn a_helper_that_outlives_git_cannot_hold_the_call_open() {
     // what lets git proceed: the hook protocol pipe reaches EOF, git
     // finishes, and only the stderr pipe is still held.
     let monitor = root.join("monitor.sh");
-    std::fs::write(
-        &monitor,
-        "#!/bin/sh\nexec 1>&-\nsleep 30 &\nexit 0\n",
-    )
-    .expect("monitor written");
+    std::fs::write(&monitor, "#!/bin/sh\nexec 1>&-\nsleep 30 &\nexit 0\n")
+        .expect("monitor written");
     std::fs::set_permissions(&monitor, std::fs::Permissions::from_mode(0o755))
         .expect("monitor is executable");
     let config_path = repo.join(".git/config");

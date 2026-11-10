@@ -2645,7 +2645,10 @@ fn openai_shape_content_strips_inline_think_spans_when_composed() {
         b"data: [DONE]".as_slice(),
     ];
     for line in lines {
-        for chunk in shape.line_chunks(&mut state, line, "").expect("line parses") {
+        for chunk in shape
+            .line_chunks(&mut state, line, "")
+            .expect("line parses")
+        {
             if let Chunk::Text(text) = chunk {
                 seen.push_str(&text);
             }
@@ -2672,7 +2675,10 @@ fn openai_shape_think_filter_holds_back_split_tags_and_flushes_tail() {
         b"data: {\"choices\":[{\"delta\":{\"content\":\"nk>internal</think>answer\"},\"finish_reason\":\"stop\"}]}".as_slice(),
     ];
     for line in lines {
-        for chunk in shape.line_chunks(&mut state, line, "").expect("line parses") {
+        for chunk in shape
+            .line_chunks(&mut state, line, "")
+            .expect("line parses")
+        {
             if let Chunk::Text(text) = chunk {
                 seen.push_str(&text);
             }
@@ -2695,7 +2701,10 @@ fn openai_shape_think_filter_holds_back_split_tags_and_flushes_tail() {
             .as_slice(),
     ];
     for line in lines {
-        for chunk in shape.line_chunks(&mut state, line, "").expect("line parses") {
+        for chunk in shape
+            .line_chunks(&mut state, line, "")
+            .expect("line parses")
+        {
             if let Chunk::Text(text) = chunk {
                 seen.push_str(&text);
             }
@@ -2771,7 +2780,10 @@ fn think_tail_flushes_at_stream_end_without_a_finish_line() {
     ];
     for line in lines {
         // No finish_reason ever reaches these chunks.
-        for chunk in shape.line_chunks(&mut state, line, "").expect("line parses") {
+        for chunk in shape
+            .line_chunks(&mut state, line, "")
+            .expect("line parses")
+        {
             if let Chunk::Finish(_) = chunk {
                 panic!("no finish line was fed");
             }
@@ -2847,9 +2859,8 @@ fn a_peer_echoed_credential_never_reaches_a_diagnostic() {
     // An unknown OpenAI finish reason quoting the credential.
     let shape = ApiShape::OpenAi;
     let state = &mut SseStreamState::default();
-    let payload = format!(
-        "data: {{\"choices\":[{{\"finish_reason\":\"weird_{key}\",\"message\":{{}}}}]}}"
-    );
+    let payload =
+        format!("data: {{\"choices\":[{{\"finish_reason\":\"weird_{key}\",\"message\":{{}}}}]}}");
     let error = shape
         .line_chunks(state, payload.as_bytes(), key)
         .expect_err("an unknown finish reason is a failure");

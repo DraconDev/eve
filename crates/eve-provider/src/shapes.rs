@@ -1564,9 +1564,7 @@ fn openai_chunks(
                     // (`content_filter`) becomes `Refused`, not
                     // `Protocol`; only an undocumented
                     // reason is wire error.
-                    other => {
-                        return Err(openai_finish_reason_error(other, line_usage, key))
-                    }
+                    other => return Err(openai_finish_reason_error(other, line_usage, key)),
                 }));
             }
         }
