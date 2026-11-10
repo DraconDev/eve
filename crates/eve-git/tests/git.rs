@@ -629,6 +629,72 @@ fn a_configured_helper_cannot_defeat_the_call_deadline() {
     assert_eq!(code, -32021, "the deadline is the reported cause");
 }
 
+/// The other half of the same case: a configured helper that outlives
+/// git *and* keeps the pipes open.
+///
+/// The fixture above uses a monitor that keeps git itself alive, so git
+/// never exits and the timeout arm answers. A monitor that exits at once
+/// but leaves a detached child holding git's stdout and stderr is the
+/// shape that reached the success arm, where the output pumps were
+/// joined with no bound: the call never returned, and the plugin never
+/// reported its own `-32021`.
+///
+/// The contract's promise is a bounded wait — "a caller that configures
+/// git on untrusted repositories should treat the timeout as the limit
+/// of what is promised" — so the call comes back at its own deadline with
+/// the deadline as the stated cause, and never with a result whose
+/// completeness the lingering helper makes unprovable.
+#[cfg(unix)]
+#[test]
+fn a_helper_that_outlives_git_cannot_hold_the_call_open() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let git = git_binary();
+    let root = workspace("late-monitor");
+    let repo = root.join("repo");
+    let init = std::process::Command::new(&git)
+        .args(["init", "-q", repo.to_str().expect("path")])
+        .status()
+        .expect("git init runs");
+    assert!(init.success(), "repo initialized");
+
+    // The monitor exits at once but leaves a detached child holding
+    // the inherited stderr, so the pipe's write end stays open long
+    // after git itself is gone. Closing the hook's stdout first is
+    // what lets git proceed: the hook protocol pipe reaches EOF, git
+    // finishes, and only the stderr pipe is still held.
+    let monitor = root.join("monitor.sh");
+    std::fs::write(
+        &monitor,
+        "#!/bin/sh\nexec 1>&-\nsleep 30 &\nexit 0\n",
+    )
+    .expect("monitor written");
+    std::fs::set_permissions(&monitor, std::fs::Permissions::from_mode(0o755))
+        .expect("monitor is executable");
+    let config_path = repo.join(".git/config");
+    let existing = std::fs::read_to_string(&config_path).expect("config readable");
+    std::fs::write(
+        &config_path,
+        format!("{existing}\n[core]\n\tfsmonitor = {}\n", monitor.display()),
+    )
+    .expect("fsmonitor configured");
+
+    let mut supervised = spawn(&git);
+    let params = format!(
+        "{{\"repo\":\"{}\",\"timeout_ms\":1000}}",
+        repo.to_str().expect("path")
+    );
+    let start = std::time::Instant::now();
+    let code = call(&mut supervised, "git/status", &params)
+        .expect_err("the deadline is the reported cause");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "the call returned at its own deadline, took {elapsed:?}"
+    );
+    assert_eq!(code, -32021, "the deadline is the reported cause");
+}
+
 /// The `GIT_OPTIONAL_LOCKS=0` promise is only worth anything if a
 /// `git/status` call cannot refresh the repo's index, and that was
 /// asserted by nothing: the read-only snapshot checks HEAD, branch,

@@ -46,6 +46,44 @@ pub const STDERR_HEAD_BYTES: usize = 1024;
 /// bounded by process death.
 const REAP_GRACE: Duration = Duration::from_secs(5);
 
+/// Joins both output pumps inside the call's remaining budget.
+///
+/// `git` is not a leaf process: it runs configured helpers
+/// (`core.fsmonitor`, `diff.external`) that inherit its pipes. A helper
+/// that outlives git keeps the pipe's write end open, so EOF never
+/// arrives and an unbounded join holds the call open past its own
+/// deadline — the plugin never returns and never reports its own
+/// `-32021`. The child is already reaped when this runs, so the bytes
+/// git wrote are in the pipe; what is missing is only the EOF that a
+/// lingering helper withholds. The contract's promise is a bounded
+/// wait, so a pump that is still blocked when the budget runs out is
+/// the timeout: the caller is told the deadline was the cause instead
+/// of being handed a result whose completeness cannot be shown.
+///
+/// Returns `None` when a pump is still blocked at the deadline.
+fn join_pumps_bounded(
+    out: std::thread::JoinHandle<Vec<u8>>,
+    err_pump: std::thread::JoinHandle<Vec<u8>>,
+    budget: Duration,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let Some(deadline) = std::time::Instant::now().checked_add(budget) else {
+        return None;
+    };
+    while (!out.is_finished() || !err_pump.is_finished()) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    if !out.is_finished() || !err_pump.is_finished() {
+        // Dropping the handles detaches the pumps: a helper still
+        // holding the pipe keeps them reading until it lets go, and
+        // the call is already returning its timeout.
+        return None;
+    }
+    Some((
+        out.join().expect("stdout pump"),
+        err_pump.join().expect("stderr pump"),
+    ))
+}
+
 fn err(code: i32, message: impl Into<String>) -> RpcError {
     RpcError {
         code,
@@ -393,6 +431,7 @@ pub fn run_git(
     args: &[&str],
     timeout: Duration,
 ) -> Result<Vec<u8>, RpcError> {
+    let started = std::time::Instant::now();
     let mut command = std::process::Command::new(git);
     // Held across spawn (see `start_held`): the binding outlives
     // `spawn` below, so the child enters the checked directory
@@ -450,8 +489,20 @@ pub fn run_git(
     });
     match status_rx.recv_timeout(timeout) {
         Ok(Ok(status)) => {
-            let stdout = out_handle.join().expect("stdout pump");
-            let stderr = err_handle.join().expect("stderr pump");
+            // The output pumps are joined inside the call's remaining
+            // budget. A repository-configured helper (`core.fsmonitor`,
+            // `diff.external`) can outlive git and keep the pipe's
+            // write end open, so EOF never arrives and an unbounded
+            // join holds the call open past its deadline — the
+            // contract's promise is a bounded wait, and the deadline
+            // is the limit of what is promised. A pipe still open when
+            // the budget runs out is therefore the timeout, never a
+            // partial result.
+            let remaining = timeout.saturating_sub(started.elapsed());
+            let Some((stdout, stderr)) = join_pumps_bounded(out_handle, err_handle, remaining)
+            else {
+                return Err(err(-32021, "timeout: git output pipe still open"));
+            };
             // Saturation wins: a capped pipe take SIGPIPEs large
             // outputs, so a signal-death with a full buffer is still
             // a truncated success, never a failure.
