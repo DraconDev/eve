@@ -242,6 +242,25 @@ impl<'a> SubprocessProvider<'a> {
     /// A usage frame is a fact about the turn, not an event in it: it
     /// is accumulated in [`Self::usage`] and reported at the end.
     pub fn poll_event(&mut self, now_ms: u64) -> Result<Option<ProviderEvent>, DriverError> {
+        // Drained states never touch the plugin again: our own
+        // cancel, a seen `run_end`, or a latched failure. `poll`
+        // applies the same rule, and a caller that drives the turn
+        // itself must not be able to keep talking to a plugin that
+        // was told to cancel or whose run is over.
+        if self.cancelled || self.finished {
+            if let Some(error) = &self.error {
+                return Ok(Some(ProviderEvent::TurnFailed(error.to_string())));
+            }
+            return Ok(Some(ProviderEvent::TurnEnd));
+        }
+        // A delivered finish with an open stream: this poll starts
+        // the next turn, so the outcome resets. Without the reset the
+        // previous turn's `Complete` masks the next turn's failure —
+        // the thing the per-turn outcome exists to prevent.
+        if self.turn_ended {
+            self.turn_ended = false;
+            self.outcome = TurnOutcome::Pending;
+        }
         match self.poll_once(now_ms)? {
             PollStep::Yield(event) => Ok(Some(event)),
             PollStep::Progress | PollStep::Idle => Ok(None),

@@ -183,6 +183,43 @@ fn one_poll_reports_an_idle_turn_without_ending_it() {
     );
 }
 
+/// A drained driver answers the poll instead of talking to the plugin
+/// again.
+///
+/// `poll` refuses to touch a drained driver — our own cancel, a seen
+/// `run_end`, or a latched failure — and resets the per-turn outcome
+/// when the next turn starts. `poll_event` did neither: a caller that
+/// drives the turn itself could poll a cancelled plugin again, and the
+/// previous turn's `Complete` could mask the next turn's failure,
+/// which is exactly what the per-turn outcome exists to prevent.
+#[test]
+fn a_drained_driver_answers_poll_event_without_touching_the_plugin() {
+    let dir = scratch("drained-poll-event");
+    let script = vec![text_line("hello"), "{\"event\":\"run_end\"}".to_string()];
+    let (mut supervisor, registry, _plugin) = launch(&dir, "p-drained", &script, &[]);
+    let mut provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    assert_eq!(
+        provider.poll_event(3),
+        Ok(Some(ProviderEvent::TextChunk(b"hello".to_vec()))),
+        "the first answer is the script's line"
+    );
+    assert_eq!(
+        provider.poll_event(4),
+        Ok(Some(ProviderEvent::RunEnd)),
+        "the run ends"
+    );
+    // The driver is drained now: further polls answer the drain
+    // instead of issuing another round trip to a plugin whose run is
+    // over.
+    assert_eq!(
+        provider.poll_event(5),
+        Ok(Some(ProviderEvent::TurnEnd)),
+        "a drained driver answers the drain"
+    );
+}
+
 #[test]
 fn streams_scripted_turn() {
     let dir = scratch("stream");
