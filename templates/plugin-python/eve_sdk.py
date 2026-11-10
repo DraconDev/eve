@@ -17,11 +17,12 @@ import json
 import sys
 
 PROTOCOL = "0.1.0"
-# The protocol labels a host may offer. The wire accepts both: "0.1.0"
-# (v0) and "1.0.0" (v1) mean the same framing. Accepting only the v0
-# label killed a plugin at startup with exit 64 when the host offered
-# v1 -- a silent plugin death instead of a named version mismatch.
-ACCEPTED_PROTOCOLS = ("0.1.0", "1.0.0")
+# The other protocol label a host may offer. The wire accepts both:
+# "0.1.0" (v0) and "1.0.0" (v1) mean the same framing. Comparing only
+# the declared label killed a plugin at startup with exit 64 when the
+# host offered v1 -- a silent plugin death instead of a named version
+# mismatch.
+ALSO_ACCEPTED_PROTOCOL = "1.0.0"
 MAX_LINE = 1_048_576
 UNKNOWN_METHOD_CODE = -32601
 CANCELLED_CODE = -32000
@@ -142,7 +143,10 @@ class Plugin:
                 params = msg.get("params")
                 if (
                     not isinstance(params, dict)
-                    or params.get("protocol") not in ACCEPTED_PROTOCOLS
+                    or (
+                        params.get("protocol") != PROTOCOL
+                        and params.get("protocol") != ALSO_ACCEPTED_PROTOCOL
+                    )
                     or "data" in params
                 ):
                     return 64

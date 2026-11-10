@@ -14,11 +14,12 @@
 import readline from "node:readline";
 
 export const PROTOCOL = "0.1.0";
-// The protocol labels a host may offer. The wire accepts both: "0.1.0"
-// (v0) and "1.0.0" (v1) mean the same framing. Accepting only the v0
-// label killed a plugin at startup with exit 64 when the host offered
-// v1 -- a silent plugin death instead of a named version mismatch.
-export const ACCEPTED_PROTOCOLS = ["0.1.0", "1.0.0"];
+// The other protocol label a host may offer. The wire accepts both:
+// "0.1.0" (v0) and "1.0.0" (v1) mean the same framing. Comparing only
+// the declared label killed a plugin at startup with exit 64 when the
+// host offered v1 -- a silent plugin death instead of a named version
+// mismatch.
+export const ALSO_ACCEPTED_PROTOCOL = "1.0.0";
 export const MAX_LINE = 1_048_576;
 export const UNKNOWN_METHOD_CODE = -32601;
 export const CANCELLED_CODE = -32000;
@@ -122,7 +123,8 @@ export class Plugin {
       if (
         typeof params !== "object" ||
         params === null ||
-        !ACCEPTED_PROTOCOLS.includes(params.protocol) ||
+        (params.protocol !== PROTOCOL &&
+          params.protocol !== ALSO_ACCEPTED_PROTOCOL) ||
         "data" in params
       ) {
         return 64;
