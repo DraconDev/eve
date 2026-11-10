@@ -31,6 +31,8 @@ const INTENT_NAME: &str = "install.intent";
 const ENABLED_NAME: &str = "enabled";
 const LOCK_NAME: &str = ".install.lock";
 const STAGING_DIR: &str = ".staging";
+/// The prefix of the owner lock that marks a scratch entry as live.
+const OWNER_PREFIX: &str = ".owner-";
 const BACKUP_DIR: &str = ".backup";
 const PINS_DIR: &str = ".pins";
 /// Largest single plugin file accepted (refused before copy).
@@ -605,6 +607,77 @@ fn acquire_install_lock(dir: &Path) -> Result<SessionLock, InstallError> {
             },
         }),
         Err(e) => Err(InstallError::Io(format!("lock: {e}"))),
+    }
+}
+
+/// The owner lock that marks one scratch entry as live work.
+///
+/// The three scratch families (`.cargobuild-`, `.preextract-`,
+/// `.tarball-`) are written OUTSIDE the install lock: a compiler may
+/// run for minutes, and holding the store lock for that would
+/// serialise every install behind every build. The install lock
+/// therefore proves nothing about them, and the recovery sweep in
+/// `Installer::open` — which reasons "the lock is held, so no live
+/// owner can exist" — deleted a concurrent install's scratch while
+/// `cargo build` was still writing into it. The build then died with
+/// an ENOENT or "built binary missing" that never mentions the sweep.
+///
+/// Each scratch therefore names an owner lock that its creator holds
+/// for the scratch's lifetime, and the sweep skips a scratch whose
+/// lock is held. The lock is taken BEFORE the scratch exists, so the
+/// sweep can never meet a scratch without an owner.
+fn scratch_owner_path(staging: &Path, tag: &str) -> PathBuf {
+    staging.join(format!("{OWNER_PREFIX}{tag}"))
+}
+
+/// Whether the owner of a scratch is still running.
+///
+/// `true` means the scratch is live work and must not be touched. The
+/// check takes the owner lock: a held lock means the creator is still
+/// running, and an acquirable lock means it is not. A lock file that
+/// cannot be created at all leaves the scratch alone — reclaiming
+/// live work is the worse error.
+fn scratch_owner_is_alive(staging: &Path, tag: &str) -> bool {
+    match SessionLock::acquire(scratch_owner_path(staging, tag)) {
+        Err(LockError::Held(_)) => true,
+        Ok(guard) => {
+            drop(guard);
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+/// Holds a scratch's owner lock for as long as the scratch is in use.
+///
+/// The guard releases the kernel lock when it drops; the lock FILE is
+/// reclaimed by the recovery sweep once the scratch it names is gone,
+/// because a lock file is a stable inode and unlinking it under a
+/// participant would split the lock.
+struct ScratchOwner {
+    lock: Option<SessionLock>,
+}
+
+impl ScratchOwner {
+    /// Takes the owner lock for `tag`, before the scratch exists.
+    fn acquire(staging: &Path, tag: &str) -> Result<Self, InstallError> {
+        let path = scratch_owner_path(staging, tag);
+        let lock = SessionLock::acquire(path.clone()).map_err(|error| match error {
+            LockError::Held(owner) => InstallError::Locked {
+                holder: match owner {
+                    Some(owner) => format!("pid {} (boot {})", owner.pid, owner.boot_id),
+                    None => "unknown holder".to_string(),
+                },
+            },
+            other => InstallError::Io(format!("lock scratch owner {}: {other}", path.display())),
+        })?;
+        Ok(Self { lock: Some(lock) })
+    }
+}
+
+impl Drop for ScratchOwner {
+    fn drop(&mut self) {
+        self.lock = None;
     }
 }
 
@@ -1260,6 +1333,12 @@ impl Installer {
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            // The staged copy is written outside the install lock, so
+            // the lock says nothing about it: its owner may still be
+            // hashing it. The owner's own lock does.
+            if scratch_owner_is_alive(&staging, &tag) {
+                continue;
+            }
             fs::remove_file(&path).map_err(io)?;
             report.discarded_staging.push(tag);
         }
@@ -1277,6 +1356,13 @@ impl Installer {
             let is_crash_scratch = [".cargobuild-", ".preextract-", ".rollback-"]
                 .iter()
                 .any(|prefix| tag.starts_with(prefix));
+            // The scratch families written OUTSIDE the install lock:
+            // their owner may still be running, so the install lock
+            // proves nothing about them and their own owner lock
+            // decides.
+            let is_unlocked_scratch = [".cargobuild-", ".preextract-"]
+                .iter()
+                .any(|prefix| tag.starts_with(prefix));
             // And the install staging dirs themselves: `{name}.{pid}`
             // (the `install_parsed` shape) left by a crash between the
             // `create_dir` and the intent write carries no intent
@@ -1290,8 +1376,51 @@ impl Installer {
                 || is_crash_scratch
                 || is_install_staging
             {
+                // Live work is not crash scratch: a concurrent
+                // install's cargo build or prebuilt extraction owns
+                // this directory, and deleting it out from under the
+                // build kills an install that was going fine.
+                if is_unlocked_scratch && scratch_owner_is_alive(&staging, &tag) {
+                    continue;
+                }
                 fs::remove_dir_all(&path).map_err(io)?;
                 report.discarded_staging.push(tag);
+            }
+        }
+        // Owner locks whose scratch is gone. The lock file outlives
+        // the scratch on the normal path — a lock file is a stable
+        // inode and is never unlinked under its holder — so the
+        // sweep reclaims the ones nothing names any more.
+        let owners: Vec<_> = fs::read_dir(&staging)
+            .map_err(io)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file())
+            .filter(|p| {
+                p.file_name()
+                    .map(|name| name.to_string_lossy().starts_with(OWNER_PREFIX))
+                    .unwrap_or(false)
+            })
+            .collect();
+        for path in owners {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let Some(tag) = name.strip_prefix(OWNER_PREFIX) else {
+                continue;
+            };
+            if staging.join(tag).exists() {
+                continue;
+            }
+            // Take the lock before removing the file: removing a lock
+            // file under its holder would split the lock.
+            match SessionLock::acquire(path.clone()) {
+                Err(LockError::Held(_)) => continue,
+                Ok(guard) => {
+                    drop(guard);
+                    fs::remove_file(&path).map_err(io)?;
+                }
+                Err(_) => continue,
             }
         }
         // Backups: the newest retained backup stays for rollback
@@ -1606,11 +1735,14 @@ impl Installer {
         name: &str,
         tarball: &Path,
         expected_sha256: &str,
-    ) -> Result<PathBuf, InstallError> {
-        let staged = self.dir.join(format!(
-            "{STAGING_DIR}/.tarball-{name}.{}",
-            std::process::id()
-        ));
+    ) -> Result<(PathBuf, ScratchOwner), InstallError> {
+        let tag = format!(".tarball-{name}.{}", std::process::id());
+        // The owner lock is taken before the copy exists: the
+        // recovery sweep must never see a staged tarball without an
+        // owner, or it would delete a copy another install is still
+        // hashing.
+        let owner = ScratchOwner::acquire(&self.dir.join(STAGING_DIR), &tag)?;
+        let staged = self.dir.join(format!("{STAGING_DIR}/{tag}"));
         let _ = fs::remove_file(&staged);
         let mut src = File::open(tarball).map_err(|e| InstallError::Archive {
             name: name.to_string(),
@@ -1645,7 +1777,7 @@ impl Installer {
                 path: tarball.to_string_lossy().into_owned(),
             });
         }
-        Ok(staged)
+        Ok((staged, owner))
     }
 
     /// Verify a local prebuilt tarball and extract it to scratch:
@@ -1658,7 +1790,7 @@ impl Installer {
         tarball: &Path,
         expected_sha256: &str,
         tar_binary: &Path,
-    ) -> Result<PathBuf, InstallError> {
+    ) -> Result<(PathBuf, ScratchOwner), InstallError> {
         if !tar_binary.is_absolute() {
             return Err(InstallError::Archive {
                 name: name.to_string(),
@@ -1669,7 +1801,8 @@ impl Installer {
         // is read exactly once, into a private verified copy, and
         // every tar invocation below reads the copy. The copy is
         // removed on every exit below.
-        let verified = self.stage_verified_tarball(name, tarball, expected_sha256)?;
+        let (verified, tarball_owner) =
+            self.stage_verified_tarball(name, tarball, expected_sha256)?;
         // List first: every entry must pass the relative-path
         // gate before anything is extracted.
         let tarball_str = verified.to_string_lossy();
@@ -1725,10 +1858,13 @@ impl Installer {
                 });
             }
         }
-        let scratch = self.dir.join(format!(
-            "{STAGING_DIR}/.preextract-{name}.{}",
-            std::process::id()
-        ));
+        let scratch_tag = format!(".preextract-{name}.{}", std::process::id());
+        // The owner lock is taken before the scratch exists, for the
+        // same reason the staged tarball takes one: the extraction
+        // runs outside the install lock, so the sweep cannot tell a
+        // live extraction from a crashed one by the lock alone.
+        let scratch_owner = ScratchOwner::acquire(&self.dir.join(STAGING_DIR), &scratch_tag)?;
+        let scratch = self.dir.join(format!("{STAGING_DIR}/{scratch_tag}"));
         if scratch.exists() {
             fs::remove_dir_all(&scratch).map_err(|e| self.io("clear prebuilt scratch", e))?;
         }
@@ -1744,7 +1880,8 @@ impl Installer {
             return Err(error);
         }
         fs::remove_file(&verified).ok();
-        Ok(scratch)
+        drop(tarball_owner);
+        Ok((scratch, scratch_owner))
     }
 
     /// Install from a local `.tar.gz` prebuilt holding
@@ -1763,7 +1900,7 @@ impl Installer {
         // the id check and the staged-tarball copy, the scratch dir,
         // and their cleanups all happen outside the store.
         validate_store_name(name)?;
-        let scratch = self.extract_prebuilt(name, tarball, expected_sha256, tar_binary)?;
+        let (scratch, owner) = self.extract_prebuilt(name, tarball, expected_sha256, tar_binary)?;
         let manifest = self
             .read_source_manifest(name, &scratch)
             .and_then(|mut manifest| {
@@ -1775,6 +1912,7 @@ impl Installer {
             Err(error) => Err(error),
         };
         fs::remove_dir_all(&scratch).ok();
+        drop(owner);
         outcome
     }
 
@@ -1833,7 +1971,7 @@ impl Installer {
         // the id check and the staged-tarball copy, the scratch dir,
         // and their cleanups all happen outside the store.
         validate_store_name(name)?;
-        let scratch = self.extract_prebuilt(name, tarball, expected_sha256, tar_binary)?;
+        let (scratch, owner) = self.extract_prebuilt(name, tarball, expected_sha256, tar_binary)?;
         let manifest = self
             .read_source_manifest(name, &scratch)
             .and_then(|mut manifest| {
@@ -1853,6 +1991,7 @@ impl Installer {
             Err(error) => Err(error),
         };
         fs::remove_dir_all(&scratch).ok();
+        drop(owner);
         outcome
     }
 
@@ -1870,7 +2009,7 @@ impl Installer {
         name: &str,
         project_dir: &Path,
         cargo_binary: &Path,
-    ) -> Result<(Manifest, PathBuf), InstallError> {
+    ) -> Result<(Manifest, PathBuf, ScratchOwner), InstallError> {
         if !cargo_binary.is_absolute() {
             return Err(InstallError::Cargo {
                 name: name.to_string(),
@@ -1932,10 +2071,13 @@ impl Installer {
         }
         // Scratch copy keeps the source pristine; stale `target/`
         // never enters.
-        let scratch = self.dir.join(format!(
-            "{STAGING_DIR}/.cargobuild-{name}.{}",
-            std::process::id()
-        ));
+        let scratch_tag = format!(".cargobuild-{name}.{}", std::process::id());
+        // The owner lock is taken before the scratch exists: the
+        // build runs outside the install lock, so a second `eve
+        // plugin` command would otherwise reclaim this scratch while
+        // `cargo build` is still writing into it.
+        let owner = ScratchOwner::acquire(&self.dir.join(STAGING_DIR), &scratch_tag)?;
+        let scratch = self.dir.join(format!("{STAGING_DIR}/{scratch_tag}"));
         if scratch.exists() {
             fs::remove_dir_all(&scratch).map_err(|e| self.io("clear cargo scratch", e))?;
         }
@@ -2027,7 +2169,7 @@ impl Installer {
             approved: true,
             ran: true,
         });
-        Ok((manifest, scratch))
+        Ok((manifest, scratch, owner))
     }
 
     /// Install from a local cargo project (see `build_cargo`).
@@ -2041,9 +2183,10 @@ impl Installer {
         // Gate before the cargo build scratch dir is built from
         // `name` (see install_prebuilt for the same ordering).
         validate_store_name(name)?;
-        let (manifest, scratch) = self.build_cargo(name, project_dir, cargo_binary)?;
+        let (manifest, scratch, owner) = self.build_cargo(name, project_dir, cargo_binary)?;
         let outcome = self.install_parsed(name, &manifest, &scratch, opts, false);
         fs::remove_dir_all(&scratch).ok();
+        drop(owner);
         outcome
     }
 
@@ -2058,7 +2201,7 @@ impl Installer {
         opts: &UpgradeOpts,
     ) -> Result<UpgradeOutcome, InstallError> {
         validate_store_name(name)?;
-        let (manifest, scratch) = self.build_cargo(name, project_dir, cargo_binary)?;
+        let (manifest, scratch, owner) = self.build_cargo(name, project_dir, cargo_binary)?;
         let old = self.upgrade_gate(name, &manifest, opts.allow_downgrade)?;
         let inner = InstallOpts {
             replace: true,
@@ -2068,6 +2211,7 @@ impl Installer {
             .install_parsed(name, &manifest, &scratch, &inner, true)
             .map(|outcome| Self::map_upgraded(old, outcome));
         fs::remove_dir_all(&scratch).ok();
+        drop(owner);
         outcome
     }
 
@@ -3146,6 +3290,63 @@ mod tests {
 /// must reclaim it and report every tag. A dir that matches no
 /// known crash shape survives — the sweep never invents a claim
 /// over unknown content.
+/// A scratch whose owner is still running is live work, not crash
+/// scratch.
+///
+/// The cargo build, the prebuilt extraction, and the staged tarball
+/// copy are written OUTSIDE the install lock, so the lock the sweep
+/// holds says nothing about them. The sweep used to reclaim them
+/// anyway, which deleted a concurrent install's build scratch while
+/// `cargo build` was still writing into it: the build died with an
+/// ENOENT or "built binary missing" that never mentions the sweep.
+///
+/// The owner lock is what separates the two cases. The creator holds
+/// it for the scratch's lifetime, and the sweep skips a scratch whose
+/// lock is held — and reclaims it once the owner is gone.
+#[test]
+fn open_leaves_a_live_scratch_alone() {
+    let root = std::env::temp_dir().join(format!(
+        "eve-install-live-scratch-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let staging = root.join(".staging");
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    let tag = format!(".cargobuild-alpha.{}", std::process::id());
+    std::fs::create_dir_all(staging.join(&tag)).expect("scratch dir");
+    std::fs::write(staging.join(&tag).join("payload"), b"live").expect("payload");
+    // The owner lock, held for as long as the scratch is in use.
+    let owner = ScratchOwner::acquire(&staging, &tag).expect("owner lock");
+
+    let (_installer, report) = Installer::open(&root).expect("open works");
+    assert!(
+        staging.join(&tag).is_dir(),
+        "a live scratch is not crash scratch"
+    );
+    assert!(
+        !report.discarded_staging.contains(&tag),
+        "a live scratch is not reported as swept"
+    );
+
+    // Once the owner is gone the scratch is crash scratch, and the
+    // next open reclaims it.
+    drop(owner);
+    let (_installer, report) = Installer::open(&root).expect("open works");
+    assert!(
+        !staging.join(&tag).exists(),
+        "the abandoned scratch is reclaimed"
+    );
+    assert!(
+        report.discarded_staging.contains(&tag),
+        "the reclaimed scratch is reported"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn open_sweeps_crash_scratch_families() {
     let root = std::env::temp_dir().join(format!(
