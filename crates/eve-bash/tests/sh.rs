@@ -369,6 +369,119 @@ fn cleaned(pid: &str) -> bool {
     }
 }
 
+/// A plugin that dies on a fatal frame must not orphan the command it
+/// was running.
+///
+/// The shell child leads its OWN process group, so the supervisor's
+/// group kill — which reaches the plugin's group — never reaches it.
+/// A plugin that exited on a fatal frame while a command was running
+/// therefore left that command running with the user's uid and no
+/// handle on it: an unowned process the host could neither signal nor
+/// account for.
+#[test]
+#[cfg(unix)]
+fn a_fatal_frame_does_not_orphan_the_running_command() {
+    use std::io::{BufRead as _, Write as _};
+    let root = workspace("fatal-exit");
+    let mut child = std::process::Command::new(bin())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .expect("eve-bash spawns");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+
+    // The canonical encoder, not a hand-written frame: the wire puts
+    // the call's params in a base64 `data` member, and a frame that
+    // is not in the canonical shape is a fatal frame.
+    let handshake = eve_plugin_api::encode_frame(
+        &eve_plugin_api::Frame::new(
+            eve_plugin_api::FrameKind::HandshakeRequest,
+            eve_plugin_api::Payload::Handshake {
+                id: "h1".to_string(),
+                protocol: eve_plugin_api::PROTOCOL_VERSION.to_string(),
+            },
+        )
+        .expect("handshake frame"),
+    )
+    .expect("handshake encodes");
+    stdin
+        .write_all(handshake.as_bytes())
+        .expect("handshake written");
+    stdin.flush().expect("handshake flushed");
+    let mut reply = String::new();
+    stdout.read_line(&mut reply).expect("handshake reply");
+    assert!(reply.contains("protocol"), "the plugin handshook: {reply}");
+
+    let call = eve_plugin_api::encode_frame(
+        &eve_plugin_api::Frame::new(
+            eve_plugin_api::FrameKind::Request,
+            eve_plugin_api::Payload::Call {
+                id: "c1".to_string(),
+                method: "bash/run".to_string(),
+                params: format!(
+                    r#"{{"command":"sleep 60 & echo $! > pid.txt; wait","timeout_ms":60000,"workdir":"{}"}}"#,
+                    root.display()
+                )
+                .into_bytes(),
+            },
+        )
+        .expect("call frame"),
+    )
+    .expect("call encodes");
+    stdin.write_all(call.as_bytes()).expect("call written");
+    stdin.flush().expect("call flushed");
+
+    // The pid file proves the command reached the plugin. The shell
+    // creates it before it writes the pid, so "exists" is not
+    // enough: the file is read until it holds a pid.
+    let started = Instant::now();
+    let pid = loop {
+        let recorded = std::fs::read_to_string(root.join("pid.txt")).unwrap_or_default();
+        if let Ok(pid) = recorded.trim().parse::<u32>() {
+            break pid.to_string();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the command starts"
+        );
+        std::thread::yield_now();
+    };
+
+    // A frame the plugin cannot dispatch is a fatal frame: the plugin
+    // exits rather than answering.
+    // A response frame: the plugin answers calls, so a response is a
+    // frame it cannot dispatch, and that is fatal.
+    let fatal = eve_plugin_api::encode_frame(
+        &eve_plugin_api::Frame::new(
+            eve_plugin_api::FrameKind::Response,
+            eve_plugin_api::Payload::Result {
+                id: "x".to_string(),
+                outcome: Ok(Vec::new()),
+            },
+        )
+        .expect("fatal frame"),
+    )
+    .expect("fatal encodes");
+    stdin
+        .write_all(fatal.as_bytes())
+        .expect("fatal frame written");
+    stdin.flush().expect("fatal frame flushed");
+
+    let status = child.wait().expect("the plugin exits");
+    assert_eq!(status.code(), Some(64), "the fatal frame ends the plugin");
+
+    // The command must not outlive the plugin that ran it.
+    while !cleaned(&pid) {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the orphaned command is gone with the plugin"
+        );
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn cancel_kills_inflight_call_and_plugin_survives() {

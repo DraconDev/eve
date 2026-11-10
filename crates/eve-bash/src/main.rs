@@ -14,7 +14,7 @@ use eve_plugin_api::{
 };
 use std::collections::VecDeque;
 use std::io::{BufRead as _, Read as _, Write as _};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 
 const MAX_LINE: u64 = 1_048_576;
 
@@ -37,16 +37,21 @@ fn read_line(input: &mut std::io::StdinLock<'_>, what: &str) -> Option<Vec<u8>> 
         return None;
     }
     if line.last() != Some(&b'\n') {
-        std::process::exit(64);
+        fatal_exit(64);
     }
     Some(line)
 }
 
 fn write_frame(out: &mut std::io::StdoutLock<'_>, frame: &Frame) {
     let line = encode_frame(frame).expect("eve-bash builds valid frames");
-    out.write_all(line.as_bytes())
-        .expect("eve-bash writes frame");
-    out.flush().expect("eve-bash flushes frame");
+    // A closed stdout means the host is gone: there is nobody left
+    // to read the frame, and the write fails. Panicking there turned
+    // a closed pipe into exit 101 with panic noise on the
+    // supervisor's stderr — the SDK's own emitter has been silent on
+    // this path since it was fixed, and the first-party plugins are
+    // the same surface.
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.flush();
 }
 
 /// Correlated reply for one settled call. Mirrors the transport
@@ -79,11 +84,48 @@ struct InFlight {
     state: Arc<CancelState>,
 }
 
+/// The in-flight call's cancel state, reachable from every thread.
+///
+/// The reader thread can exit on a fatal frame while a command is
+/// running, and the shell child leads its OWN process group, so the
+/// supervisor's group kill — which reaches the plugin's group — never
+/// reaches it. Somebody has to signal that group before the plugin
+/// goes, or the plugin's death leaves an approved command running
+/// with the user's uid and no handle on it.
+static INFLIGHT: Mutex<Option<Arc<CancelState>>> = Mutex::new(None);
+
+/// Signals the in-flight command's process group, then leaves.
+fn fatal_exit(code: i32) -> ! {
+    let running = INFLIGHT.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(state) = running {
+        state.kill_if_live();
+    }
+    std::process::exit(code);
+}
+
 fn start_worker(tx: mpsc::Sender<Msg>, id: String, method: String, params: Vec<u8>) -> InFlight {
     let state = Arc::new(CancelState::new());
     let worker_state = Arc::clone(&state);
+    // Publish the cancel state so a fatal exit on ANY thread can
+    // signal the command's process group before the plugin goes.
+    if let Ok(mut slot) = INFLIGHT.lock() {
+        *slot = Some(Arc::clone(&state));
+    }
     std::thread::spawn(move || {
-        let result = eve_bash::dispatch_with(&method, &params, &worker_state);
+        // A panic inside the dispatch must still settle the call. The
+        // busy flag is cleared by the `Done` message, and a worker
+        // that died without sending one wedged the plugin for good:
+        // every later call was queued behind a busy flag nothing
+        // would ever clear, and each one timed out at the host.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            eve_bash::dispatch_with(&method, &params, &worker_state)
+        }))
+        .unwrap_or_else(|_| {
+            Err(RpcError {
+                code: -32603,
+                message: "internal_error".into(),
+            })
+        });
         let _ = tx.send(Msg::Done { id, result });
     });
     InFlight { state }
@@ -99,10 +141,10 @@ fn main() {
         let mut input = input.lock();
         let mut protocol = PluginProtocol::default();
         let line = read_line(&mut input, "eve-bash reads handshake").expect("handshake line");
-        let frame = decode_frame(&line).unwrap_or_else(|_| std::process::exit(64));
+        let frame = decode_frame(&line).unwrap_or_else(|_| fatal_exit(64));
         let reply_frame = protocol
             .receive(&frame, &[], |_, _| Ok(Vec::new()))
-            .unwrap_or_else(|_| std::process::exit(64))
+            .unwrap_or_else(|_| fatal_exit(64))
             .expect("handshake replies");
         write_frame(&mut out, &reply_frame);
     }
@@ -118,7 +160,7 @@ fn main() {
             match read_line(&mut input, "eve-bash reads call") {
                 Some(line) => {
                     if reader_tx.send(Msg::Line(line)).is_err() {
-                        std::process::exit(0);
+                        fatal_exit(0);
                     }
                 }
                 None => {
@@ -133,11 +175,11 @@ fn main() {
     let mut eof = false;
     loop {
         let Ok(msg) = rx.recv() else {
-            std::process::exit(0);
+            fatal_exit(0);
         };
         match msg {
             Msg::Line(line) => {
-                let frame = decode_frame(&line).unwrap_or_else(|_| std::process::exit(64));
+                let frame = decode_frame(&line).unwrap_or_else(|_| fatal_exit(64));
                 match frame.payload {
                     Payload::Call { id, method, params } => {
                         if !METHODS.contains(&method.as_str()) {
@@ -165,12 +207,15 @@ fn main() {
                         }
                     }
                     Payload::Event { .. } => {}
-                    _ => std::process::exit(64),
+                    _ => fatal_exit(64),
                 }
             }
             Msg::Done { id, result } => {
                 reply(&mut out, id, result);
                 busy = None;
+                if let Ok(mut slot) = INFLIGHT.lock() {
+                    *slot = None;
+                }
                 // After EOF the host is gone: queued calls are
                 // answered as cancelled and the process exits,
                 // rather than spawning commands whose replies
@@ -186,7 +231,7 @@ fn main() {
                             }),
                         );
                     }
-                    std::process::exit(0);
+                    fatal_exit(0);
                 }
                 if let Some((id, method, params)) = pending.pop_front() {
                     busy = Some(start_worker(tx.clone(), id, method, params));
@@ -195,7 +240,7 @@ fn main() {
             Msg::Eof => {
                 eof = true;
                 if busy.is_none() {
-                    std::process::exit(0);
+                    fatal_exit(0);
                 }
             }
         }

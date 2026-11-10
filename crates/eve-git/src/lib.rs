@@ -66,9 +66,7 @@ fn join_pumps_bounded(
     err_pump: std::thread::JoinHandle<Vec<u8>>,
     budget: Duration,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-    let Some(deadline) = std::time::Instant::now().checked_add(budget) else {
-        return None;
-    };
+    let deadline = std::time::Instant::now().checked_add(budget)?;
     while (!out.is_finished() || !err_pump.is_finished()) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }

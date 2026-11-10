@@ -28,6 +28,15 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 pub const PROTOCOL: &str = "0.1.0";
+
+/// The protocol labels a host may offer.
+///
+/// The wire accepts both: `0.1.0` (v0) and `1.0.0` (v1) mean the
+/// same framing, and the contract map says so. The SDK accepted only
+/// the v0 label, so a host that offered v1 killed every SDK-based
+/// plugin at startup with exit 64 — a silent plugin death instead of
+/// a named version mismatch.
+pub const ACCEPTED_PROTOCOLS: [&str; 2] = [PROTOCOL, "1.0.0"];
 pub const MAX_LINE: usize = 1_048_576;
 pub const UNKNOWN_METHOD_CODE: i64 = -32601;
 pub const CANCELLED_CODE: i64 = -32000;
@@ -485,7 +494,8 @@ fn incoming(text: &str, handshaked: bool) -> Result<Incoming, ()> {
         }
         let id = id.ok_or(())?;
         let params = object(params)?;
-        if params.contains_key("data") || string(params.get("protocol").ok_or(())?)? != PROTOCOL {
+        let offered = string(params.get("protocol").ok_or(())?)?;
+        if params.contains_key("data") || !ACCEPTED_PROTOCOLS.contains(&offered.as_str()) {
             return Err(());
         }
         return Ok(Incoming::Handshake { id });

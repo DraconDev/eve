@@ -25,9 +25,13 @@ fn read_line(input: &mut impl BufRead, what: &str) -> Option<Vec<u8>> {
 
 fn write_frame(out: &mut impl Write, frame: &Frame) {
     let line = encode_frame(frame).expect("eve-git builds valid frames");
-    out.write_all(line.as_bytes())
-        .expect("eve-git writes frame");
-    out.flush().expect("eve-git flushes frame");
+    // A closed stdout means the host is gone: there is nobody left
+    // to read the frame, and the write fails. Panicking there turned
+    // a closed pipe into exit 101 with panic noise on the
+    // supervisor's stderr; the plugin SDK's own emitter has been
+    // silent on this path since it was fixed.
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.flush();
 }
 
 fn main() {

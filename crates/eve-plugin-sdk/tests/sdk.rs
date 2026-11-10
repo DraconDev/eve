@@ -123,6 +123,24 @@ fn call_before_handshake_aborts() {
     assert!(out.is_empty());
 }
 
+/// A host that offers the v1 label is accepted: the wire accepts
+/// both labels and says they mean the same framing. The SDK accepted
+/// only the v0 label, so a host offering v1 killed every SDK-based
+/// plugin at startup with exit 64 — a silent plugin death instead of
+/// a named version mismatch.
+#[test]
+fn the_v1_protocol_label_is_accepted() {
+    let handshake_v1 =
+        "{\"id\":\"h1\",\"jsonrpc\":\"2.0\",\"method\":\"eve/handshake\",\"params\":{\"protocol\":\"1.0.0\"}}\n";
+    let call = "{\"id\":\"c1\",\"jsonrpc\":\"2.0\",\"method\":\"tool/echo\",\"params\":{\"data\":\"aGk=\"}}\n";
+    let (code, out, _) = drive(&format!("{handshake_v1}{call}"));
+    assert_eq!(code, 0, "the v1 label is a supported label");
+    assert_eq!(
+        out,
+        format!("{HANDSHAKE_REPLY}{{\"id\":\"c1\",\"jsonrpc\":\"2.0\",\"result\":{{\"data\":\"aGk=\"}}}}\n")
+    );
+}
+
 #[test]
 fn wrong_protocol_version_aborts() {
     let bad =
