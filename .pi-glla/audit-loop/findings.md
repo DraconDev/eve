@@ -770,3 +770,10 @@ and nothing was changed.
 - [x] FIX: LOW: one failed heartbeat write disabled every later lock renewal, so the on-disk owner record stopped advancing and a host that judges liveness by the heartbeat could reap a live session (crates/eve-core/src/lock.rs:141-155) — fixed in 987c4a54 (the re-entrancy guard is cleared on the error path; the lock stays held either way)
 - [x] DECIDED: the published export's mode (0600 from create, or the umask default) — chose 0600 from create on 2026-11-10: an export can carry provider keys and tool output, the credential store is already 0600-from-create, and sharing an export is an explicit chmod; the fix ships in 987c4a54
 - [x] DECIDED: the quota walk's treatment of a file it cannot classify (refuse the session open, or ignore/charge it) — chose to keep refusing the open on 2026-11-10: the budget promise must not widen to a stranger's file, and the nested-asset case stays refused under the existing contract test (crates/eve-core/tests/quota.rs:474-512); no code change
+- [x] FIX: LOW: the run-fact bound under-counted the escaped width of a backspace and a form feed — two bytes were claimed while `esc` writes the six-byte `\u00xx` form — so provider text carrying those bytes overflowed the 4096-byte cap and the encode failure aborted the whole run; the earlier fix did not hold for control bytes (crates/eve-loop/src/lib.rs:512, crates/eve-loop/src/lib.rs:1793-1796) — fixed in 44e237fe (the width table mirrors `esc` exactly and a unit test holds the two in step, the per-field budget is derived from the cap, the malformed-call fact falls back instead of aborting the run, and a control-byte fixture drives the id, the tool name and the arguments)
+
+Correction (2026-11-10, after the audit review): the section prose above — "No
+`- [?]` finding survives that review, so there is nothing to raise" — describes the
+first review only. The round-2 re-run raised two direction questions (the published
+export's mode, and the quota walk's treatment of a file it cannot classify); both
+were put to the operator, and both are recorded above as `- [x] DECIDED`.
