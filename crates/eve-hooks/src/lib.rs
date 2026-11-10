@@ -8,7 +8,7 @@
 //! is untouched.
 
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eve_core::ids::{PluginId, SessionId};
 use eve_loop::{Provider, ProviderEvent, ToolError, ToolExecutor};
@@ -803,7 +803,13 @@ impl<'a> SessionRuntime<'a> {
     pub fn poll_tasks(&mut self) -> Result<Vec<TaskReport>, SessionError> {
         self.require_started()?;
         let reports = self.tasks.poll_completed();
-        for report in &reports {
+        self.project_reports(&reports);
+        Ok(reports)
+    }
+
+    /// Projects each drained report to exactly one `task_completed` event.
+    fn project_reports(&mut self, reports: &[TaskReport]) {
+        for report in reports {
             self.chain.session_event(&SessionEvent::TaskCompleted {
                 session: self.session.clone(),
                 task: report.id.clone(),
@@ -813,26 +819,31 @@ impl<'a> SessionRuntime<'a> {
                 error: clamp_session_error(report.error.as_deref()),
             });
         }
-        Ok(reports)
     }
 
     /// Polls until all owned tasks have reported or the caller's deadline
     /// expires. Completed reports are returned in generated-id order.
+    ///
+    /// A report the worker already produced is not lost with the
+    /// timeout: the task set keeps its reaped reports queued for the
+    /// next `poll_tasks`, exactly as its own contract promises ("on
+    /// timeout, already queued reports remain available to
+    /// `poll_completed`"). The earlier loop here drained them and then
+    /// dropped them with the error, so every task that finished before
+    /// the deadline lost its output for good.
+    ///
+    /// The wait parks rather than spinning: the workers settle on
+    /// their own clocks, and polling at full tilt just burns the core
+    /// they need.
     pub fn wait_for_tasks(&mut self, timeout: Duration) -> Result<Vec<TaskReport>, SessionError> {
         self.require_started()?;
-        let started = Instant::now();
-        let mut reports = Vec::new();
-        loop {
-            reports.extend(self.poll_tasks()?);
-            if self.tasks.active_count() == 0 {
-                return Ok(reports);
+        match self.tasks.wait_for_all(timeout) {
+            Ok(reports) => {
+                self.project_reports(&reports);
+                Ok(reports)
             }
-            if started.elapsed() >= timeout {
-                return Err(SessionError::TaskWaitTimeout {
-                    active: self.tasks.active_count(),
-                });
-            }
-            std::thread::yield_now();
+            Err(TaskError::WaitTimeout { active }) => Err(SessionError::TaskWaitTimeout { active }),
+            Err(error) => Err(SessionError::Task(error)),
         }
     }
 

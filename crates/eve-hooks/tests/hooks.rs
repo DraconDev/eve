@@ -16,7 +16,7 @@ use eve_core::segments::SegmentConfig;
 use eve_core::{BranchId, SessionId};
 use eve_frontend::headless::HeadlessRunner;
 use eve_hooks::{
-    BuildError, ErrorKind, HookChain, HookClass, HookConfig, HookExecutor, HookPoint,
+    BuildError, ErrorKind, HookChain, HookClass, HookConfig, HookExecutor, HookPoint, SessionError,
     SessionRuntime, SteeringProvider, TaskLimits, MAX_HOOK_ERRORS,
 };
 use eve_loop::{
@@ -1769,4 +1769,62 @@ fn hook_note_truncation_lands_exactly_at_max_hook_text_chars() {
         MAX_HOOK_TEXT_CHARS / 2,
         "each rejected character became exactly one space"
     );
+}
+
+/// A report the worker already produced is not lost with the timeout.
+///
+/// The wait used to drain the reaped reports and then drop them with
+/// the error, so every task that finished before the deadline lost its
+/// output for good: the next `poll_tasks` found an empty queue, because
+/// the drain had already taken the reports. The task set's own contract
+/// is the opposite — "on timeout, already queued reports remain
+/// available to `poll_completed`" — and the wrapper has to keep it.
+#[test]
+fn a_report_that_finished_before_the_deadline_is_not_lost() {
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(&mut supervisor, "h-late-adv", &["--session=note:seen"]);
+    let mut registry = Registry::new();
+    stage_hook(
+        &mut registry,
+        "h-late-adv",
+        "session-advisor",
+        HookClass::Advisory,
+    );
+    let session = SessionId::new("s-late-report").unwrap();
+    let mut runtime = SessionRuntime::new(
+        &mut supervisor,
+        &registry,
+        &[("session-advisor".to_string(), HookClass::Advisory)],
+        config(),
+        session,
+        TaskLimits::default(),
+    )
+    .expect("runtime builds");
+    runtime.start().expect("runtime starts");
+
+    let fast = runtime
+        .submit_task("fast", |_ctx| Ok(b"indexed".to_vec()))
+        .expect("fast task admitted");
+    // The second task outlives the deadline, so the wait times out
+    // while the first task's report is already in.
+    runtime
+        .submit_task("slow", |_ctx| {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(b"late".to_vec())
+        })
+        .expect("slow task admitted");
+
+    let timeout = runtime
+        .wait_for_tasks(Duration::from_millis(200))
+        .expect_err("the deadline expires while the slow task runs");
+    assert!(
+        matches!(timeout, SessionError::TaskWaitTimeout { .. }),
+        "the deadline is the reported cause: {timeout:?}"
+    );
+
+    let reports = runtime.poll_tasks().expect("poll works");
+    assert_eq!(reports.len(), 1, "the finished report is still queued");
+    assert_eq!(reports[0].id, fast);
+    assert_eq!(reports[0].output, b"indexed");
+    assert_eq!(reports[0].status.as_str(), "succeeded");
 }

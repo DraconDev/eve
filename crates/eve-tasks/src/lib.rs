@@ -392,7 +392,14 @@ impl TaskManager {
         if !valid_label(label, self.limits.max_label_bytes) {
             return Err(TaskError::InvalidLabel);
         }
-        if self.tasks.len() >= self.limits.max_active {
+        // The bound counts the tasks that have not been polled to
+        // completion, not only the ones still running: a report the
+        // host has not collected is still outstanding work. Counting
+        // it is what keeps the pending queue inside its cap — the
+        // `record` invariant assumes every outstanding task can still
+        // produce one report, and a manager that admitted more work
+        // on top of an uncollected report could break it.
+        if self.tasks.len().saturating_add(self.pending.len()) >= self.limits.max_active {
             return Err(TaskError::ActiveLimit);
         }
         let id = self.next_task_id()?;
@@ -585,10 +592,13 @@ impl TaskManager {
     }
 
     fn record(&mut self, report: TaskReport) {
-        // `TaskLimits::validate` requires max_reports >= max_active, so one
-        // reap pass cannot overflow pending: every task is removed from the
-        // active set before its report is queued. Keeping this as a checked
-        // invariant is preferable to silently dropping a completion.
+        // Admission counts the uncollected reports as well as the
+        // running tasks (`max_active` outstanding in total), so at
+        // most `max_active` reports can be queued at once; and
+        // `TaskLimits::validate` requires max_reports >= max_active,
+        // so the queue can never reach `max_reports`. Keeping this as
+        // a checked invariant is preferable to silently dropping a
+        // completion.
         debug_assert!(self.pending.len() < self.limits.max_reports);
         if self.history.len() >= self.limits.max_reports {
             self.history.pop_front();
@@ -832,6 +842,71 @@ mod tests {
     /// delivered plus retained equals submitted, and the evictions equal
     /// the shortfall. A silent eviction shows up as a gap in that sum
     /// rather than as a wrong-looking count.
+    /// The pending queue never outgrows its cap, and the manager says
+    /// so instead of panicking.
+    ///
+    /// `record`'s invariant — at most `max_reports` reports
+    /// outstanding — used to rest on "a task leaves the active set
+    /// before its report is queued", which holds inside one reap pass
+    /// and not across two: a host that reaped twice without polling
+    /// (the timeout path of `wait_for_all` leaves the reaped reports
+    /// queued) could admit more work, and the next reap pushed the
+    /// pending queue past the cap. In a debug build that tripped the
+    /// `debug_assert` and panicked; in a release build the queue grew
+    /// without bound, each entry holding up to `max_output_bytes`.
+    ///
+    /// The bound now counts the tasks that have not been polled to
+    /// completion — the running ones AND the ones whose report the
+    /// host has not collected — so the queue cannot outgrow the cap
+    /// and the host is told to poll.
+    #[test]
+    fn the_pending_queue_never_outgrows_its_cap() {
+        let limits = TaskLimits {
+            max_active: 2,
+            max_reports: 2,
+            ..TaskLimits::default()
+        };
+        let mut tasks = TaskManager::new("session-pending-cap", limits).expect("manager builds");
+        tasks
+            .submit("quick", |_ctx| Ok(b"done".to_vec()))
+            .expect("admit");
+        tasks
+            .submit("slow", |_ctx| {
+                std::thread::sleep(Duration::from_secs(5));
+                Ok(b"late".to_vec())
+            })
+            .expect("admit");
+
+        // The deadline expires with the quick task's report reaped but
+        // not collected: the timeout path keeps the queued reports.
+        let timeout = tasks.wait_for_all(Duration::from_millis(100));
+        assert!(
+            timeout.is_err(),
+            "the deadline expires while the slow task runs"
+        );
+
+        // One report is queued and one task is still running: the
+        // manager is at its bound, so more work is refused rather
+        // than admitted on top of an uncollected report.
+        assert!(
+            matches!(
+                tasks.submit("third", |_ctx| Ok(b"third".to_vec())),
+                Err(TaskError::ActiveLimit)
+            ),
+            "an uncollected report still counts against the bound"
+        );
+
+        // Collecting the report frees the slot again, and the slow
+        // task's report arrives when it finishes.
+        let collected = tasks.poll_completed();
+        assert_eq!(collected.len(), 1, "the finished report is queued");
+        assert_eq!(collected[0].output, b"done");
+        assert!(
+            tasks.submit("third", |_ctx| Ok(b"third".to_vec())).is_ok(),
+            "collecting the report frees the slot"
+        );
+    }
+
     #[test]
     fn pending_reports_are_never_evicted_while_history_churns() {
         let limits = TaskLimits {

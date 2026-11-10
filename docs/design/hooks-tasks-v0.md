@@ -217,6 +217,17 @@ That ratio check in `TaskLimits::validate` — not the `debug_assert`
 alongside it — is what makes a pending eviction unreachable rather than
 merely unlikely.
 
+The other half of that invariant is the admission bound, and it counts
+the reports the host has not collected as well as the tasks still
+running: `max_active` outstanding in total. A report nobody collected
+is still outstanding work, and admitting a task on top of it would let
+the pending queue grow past its cap — the queue could then reach
+`max_reports`, which the ratio check alone does not prevent, because the
+queue is filled by completions rather than by admissions. The manager
+refuses the admission instead (`the_pending_queue_never_outgrows_its_cap`
+), so the host is told to poll rather than finding a queue that grew
+past its bound.
+
 `SessionRuntime` owns the manager, projects each drained report exactly once
 to `task_completed`, and refuses `finish` while active work remains. This
 keeps a session from claiming its terminal lifecycle event while a task is
