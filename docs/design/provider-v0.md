@@ -124,12 +124,28 @@ already buffered.
 ## Redaction
 
 `ProviderConfig` has a manual `Debug` impl printing
-`api_key: "<redacted>"`; the key touches only the
-`Authorization: Bearer …` header bytes built at send time.
+`api_key: "<redacted>"`; the key is built into the
+`Authorization: Bearer …` header bytes at send time, and is also
+handed to the credential funnel that filters peer-controlled
+strings.
 Test asserts `format!("{:?}", config)` never contains the key.
 `Clone` is derived (it copies the key in memory but prints
 nothing); `Display` is not implemented
 (deliberately — no accidental logging surface).
+
+Every peer-controlled string that can reach a `Display`, the UI, or
+the journal passes one funnel
+(`crates/eve-provider/src/redact.rs`): the credential-shaped half
+(a well-known vendor prefix followed by a plausible key run) and,
+where the adapter has the key, an exact comparison against it. The
+exact half is the only one that sees an opaque key — a
+self-hosted endpoint's token has no prefix to recognise — and it
+runs before any diagnostic cap truncates the peer text, or a key
+longer than that cap is cut down to a shape neither half
+recognises. The HTTP body path and the SSE stream path share the
+funnel: a provider that echoes the credential in an error body, in
+a stream error frame, in a refusal reason, or in an unknown finish
+reason cannot publish it.
 
 ## Error taxonomy
 
@@ -138,9 +154,11 @@ nothing); `Display` is not implemented
 - `Status { code: u16, head: String }`: non-2xx with bounded
   body head (covers 401/429/5xx + mocks).
 - `Protocol(String)`: bad status line, bad headers, bad JSON,
-  unknown finish reason, clean `[DONE]` without a finish reason,
-  oversize line/body. Truncation (EOF without the terminal
-  marker) is `Transport` since EVE-53 — retryable, never a
-  framing verdict.
+  unknown finish reason, oversize line/body. A stream that ends
+  without declaring a finish reason is not a framing verdict: it
+  is a clean `Stop` when the turn delivered content, and
+  truncation (`Transport`) when it did not. Truncation (EOF
+  without the terminal marker) is `Transport` since EVE-53 —
+  retryable, never a framing verdict.
 - `Cancelled`: cancel flag observed. Never retried by the
   adapter; the caller decides.

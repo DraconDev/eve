@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
+use crate::redact::{token_clean, token_clean_with_key};
 use crate::provider::{
     CancelFlag, ChatRequest, Chunk, FinishReason, ProviderConfig, ProviderError, ProviderEvent,
     DEFAULT_POLL_INTERVAL, MAX_IDLE_TIMEOUT,
@@ -144,94 +145,6 @@ fn parse_target(base_url: &str) -> Result<Target, ProviderError> {
         prefix,
         tls,
     })
-}
-
-/// Token-safe head: printable ASCII kept, `"`/`\` neutralized so the
-/// string can never break JSON framing, everything else a space, and
-/// any credential-shaped run REDACTED.
-///
-/// Every peer-controlled string in this file goes through here — status
-/// bodies, transport details, protocol diagnostics — so this is the one
-/// place that can guarantee a key never reaches a `Display`, the UI, or
-/// the journal. A provider that echoes the request credential back in a
-/// 4xx body would otherwise publish it: the doc comments say "never
-/// credentials", but that was an assumption about the peer rather than
-/// an enforced invariant.
-fn token_clean(head: &str, cap: usize) -> String {
-    let mut out = String::new();
-    for ch in head.chars() {
-        if out.len() >= cap {
-            break;
-        }
-        match ch {
-            '"' => out.push('\''),
-            '\\' => out.push('/'),
-            c if c.is_ascii_graphic() || c == ' ' => out.push(c),
-            _ => out.push(' '),
-        }
-    }
-    redact_credentials(&out)
-}
-
-/// Like [`token_clean`], plus an exact comparison against the
-/// configured key: a peer that echoes the literal credential in
-/// any shape — not just the well-known prefixes — is redacted.
-///
-/// The prefix redaction above only catches key SHAPES; an opaque
-/// key (no `sk-` prefix) echoed in a 4xx body would otherwise
-/// pass through verbatim. The exact key is the one comparison
-/// that closes that, so every peer-echoed error string that has
-/// adapter context goes through here.
-fn token_clean_with_key(head: &str, cap: usize, key: &str) -> String {
-    let cleaned = token_clean(head, cap);
-    if key.is_empty() {
-        return cleaned;
-    }
-    cleaned.replace(key, "[redacted]")
-}
-
-/// Replaces credential-shaped runs with `[redacted]`.
-///
-/// Deliberately narrow and shape-based, because this runs on every
-/// diagnostic string: the well-known vendor prefixes (`sk-`, `sk_`,
-/// `key-`, `AIza`, `gsk_`) followed by a plausible key run, and the
-/// `Bearer <token>` scheme. Over-redacting a path that happens to
-/// contain "sk-" would make diagnostics useless, so a prefix only
-/// counts when a long unbroken token follows it.
-fn redact_credentials(text: &str) -> String {
-    const PREFIXES: [&str; 6] = ["sk-", "sk_", "key-", "gsk_", "AIza", "Bearer "];
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    'outer: loop {
-        let mut earliest: Option<(usize, &str)> = None;
-        for prefix in PREFIXES {
-            if let Some(at) = rest.find(prefix) {
-                if earliest.is_none_or(|(best, _)| at < best) {
-                    earliest = Some((at, prefix));
-                }
-            }
-        }
-        let Some((at, prefix)) = earliest else {
-            out.push_str(rest);
-            break 'outer;
-        };
-        out.push_str(&rest[..at]);
-        let after = &rest[at + prefix.len()..];
-        // A credential run is long and unbroken. Anything shorter is a
-        // coincidence in prose, and redacting it would hide real detail.
-        let run = after
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
-            .unwrap_or(after.len());
-        if run >= 16 {
-            out.push_str("[redacted]");
-            rest = &after[run..];
-        } else {
-            // Not credential-shaped: keep the prefix and continue past it.
-            out.push_str(prefix);
-            rest = after;
-        }
-    }
-    out
 }
 
 fn transport(detail: &str) -> ProviderError {
@@ -1216,7 +1129,14 @@ impl OpenAiAdapter {
                 }
                 return Ok(true);
             }
-            for chunk in self.shape.line_chunks(&mut progress.state, &line)? {
+            // The configured key rides into the shape parser: every peer
+            // string it echoes into a diagnostic passes the credential
+            // funnel first, so a provider that echoes the key back
+            // cannot publish it into the terminal or the journal.
+            for chunk in self
+                .shape
+                .line_chunks(&mut progress.state, &line, &self.api_key)?
+            {
                 if let Chunk::Finish(reason) = chunk {
                     // Keep the FIRST finish the stream declares.
                     //
@@ -1804,7 +1724,7 @@ mod resolve_tests {
 
 #[cfg(test)]
 mod redaction_tests {
-    use super::{redact_credentials, token_clean, token_clean_with_key};
+    use crate::redact::{redact_credentials, token_clean, token_clean_with_key};
 
     /// An opaque key (no vendor prefix) echoed by the peer is
     /// redacted by exact comparison against the configured key.
@@ -1841,7 +1761,7 @@ mod redaction_tests {
     #[test]
     fn a_credential_shaped_run_is_redacted() {
         for secret in [
-            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBwaThyTm9EZzNEVmtFdVBiQzA4Z0NSa3hKSS9SbmpjODZBSEhaeTR5ZXdJCm9hR2xLa1FsWFcvSWhmeDZrbWdScE9vVlE3NFk0OHVZVlJ0eVNYU0xocXcKLT4gWDI1NTE5IElGUHhqOGpzN3YzWkw5RW9zSU1IYnh2d2ZZbXRUTFZIRFpTN045QW5iVkEKNFpxblczNExrTVdFbExjZU9meDVxRUpPajN2cWRTQ3RGeTdzNnpUbituVQotPiBYMjU1MTkgTW1yV2djeWg5TitSSEZTT2R5WTV1SHBsTnVzbjdzQmlyMmNENDUxaHAwNAozS2NOSElvQlB4SjdyNk1vRkFlZUxISkNvS3hvaWhURFhJcHlkTUsrdlZVCi0+IFgyNTUxOSBmVDg1UHZobEdQcDBiUkRrVGp6c1BIQTZaUncwdEVxWThGaHA3NkR6RGhJCnRVZGFFQXhyTHM0WkRZZis3NjJSUHZTMW9qcitTMG9RYVhKeE5pQmtzWUEKLT4gWDI1NTE5IEd5RmRPUjloRElYQW5JN1BOeGZjMjBNT1MyY3JYNzA5RDc3NzJLdHdwalkKSzZManZkMWcrSElYNFpyQjBJRVpMNnpJZ3k3eVZxdytMcXlWS1JZMWZNbwotPiBGLkRbJno2LWdyZWFzZSBkM2Vmc1QgS2JUIEVFNm0gX30KZU0wUkJ1amVYTnJoVTdORVBMQ1BHZEJ1dmlUZ1h6MDRjcTI5UkR0WVlLSElXRWpveWZTNXNFazlhek05TzVBVAoxWk9OTlpTZUNkRVp3RTFONyttVlRrVDMzM0d2eHNiV2hRCi0tLSAxancwQ2FzeW9QWVdxMmZSdDZ4UWtQYkRqQVFoNVVQRkN2RUlOYmFSN2R3Cp5xBJUjrME6SBmD5xdqBWNsiCLaGqMlJtOcbGTVjHttujrD56P05flV1QKty2E/NFrVnt4+CX2rQjMiT5Wdwwd+Fg==]",
+            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBtWUs2TE9MenNSU0VPRzh2T1lkRk5Zemt4ajRNa2x4RHY3MVpvU2Vad2dnCmdPSTdkOFkrT2VhMjc5ci82bks1MmZ3d1VveVRsLyswMkM3eExEd2I0eUkKLT4gWDI1NTE5IE9HT2o0YnBiSmtad05EUHUyaURmejJuTzlPbUh3bDlTWXZZTXNLQ0ZJVDgKbE1Lam5mQXd3S1VyNGY5cWozVGdnU3dmUDh6WURkNHNsTzUvbFoyeUZDRQotPiBYMjU1MTkgbmMwWjJiNG9yQi9rTFdvWWRVWjdDeVg3UVRFQVplY2VRbTN3SmEydHVFUQpjMXE3NmtlbUxFMldYenNyY2k4STNRUXVLL0NGTnh4ZU14UGVNZDhGQ2o4Ci0+IFgyNTUxOSA2TVNYN2V0N1JiK3JBRHdhaGxHaXlaYVBOV0UxRS9tbEZOaWZSMURDd1RZClhmbzlVMVVQcGtwcmdlaUlwU1VER2JyN3lsQXdLVEVnMHRmVjVFdHMxWlUKLT4gWDI1NTE5IHBKSUlwVklNUXlVR0JkT3pka0UxQ2NTYW5xYXBZYkJDRWk4YVp4YURrVUEKN3JUU3A3VkFLYzRrWTdYbmdXemthRjRIUGl5L0plbEEvY2kwU1VBOUhHdwotPiBhcC4tZ3JlYXNlIEtKYjw8bCBkRFJNQQpQcEFGOUF4czQybk1iRGdWN1lLdVFxU3ozbkJOZk5wVmNKU3hnQTBTSDV6cXNxZmlZK1lKTmFmbnVaUk9hZW5jCm1CWGozVUcwdE9NbGRPaVBKNnN3dXBDeUdMdVFNYzJmbHgzV0I5dTNVaU1Ub3cKLS0tIG5OTU0vQWNObFRFMWtqTks3TEhFeFN3SzJubGhKS2dESk1NeWQyTE1UTlkKKsWLu4INeqUAYEWyTk4HINisejkW6mxSC4gZgeznt6CuhdzhWWbQcfHu2rg7X+TUP9la/s2w5uMZ/F/uK8Lpj2s6]",
             "sk_abcdefghijklmnopqrstuvwxyz0123",
             "gsk_abcdefghijklmnopqrstuvwxyz",
             "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ123",

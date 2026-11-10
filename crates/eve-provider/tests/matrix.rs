@@ -1109,7 +1109,7 @@ fn gemini_same_tool_calls_on_consecutive_lines_are_two_calls() {
     // First line: one complete call.
     let line_one = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"echo\",\"args\":{\"x\":1}}}],\"role\":\"model\"}}]}";
     let chunks_one = shape
-        .line_chunks(&mut state, line_one)
+        .line_chunks(&mut state, line_one, "")
         .expect("first line parses");
     let delta_one = chunks_one
         .iter()
@@ -1134,7 +1134,7 @@ fn gemini_same_tool_calls_on_consecutive_lines_are_two_calls() {
     // documents into invalid JSON and lose both calls.
     let line_two = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"echo\",\"args\":{\"y\":2}}}],\"role\":\"model\"}}]}";
     let chunks_two = shape
-        .line_chunks(&mut state, line_two)
+        .line_chunks(&mut state, line_two, "")
         .expect("second line parses");
     let delta_two = chunks_two
         .iter()
@@ -1167,7 +1167,7 @@ fn gemini_same_tool_calls_on_consecutive_lines_are_two_calls() {
     // SSE line" case the comment in the parser describes).
     let line_three = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"ls\",\"args\":{}}}],\"role\":\"model\"}}]}";
     let chunks_three = shape
-        .line_chunks(&mut state, line_three)
+        .line_chunks(&mut state, line_three, "")
         .expect("third line parses");
     let delta_three = chunks_three
         .iter()
@@ -1194,7 +1194,7 @@ fn gemini_same_tool_calls_on_consecutive_lines_are_two_calls() {
     // complete arguments.
     let line_four = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"ls\",\"args\":{\"path\":\"/\"}}}],\"role\":\"model\"}}]}";
     let chunks_four = shape
-        .line_chunks(&mut state, line_four)
+        .line_chunks(&mut state, line_four, "")
         .expect("fourth line parses");
     let delta_four = chunks_four
         .iter()
@@ -1232,7 +1232,7 @@ fn gemini_two_calls_in_one_sse_line_get_distinct_indices() {
     let mut state = SseStreamState::default();
     let line = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"a\",\"args\":{}}},{\"functionCall\":{\"name\":\"b\",\"args\":{}}}],\"role\":\"model\"}}]}";
     let chunks = shape
-        .line_chunks(&mut state, line)
+        .line_chunks(&mut state, line, "")
         .expect("parallel calls parse");
     let deltas: Vec<(u32, String, String)> = chunks
         .iter()
@@ -1894,7 +1894,7 @@ fn parse_line_pair(
             .is_terminal_line(state, event.as_bytes(), &cancel)
             .expect("event header parses");
     }
-    shape.line_chunks(state, data_line.as_bytes())
+    shape.line_chunks(state, data_line.as_bytes(), "")
 }
 
 /// A documented blocked/refused/filtered finish reason must be a
@@ -2152,7 +2152,7 @@ fn two_parallel_calls_to_the_same_tool_stay_distinct() {
     let mut state = SseStreamState::default();
     let line = br#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{"a":1}}},{"functionCall":{"name":"lookup","args":{"b":2}}}],"role":"model"}}]}"#;
     let chunks = shape
-        .line_chunks(&mut state, line)
+        .line_chunks(&mut state, line, "")
         .expect("the line parses");
     let calls: Vec<(u32, String, String, String)> = chunks
         .iter()
@@ -2213,7 +2213,7 @@ fn anthropic_completion_tokens_are_counted_once_across_deltas() {
             "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":null}},\"usage\":{{\"output_tokens\":{running}}}}}"
         );
         let chunks = shape
-            .line_chunks(&mut state, line.as_bytes())
+            .line_chunks(&mut state, line.as_bytes(), "")
             .expect("the delta parses");
         for chunk in &chunks {
             if let Chunk::Usage(usage) = chunk {
@@ -2645,7 +2645,7 @@ fn openai_shape_content_strips_inline_think_spans_when_composed() {
         b"data: [DONE]".as_slice(),
     ];
     for line in lines {
-        for chunk in shape.line_chunks(&mut state, line).expect("line parses") {
+        for chunk in shape.line_chunks(&mut state, line, "").expect("line parses") {
             if let Chunk::Text(text) = chunk {
                 seen.push_str(&text);
             }
@@ -2672,7 +2672,7 @@ fn openai_shape_think_filter_holds_back_split_tags_and_flushes_tail() {
         b"data: {\"choices\":[{\"delta\":{\"content\":\"nk>internal</think>answer\"},\"finish_reason\":\"stop\"}]}".as_slice(),
     ];
     for line in lines {
-        for chunk in shape.line_chunks(&mut state, line).expect("line parses") {
+        for chunk in shape.line_chunks(&mut state, line, "").expect("line parses") {
             if let Chunk::Text(text) = chunk {
                 seen.push_str(&text);
             }
@@ -2695,7 +2695,7 @@ fn openai_shape_think_filter_holds_back_split_tags_and_flushes_tail() {
             .as_slice(),
     ];
     for line in lines {
-        for chunk in shape.line_chunks(&mut state, line).expect("line parses") {
+        for chunk in shape.line_chunks(&mut state, line, "").expect("line parses") {
             if let Chunk::Text(text) = chunk {
                 seen.push_str(&text);
             }
@@ -2771,7 +2771,7 @@ fn think_tail_flushes_at_stream_end_without_a_finish_line() {
     ];
     for line in lines {
         // No finish_reason ever reaches these chunks.
-        for chunk in shape.line_chunks(&mut state, line).expect("line parses") {
+        for chunk in shape.line_chunks(&mut state, line, "").expect("line parses") {
             if let Chunk::Finish(_) = chunk {
                 panic!("no finish line was fed");
             }
@@ -2807,4 +2807,80 @@ fn header_framing_violations_are_protocol() {
             "framing violation reads Protocol, got {outcome:?}"
         );
     }
+}
+
+/// A provider that echoes the credential it was sent must not be able
+/// to publish it through a diagnostic.
+///
+/// The HTTP body path compares every peer-echoed string against the
+/// configured key; the stream path did not, so an Anthropic error
+/// frame's message, a refusal reason, and an unknown finish reason
+/// each carried the credential into the operator's terminal and into
+/// the session journal. The shape half of the funnel catches the
+/// well-known vendor prefixes; the exact half is what sees an opaque
+/// key, which has no prefix to recognise — and it has to run before
+/// the diagnostic cap truncates the peer text, or a key longer than
+/// the cap is cut down to a shape neither half recognises.
+#[test]
+fn a_peer_echoed_credential_never_reaches_a_diagnostic() {
+    let key = "opaque-credential-0123456789abcdef";
+    let shape = ApiShape::Anthropic;
+    let cancel = CancelFlag::new();
+
+    // An Anthropic `event: error` frame quoting the credential.
+    let state = &mut SseStreamState::default();
+    shape
+        .is_terminal_line(state, b"event: error", &cancel)
+        .expect("event header parses");
+    let payload = format!(
+        "data: {{\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"bad key {key}\"}}}}"
+    );
+    let error = shape
+        .line_chunks(state, payload.as_bytes(), key)
+        .expect_err("an error frame is a failure");
+    let text = format!("{error:?}");
+    assert!(
+        !text.contains(key),
+        "the credential reached the diagnostic: {text}"
+    );
+
+    // An unknown OpenAI finish reason quoting the credential.
+    let shape = ApiShape::OpenAi;
+    let state = &mut SseStreamState::default();
+    let payload = format!(
+        "data: {{\"choices\":[{{\"finish_reason\":\"weird_{key}\",\"message\":{{}}}}]}}"
+    );
+    let error = shape
+        .line_chunks(state, payload.as_bytes(), key)
+        .expect_err("an unknown finish reason is a failure");
+    let text = format!("{error:?}");
+    assert!(
+        !text.contains(key),
+        "the credential reached the diagnostic: {text}"
+    );
+
+    // A vendor-prefixed key is caught by the shape half even with no
+    // adapter context at all: the funnel does not depend on knowing
+    // the configured key to see a `sk-` run.
+    let prefixed = "sk-ant-api03-0123456789abcdef0123456789";
+    let shape = ApiShape::Anthropic;
+    let state = &mut SseStreamState::default();
+    shape
+        .is_terminal_line(state, b"event: error", &cancel)
+        .expect("event header parses");
+    let payload = format!(
+        "data: {{\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"key {prefixed}\"}}}}"
+    );
+    let error = shape
+        .line_chunks(state, payload.as_bytes(), "")
+        .expect_err("an error frame is a failure");
+    let text = format!("{error:?}");
+    assert!(
+        !text.contains(prefixed),
+        "the prefixed credential reached the diagnostic: {text}"
+    );
+    assert!(
+        text.contains("[redacted]"),
+        "the prefixed credential was redacted, not merely dropped: {text}"
+    );
 }

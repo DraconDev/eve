@@ -276,12 +276,14 @@ pub enum ProviderError {
         head: String,
     },
     /// Bad status line/headers/JSON/SSE framing, unknown finish
-    /// reason, clean `[DONE]` without a finish reason, oversize
-    /// line or body. A well-formed peer that misbehaves is a
-    /// content verdict: never retried. (Truncation — EOF without
-    /// `[DONE]` — is `Transport`, not this.) An *undocumented*
-    /// finish reason lands here; a documented blocked, filtered,
-    /// or refused one lands in [`ProviderError::Refused`].
+    /// reason, oversize line or body. A well-formed peer that
+    /// misbehaves is a content verdict: never retried. (Truncation
+    /// — EOF without `[DONE]` — is `Transport`, not this.) A stream
+    /// that ends without declaring a finish reason is not a framing
+    /// verdict either: it is a clean `Stop` when the turn delivered
+    /// content, and truncation (`Transport`) when it did not. An
+    /// *undocumented* finish reason lands here; a documented blocked,
+    /// filtered, or refused one lands in [`ProviderError::Refused`].
     Protocol(String),
     /// The provider refused, filtered, or blocked the answer:
     /// a documented safety/content verdict, not corrupt wire.

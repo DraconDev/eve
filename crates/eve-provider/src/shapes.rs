@@ -259,7 +259,7 @@ impl ApiShape {
                 {
                     return Err(ProviderError::Protocol(format!(
                         "gemini model id rejected: {:?}",
-                        sanitize(model)
+                        sanitize(model, "")
                     )));
                 }
                 Ok(format!(
@@ -420,9 +420,10 @@ impl ApiShape {
         &self,
         state: &mut SseStreamState,
         line: &[u8],
+        key: &str,
     ) -> Result<Vec<Chunk>, ProviderError> {
         match self {
-            ApiShape::OpenAi => openai_chunks(state, line),
+            ApiShape::OpenAi => openai_chunks(state, line, key),
             ApiShape::Anthropic => {
                 if state.last_event != "message_start"
                     && state.last_event != "content_block_start"
@@ -462,7 +463,7 @@ impl ApiShape {
                         .unwrap_or_else(|| "stream error".to_string());
                     return Err(ProviderError::Protocol(format!(
                         "anthropic stream error {}",
-                        sanitize(&detail)
+                        sanitize(&detail, key)
                     )));
                 }
                 // A refusal is an error, so the `?` that reports it
@@ -635,6 +636,7 @@ impl ApiShape {
                                     return Err(anthropic_finish_reason_error(
                                         other,
                                         state.anthropic_usage,
+                                        key,
                                     ))
                                 }
                             }));
@@ -770,7 +772,9 @@ impl ApiShape {
                                 // `IMAGE_SAFETY`) become `Refused`,
                                 // not `Protocol`; only an undocumented
                                 // reason is wire error.
-                                other => return Err(gemini_finish_reason_error(other, line_usage)),
+                                other => {
+                                    return Err(gemini_finish_reason_error(other, line_usage, key))
+                                }
                             }));
                         }
                     }
@@ -1411,7 +1415,11 @@ fn openai_body(model: &str, request: &ChatRequest) -> Result<String, ProviderErr
 /// That is reasoning, not answer text, and Eve drops it —
 /// statefully, since a tag can straddle two `data:` lines (see
 /// [`SseStreamState::openai_in_think`]).
-fn openai_chunks(state: &mut SseStreamState, line: &[u8]) -> Result<Vec<Chunk>, ProviderError> {
+fn openai_chunks(
+    state: &mut SseStreamState,
+    line: &[u8],
+    key: &str,
+) -> Result<Vec<Chunk>, ProviderError> {
     if line.is_empty() || line[0] == b':' {
         return Ok(Vec::new());
     }
@@ -1556,7 +1564,9 @@ fn openai_chunks(state: &mut SseStreamState, line: &[u8]) -> Result<Vec<Chunk>, 
                     // (`content_filter`) becomes `Refused`, not
                     // `Protocol`; only an undocumented
                     // reason is wire error.
-                    other => return Err(openai_finish_reason_error(other, line_usage)),
+                    other => {
+                        return Err(openai_finish_reason_error(other, line_usage, key))
+                    }
                 }));
             }
         }
@@ -1690,10 +1700,27 @@ fn trim_sse(mut bytes: &[u8]) -> &[u8] {
 }
 
 /// Token-safe diagnostic fragment for error strings: printable
-/// ASCII kept, `"`/`\` neutralized, everything else a space.
-fn sanitize(head: &str) -> String {
+/// ASCII kept, `"`/`\` neutralized, everything else a space, and any
+/// credential the peer echoed redacted.
+///
+/// The credential funnel runs on the WHOLE text, before the cap
+/// truncates it: a key longer than the cap would otherwise be cut
+/// down to a shape the funnel no longer recognises. The shape half
+/// catches the well-known vendor prefixes and the exact half compares
+/// the configured key, which is the only comparison that sees an
+/// opaque key — a self-hosted endpoint's token has no prefix to
+/// recognise.
+///
+/// Before this filter, a peer string that reached a `Display` here
+/// carried the credential the endpoint had been sent: an Anthropic
+/// error frame's message, a refusal reason, and an unknown finish
+/// reason all landed in the operator's terminal and in the session
+/// journal. The HTTP body path already compared against the
+/// configured key; the stream path did not.
+fn sanitize(head: &str, key: &str) -> String {
+    let redacted = crate::redact::redact_peer_text(head, key);
     let mut out = String::new();
-    for ch in head.chars().take(64) {
+    for ch in redacted.chars().take(64) {
         match ch {
             '"' => out.push('\''),
             '\\' => out.push('/'),
@@ -1727,7 +1754,12 @@ fn sanitize(head: &str) -> String {
 /// blocked/filtered/refusal tokens; `other` is the raw reason
 /// string. The returned `Display` text is the
 /// operator-facing message.
-fn finish_reason_error(refused: &[&str], other: &str, usage: Option<Usage>) -> ProviderError {
+fn finish_reason_error(
+    refused: &[&str],
+    other: &str,
+    usage: Option<Usage>,
+    key: &str,
+) -> ProviderError {
     if refused.contains(&other) {
         // Carry the usage. A refusal is billed, and the `?` that
         // reports this error discards the chunk vector that held the
@@ -1735,13 +1767,13 @@ fn finish_reason_error(refused: &[&str], other: &str, usage: Option<Usage>) -> P
         // the tokens were lost and cost reporting under-counted every
         // blocked answer.
         ProviderError::Refused {
-            reason: sanitize(other),
+            reason: sanitize(other, key),
             usage,
         }
     } else {
         ProviderError::Protocol(format!(
             "unknown reason {sanitized}",
-            sanitized = sanitize(other)
+            sanitized = sanitize(other, key)
         ))
     }
 }
@@ -1749,15 +1781,15 @@ fn finish_reason_error(refused: &[&str], other: &str, usage: Option<Usage>) -> P
 /// Anthropic documents `refusal` and `pause_turn` beyond the
 /// three mapped reasons; both are safety/content verdicts, not
 /// wire corruption, and land in `Refused`.
-fn anthropic_finish_reason_error(reason: &str, usage: Option<Usage>) -> ProviderError {
-    finish_reason_error(&["refusal", "pause_turn"], reason, usage)
+fn anthropic_finish_reason_error(reason: &str, usage: Option<Usage>, key: &str) -> ProviderError {
+    finish_reason_error(&["refusal", "pause_turn"], reason, usage, key)
 }
 
 /// Gemini documents `SAFETY`, `RECITATION`,
 /// `MALFORMED_FUNCTION_CALL`, `TOO_MANY_TOOL_CALLS`, and
 /// `IMAGE_SAFETY` beyond the two mapped reasons; all are
 /// blocked/refused outcomes, not wire corruption.
-fn gemini_finish_reason_error(reason: &str, usage: Option<Usage>) -> ProviderError {
+fn gemini_finish_reason_error(reason: &str, usage: Option<Usage>, key: &str) -> ProviderError {
     finish_reason_error(
         &[
             "SAFETY",
@@ -1768,11 +1800,12 @@ fn gemini_finish_reason_error(reason: &str, usage: Option<Usage>) -> ProviderErr
         ],
         reason,
         usage,
+        key,
     )
 }
 
 /// OpenAI documents `content_filter` beyond the three mapped
 /// reasons; it is a blocked answer, not wire corruption.
-fn openai_finish_reason_error(reason: &str, usage: Option<Usage>) -> ProviderError {
-    finish_reason_error(&["content_filter"], reason, usage)
+fn openai_finish_reason_error(reason: &str, usage: Option<Usage>, key: &str) -> ProviderError {
+    finish_reason_error(&["content_filter"], reason, usage, key)
 }

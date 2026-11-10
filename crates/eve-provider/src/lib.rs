@@ -6,6 +6,7 @@ mod images;
 mod json;
 mod openai;
 mod provider;
+mod redact;
 mod shapes;
 mod thinking;
 
