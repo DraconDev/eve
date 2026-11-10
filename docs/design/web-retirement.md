@@ -169,7 +169,7 @@ green before the next begins. None deletes `dist/` or `vendor/`.
   reconciliation lands in step 6.
 
 ```sh
-timeout --kill-after=5s 3300s bash scripts/verify.sh
+timeout --kill-after=5s 5100s bash scripts/verify.sh
 ```
 
 ### Step 2 — Deprecate `CommandId::Web`
@@ -184,8 +184,8 @@ timeout --kill-after=5s 3300s bash scripts/verify.sh
   not tripped.
 
 ```sh
-timeout --kill-after=5s 3300s bash scripts/verify.sh
-timeout --kill-after=5s 3600s bash scripts/test-gates.sh
+timeout --kill-after=5s 5100s bash scripts/verify.sh
+timeout --kill-after=5s 4200s bash scripts/test-gates.sh
 ```
 
 ### Step 3 — Move projection tests + boundary guard to `eve-frontend`
@@ -237,8 +237,8 @@ without the matching doc edit, the claim-loop gate fails on the
 - Delete the three originals from `crates/eve-web/tests/`.
 
 ```sh
-timeout --kill-after=5s 3300s bash scripts/verify.sh
-timeout --kill-after=5s 3600s bash scripts/test-gates.sh
+timeout --kill-after=5s 5100s bash scripts/verify.sh
+timeout --kill-after=5s 4200s bash scripts/test-gates.sh
 ```
 
 ### Step 4 — Drop the stale `eve-m0` dep
@@ -249,7 +249,7 @@ timeout --kill-after=5s 3600s bash scripts/test-gates.sh
   (verified), so the gate stays green.
 
 ```sh
-timeout --kill-after=5s 3300s bash scripts/verify.sh
+timeout --kill-after=5s 5100s bash scripts/verify.sh
 ```
 
 ### Step 5 — Re-author `scripts/test-gates.sh` ledger fixtures
@@ -273,7 +273,7 @@ at `test-gates.sh:129-130` is what holds the rule). Verify
 same extant path in the same pass.
 
 ```sh
-timeout --kill-after=5s 3600s bash scripts/test-gates.sh
+timeout --kill-after=5s 4200s bash scripts/test-gates.sh
 ```
 
 ### Step 6 — Doc reconciliation (one pass)
@@ -318,8 +318,8 @@ In this single commit:
   web-retirement.md)" in step 7.
 
 ```sh
-timeout --kill-after=5s 3300s bash scripts/verify.sh
-timeout --kill-after=5s 3600s bash scripts/test-gates.sh
+timeout --kill-after=5s 5100s bash scripts/verify.sh
+timeout --kill-after=5s 4200s bash scripts/test-gates.sh
 ```
 
 ### Step 7 — Crate removal
@@ -350,8 +350,8 @@ timeout --kill-after=5s 3600s bash scripts/test-gates.sh
   stay tracked and present (verified at every gate).
 
 ```sh
-timeout --kill-after=5s 3300s bash scripts/verify.sh
-timeout --kill-after=5s 3600s bash scripts/test-gates.sh
+timeout --kill-after=5s 5100s bash scripts/verify.sh
+timeout --kill-after=5s 4200s bash scripts/test-gates.sh
 git ls-files --error-unmatch dist/loadout/default.json vendor/cc/src/target/llvm.rs
 ```
 

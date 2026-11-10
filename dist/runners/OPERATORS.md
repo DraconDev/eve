@@ -40,10 +40,10 @@ you want parity with Linux.
 
 Timeouts: wrap long steps like CI does — see the current bounds in
 `.github/workflows/quality.yml` (at the time of writing:
-`timeout --kill-after=5s 3900s ...` for the workspace gates and
-`timeout --kill-after=5s 4200s ...` for the gate fixtures, or
-`gtimeout` from GNU coreutils on macOS). Copy the numbers from the
-workflow, not from memory: an operator wrapping the Linux runner's
+`timeout --kill-after=5s 5100s bash scripts/verify.sh` for the workspace
+gates and `timeout --kill-after=5s 4200s bash scripts/test-gates.sh` for
+the gate fixtures, or `gtimeout` from GNU coreutils on macOS). Copy the
+numbers from the workflow, not from memory: an operator wrapping the Linux runner's
 package/smoke steps in a smaller bound gets a SIGKILL mid-run on a
 cold target and reads it as a product failure.
 

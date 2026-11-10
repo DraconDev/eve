@@ -33,9 +33,13 @@ re-vendor commands do not cover it.
 
 ```sh
 # The outer bound must exceed the sum of the per-gate budgets: `verify.sh`
-# runs six gates at 600s each, so a bound below 3600s kills a run that is
-# still progressing and then reports it as a failure.
-timeout --kill-after=5s 3900s bash scripts/verify.sh
+# runs eight deadline-bounded commands at 600s each — the `check` gate also
+# builds the test profile and the `clippy` gate also lints the build
+# scripts — so the deadlines plus their 5s kill grace sum to 4840s, and a
+# bound below that kills a run that is still progressing and then reports it
+# as a failure. `bash scripts/verify.sh budget` prints the number, and
+# `scripts/test-gates.sh` refuses any documented bound that is not above it.
+timeout --kill-after=5s 5100s bash scripts/verify.sh
 timeout --kill-after=5s 4200s bash scripts/test-gates.sh
 ```
 

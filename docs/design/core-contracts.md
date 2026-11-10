@@ -119,9 +119,10 @@ The journal, not these enum values, establishes durability.
 
 ## Verification
 
-`timeout --kill-after=5s 3900s bash scripts/verify.sh` covers the shared gates
-(six gates at a 600s per-gate deadline plus kill grace; the outer bound
-must exceed the 3600s sum or it kills a still-progressing run).
+`timeout --kill-after=5s 5100s bash scripts/verify.sh` covers the shared gates
+(eight deadline-bounded commands at a 600s per-command deadline plus 5s kill
+grace — 4840s in total; the outer bound must exceed that sum or it kills a
+still-progressing run).
 Core unit tests and `crates/eve-core/tests/contracts.rs` exercise canonical bytes,
 version rejection, invalid IDs, sequence exhaustion, ancestry, all byte values,
 padding, bounded input/nesting, unknown numeric metadata and error-field limits.

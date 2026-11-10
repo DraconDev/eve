@@ -27,7 +27,7 @@ printf 'fn main() {}\n' > "$work/build.rs"
 # The clean run is a full six-gate pass, so its bound must exceed the sum
 # of the per-gate budgets (6 x 600s) for the same reason the outer bound in
 # docs/development.md and CI does.
-env -u EVE_GATE_TIMEOUT_SECONDS "$timer" --kill-after=5s 3900s bash "$work/scripts/verify.sh" >"$work/clean.log" 2>&1
+env -u EVE_GATE_TIMEOUT_SECONDS "$timer" --kill-after=5s 5100s bash "$work/scripts/verify.sh" >"$work/clean.log" 2>&1
 grep -Fq 'GATE test (deadline 600s + 5s kill grace)' "$work/clean.log" || {
     cat "$work/clean.log"
     echo 'clean fixture did not use the 600-second default test deadline' >&2
@@ -321,5 +321,70 @@ if [[ $status != 1 ]] || ! grep -Fq 'declares no timeout-minutes' "$work/deadlin
 fi
 negatives=$((negatives + 1))
 echo "PASS negative deadline gate: a job with no timeout-minutes is refused"
+# The outer bound a caller puts around `scripts/verify.sh` has to exceed
+# the sum of the bounded commands the script runs. That sum is the
+# script's own to report, so the documented and CI bounds are checked
+# against it instead of against a hand-copied number: the check gate grew
+# a second bounded command (the test-profile build) and the clippy gate
+# grew a second one (the build-script lint), and the documented 3900s
+# bound then sat below the real 4800s of deadlines -- a slow-but-passing
+# run was SIGKILLed and reported as a failure.
+gate_budget=$(bash "$root/scripts/verify.sh" budget)
+outer_bound_check() {
+    python3 - "$gate_budget" "$@" <<'PYEOF'
+import re, sys
+budget = int(sys.argv[1])
+files = sys.argv[2:]
+pattern = re.compile(r'timeout --kill-after=5s\s+(\d+)s\s+bash scripts/verify\.sh')
+failed = 0
+checked = 0
+for path in files:
+    try:
+        text = open(path).read()
+    except OSError as error:
+        print(f'{path}: unreadable ({error})', file=sys.stderr)
+        failed += 1
+        continue
+    bounds = [int(match) for match in pattern.findall(text)]
+    if not bounds:
+        print(f'{path}: declares no outer bound for scripts/verify.sh', file=sys.stderr)
+        failed += 1
+        continue
+    for bound in bounds:
+        checked += 1
+        if bound <= budget:
+            print(
+                f'{path}: outer bound {bound}s is not above the {budget}s gate budget',
+                file=sys.stderr,
+            )
+            failed += 1
+if failed:
+    sys.exit(1)
+print(f'{checked} outer bound(s) exceed the {budget}s gate budget')
+PYEOF
+}
+status=0
+outer_bound_check \
+    "$root/docs/development.md" \
+    "$root/docs/design/core-contracts.md" \
+    "$root/docs/design/web-retirement.md" \
+    "$root/README.md" \
+    "$root/dist/runners/OPERATORS.md" \
+    "$root/.github/workflows/quality.yml" || status=$?
+if [[ $status != 0 ]]; then
+    echo 'FAIL: a documented or CI outer bound does not cover the gate budget' >&2
+    exit 1
+fi
+echo "PASS: every documented and CI outer bound exceeds the ${gate_budget}s gate budget"
+printf 'timeout --kill-after=5s 600s bash scripts/verify.sh\n' > "$work/too-small-outer-bound.md"
+status=0
+outer_bound_check "$work/too-small-outer-bound.md" 2> "$work/outer.log" || status=$?
+if [[ $status != 1 ]] || ! grep -Fq "is not above the ${gate_budget}s gate budget" "$work/outer.log"; then
+    cat "$work/outer.log"
+    echo "Unexpected outer-bound result: got $status expected 1" >&2
+    exit 1
+fi
+negatives=$((negatives + 1))
+echo 'PASS negative outer-bound gate: a bound below the gate budget is refused'
 # Derived from the counter, so it cannot drift from the cases actually run.
 echo "PASS: $negatives negative cases; temporary fixture removed on exit"
