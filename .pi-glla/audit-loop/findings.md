@@ -777,3 +777,11 @@ Correction (2026-11-10, after the audit review): the section prose above — "No
 first review only. The round-2 re-run raised two direction questions (the published
 export's mode, and the quota walk's treatment of a file it cannot classify); both
 were put to the operator, and both are recorded above as `- [x] DECIDED`.
+- [x] FIX: LOW: the escaped-width table counted every multi-byte character as one byte, while `esc` copies a character through as its UTF-8 bytes — provider text in any non-ASCII script was cut at the wrong place, the run fact overflowed the 4096-byte cap, and the encode failure aborted the whole run (crates/eve-loop/src/lib.rs:523-529, crates/eve-loop/src/lib.rs:1793-1796) — fixed in 07d94986 (the width counts a character's UTF-8 bytes, the unit test holds it against `esc` across the whole Unicode range rather than ASCII only, and the fixture drives control bytes and multi-byte characters through the provider id, the tool name and the arguments)
+
+Correction (2026-11-10, after the second audit review): the entry above about the
+run-fact bound (44e237fe) says the width table "mirrors `esc` exactly". That claim
+covered ASCII only — the table counted every multi-byte character as one byte, so it
+matched `esc` for the ASCII range and not beyond. The residual is recorded above and
+fixed in 07d94986; the earlier entry is left as written because this ledger is
+append-only.
