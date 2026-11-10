@@ -505,7 +505,7 @@ fn esc(raw: &str) -> String {
 /// provider can send megabytes of arguments: a fact that overflows
 /// `MAX_RUN_FACT_BYTES` turns one bad call into a run abort, and the
 /// branch's own promise — this call fails, not the turn — is lost.
-const RUN_FACT_TEXT_BUDGET: usize = MAX_RUN_FACT_BYTES / 4;
+const RUN_FACT_TEXT_BUDGET: usize = (MAX_RUN_FACT_BYTES - RUN_FACT_FIXED_BYTES) / 3;
 
 /// Upper bound on the escaped bytes the fixed part of a call run fact
 /// occupies: the JSON template, the schema version, the status, the
