@@ -346,6 +346,34 @@ fn a_worker_works_in_its_own_worktree() {
     let root = workspace("worker-root").join("worker-w1-1");
     std::fs::create_dir_all(&root).expect("the worker root");
 
+    // The worker's provider discovery reads the operator's
+    // credentials: with two configured providers it refuses ("live
+    // provider selection is ambiguous") and never opens the session,
+    // so the transcript the fixture asserts on was never written. The
+    // fixture supplies its own credentials instead — one keyless
+    // provider with a cached model — so exactly one provider is live
+    // wherever the suite runs. The ambient provider variables are
+    // cleared for the same reason.
+    let credentials = workspace("worker-credentials");
+    let credentials_file = credentials.join("credentials.env");
+    std::fs::write(
+        &credentials_file,
+        "EVE_PROVIDER_OLLAMA_BASE_URL=http://127.0.0.1:11434\n",
+    )
+    .expect("credentials");
+    // The credential store refuses a group- or world-readable file, so
+    // the fixture's own file carries the mode the store demands.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&credentials_file, std::fs::Permissions::from_mode(0o600))
+            .expect("credentials mode");
+    }
+    std::fs::write(
+        credentials.join("catalog-ollama.json"),
+        "{\"ids\":[\"llama3\"]}",
+    )
+    .expect("catalog");
     let mut command = Command::new(eve());
     command
         .current_dir(&repo)
@@ -356,7 +384,13 @@ fn a_worker_works_in_its_own_worktree() {
         .arg("worker-w1-1")
         .arg("--worktree")
         .arg("worker-w1-1")
-        .stdin(std::process::Stdio::null());
+        .stdin(std::process::Stdio::null())
+        .env("EVE_CREDENTIALS_FILE", &credentials_file);
+    for (name, _) in std::env::vars() {
+        if name.starts_with("EVE_PROVIDER_") {
+            command.env_remove(name);
+        }
+    }
     let output = command.output().expect("eve worker runs");
     let stderr = stderr_of(&output);
     assert!(
