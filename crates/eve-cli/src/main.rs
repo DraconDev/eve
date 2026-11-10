@@ -808,6 +808,25 @@ fn run_worker(args: &[String]) {
     std::process::exit(0);
 }
 
+/// Recovers a skills root after a crashed replacement.
+///
+/// A replacement parks the installed tree aside and renames the new
+/// tree into place. A crash between the two renames leaves the root
+/// with no skill at all — the parked tree is a dot-directory the scan
+/// skips — so the skill vanishes from the catalog until something
+/// restores it. The recovery rolls the parked tree back, so the
+/// catalog the operator reads is the state the root is really in.
+fn recover_skills_root(root: &Path) {
+    match eve_skills::recover_install_root(root) {
+        Ok(report) => {
+            for name in report.restored {
+                eprintln!("recovered skill {name} from a crashed replacement");
+            }
+        }
+        Err(error) => eprintln!("skill root recovery failed: {error}"),
+    }
+}
+
 /// Local, offline skill management. Installation validates a skill, writes
 /// it atomically under the explicit root, then rebuilds the approval catalog
 /// so the printed names prove the registry/catalog projection.
@@ -824,6 +843,7 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> ! {
             if args.next().is_some() {
                 usage();
             }
+            recover_skills_root(&root);
             let report =
                 eve_skills::SkillCatalog::discover(&[Path::new(&root)]).unwrap_or_else(|error| {
                     eprintln!("skill discovery failed: {error}");
@@ -866,6 +886,7 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> ! {
                     usage();
                 }
             }
+            recover_skills_root(Path::new(&root));
             let installed = eve_skills::SkillInstaller::new(&root)
                 .install_local(Path::new(&source), eve_skills::InstallOptions { replace })
                 .unwrap_or_else(|error| {

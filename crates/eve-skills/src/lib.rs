@@ -546,6 +546,12 @@ impl SkillInstaller {
     ) -> Result<InstallReport, SkillError> {
         let source_skill = parse_skill_dir(source)?;
         ensure_install_root(&self.root)?;
+        // A crashed replacement leaves the root without the skill it
+        // used to hold, in a parked tree nobody looks at. Recover the
+        // root before this install measures the target, so the
+        // operator's "already installed" answer is about the state
+        // the root is really in.
+        recover_install_root(&self.root)?;
         let root_canonical =
             fs::canonicalize(&self.root).map_err(|error| io_error(&self.root, error))?;
         let source_canonical = fs::canonicalize(source).map_err(|error| io_error(source, error))?;
@@ -708,6 +714,107 @@ fn validate_scope_root(root: &Path) -> Result<(), SkillError> {
         });
     }
     Ok(())
+}
+
+/// The prefix of a parked skill tree: the installed tree, moved aside
+/// for the duration of a replacement.
+const BACKUP_PREFIX: &str = ".eve-skill-backup-";
+/// The prefix of a staged skill tree: the verified copy, waiting to be
+/// renamed into place.
+const STAGING_PREFIX: &str = ".eve-skill-staging-";
+
+/// What one recovery pass did to an install root.
+#[derive(Debug, Default)]
+pub struct RecoveryReport {
+    /// Skills restored from a parked tree after a crashed replacement.
+    pub restored: Vec<String>,
+    /// Parked trees and staged copies reclaimed.
+    pub reclaimed: Vec<PathBuf>,
+    /// Entries the sweep could not read, parse, or move.
+    pub errors: Vec<SkillError>,
+}
+
+/// Recovers an install root after a crashed replacement.
+///
+/// A replacement is three steps: the installed tree is renamed aside,
+/// the new tree is renamed into place, and the parked tree is dropped.
+/// A crash between the first and the second rename leaves NO installed
+/// skill — the old tree survives only in a dot-directory the scan
+/// skips — so the skill silently vanishes from the catalog and both
+/// trees leak for good.
+///
+/// This pass restores the parked tree when the skill is missing, and
+/// reclaims the parked and staged trees when it is not. The staged
+/// copy is never rolled forward: it is only verified after the copy
+/// completes, so an interrupted one is not a finished skill.
+///
+/// The parked tree is the previous, known-good install, so the
+/// recovery rolls BACK: the skill comes back as it was rather than as
+/// a copy whose verification never finished.
+pub fn recover_install_root(root: &Path) -> Result<RecoveryReport, SkillError> {
+    let mut report = RecoveryReport::default();
+    if fs::symlink_metadata(root).is_err() {
+        return Ok(report);
+    }
+    let mut parked: Vec<(String, PathBuf)> = Vec::new();
+    for path in sorted_entries(root)? {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let is_parked = name.starts_with(BACKUP_PREFIX);
+        let is_staged = name.starts_with(STAGING_PREFIX);
+        if !is_parked && !is_staged {
+            continue;
+        }
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                report.errors.push(io_error(&path, error));
+                continue;
+            }
+        };
+        if !metadata.is_dir() {
+            report.reclaimed.push(path);
+            continue;
+        }
+        if !is_parked {
+            // A staged copy is a leftover by construction: it is never
+            // rolled forward, so it is reclaimed whatever it holds.
+            reclaim(&mut report, &path);
+            continue;
+        }
+        // The tree's own manifest names the skill it belongs to: the
+        // parked directory's name carries only the pid and the stamp.
+        // A tree that does not parse cannot be attributed to a skill,
+        // so it is reported and left alone rather than guessed at.
+        let skill_name = match parse_skill_dir(&path) {
+            Ok(skill) => skill.manifest.name.clone(),
+            Err(error) => {
+                report.errors.push(error);
+                continue;
+            }
+        };
+        parked.push((skill_name, path));
+    }
+    for (skill_name, path) in parked {
+        let destination = root.join(&skill_name);
+        if fs::symlink_metadata(&destination).is_ok() {
+            // The replacement completed: the parked tree is leftover.
+            reclaim(&mut report, &path);
+            continue;
+        }
+        match fs::rename(&path, &destination) {
+            Ok(()) => report.restored.push(skill_name),
+            Err(error) => report.errors.push(io_error(&path, error)),
+        }
+    }
+    Ok(report)
+}
+
+/// Removes a leftover tree, counting it as reclaimed.
+fn reclaim(report: &mut RecoveryReport, path: &Path) {
+    match fs::remove_dir_all(path) {
+        Ok(()) => report.reclaimed.push(path.to_path_buf()),
+        Err(error) => report.errors.push(io_error(path, error)),
+    }
 }
 
 fn ensure_install_root(root: &Path) -> Result<(), SkillError> {
@@ -2056,6 +2163,60 @@ mod tests {
             .build_tool_catalog(&mut registry, Vec::new())
             .unwrap();
         assert!(catalog.get("skill/incoming/inspect").is_some());
+    }
+
+    /// A crashed replacement must not make the installed skill vanish.
+    ///
+    /// The replacement parks the installed tree aside, renames the new
+    /// tree into place, and drops the parked tree. A crash between the
+    /// first and the second rename leaves NO installed skill: the old
+    /// tree survives only in a dot-directory the scan skips, so the
+    /// skill silently disappears from the catalog and both trees leak
+    /// for good.
+    ///
+    /// The recovery rolls the parked tree back, so the catalog shows
+    /// the skill again and the leftovers are reclaimed.
+    #[test]
+    fn a_crashed_replacement_is_recovered() {
+        let _serial = SERIAL.lock().unwrap();
+        let root = temp("crashed-replacement");
+        let source = root.join("incoming");
+        let install_root = root.join("installed");
+        let source_skill = write_skill(&root, "incoming", "Do the work.");
+        fs::write(source_skill.join("notes.txt"), "resource").unwrap();
+        let installer = SkillInstaller::new(&install_root);
+        installer
+            .install_local(&source, InstallOptions::default())
+            .unwrap();
+        assert!(install_root.join("incoming").is_dir());
+
+        // The crash window: the installed tree is parked aside and the
+        // new tree has not been renamed into place yet.
+        let parked = install_root.join(format!("{BACKUP_PREFIX}1-2"));
+        let staged = install_root.join(format!("{STAGING_PREFIX}1-2"));
+        fs::rename(install_root.join("incoming"), &parked).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join(SKILL_FILE), "---\nname: incoming\n---\nNew.\n").unwrap();
+
+        // Before the recovery the skill is simply gone.
+        assert!(SkillCatalog::discover(&[install_root.as_path()])
+            .unwrap()
+            .index
+            .is_empty());
+
+        let recovery = recover_install_root(&install_root).unwrap();
+        assert_eq!(recovery.restored, vec!["incoming".to_string()]);
+        assert!(install_root.join("incoming").is_dir(), "the skill is back");
+        assert!(!parked.exists(), "the parked tree is reclaimed");
+        assert!(!staged.exists(), "the staged copy is reclaimed");
+        assert_eq!(
+            SkillCatalog::discover(&[install_root.as_path()])
+                .unwrap()
+                .index
+                .names(),
+            vec!["incoming"],
+            "the catalog shows the skill again"
+        );
     }
 
     #[test]

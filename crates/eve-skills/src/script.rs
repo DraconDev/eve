@@ -270,6 +270,12 @@ pub fn run_skill_tool(
         path: script.clone(),
         detail: error.to_string(),
     })?;
+    // The operation clock starts HERE, not at the wait: the stdin
+    // write is part of the call, so a script that drains stdin just
+    // under the deadline and then hangs gets the remaining budget,
+    // not a second full one. The caller's timeout is one deadline
+    // for the whole operation.
+    let started = Instant::now();
     // Params in, then close stdin for a clean EOF. A broken pipe
     // means the child already exited; the wait below reports it.
     //
@@ -302,7 +308,6 @@ pub fn run_skill_tool(
         sender.clone(),
     );
     spawn_drain(child.stderr.take(), MAX_SCRIPT_STDERR_BYTES, false, sender);
-    let started = Instant::now();
     let status = loop {
         match child.try_wait().map_err(|error| SkillError::Io {
             path: script.clone(),
@@ -310,6 +315,8 @@ pub fn run_skill_tool(
         })? {
             Some(status) => break status,
             None => {
+                // The caller's deadline covers the whole operation,
+                // the stdin write included.
                 if started.elapsed() > timeout {
                     terminate_script(&mut child);
                     let _ = child.wait();
@@ -731,6 +738,48 @@ mod tests {
     /// kills the child and returns. The test asserts both the
     /// outcome (TimedOut) and the timing (well under the wall-clock
     /// the hang would have cost).
+    /// The caller's deadline covers the whole operation, the stdin
+    /// write included.
+    ///
+    /// The write used to get the full timeout and the wait then
+    /// started a fresh clock, so a script that drained stdin slowly
+    /// and then hung held the caller for close to twice the deadline
+    /// it asked for: the write consumed the budget and the wait was
+    /// handed a whole new one.
+    #[cfg(unix)]
+    #[test]
+    fn the_deadline_covers_the_write_and_the_wait_together() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
+        let dir = skill_dir("run-slow-drain", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        // The script takes its time over stdin and then hangs: the
+        // write completes late, and the wait has to be bounded by
+        // what is LEFT of the deadline.
+        executable(
+            &dir,
+            "echo.sh",
+            "#!/bin/sh\nhead -c 4096 >/dev/null\nsleep 4\ncat >/dev/null\nsleep 30\n",
+        );
+        let skill = parse_skill_dir(&dir).expect("parses");
+        let params = "x".repeat(128 * 1024);
+        let wall = std::time::Instant::now();
+        let error = run_skill_tool(&skill, "echo", &params, Duration::from_secs(6))
+            .expect_err("the script hangs, so the deadline fires");
+        let elapsed = wall.elapsed();
+        assert!(
+            matches!(error, SkillError::TimedOut { .. }),
+            "the refusal is the deadline: {error}"
+        );
+        // The write takes about 4s of the 6s budget, so the wait has
+        // about 2s left. A wait that started a fresh clock would run
+        // to 10s; the bound is 8s, which separates the two with room
+        // for kill and reap jitter on a contended runner.
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "one deadline covers the write and the wait, not one each: {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_script_that_never_drains_stdin_is_killed_by_the_deadline() {
