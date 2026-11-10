@@ -505,14 +505,25 @@ fn esc(raw: &str) -> String {
 /// provider can send megabytes of arguments: a fact that overflows
 /// `MAX_RUN_FACT_BYTES` turns one bad call into a run abort, and the
 /// branch's own promise — this call fails, not the turn — is lost.
-/// Three bounded fields plus the fixed JSON stay under the cap.
-const RUN_FACT_TEXT_BUDGET: usize = 1024;
+const RUN_FACT_TEXT_BUDGET: usize = MAX_RUN_FACT_BYTES / 4;
+
+/// Upper bound on the escaped bytes the fixed part of a call run fact
+/// occupies: the JSON template, the schema version, the status, the
+/// duration and the reason.
+const RUN_FACT_FIXED_BYTES: usize = MAX_RUN_FACT_BYTES / 4;
 
 /// Escaped width of one character, mirroring [`esc`] exactly.
+///
+/// `esc` writes every control character below 0x20 as the six-byte
+/// `\u00xx` form, except the three it spells out (`\n`, `\r`, `\t`).
+/// A hand-written width table claimed two bytes for a backspace and a
+/// form feed, so a fact bounded on that width overflowed the cap and
+/// aborted the run; the table below mirrors `esc`, and a unit test
+/// holds the two in step.
 fn escaped_width(ch: char) -> usize {
     match ch {
         '"' | '\\' => 2,
-        '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+        '\n' | '\r' | '\t' => 2,
         c if (c as u32) < 0x20 => 6,
         _ => 1,
     }
@@ -545,6 +556,40 @@ fn bound_fact_text(text: &str, budget: usize) -> String {
     out.push_str(&text[..cut]);
     out.push_str(MARKER);
     out
+}
+
+/// The run fact that records a malformed provider call id.
+///
+/// The three free-text fields are bounded so the fact always fits
+/// `MAX_RUN_FACT_BYTES` whatever the provider sends — the escaped
+/// width of every character, control bytes included, decides the cut.
+/// The fallback is the belt to that braces: if the bound is ever
+/// broken, the record loses its free text instead of the run losing
+/// its turn, because this branch promises that a malformed id fails
+/// THIS call and not the whole turn.
+fn malformed_call_fact(call: &str, tool: &str, args: &[u8]) -> String {
+    let fact = RunFact::Call {
+        call: bound_fact_text(call, RUN_FACT_TEXT_BUDGET),
+        tool: bound_fact_text(tool, RUN_FACT_TEXT_BUDGET),
+        subject: String::new(),
+        arguments: bound_fact_text(&String::from_utf8_lossy(args), RUN_FACT_TEXT_BUDGET),
+        status: "failed".to_string(),
+        took_ms: 0,
+        reason: "malformed call id".to_string(),
+    };
+    fact.encode().unwrap_or_else(|_reason| {
+        RunFact::Call {
+            call: String::new(),
+            tool: String::new(),
+            subject: String::new(),
+            arguments: String::new(),
+            status: "failed".to_string(),
+            took_ms: 0,
+            reason: "malformed call id".to_string(),
+        }
+        .encode()
+        .unwrap_or_default()
+    })
 }
 
 /// Number following the first occurrence of `key`, or `None`.
@@ -1789,18 +1834,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             // even though no call frame can be keyed to it. An
             // unrecorded failure was a run report with a count but
             // no journal resolution.
-            let fact = RunFact::Call {
-                call: bound_fact_text(id, RUN_FACT_TEXT_BUDGET),
-                tool: bound_fact_text(name, RUN_FACT_TEXT_BUDGET),
-                subject: String::new(),
-                arguments: bound_fact_text(&String::from_utf8_lossy(args), RUN_FACT_TEXT_BUDGET),
-                status: "failed".to_string(),
-                took_ms: 0,
-                reason: "malformed call id".to_string(),
-            };
-            let payload = fact
-                .encode()
-                .map_err(|_reason| DispatchHalt::Writer(WriterError::InvalidMetadata))?;
+            let payload = malformed_call_fact(id, name, args);
             let mut tagged = RUN_FACT_SCHEMA.as_bytes().to_vec();
             tagged.push(b'\n');
             tagged.extend_from_slice(payload.as_bytes());
@@ -2382,4 +2416,64 @@ fn truncate_reason(report: &[u8]) -> Vec<u8> {
     let mut out = report[..MAX_REASON - ELLIPSIS.len()].to_vec();
     out.extend_from_slice(ELLIPSIS);
     out
+}
+
+#[cfg(test)]
+mod run_fact_bound_tests {
+    use super::*;
+
+    /// The escaped width must equal what [`esc`] actually emits. A
+    /// hand-written table claimed two bytes for a backspace and a
+    /// form feed while `esc` writes the six-byte `\u00xx` form, and a
+    /// fact bounded on the wrong width overflowed the cap and
+    /// aborted the run.
+    #[test]
+    fn escaped_width_mirrors_esc_for_every_character() {
+        for code in 0u32..=0x7f {
+            let ch = char::from_u32(code).expect("ascii");
+            assert_eq!(
+                escaped_width(ch),
+                esc(&ch.to_string()).len(),
+                "width mismatch for {code:#04x}"
+            );
+        }
+    }
+
+    /// Whatever the provider sends, the malformed-call fact stays
+    /// inside the cap: control bytes expand sixfold, so they are the
+    /// worst case the bound has to survive.
+    #[test]
+    fn the_malformed_call_fact_always_fits_the_cap() {
+        let hostile = "\u{8}\u{c}\u{1}".repeat(4096);
+        let fact = malformed_call_fact(&hostile, &hostile, hostile.as_bytes());
+        assert!(
+            fact.len() <= MAX_RUN_FACT_BYTES,
+            "the fact is {} bytes, over the {MAX_RUN_FACT_BYTES}-byte cap",
+            fact.len()
+        );
+        let parsed = RunFact::parse(&fact).expect("the fact parses back");
+        assert!(matches!(parsed, RunFact::Call { .. }));
+    }
+
+    /// The fixed part of the fact — the template, the schema version,
+    /// the status, the duration and the reason — fits the share of
+    /// the cap the free-text fields leave it.
+    #[test]
+    fn the_fixed_part_of_the_fact_fits_its_share_of_the_cap() {
+        let fact = RunFact::Call {
+            call: String::new(),
+            tool: String::new(),
+            subject: String::new(),
+            arguments: String::new(),
+            status: "failed".to_string(),
+            took_ms: 0,
+            reason: "malformed call id".to_string(),
+        };
+        let line = fact.encode().expect("the empty fact encodes");
+        assert!(
+            line.len() <= RUN_FACT_FIXED_BYTES,
+            "the fixed part is {} bytes, over its {RUN_FACT_FIXED_BYTES}-byte share",
+            line.len()
+        );
+    }
 }

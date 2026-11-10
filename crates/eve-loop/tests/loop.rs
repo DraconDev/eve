@@ -1057,9 +1057,17 @@ fn a_malformed_provider_call_id_with_huge_arguments_fails_one_call() {
     let budget = 1 << 20;
     let provider = ScriptedProvider::new(vec![
         ProviderEvent::ToolCall {
-            id: "x".repeat(129),
-            name: "tool/read".to_string(),
-            args: vec![b'x'; 64 * 1024],
+            // A control byte in the id, the name and the arguments: a
+            // control byte escapes to six bytes, so the bound has to
+            // be measured on the escaped width or the fact overflows
+            // the cap and aborts the run.
+            id: "\u{8}".repeat(129),
+            name: "\u{c}".repeat(64),
+            args: {
+                let mut args = vec![b'x'; 64 * 1024];
+                args.fill(0x08);
+                args
+            },
         },
         ProviderEvent::ToolCall {
             id: "c-2".to_string(),
@@ -1100,7 +1108,7 @@ fn a_malformed_provider_call_id_with_huge_arguments_fails_one_call() {
                 ..
             } = fact
             {
-                if call.starts_with("xxx") && tool == "tool/read" {
+                if call.starts_with('\u{8}') && tool.starts_with('\u{c}') {
                     assert_eq!(status, "failed");
                     assert_eq!(reason, "malformed call id");
                     assert!(
