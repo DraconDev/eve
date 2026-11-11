@@ -479,7 +479,18 @@ fn journal_names(plan: &Plan) -> Result<Vec<String>, String> {
         }
         let dir = journal_dir(&plan.root, &name);
         if !dir.is_dir() {
-            return Ok(Vec::new());
+            // A named queue that does not exist is a REFUSAL, not an
+            // empty read. Returning no blocks made `eve queue status
+            // --name typo` print nothing and exit 0, so a mistyped or
+            // stale name was indistinguishable from a real queue with
+            // no items — and a script that gates on the exit status treated
+            // the absence as a clean read. The unnamed form keeps the
+            // permissive behaviour, because there absence covers every
+            // queue rather than one named object.
+            return Err(format!(
+                "--name {name:?} names no queue under {}",
+                plan.root.join(eve_queue::QUEUE_DIR).display()
+            ));
         }
         return Ok(vec![name]);
     }
@@ -690,6 +701,33 @@ mod tests {
     }
 
     #[test]
+    /// A named queue that does not exist is refused, not reported empty.
+    ///
+    /// `journal_names` returned no names as soon as the named
+    /// directory was absent, so `eve queue status --name typo` printed
+    /// nothing and exited 0: a mistyped or stale name was
+    /// indistinguishable from a real queue with no items, and a script
+    /// that gates on the exit status read the absence as a clean
+    /// result. The unnamed form stays permissive — there, absence covers
+    /// every queue rather than one named object.
+    #[test]
+    fn status_refuses_a_named_queue_that_does_not_exist() {
+        let dir = eve_test_support::scratch::scratch("eve-queue-status-named");
+        let plan = Plan {
+            verb: Verb::Status,
+            path: dir.as_path().to_path_buf(),
+            root: dir.as_path().to_path_buf(),
+            name: Some("missing".to_string()),
+            json: false,
+            events: None,
+        };
+        let error = status(&plan).expect_err("a named queue that does not exist is refused");
+        assert!(
+            error.contains("\"missing\" names no queue"),
+            "the refusal names the queue it looked for: {error}"
+        );
+    }
+
     fn status_reads_nothing_when_nothing_ran() {
         let dir = eve_test_support::scratch::scratch("eve-queue-status");
         let plan = Plan {
