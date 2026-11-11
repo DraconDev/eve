@@ -33,6 +33,48 @@ fn run(command: &mut Command) -> (bool, String, String) {
     )
 }
 
+/// Re-running keygen over an existing pair is refused, not silently
+/// allowed to destroy a signing identity.
+///
+/// `run_keygen` renames a finished temp file over the destination, and
+/// `rename` replaces: a second `eve share keygen --out op.key` used to
+/// overwrite the private key with exit 0. Envelopes exported under the
+/// old identity can then never be signed again, and every peer's
+/// `trust-add` entry for the old public half is permanently unusable
+/// while `trust-list` still lists it.
+#[test]
+fn keygen_refuses_to_overwrite_an_existing_identity() {
+    let dir = scratch("keygen-refuse");
+    let (ok, stdout, stderr) = run(share_command(&dir)
+        .args(["share", "keygen"])
+        .arg("--out")
+        .arg(dir.join("op.key")));
+    assert!(ok, "the first keygen succeeds: {stdout} {stderr}");
+    let private_before = std::fs::read(dir.join("op.key")).expect("the private key reads");
+    let public_before = std::fs::read(dir.join("op.key.pub")).expect("the public key reads");
+
+    let (ok, stdout, stderr) = run(share_command(&dir)
+        .args(["share", "keygen"])
+        .arg("--out")
+        .arg(dir.join("op.key")));
+    assert!(!ok, "the second keygen is refused: {stdout} {stderr}");
+    assert!(
+        stderr.contains("refusing to overwrite"),
+        "the refusal says why: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("op.key")).expect("the private key reads"),
+        private_before,
+        "the existing private key is untouched"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("op.key.pub")).expect("the public key reads"),
+        public_before,
+        "and so is the public half the peers trust"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn share_round_trips_export_verify_and_import() {
     let dir = scratch("roundtrip");

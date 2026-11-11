@@ -372,6 +372,26 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn run_keygen(priv_out: &Path, pub_out: &Path) -> i32 {
+    // A key that already exists is REFUSED, not replaced. `keygen`
+    // renames a finished temp file over the destination, and `rename`
+    // replaces — so re-running it on a path the operator already uses
+    // destroyed that private key with exit 0. Envelopes exported under
+    // the old identity can never be signed again, and every peer's
+    // `trust-add` entry for the old public half is permanently unusable
+    // while `trust-list` still lists it. A secret whose loss is
+    // irreversible has to be protected by a refusal, not by a note in
+    // the docs: deleting it is one `rm`, but regenerating it is not
+    // possible at all.
+    for path in [priv_out, pub_out] {
+        if path.exists() {
+            eprintln!(
+                "share keygen: refusing to overwrite {} — a key that already exists is \
+                 somebody's signing identity; move it aside or name another --out/--pub",
+                path.display()
+            );
+            return 1;
+        }
+    }
     let key = match eve_share::OperatorKey::generate() {
         Ok(key) => key,
         Err(error) => {
