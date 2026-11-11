@@ -37226,13 +37226,16 @@ mod tests {
         std::fs::write(&credentials, "").expect("the credentials file is writable");
         let project = scratch.as_path().join("project");
         std::fs::create_dir_all(&project).expect("the project dir is creatable");
-        let leftover = scratch.as_path().join("last-model--leftover.json.tmp");
-        std::fs::write(&leftover, b"half-written").expect("the leftover file is writable");
-
-        remember_model(&project, "openai", "gpt-x");
         let remembered = scratch
             .as_path()
             .join(format!("last-model--{}.json", project_tag(&project)));
+        // The temp name the one-name-for-every-writer write used: a
+        // leftover from an earlier run sat on exactly this path, so the
+        // exclusive create failed and the write was lost.
+        let leftover = remembered.with_extension("json.tmp");
+        std::fs::write(&leftover, b"half-written").expect("the leftover file is writable");
+
+        remember_model(&project, "openai", "gpt-x");
         assert!(
             remembered.exists(),
             "the remembered model is written despite the leftover"

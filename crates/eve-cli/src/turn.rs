@@ -667,6 +667,54 @@ mod tests {
 
     const RECV_BOUND: Duration = Duration::from_secs(10);
 
+    /// The text-only turn wrappers are gated to the test build.
+    ///
+    /// `stream_turn` builds its own cancel latch, so a turn it starts
+    /// can never be cancelled — the exact defect `run_turn` documents
+    /// having fixed. It was kept as `pub` behind an
+    /// `#[allow(dead_code)]`, which is precisely how a future
+    /// production caller would have picked up an uncancellable turn:
+    /// the compiler's own dead-code diagnostic was suppressed, so
+    /// nothing said the shape was unreachable. The `#[cfg(test)]` gate
+    /// keeps it out of the production build entirely, and a production
+    /// caller now gets a compile error instead of an uncancellable
+    /// turn.
+    ///
+    /// The gate is a property of the source, so this pins the source:
+    /// every text-only wrapper that is not the production entry point
+    /// sits behind `#[cfg(test)]`.
+    #[test]
+    fn the_text_only_turn_wrappers_are_gated_to_the_test_build() {
+        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/turn.rs"))
+            .expect("the turn module is readable");
+        for wrapper in ["pub fn stream_turn(", "pub fn stream_turn_with_tools("] {
+            let at = source
+                .find(wrapper)
+                .unwrap_or_else(|| panic!("the wrapper {wrapper} is in the module"));
+            // The attributes are the block directly above the
+            // signature: doc comments and blank lines are not part of
+            // it, and the first line that is neither ends the block.
+            let mut attributes: Vec<&str> = Vec::new();
+            for line in source[..at].lines().rev() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with("///") || trimmed.starts_with("//!") {
+                    continue;
+                }
+                if trimmed.starts_with('#') || trimmed.starts_with(']') || trimmed.ends_with(')') {
+                    attributes.push(trimmed);
+                    continue;
+                }
+                break;
+            }
+            assert!(
+                attributes
+                    .iter()
+                    .any(|attribute| attribute.contains("cfg(test)")),
+                "the wrapper {wrapper} is gated to the test build: {attributes:?}"
+            );
+        }
+    }
+
     fn sse_data(json: &str) -> String {
         format!("data: {json}\n\n")
     }
