@@ -2268,10 +2268,8 @@ fn sweep_session_scratch(root: &std::path::Path) -> Vec<String> {
         // scan roots at `<root>/goals`, so a staged copy left there is
         // charged as journal bytes a second time against the goal
         // budget.
-        let mut dirs: Vec<std::path::PathBuf> = JOURNAL_DIRS
-            .iter()
-            .map(|dir| root.join(dir))
-            .collect();
+        let mut dirs: Vec<std::path::PathBuf> =
+            JOURNAL_DIRS.iter().map(|dir| root.join(dir)).collect();
         dirs.push(root.join("checkpoints"));
         let mut removed = Vec::new();
         for dir in dirs {
