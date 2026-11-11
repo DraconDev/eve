@@ -15322,7 +15322,12 @@ fn drain_capped(
 
 #[cfg(target_os = "linux")]
 const LINUX_SANDBOX_SCRIPT: &str = r##"
-set -euc
+# `set -C` is noclobber: `printf started > "$started"` below is then
+# an exclusive create. It was written `set -euc` — the same letters in
+# the wrong case — and `c` is not a valid `set` option, so the script
+# died on its first line with "set: -c: invalid option" and every
+# workspace sandbox reported "namespace setup did not start".
+set -euC
 workspace=$1
 command=$2
 started=$3
