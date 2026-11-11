@@ -11810,7 +11810,21 @@ impl ChatSession {
         // Key-optional local servers resolve with an empty key when
         // nothing is stored; every other provider fails closed on the
         // credentials error, which is where fixing it belongs.
-        let resolved = eve_config::credentials::resolve(&entries, provider);
+        //
+        // An expired OAuth access token is refreshed here too. Startup
+        // discovery goes through `resolve_live`, which renews one, so the
+        // same provider works on a fresh start — but a session left open
+        // past the token's expiry could not select it (`/model`, the
+        // picker and `attach_provider` all land here), and the refusal
+        // told the operator to redo a whole device flow for something one
+        // refresh request renews. The refreshed grant is written back, so
+        // the live provider's own turns pick it up as well.
+        let resolved = match eve_config::credentials::resolve(&entries, provider) {
+            Err(eve_config::credentials::CredentialsError::TokenExpired { .. }) => {
+                Self::refreshable_credentials(&path, provider)?
+            }
+            other => other,
+        };
         let (api_key, base_url) = match &resolved {
             Ok(creds) => (creds.api_key.clone(), creds.base_url.clone()),
             Err(_) if eve_provider::key_optional(provider) => (String::new(), String::new()),
@@ -11841,6 +11855,37 @@ impl ChatSession {
             eve_provider::shape_for_provider(provider),
         )
         .map_err(|error| format!("{provider}: {error}"))
+    }
+
+    /// One OAuth refresh attempt for a provider whose access token expired.
+    ///
+    /// The grant is re-read from disk because the caller's `entries` may
+    /// predate another process's write; the refreshed material is written
+    /// back before the caller retries, so the next command — and the
+    /// live adapter's own subsequent turns — find it fresh.
+    fn refreshable_credentials(
+        path: &std::path::Path,
+        provider: &str,
+    ) -> Result<
+        Result<
+            eve_config::credentials::ProviderCredentials,
+            eve_config::credentials::CredentialsError,
+        >,
+        String,
+    > {
+        let fresh = eve_config::credentials::load_file(path)
+            .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
+        let Some(grant) = eve_config::credentials::oauth_grant(&fresh, provider) else {
+            return Err(format!(
+                "{provider}: oauth token expired and no refresh grant stored — \
+                 `eve login --oauth {provider} ...` again"
+            ));
+        };
+        crate::oauth::refresh_grant(&grant, path)
+            .map_err(|error| format!("{provider}: oauth refresh failed: {error}"))?;
+        let fresh = eve_config::credentials::load_file(path)
+            .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
+        Ok(eve_config::credentials::resolve(&fresh, provider))
     }
 
     /// The source for a named provider: an endpoint, or a plugin that
@@ -35497,6 +35542,123 @@ mod tests {
                 "round {round} text replays: {replayed:?}"
             );
         }
+    }
+
+    /// An expired OAuth grant is refreshed when the session selects it.
+    ///
+    /// `adapter_for` resolved credentials directly, so a provider whose
+    /// access token expired mid-session could not be selected — `/model
+    /// <provider> <id>`, the picker and `attach_provider` all land
+    /// there — and the refusal told the operator to redo a whole device
+    /// flow. Startup discovery refreshes the same grant through
+    /// `resolve_live`, so the identical credential worked on a fresh
+    /// start: the defect was the in-session path alone.
+    ///
+    /// The token endpoint is a local fixture server, as in the OAuth
+    /// integration suite: the claim is that this path performs exactly
+    /// one refresh and then resolves, which the recorded requests show.
+    #[test]
+    fn an_expired_grant_is_refreshed_when_the_session_selects_it() {
+        let _guard = ENV_SERIAL.lock().expect("the env lock is not poisoned");
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        // The token endpoint answers one refresh; the refreshed grant
+        // must then resolve to the new access token.
+        let (base_url, token_url, requests, served, server) = refresh_endpoint();
+        stage_credentials(
+            &home.join("credentials.env"),
+            &format!(
+                "EVE_PROVIDER_OAUTHX_ACCESS_TOKEN=tok-old\nEVE_PROVIDER_OAUTHX_TOKEN_EXPIRES_AT=1\nEVE_PROVIDER_OAUTHX_REFRESH_TOKEN=ref-old\nEVE_PROVIDER_OAUTHX_TOKEN_URL={token_url}\nEVE_PROVIDER_OAUTHX_CLIENT_ID=c\nEVE_PROVIDER_OAUTHX_BASE_URL={base_url}\n"
+            ),
+        );
+        let adapter = ChatSession::adapter_for("oauthx");
+        // Bounded: the pre-fix path never dials, so an unbounded join
+        // would hang the suite instead of failing it.
+        served
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the token endpoint was called within the deadline");
+        server.join().expect("the token server drains");
+        assert!(
+            adapter.is_ok(),
+            "an expired grant refreshes instead of telling the operator to log in again: {:?}",
+            adapter.err()
+        );
+        let seen = requests.lock().expect("the requests read");
+        assert_eq!(seen.len(), 1, "exactly one refresh request: {seen:?}");
+        assert!(
+            seen[0].contains("grant_type=refresh_token") && seen[0].contains("ref-old"),
+            "the refresh carried the stored grant: {seen:?}"
+        );
+        // And the refreshed material was persisted, so the next turn uses it.
+        let stored = std::fs::read_to_string(home.join("credentials.env")).expect("grant kept");
+        assert!(
+            stored.contains("EVE_PROVIDER_OAUTHX_ACCESS_TOKEN=tok-new"),
+            "the refreshed access token was written back: {stored}"
+        );
+    }
+
+    /// A local token endpoint that answers one refresh and records it.
+    fn refresh_endpoint() -> (
+        String,
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::sync::mpsc::Receiver<()>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base_url = format!("http://{}/", listener.local_addr().expect("addr"));
+        let token_url = format!("{base_url}token");
+        let requests: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&requests);
+        let (served_tx, served_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut buf).expect("reads");
+                if count == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..count]);
+            }
+            let head_end = raw
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .expect("headers")
+                + 4;
+            let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+            let content_len: usize = head
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("Content-Length:")
+                        .and_then(|value| value.trim().parse().ok())
+                })
+                .expect("content length");
+            while raw.len() < head_end + content_len {
+                let count = stream.read(&mut buf).expect("reads body");
+                if count == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..count]);
+            }
+            seen.lock()
+                .expect("records")
+                .push(String::from_utf8_lossy(&raw[head_end..head_end + content_len]).into_owned());
+            let body = r#"{"access_token":"tok-new","expires_in":3600}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).expect("responds");
+            let _ = served_tx.send(());
+        });
+        (base_url, token_url, requests, served_rx, handle)
     }
 
     /// `/model save` refuses a pair startup discovery cannot offer back.
