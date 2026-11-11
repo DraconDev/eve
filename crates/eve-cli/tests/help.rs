@@ -100,10 +100,10 @@ fn skills_install_into_a_flag_is_refused_and_mints_no_directory() {
         .current_dir(&dir)
         .output()
         .unwrap();
-    assert!(out.status.success(), "install --help exits 0: {out:?}");
+    assert!(out.status.success(), "the --help refusal exits 0: {out:?}");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("eve skills install"),
+        text.contains("eve skills install <local-dir> [skill-root] [--replace]"),
         "the install usage line: {text:?}"
     );
     assert!(
@@ -195,5 +195,68 @@ fn every_command_help_line_matches_the_full_usage() {
     assert!(
         !dir.join("--help").exists(),
         "no --help directory was minted by any of them"
+    );
+}
+
+/// Every command a shell can resolve appears as an `eve <word>` item
+/// in the full usage list a refusal prints.
+///
+/// `usage()` is a hand-written literal, while the registry, `eve help`
+/// and the completion spec are generated from one table. Nothing
+/// compared the two, so `eve answer` and `eve ui` — the two commands a
+/// supervisor needs to answer a parked question and watch an outbox —
+/// were absent from every usage refusal while `eve help` listed them.
+/// The literal is what an operator sees when they mistype a flag, so
+/// the missing rows are the surface lying about what ships.
+#[test]
+fn the_full_usage_list_names_every_command_a_shell_can_resolve() {
+    let dir = scratch("usage-complete");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = Command::new(eve())
+        .args(["chat", "--frobnicate"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "an unknown flag exits non-zero");
+    let usage = String::from_utf8_lossy(&out.stderr).to_string();
+
+    // The words this literal actually advertises: the token after
+    // `eve `, with a leading `[` (an optional spelling) or a trailing
+    // `|` (a verb union) stripped.
+    let mut advertised: Vec<String> = Vec::new();
+    for item in usage.split("eve ").skip(1) {
+        let Some(token) = item.split_whitespace().next() else {
+            continue;
+        };
+        let word = token
+            .trim_start_matches('[')
+            .trim_end_matches(['|', ']'])
+            .trim_end_matches('|');
+        if !word.is_empty() {
+            advertised.push(word.to_string());
+        }
+    }
+
+    let registry = eve_cli::command_registry::CommandRegistry::builtins()
+        .expect("the built-in registry builds");
+    // `web` is retired and says so in prose rather than in a usage item;
+    // `help` and `version` are the `--help`/`--version` flags, answered
+    // before any command word is read.
+    const NOT_A_WORD: &[&str] = &["web", "help", "version"];
+    let mut missing = Vec::new();
+    for spec in registry.specs() {
+        if !matches!(spec.surface.as_str(), "argv" | "argv+session") {
+            continue;
+        }
+        if NOT_A_WORD.contains(&spec.canonical) {
+            continue;
+        }
+        if !advertised.iter().any(|word| word == spec.canonical) {
+            missing.push(spec.canonical.to_string());
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "the full usage list omits commands a shell can resolve: {missing:?}\n{usage}"
     );
 }

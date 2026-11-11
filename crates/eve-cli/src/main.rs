@@ -130,6 +130,10 @@ fn usage() -> ! {
     eprintln!("       eve cmd --dir <session-root> --session <id> <command>");
     eprintln!("       eve worktree <add|list|merge|remove> [--project <dir>] [--name <name>]");
     eprintln!("       eve queue status [session-root] [--name <queue>] [--json]");
+    eprintln!("       eve answer --dir <session-root> --session <id> <qid> <y|n>");
+    eprintln!(
+        "       eve ui --dir <session-root> --session <id> [--follow] [--poll-ms <milliseconds>]"
+    );
     eprintln!("       eve completion <bash|zsh|fish>");
     eprintln!("With no subcommand, eve runs the line-oriented prompt loop; `eve chat` is the same");
     eprintln!("loop by name, and `eve exec` runs one pipe-safe one-shot turn.");
