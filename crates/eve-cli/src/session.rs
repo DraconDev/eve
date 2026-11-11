@@ -1500,12 +1500,6 @@ struct PendingTool {
     id: Option<String>,
     /// A model call may have more complete plans waiting behind it.
     model_origin: bool,
-    /// Per-tool rule pin for a parked requires_ask prompt
-    /// (`open_proposal_diff`'s caller): `Some(had_override)` while the
-    /// loop's rule was Allow and the pin holds it at Ask so the answer
-    /// decides; settle restores the override or clears to the default.
-    /// `None` when the rule already consulted (Ask) or refused (Deny).
-    rule_pin: Option<bool>,
     /// Overlay row count before an edit proposal opened beside its
     /// prompt (`open_proposal_diff`): a rejection retracts exactly
     /// these rows so `/diff` never shows a diff that did not apply.
@@ -5746,7 +5740,6 @@ impl ChatSession {
             if let Some(pending) = self.pending_tool.take() {
                 self.view.clear_permission();
                 self.retract_proposal_diff(pending.diff_base);
-                self.unpin_prompt_rule(&pending.name, pending.rule_pin);
                 self.pending_model_calls.clear();
                 self.end_chain();
                 self.view
@@ -7921,27 +7914,18 @@ impl ChatSession {
             let diff_base = (plan.name == EDIT_TOOL)
                 .then(|| self.open_proposal_diff(&plan.args))
                 .flatten();
-            // A parked requires_ask prompt must be decided by its
-            // answer even when the loop's rule would grant without
-            // consulting: pin per-tool Ask for the prompt's lifetime
-            // (prompt-theater otherwise — `n` records nothing and the
-            // call applies). Only an Allow rule needs the pin; Ask
-            // already consults, Deny already refuses. The pin records
-            // whether it covered an override so settle restores exactly.
-            let rule_pin = if self.agent_loop.approval_rule(&plan.name) == PolicyRule::Allow {
-                let had_override = self.agent_loop.has_approval_tool_rule(&plan.name);
-                self.agent_loop
-                    .set_approval_tool_rule(&plan.name, PolicyRule::Ask);
-                Some(had_override)
-            } else {
-                None
-            };
+            // No rule pin is needed, and the branch that took one
+            // could never run: parking requires the tool's rule to be
+            // `Ask` (see `needs_prompt` above), so the `Allow` arm that
+            // pinned it — and its take-down — was unreachable, and the
+            // comment on it described a defence the code could not
+            // perform. Under `Ask` the gate consults the answer itself,
+            // which is the whole point of the rule.
             self.pending_tool = Some(PendingTool {
                 name: plan.name,
                 args: plan.args,
                 id: Some(plan.id),
                 model_origin: true,
-                rule_pin,
                 diff_base,
             });
             let pending = self.pending_tool.as_ref().expect("pending tool");
@@ -8153,25 +8137,6 @@ impl ChatSession {
         Some(base)
     }
 
-    /// Removes a parked prompt's rule pin (see process_next_model_call):
-    /// only while the rule is still the pin — an operator `/policy`
-    /// change mid-prompt wins over it — restoring the covered override
-    /// or clearing back to the default, so settle leaves exactly what
-    /// parking found. Runs after dispatch (the consult must happen
-    /// under the pin) or at once when there is no dispatch (Esc).
-    fn unpin_prompt_rule(&mut self, name: &str, pinned: Option<bool>) {
-        if let Some(had_override) = pinned {
-            if self.agent_loop.approval_rule(name) == PolicyRule::Ask {
-                if had_override {
-                    self.agent_loop
-                        .set_approval_tool_rule(name, PolicyRule::Allow);
-                } else {
-                    self.agent_loop.clear_approval_tool_rule(name);
-                }
-            }
-        }
-    }
-
     /// Retracts a proposal that will not apply: drops its overlay rows
     /// so `/diff` never shows a diff that did not land, and closes the
     /// overlay. `None` (non-edit prompts, unopenable proposals) is a
@@ -8266,10 +8231,6 @@ impl ChatSession {
                 args,
                 id: None,
                 model_origin: false,
-                // Host prompts only park under Ask, which consults
-                // with no pin (see the model path for when a pin
-                // is needed).
-                rule_pin: None,
                 diff_base,
             });
             let destructive = is_destructive_tool_name(name);
@@ -8323,9 +8284,6 @@ impl ChatSession {
                         self.dispatch_tool(&pending.name, &pending.args, draw, pump);
                         true
                     };
-                    // The consult happened under the pin; settle takes it
-                    // down now (Esc takes it down with no dispatch).
-                    self.unpin_prompt_rule(&pending.name, pending.rule_pin);
                     if pending.model_origin {
                         if committed {
                             if self.process_next_model_call(draw, pump) {
@@ -8358,9 +8316,6 @@ impl ChatSession {
                         self.dispatch_tool(&pending.name, &pending.args, draw, pump);
                         true
                     };
-                    // Denial consulted under the pin; the pin comes down
-                    // with the same exactness as the grant path above.
-                    self.unpin_prompt_rule(&pending.name, pending.rule_pin);
                     if pending.model_origin {
                         if committed {
                             if self.process_next_model_call(draw, pump) {
@@ -8383,22 +8338,11 @@ impl ChatSession {
                     .pending_tool
                     .as_ref()
                     .and_then(|pending| pending.diff_base);
-                let rule_pin = self
-                    .pending_tool
-                    .as_ref()
-                    .and_then(|pending| pending.rule_pin);
-                let tool_name = self
-                    .pending_tool
-                    .as_ref()
-                    .map(|pending| pending.name.clone());
                 self.pending_tool = None;
                 self.view.clear_permission();
                 // Backing out is a refusal to look at, not just to
                 // run: the unapplied proposal leaves with the prompt.
                 self.retract_proposal_diff(diff_base);
-                if let Some(name) = tool_name {
-                    self.unpin_prompt_rule(&name, rule_pin);
-                }
                 self.view
                     .push_system("call cancelled: nothing ran, nothing journaled");
                 if was_model {
@@ -21223,6 +21167,57 @@ mod tests {
         assert!(
             !systems.iter().any(|line| line.contains("mismatch")),
             "equal counts reach the cap path, not mismatch: {systems:?}"
+        );
+    }
+
+    /// A parked prompt takes no rule pin, because the branch that set
+    /// one could never run.
+    ///
+    /// `needs_prompt` requires the tool's rule to be `Ask`, and the pin
+    /// branch two statements later created a pin only while the rule was
+    /// `Allow` — an arm nothing could reach. `PendingTool::rule_pin` was
+    /// therefore always `None` and `unpin_prompt_rule` always a no-op,
+    /// while the comment above the branch described a defence ("prompt
+    /// theater otherwise — `n` records nothing and the call applies")
+    /// the code could not perform. The pin and its helper are gone;
+    /// under `Ask` the gate consults the answer itself.
+    ///
+    /// A host prompt under `Ask` still refuses on `n`: the denial has to
+    /// be DISPATCHED so it records, which is what makes `n` a decision
+    /// rather than a silence.
+    #[test]
+    fn a_parked_prompt_needs_no_rule_pin_and_a_denial_still_records() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.apply_policy_rule(PolicyRule::Ask);
+        let mut pump = NullPump;
+        let mut noop = |_: &ChatView| {};
+        // The host prompt path the `/edit` and escape callers use.
+        chat.submit_tool(
+            SHELL_TOOL,
+            br#"{"command":"printf x"}"#.to_vec(),
+            "printf x".to_string(),
+            &mut noop,
+            &mut pump,
+        );
+        assert!(
+            chat.pending_tool.is_some(),
+            "an Ask-ruled call parks its prompt"
+        );
+        assert_eq!(
+            chat.agent_loop.approval_rule(SHELL_TOOL),
+            PolicyRule::Ask,
+            "and the rule that made it ask is untouched — there is no pin to take down"
+        );
+        // Answering `n` still journals the denial: the call is
+        // dispatched so the gate records it.
+        chat.answer_pending_with_pump(InputKey::Char('n'), &mut noop, &mut pump);
+        assert!(chat.pending_tool.is_none(), "the answer settles the prompt");
+        let records = chat.agent_loop.approval_log();
+        assert!(
+            records.iter().any(|record| record.tool == SHELL_TOOL
+                && format!("{:?}", record.decision) == "DeniedByAsk"),
+            "the denial is a recorded decision, not a silence: {records:?}"
         );
     }
 
