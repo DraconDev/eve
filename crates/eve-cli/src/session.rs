@@ -1811,7 +1811,121 @@ fn snapshot_journal(root: &std::path::Path, dir: &str) -> Result<Vec<(String, Ve
             std::fs::read(&path).map_err(|error| format!("checkpoint read failed: {error}"))?;
         files.push((format!("{dir}/{name}"), bytes));
     }
+    // A capture of a LIVE journal can land inside a frame, and a
+    // capture that holds half a frame is not a journal: the reopened
+    // loop has to repair it before it can read it back, so the
+    // checkpoint would not be the rollback point it claims to be. The
+    // capture is trimmed to the whole frames it really holds.
+    let scratch = CaptureScratch::create()?;
+    trim_to_whole_frames(&mut files, scratch.path())?;
     Ok(files)
+}
+
+/// A private scratch directory for one capture, removed when it drops.
+///
+/// The capture's validation runs eve-core's recovery planner over a
+/// COPY of the captured bytes, so the live journal is never touched.
+/// The copy must not live in the session root: the quota walk
+/// recurses into the root and charges every file it finds, so a
+/// validation copy would eat the session's own budget.
+struct CaptureScratch {
+    path: PathBuf,
+}
+
+impl CaptureScratch {
+    fn create() -> Result<Self, String> {
+        let serial = CAPTURE_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Self {
+            path: private_scratch_dir("eve-capture", serial)?,
+        })
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for CaptureScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Per-process counter for the capture scratch directories, so two
+/// captures in one process never share a name.
+static CAPTURE_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Trims a capture to the whole frames it really holds.
+///
+/// The capture reads a file the session's own writer is appending to,
+/// and the writer writes a frame's length prefix and its body in two
+/// calls, so a capture can land between them and hold a length prefix
+/// with no body. eve-core's recovery planner knows where the last
+/// whole frame ends; this runs it over a scratch COPY of the captured
+/// bytes — the live journal is never touched — and keeps only the
+/// whole prefix.
+///
+/// A capture the planner cannot read is kept as it is: a journal that
+/// is broken for some other reason is what the checkpoint has always
+/// stored, and the restore path has to keep working on it.
+fn trim_to_whole_frames(
+    files: &mut [(String, Vec<u8>)],
+    scratch: &std::path::Path,
+) -> Result<(), String> {
+    // The segments of one journal continue each other: the first file
+    // starts at sequence 1 and every later file continues the
+    // predecessor's top. The planner needs that base, so each file's
+    // top is carried into the next.
+    let mut prev: Option<eve_core::Sequence> = None;
+    for (key, bytes) in files.iter_mut() {
+        let file = file_of(key);
+        // Only a segment file carries frames; a sidecar (the recovery
+        // evidence file) is copied as it is.
+        if !file.starts_with("seg-") || !file.ends_with(".evej") {
+            continue;
+        }
+        let path = scratch.join(file);
+        std::fs::write(&path, &*bytes).map_err(|error| format!("capture copy failed: {error}"))?;
+        let Ok((mut journal, _notice)) =
+            eve_core::journal::Journal::recover_continuing(&path, prev)
+        else {
+            // Not a journal this planner can read: keep the bytes.
+            continue;
+        };
+        let whole = std::fs::metadata(&path)
+            .map(|meta| meta.len() as usize)
+            .unwrap_or(bytes.len());
+        let mut top = prev;
+        let _ = journal.replay_continuing(prev, |item| {
+            if let eve_core::journal::ReplayItem::Record(record) = item {
+                top = Some(record.event().sequence);
+            }
+        });
+        prev = top;
+        if whole < bytes.len() {
+            bytes.truncate(whole);
+        }
+    }
+    Ok(())
+}
+
+/// A private, uniquely named directory in the system temp dir.
+///
+/// The directory is this process's own (0700) and its name carries the
+/// pid and a serial, so another local user can neither plant a file
+/// inside it nor take it over, and two calls never share a name.
+fn private_scratch_dir(prefix: &str, serial: u64) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let pid = std::process::id();
+    for attempt in 0..100u64 {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{pid}-{serial}-{attempt}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("{prefix} directory failed: {error}")),
+        }
+    }
+    Err(format!("{prefix} directory contention"))
 }
 
 /// Writes a snapshot back over the journals it names: files in the
@@ -1933,6 +2047,7 @@ fn rewrite_journal(dir: &std::path::Path, files: &[(String, &[u8])]) -> Result<(
         Err(error) => return Err(format!("restore staging failed: {error}")),
     }
     let swap = (|| -> Result<(), String> {
+        let mut staged = Vec::new();
         for (name, bytes) in files {
             // Refuse path-traversal names the same way `persist_checkpoint`
             // refuses `.` / `..` checkpoint names: a snapshot key that
@@ -1940,15 +2055,18 @@ fn rewrite_journal(dir: &std::path::Path, files: &[(String, &[u8])]) -> Result<(
             if name == "." || name == ".." || name.contains('/') {
                 return Err(format!("restore names an invalid file {name:?}"));
             }
-            write_snapshot_file(&staging, name, bytes)?;
+            // The staged copy keeps a scratch name until the swap
+            // renames it into the live journal, so the duplicate is
+            // never charged as journal bytes.
+            let temp = stage_snapshot_file(&staging, name, bytes)?;
+            staged.push((temp, dir.join(name)));
         }
         sync_dir(&staging)?;
-        for (name, _) in files {
+        for (temp, live) in &staged {
             // `rename` is atomic on POSIX and replaces the target: each
             // live file is either the old inode or the new one, never
             // a partial write, never a mix of bytes.
-            std::fs::rename(staging.join(name), dir.join(name))
-                .map_err(|error| format!("restore swap failed: {error}"))?;
+            std::fs::rename(temp, live).map_err(|error| format!("restore swap failed: {error}"))?;
         }
         sync_dir(dir)?;
         // Obsolete files (post-checkpoint writes the snapshot does not
@@ -2104,6 +2222,78 @@ fn checkpoint_store(root: &std::path::Path) -> std::path::PathBuf {
     root.join("checkpoints")
 }
 
+/// The pid that owns a CLI scratch tree inside the session root.
+///
+/// The restore stages the journal it is about to write into
+/// `<root>/segments/staging~<pid>~`, and a checkpoint stages and parks
+/// snapshots under `<root>/checkpoints/staging~<name>~<pid>` and
+/// `<root>/checkpoints/trash~<name>~<pid>`. The owning pid is the last
+/// numeric field of the name in all three shapes.
+fn scratch_owner_pid(name: &str) -> Option<u64> {
+    name.split('~')
+        .rev()
+        .find_map(|field| field.parse::<u64>().ok())
+}
+
+/// Removes the CLI's own leftover scratch trees inside the session root.
+///
+/// A hard kill leaves the restore staging tree and the checkpoint
+/// staging/trash trees behind. The quota walk recurses into the
+/// session root and classifies every file by name, so the staged copy
+/// of the journal is charged as journal bytes a second time — the same
+/// journal counted twice against the session budget — and
+/// `QuotaExceeded` then refuses admissions for a session whose disk
+/// still has room. Nothing removed the tree except the next write by
+/// the same pid, so a killed session kept charging its budget for
+/// ever.
+///
+/// The names carry the owning pid, and a pid that is gone cannot own a
+/// live tree: only a tree whose owner is dead (or is this process,
+/// whose earlier life left the tree behind) is removed. On a platform
+/// without `/proc` the sweep does nothing, because a wrong liveness
+/// answer would delete a live session's tree.
+fn sweep_session_scratch(root: &std::path::Path) -> Vec<String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        Vec::new()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut removed = Vec::new();
+        for dir in [root.join("segments"), root.join("checkpoints")] {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !name.starts_with("staging~") && !name.starts_with("trash~") {
+                    continue;
+                }
+                let Some(pid) = scratch_owner_pid(name) else {
+                    continue;
+                };
+                let live = pid != u64::from(std::process::id())
+                    && std::path::Path::new("/proc").join(pid.to_string()).exists();
+                if live {
+                    continue;
+                }
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                if std::fs::remove_dir_all(&path).is_ok() {
+                    removed.push(format!(
+                        "removed a leftover scratch tree ({name}); it was charging the session budget twice"
+                    ));
+                }
+            }
+        }
+        removed
+    }
+}
+
 /// Writes one snapshot to the durable store by building it in a
 /// staging directory and then swapping the name with single renames, so
 /// a crash leaves the previous snapshot or nothing — never a torn mix of
@@ -2156,12 +2346,28 @@ fn persist_checkpoint(
             staged_dirs.push(dir);
         }
     }
+    // The staged copies keep a scratch name while the snapshot is
+    // built: a staged file is a duplicate of the live journal, and the
+    // quota walk charges a duplicate as journal bytes a second time.
+    // The scratch names are swapped for the final names just before
+    // the snapshot is published, so the published snapshot is complete
+    // the moment its directory is renamed into place.
+    let mut staged = Vec::new();
     for (key, bytes) in files {
-        if let Err(reason) =
-            write_snapshot_file(&staging.join(journal_of(key)), file_of(key), bytes)
-        {
+        let journal = journal_of(key);
+        let file = file_of(key);
+        match stage_snapshot_file(&staging.join(journal), file, bytes) {
+            Ok(temp) => staged.push((temp, staging.join(journal).join(file))),
+            Err(reason) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(reason);
+            }
+        }
+    }
+    for (temp, final_name) in &staged {
+        if let Err(error) = std::fs::rename(temp, final_name) {
             let _ = std::fs::remove_dir_all(&staging);
-            return Err(reason);
+            return Err(format!("checkpoint store failed: {error}"));
         }
     }
     for dir in &staged_dirs {
@@ -2193,12 +2399,23 @@ fn persist_checkpoint(
     Ok(())
 }
 
-/// One durable snapshot file: `create_new` temp, write, `fsync`, rename.
-/// The temp name ends in `.tmp` so a crash leftover still classifies as
-/// temp under the writer's quota walk. The bytes must be durable before
-/// the rename, because the rename is what makes the file visible under
-/// its final name.
-fn write_snapshot_file(dir: &Path, file: &str, bytes: &[u8]) -> Result<(), String> {
+/// One durable staged file: `create_new` scratch, write, `fsync`. The
+/// staged bytes stay under a `.tmp` name and the CALLER renames them to
+/// their final name as the last step of the swap.
+///
+/// The scratch name is the point, not a detail. A staged file is a
+/// DUPLICATE of the live journal: the quota walk recurses into the
+/// session root and classifies every file it finds by name, so a
+/// staged `seg-000001.evej` is charged as journal bytes a second
+/// time — the same journal counted twice against the session budget —
+/// and `QuotaExceeded` then refuses admissions for a session whose
+/// disk still has room. A `.tmp` name is charged as scratch, which is
+/// what a transient copy is, and the rename into the final name
+/// replaces the live inode, so the two copies never coexist on disk.
+///
+/// The bytes must be durable before the rename, because the rename is
+/// what makes the file visible under its final name.
+fn stage_snapshot_file(dir: &Path, file: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     use std::io::Write;
     let temp = dir.join(format!("{file}.{}.tmp", std::process::id()));
     let write = (|| -> Result<(), String> {
@@ -2213,14 +2430,13 @@ fn write_snapshot_file(dir: &Path, file: &str, bytes: &[u8]) -> Result<(), Strin
         handle
             .sync_all()
             .map_err(|error| format!("checkpoint store failed: {error}"))?;
-        drop(handle);
-        std::fs::rename(&temp, dir.join(file))
-            .map_err(|error| format!("checkpoint store failed: {error}"))
+        Ok(())
     })();
     if write.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
-    write
+    write?;
+    Ok(temp)
 }
 
 /// `fsync`s a directory so a rename into or out of it is durable.
@@ -4656,6 +4872,11 @@ impl ChatSession {
         let recovery_notice = agent_loop.recovery_notice();
         let goals = Some(open_goal_ledger(root)?);
         let (checkpoints, checkpoint_notices) = load_checkpoints(root);
+        // A hard kill leaves the CLI's own scratch trees behind, and the
+        // quota walk charges the staged copy of the journal as journal
+        // bytes a second time. They are swept here, where the session
+        // lock says no other session owns this root.
+        let scratch_notices = sweep_session_scratch(root);
         let commands = CommandRegistry::builtins()
             .map_err(|error| format!("command registry unavailable: {error}"))?;
         let palette_commands: Vec<PaletteCommand> = commands
@@ -4783,6 +5004,9 @@ impl ChatSession {
             session.view.push_system(&notice);
         }
         for notice in checkpoint_notices {
+            session.view.push_system(&notice);
+        }
+        for notice in scratch_notices {
             session.view.push_system(&notice);
         }
         if let Some(notice) = recovery_notice {
@@ -15395,17 +15619,7 @@ fn workspace_sandbox_verdict(
 /// it nor take it over: the marker the sandbox script writes there is
 /// created exclusively, so a planted symlink is never written through.
 fn create_sandbox_marker_dir(serial: u64) -> Result<std::path::PathBuf, String> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    let pid = std::process::id();
-    for attempt in 0..100u64 {
-        let dir = std::env::temp_dir().join(format!("eve-sandbox-{pid}-{serial}-{attempt}"));
-        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("sandbox marker directory failed: {error}")),
-        }
-    }
-    Err("sandbox marker directory contention".to_string())
+    private_scratch_dir("eve-sandbox", serial)
 }
 
 fn run_shell(
@@ -35656,12 +35870,13 @@ mod tests {
     /// one refresh and then resolves, which the recorded requests show.
     #[test]
     fn an_expired_grant_is_refreshed_when_the_session_selects_it() {
-        let _guard = ENV_SERIAL.lock().expect("the env lock is not poisoned");
         let home = scratch();
-        std::env::set_var(
-            eve_config::credentials::CREDENTIALS_FILE_ENV,
-            home.join("credentials.env"),
-        );
+        // The credential store is SCOPED, not just set: the guard
+        // restores the ambient value when it drops, and it takes the
+        // suite's ENV_SERIAL without the poison-sensitive `expect`, so
+        // a sibling test's panic cannot turn this test's lock into a
+        // failure of its own.
+        let _env = ScopedEnv::scratch_store(home.as_path());
         // The token endpoint answers one refresh; the refreshed grant
         // must then resolve to the new access token.
         let (base_url, token_url, requests, served, server) = refresh_endpoint();
@@ -35776,13 +35991,9 @@ mod tests {
     /// produces, which no catalogue can rescue.
     #[test]
     fn model_save_refuses_a_pair_discovery_cannot_offer_back() {
-        let _guard = ENV_SERIAL.lock().expect("the env lock is not poisoned");
         let dir = scratch();
         let home = scratch();
-        std::env::set_var(
-            eve_config::credentials::CREDENTIALS_FILE_ENV,
-            home.join("credentials.env"),
-        );
+        let _env = ScopedEnv::scratch_store(home.as_path());
         std::fs::write(home.join("credentials.env"), "").expect("credentials write");
         let virtual_pair = LiveProvider {
             name: "virtual".to_string(),
@@ -35835,6 +36046,71 @@ mod tests {
         assert!(
             !last_model_path(&other).exists(),
             "and nothing was written for startup to skip"
+        );
+    }
+
+    /// The provider adapter's fallback model is the unset marker.
+    ///
+    /// The config's model slot is the FALLBACK for a request that
+    /// names no model. Every CLI path names the model on the request,
+    /// so this value only reaches a provider if a request forgets it —
+    /// and a fallback that looks like a real model id turns that
+    /// mistake into a provider answering for the wrong model: the
+    /// provider's own name ("gemini") asked the provider for a model
+    /// called "gemini".
+    #[test]
+    fn the_provider_adapter_fallback_model_is_the_unset_marker() {
+        let home = scratch();
+        let _env = ScopedEnv::scratch_store(home.as_path());
+        stage_credentials(
+            &home.join("credentials.env"),
+            "EVE_PROVIDER_OPENAI_API_KEY=key-a\n",
+        );
+        let adapter = ChatSession::adapter_for("openai").expect("the adapter builds");
+        let rendered = format!("{adapter:?}");
+        assert!(
+            rendered.contains(&format!("model: {:?}", eve_provider::UNSET_MODEL)),
+            "the fallback model is the unset marker, not a model id: {rendered}"
+        );
+        assert!(
+            !rendered.contains("model: \"openai\""),
+            "the fallback model is not the provider's own name: {rendered}"
+        );
+    }
+
+    /// A provider switch clears the previous provider's failure
+    /// verdict.
+    ///
+    /// The verdict recorded for the previous provider does not describe
+    /// the one just selected: keeping it left the status line
+    /// reporting the old provider's class and detail against the new
+    /// selection.
+    #[test]
+    fn a_provider_switch_clears_the_previous_failure_verdict() {
+        let dir = scratch();
+        let home = scratch();
+        // The scoped store holds the suite's ENV_SERIAL for as long as
+        // the credential path is in use; taking it here as well would
+        // deadlock on a lock that is not reentrant.
+        let _env = ScopedEnv::scratch_store(home.as_path());
+        stage_credentials(
+            &home.join("credentials.env"),
+            "EVE_PROVIDER_OPENAI_API_KEY=key-a\nEVE_PROVIDER_ANTHROPIC_API_KEY=key-b\n",
+        );
+        let mut chat = session(&dir, Some(live_named("openai", "gpt-5-mini")));
+        chat.live_failure = Some(ProviderLiveness::of(
+            &eve_provider::ProviderError::Transport("the provider went away".to_string()),
+        ));
+        assert!(chat.live_failure.is_some(), "the failure is recorded");
+        type_line(&mut chat, "/model anthropic claude-x");
+        assert_eq!(
+            chat.live.as_ref().map(|live| live.name.as_str()),
+            Some("anthropic"),
+            "the switch landed on the other provider"
+        );
+        assert!(
+            chat.live_failure.is_none(),
+            "the verdict of the provider that was switched away from is cleared"
         );
     }
 
@@ -36534,6 +36810,144 @@ mod tests {
         );
     }
 
+    /// A staged copy is charged as scratch, not as journal bytes.
+    ///
+    /// A staged file is a DUPLICATE of the live journal: the quota
+    /// walk recurses into the session root and classifies every file
+    /// by name, so a staged `seg-000001.evej` was charged as journal
+    /// bytes a second time — the same journal counted twice against
+    /// the session budget, and `QuotaExceeded` then refused
+    /// admissions for a session whose disk still had room. The staged
+    /// copy keeps a scratch name until the swap renames it into place.
+    #[test]
+    fn a_staged_copy_is_charged_as_scratch_not_as_journal_bytes() {
+        let dir = scratch();
+        let staging = dir.as_path().join("staging");
+        std::fs::create_dir_all(&staging).expect("the staging dir is creatable");
+        let staged = stage_snapshot_file(&staging, "seg-000001.evej", b"journal bytes")
+            .expect("the staged copy is written");
+        let name = staged
+            .file_name()
+            .expect("the staged copy has a name")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            name.ends_with(".tmp"),
+            "the staged copy keeps a scratch name: {name}"
+        );
+        assert_eq!(
+            eve_core::quota::classify_name(&name, false).expect("the scratch name is classified"),
+            eve_core::quota::Category::Temp,
+            "a staged copy is charged as scratch, not as journal bytes"
+        );
+    }
+
+    /// A crash-left scratch tree is swept, and the journal is charged
+    /// once.
+    ///
+    /// A hard kill leaves the restore staging tree and the checkpoint
+    /// staging tree behind. The quota walk recurses into the session
+    /// root and classifies every file by name, so the staged copy of
+    /// the journal was charged as journal bytes a second time, and
+    /// nothing removed the tree except the next write by the same
+    /// pid: a killed session kept charging its budget for ever.
+    #[test]
+    fn a_crash_left_scratch_tree_is_swept_and_the_journal_is_charged_once() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        type_line(&mut chat, "first turn");
+        let root = chat.root.clone();
+        let charged = || {
+            eve_core::quota::QuotaLedger::scan(
+                eve_core::quota::QuotaConfig {
+                    budget_bytes: 1 << 26,
+                },
+                &root,
+            )
+            .expect("the session root is scannable")
+            .usage()
+            .segments
+        };
+        let once = charged();
+        assert!(once > 0, "the journal is charged: {once}");
+        // A pid that is gone: the scratch tree it owned cannot be live.
+        let dead = 2_000_000_000u64;
+        let staging = root.join("segments").join(format!("staging~{dead}~"));
+        std::fs::create_dir_all(&staging).expect("the staging tree is creatable");
+        let segment = root.join("segments").join("seg-000001.evej");
+        let bytes = std::fs::read(&segment).expect("the live segment is readable");
+        std::fs::write(staging.join("seg-000001.evej"), &bytes)
+            .expect("the staged copy is written");
+        // The checkpoint store's own staging tree, left by the same
+        // killed process.
+        let checkpoint_staging = root.join("checkpoints").join(format!("staging~cp~{dead}"));
+        std::fs::create_dir_all(&checkpoint_staging)
+            .expect("the checkpoint staging tree is creatable");
+        assert_eq!(
+            charged() - once,
+            eve_core::quota::accounted_len(bytes.len() as u64),
+            "the staged copy of the journal is charged a second time"
+        );
+        drop(chat);
+        // The next open sweeps the leftovers.
+        let _reopened = session(&dir, None);
+        assert!(
+            !staging.exists(),
+            "the leftover restore staging tree is swept: {}",
+            staging.display()
+        );
+        assert!(
+            !checkpoint_staging.exists(),
+            "the leftover checkpoint staging tree is swept: {}",
+            checkpoint_staging.display()
+        );
+        assert_eq!(
+            charged(),
+            once,
+            "the journal is charged once the leftover is gone"
+        );
+    }
+
+    /// A capture of a live journal holds only whole frames.
+    ///
+    /// The writer writes a frame's length prefix and its body in two
+    /// calls, so a capture can land between them and hold a length
+    /// prefix with no body. Such a capture is not a journal: the
+    /// reopened loop has to repair it before it can read it back, so
+    /// the checkpoint is not the rollback point it claims to be.
+    #[test]
+    fn a_capture_of_a_live_journal_holds_only_whole_frames() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        type_line(&mut chat, "first turn");
+        let root = chat.root.clone();
+        let segment = root.join("segments").join("seg-000001.evej");
+        let whole = std::fs::read(&segment).expect("the live segment is readable");
+        // The torn tail a capture can see: a frame's length prefix
+        // without its body.
+        let mut torn = whole.clone();
+        torn.extend_from_slice(&64u32.to_be_bytes());
+        std::fs::write(&segment, &torn).expect("the torn tail is written");
+        let captured = snapshot_journals(&root).expect("the capture reads");
+        let captured_bytes = captured
+            .iter()
+            .find(|(key, _)| key.ends_with("seg-000001.evej"))
+            .map(|(_, bytes)| bytes.clone())
+            .expect("the capture holds the segment");
+        assert_eq!(
+            captured_bytes.len(),
+            whole.len(),
+            "the capture holds only the whole frames the journal really had: {} extra byte(s) (the torn frame's length prefix)",
+            captured_bytes.len().saturating_sub(whole.len())
+        );
+        assert!(
+            captured_bytes == whole,
+            "the captured bytes are the whole frames the journal really had"
+        );
+    }
+
     /// A catalog rewrite preserves the parallel `destructive` array:
     /// ids-only rewrites silently erased marks a registry fetch
     /// recorded. With no marks the file stays byte-identical ids-only.
@@ -36782,11 +37196,10 @@ mod tests {
     /// delete a file it does not own.
     #[test]
     fn a_leftover_temp_file_does_not_fail_the_cache_write() {
-        let _guard = ENV_SERIAL.lock().expect("the env lock is not poisoned");
         let scratch = scratch();
+        let _env = ScopedEnv::scratch_store(scratch.as_path());
         let credentials = scratch.as_path().join("credentials.env");
         std::fs::write(&credentials, "").expect("the credentials file is writable");
-        std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &credentials);
         let leftover = scratch.as_path().join("catalog-openai.json.tmp");
         std::fs::write(&leftover, b"half-written").expect("the leftover file is writable");
 
@@ -36807,11 +37220,10 @@ mod tests {
     /// not swallow the operator's saved default.
     #[test]
     fn a_leftover_temp_file_does_not_fail_the_remembered_model_write() {
-        let _guard = ENV_SERIAL.lock().expect("the env lock is not poisoned");
         let scratch = scratch();
+        let _env = ScopedEnv::scratch_store(scratch.as_path());
         let credentials = scratch.as_path().join("credentials.env");
         std::fs::write(&credentials, "").expect("the credentials file is writable");
-        std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &credentials);
         let project = scratch.as_path().join("project");
         std::fs::create_dir_all(&project).expect("the project dir is creatable");
         let leftover = scratch.as_path().join("last-model--leftover.json.tmp");
