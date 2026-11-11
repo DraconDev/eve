@@ -216,6 +216,46 @@ fn the_first_token_selects_the_command_and_command_like_arguments_stay_arguments
 /// The ranking itself is covered elsewhere; what matters here is that
 /// argv carries it at all, and in the distance order the shared helper
 /// produces rather than a fixed list.
+/// A leading dash makes the first token a flag, never a command name.
+///
+/// `resolve_argv` stripped every leading dash and matched by name alone,
+/// so `--chat` (and `-chat`, `---chat`) started the prompt loop instead
+/// of being refused — while `eve --frobnicate` echoed the token back
+/// WITHOUT its dashes, so the operator could not even see which spelling
+/// was refused. The C11 rule the argv layer already states is that a
+/// dash token is a flag; this pins it at the resolver.
+#[test]
+fn a_dash_first_token_is_refused_as_a_flag_not_resolved_as_a_command() {
+    let registry = CommandRegistry::builtins().expect("built-in registry");
+    for token in ["--chat", "-chat", "---chat", "--exec", "---exec"] {
+        let error = registry
+            .resolve_argv(&[token.to_string()])
+            .expect_err("a dash token never resolves as a command");
+        assert_eq!(
+            error.to_string(),
+            format!("unknown argv command {token:?}"),
+            "the refusal echoes the operator's token, dashes and all"
+        );
+    }
+    // The four first-token flags are still answered by their exact
+    // spelling, and a bare command word still resolves.
+    assert_eq!(
+        registry
+            .resolve_argv(&["--version".into()])
+            .expect("version")
+            .id,
+        CommandId::Version
+    );
+    assert_eq!(
+        registry.resolve_argv(&["-h".into()]).expect("help").id,
+        CommandId::Help
+    );
+    assert_eq!(
+        registry.resolve_argv(&["exec".into()]).expect("exec").id,
+        CommandId::Exec
+    );
+}
+
 #[test]
 fn argv_unknown_names_use_the_argv_wording_and_carry_suggestions() {
     let registry = CommandRegistry::builtins().expect("built-in registry");

@@ -600,13 +600,28 @@ impl CommandRegistry {
                 source: InvocationSource::Argv,
             });
         };
-        let name = first.trim_start_matches('-');
         let id = if first == "--version" || first == "-V" {
             CommandId::Version
         } else if first == "--help" || first == "-h" {
             CommandId::Help
         } else {
-            self.resolve_id(name, InvocationSource::Argv)?
+            // A leading dash makes the token a FLAG, never a command
+            // name. Stripping every dash and matching by name alone
+            // resolved `--chat` (and `-chat`, `---chat`) as the prompt
+            // loop, so a stray dash in a script silently started a
+            // different command than the one it named — while the
+            // token was echoed back without its dashes, so the
+            // operator could not even see which spelling was refused.
+            // The four first-token flags are answered above, by their
+            // exact spelling; anything else with a dash is unknown.
+            if first.starts_with('-') {
+                return Err(CommandError::Unknown {
+                    source: InvocationSource::Argv,
+                    token: first.to_string(),
+                    suggestions: Vec::new(),
+                });
+            }
+            self.resolve_id(first, InvocationSource::Argv)?
         };
         Ok(CommandInvocation {
             id,
