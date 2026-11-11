@@ -7172,8 +7172,25 @@ impl ChatSession {
     }
 
     fn journal_turn_prompt(&mut self, text: &str) -> bool {
-        match self.journal_steer_token.take() {
-            Some(token) => self.journal_steer_note(&token, text),
+        match self.journal_steer_token.as_ref() {
+            // The token is consumed only when the journal actually
+            // holds the receipt. `journal_steer_note` answers false
+            // when its append fails, and the token was taken
+            // BEFORE that answer was known: the caller's "the turn
+            // never started, so the message goes back in the queue"
+            // test reads this same field, so a failed write looked
+            // like a delivered message and the supervisor's
+            // instruction was dropped — not journaled, not re-queued,
+            // and not re-read (the inbox reader's `seen` set already
+            // holds it).
+            Some(token) => {
+                let token = token.clone();
+                if !self.journal_steer_note(&token, text) {
+                    return false;
+                }
+                self.journal_steer_token = None;
+                true
+            }
             None => self.journal_prompt(text),
         }
     }
@@ -36181,6 +36198,63 @@ mod tests {
             "no command-shaped steered message is carried into a turn: {:?}",
             poll.taken
         );
+    }
+
+    /// A steered message's token survives a failed journal write.
+    ///
+    /// `journal_turn_prompt` used to take the token out of the field
+    /// *before* it knew whether the note landed. `deliver_pending_messages`
+    /// decides "the turn never started, so the message goes back in the
+    /// queue" by testing exactly that field, so a failed write looked like
+    /// a delivered message: the supervisor's instruction was neither
+    /// journaled nor re-queued, and the inbox reader's `seen` set already
+    /// held its token, so it was never read again either.
+    ///
+    /// The write is made to fail the way a real one does — the session's
+    /// account is exhausted — rather than by a stub: the quota is a real
+    /// admission gate, and a reservation refusal is the ordinary way an
+    /// append fails on a full session. The budget file is sparse
+    /// (`set_len`), so the accounted cost is the length the ledger reads
+    /// without the test writing 64 MiB of bytes.
+    #[test]
+    fn a_steered_token_survives_a_failed_journal_write() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        // Exhaust the session's account after open: a sparse file has the
+        // length the ledger charges, and a segment name is classified as
+        // one, never as a foreign file that would refuse the walk.
+        let store = dir.join("checkpoints").join("budget");
+        std::fs::create_dir_all(&store).expect("the checkpoint store is creatable");
+        let ballast = store.join("seg-0001.evej");
+        let file = std::fs::File::create(&ballast).expect("the ballast file is creatable");
+        file.set_len(1 << 26).expect("the ballast file is sized");
+        drop(file);
+
+        // The ledger reads disk truth on settle, not on reservation, so
+        // the ballast becomes visible one append after it lands: this
+        // ordinary note is the append that rescans, and every admission
+        // after it is refused.
+        assert!(
+            chat.journal_prompt("first"),
+            "the ledger still admits before it has rescanned"
+        );
+        chat.journal_steer_token = Some("t1".to_string());
+        assert!(
+            !chat.journal_turn_prompt("hello"),
+            "the exhausted account refuses the note"
+        );
+        assert_eq!(
+            chat.journal_steer_token.as_deref(),
+            Some("t1"),
+            "the token is still owed: deliver_pending_messages re-queues on exactly this field"
+        );
+        assert!(
+            banner_text(&chat).contains("not journaled"),
+            "and the failure said so: {:?}",
+            banner_text(&chat)
+        );
+        // Clean up so the scratch guard's removal is not the only release.
+        let _ = std::fs::remove_dir_all(store);
     }
 
     /// Read-only refuses a mutating or executing loadout tool by SHAPE.
