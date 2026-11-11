@@ -5734,6 +5734,24 @@ impl ChatSession {
             self.submit(text, &mut draw);
         }
         if self.pending_tool.is_some() {
+            // Nothing headless can answer the prompt, so the parked
+            // approval is released here. Leaving it parked wedged the
+            // whole session: every later turn hit `run_turn_with_pump`'s
+            // "an approval is pending" gate BEFORE the policy was
+            // consulted, so the documented remedy (`/policy allow`) could
+            // not unblock anything — not in this process, and not for the
+            // queued turns that follow. Releasing it records the same
+            // cancellation an Esc would, and the plan it guarded is
+            // dropped with the chain that queued it.
+            if let Some(pending) = self.pending_tool.take() {
+                self.view.clear_permission();
+                self.retract_proposal_diff(pending.diff_base);
+                self.unpin_prompt_rule(&pending.name, pending.rule_pin);
+                self.pending_model_calls.clear();
+                self.end_chain();
+                self.view
+                    .push_system("call cancelled: headless run cannot answer an approval prompt");
+            }
             return Err("approval required: exec runs headless and cannot answer (run /policy allow in this session, then retry)".to_string());
         }
         // A `/fanout` slash line is async on the TUI surface (the
@@ -21223,12 +21241,14 @@ mod tests {
             "{{\"path\":{},\"old\":\"before\",\"new\":\"after\"}}",
             eve_provider::esc(&edit_path.to_string_lossy())
         );
-        let turns = vec![sse_tool_turn(
-            "running the plan",
-            "call-1",
-            EDIT_TOOL,
-            &edit_args,
-        )];
+        // Three turns: the parked one, then the same plan again after the
+        // policy moves to Allow, then the follow-up round that ends the
+        // chain once the edit has applied.
+        let turns = vec![
+            sse_tool_turn("running the plan", "call-1", EDIT_TOOL, &edit_args),
+            sse_tool_turn("running the plan", "call-2", EDIT_TOOL, &edit_args),
+            sse_text_turn("done"),
+        ];
         let (base_url, _bodies, server) = script_server(turns);
         let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
         live.project_dir = project.as_path().to_path_buf();
@@ -21246,15 +21266,27 @@ mod tests {
             error.contains("/policy allow") && !error.contains("--sandbox"),
             "the suggested recovery is actionable and accurate: {error}"
         );
+        // The parked prompt is RELEASED, not left behind. It used to
+        // stay in `pending_tool`, and every later turn hit the
+        // "an approval is pending; answer it before submitting another
+        // line" gate BEFORE the policy was consulted — so the remedy the
+        // error names (`/policy allow`) could not unblock the session,
+        // and each queued turn failed the same way.
         assert!(
-            live.pending_tool.is_some(),
-            "and the approval is still pending: it was paused, not consumed, so \
-             an interactive answer can still find it"
+            live.pending_tool.is_none(),
+            "the unpromptable approval is released, so the suggested remedy works"
+        );
+        // The remedy really works: the same session, the same plan.
+        live.apply_policy_rule(PolicyRule::Allow);
+        let second = live.exec_turn("do the thing");
+        assert!(
+            second.is_ok(),
+            "after /policy allow the next headless turn runs: {second:?}"
         );
         assert_eq!(
             std::fs::read_to_string(&edit_path).expect("target reads"),
-            "before",
-            "headless Ask never dispatches the edit"
+            "after",
+            "and the edit it proposed applies"
         );
         server.join().expect("server drains");
     }
