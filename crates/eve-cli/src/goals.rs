@@ -89,10 +89,18 @@ pub(crate) struct Plan {
 }
 
 /// A read that could not be answered. The detail is what failed; the
-/// repair is the command that can be run about it, printed rather than
-/// left implicit because a fail-closed read with no next step is a stall.
+/// repair is the command that can be run about it, printed rather
+/// than left implicit because a fail-closed read with no next step is
+/// a stall.
+///
+/// `code` is the machine-readable classification. A ledger that will
+/// not REPLAY is `goal-ledger-unreadable` and its repair is the
+/// quarantine the design doc reserves for that case. A ledger that is
+/// merely LOCKED is `goal-ledger-busy`: another session holds it, which
+/// is what a healthy in-use root always looks like from outside.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReadFailure {
+    pub(crate) code: &'static str,
     pub(crate) detail: String,
     pub(crate) repair: String,
 }
@@ -151,7 +159,8 @@ pub(crate) fn run(args: Vec<String>) -> ! {
         Err(failure) => {
             if plan.json {
                 eprintln!(
-                    "{{\"error\":\"goal-ledger-unreadable\",\"message\":\"{}\",\"repair\":\"{}\"}}",
+                    "{{\"error\":\"{}\",\"message\":\"{}\",\"repair\":\"{}\"}}",
+                    failure.code,
                     session::json_escape(&failure.detail),
                     session::json_escape(&failure.repair)
                 );
@@ -194,7 +203,7 @@ pub(crate) fn report(root: &Path, view: View, json: bool) -> Result<String, Read
     if !dir.is_dir() {
         return Ok(absent(view, &dir, json));
     }
-    let mut ledger = session::open_goal_ledger(root).map_err(|error| unreadable(root, error))?;
+    let mut ledger = session::open_goal_ledger(root).map_err(|error| classify(root, error))?;
     // Order matters: `records` needs the writer, `active` borrows it back.
     let records = ledger
         .records()
@@ -213,12 +222,41 @@ pub(crate) fn report(root: &Path, view: View, json: bool) -> Result<String, Read
 /// script something it can execute or print unchanged.
 fn unreadable(root: &Path, error: String) -> ReadFailure {
     ReadFailure {
+        code: "goal-ledger-unreadable",
         detail: format!(
             "goal ledger at {} is unreadable: {error}",
             root.join("goals").display()
         ),
         repair: format!("eve goals quarantine {}", root.display()),
     }
+}
+
+/// Classifies a ledger that would not open.
+///
+/// `open_goal_ledger` takes the ledger's EXCLUSIVE kernel lock, and a
+/// live `ChatSession` holds that lock for its whole lifetime — so
+/// `eve goals status <live-root>` always fails while the session it
+/// describes is running. That is not an unreadable ledger: the design
+/// record (`docs/design/goal-ledger-v0.md`) reserves that verdict, and
+/// the quarantine repair, for a journal that cannot be REPLAYED. A
+/// healthy in-use ledger reported as corrupt hands an orchestrator a
+/// destructive command for the one thing that is working, so the busy
+/// case gets its own code and its own next step.
+fn classify(root: &Path, error: String) -> ReadFailure {
+    if error.contains("session kernel lock held") {
+        return ReadFailure {
+            code: "goal-ledger-busy",
+            detail: format!(
+                "goal ledger at {} is in use: a live session holds its lock ({error})",
+                root.join("goals").display()
+            ),
+            repair: format!(
+                "stop the session writing {} and read again; do not quarantine a working ledger",
+                root.join("goals").display()
+            ),
+        };
+    }
+    unreadable(root, error)
 }
 
 /// A root with no ledger: nothing is active, and the answer says the
@@ -514,6 +552,46 @@ mod tests {
         assert!(read(dir.as_path(), View::Cursor, false)
             .expect("the read succeeds")
             .contains("records: 2"));
+    }
+
+    /// A ledger held by a live session is BUSY, not unreadable.
+    ///
+    /// `open_goal_ledger` takes the ledger's exclusive kernel lock, and
+    /// a live `ChatSession` holds that lock for its whole lifetime — so
+    /// a read of a root whose session is running always fails. The
+    /// design record reserves `unreadable` + quarantine for a journal
+    /// that cannot be replayed, so reporting the healthy in-use case
+    /// with that code handed an orchestrator a destructive command for
+    /// the one thing that was working.
+    #[test]
+    fn a_ledger_held_by_a_live_session_reads_as_busy_not_corrupt() {
+        let dir = eve_test_support::scratch::scratch("eve-goals-argv-busy");
+        {
+            let mut goals = write_fixture(dir.as_path()).expect("the ledger opens");
+            goals.open_goal("ship it").expect("a goal opens");
+            // Still open: the writer holds the ledger's lock, exactly as
+            // a live session does.
+            let failure = report(dir.as_path(), View::Status, true)
+                .expect_err("a held ledger cannot be read");
+            assert_eq!(
+                failure.code, "goal-ledger-busy",
+                "a locked ledger is its own verdict: {failure:?}"
+            );
+            assert!(
+                failure.detail.contains("is in use"),
+                "the detail says the ledger is held, not corrupt: {failure:?}"
+            );
+            assert!(
+                !failure.repair.contains("eve goals quarantine"),
+                "and the next step is never the destructive repair: {failure:?}"
+            );
+        }
+        // Once the writer is gone the same read answers normally.
+        let text = read(dir.as_path(), View::Status, false).expect("the read succeeds");
+        assert!(
+            text.contains("goal-1") && text.contains("ship it"),
+            "the same read answers once the lock is released: {text}"
+        );
     }
 
     /// Inspecting a root that has never run a goal must not bring a
