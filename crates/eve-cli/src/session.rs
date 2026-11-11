@@ -21435,6 +21435,42 @@ mod tests {
         );
     }
 
+    /// The parked-prompt rule pin is gone.
+    ///
+    /// The pin was created only while the loop's rule was `Allow`, two
+    /// statements after `needs_prompt` had required that rule to be
+    /// `Ask` — so the branch could never run, the pin was always
+    /// `None`, and its take-down was always a no-op, while the comment
+    /// above the branch described a defence ("prompt theater
+    /// otherwise — `n` records nothing and the call applies") the code
+    /// could not perform.
+    ///
+    /// Removing dead code changes no behaviour, so no fixture can fail
+    /// without the removal; the contract is that the shape is gone,
+    /// and that is a property of the source. The gate below is what
+    /// keeps a future change from re-introducing a branch that
+    /// documents a defence it cannot perform.
+    #[test]
+    fn the_parked_prompt_rule_pin_is_gone() {
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/session.rs"))
+                .expect("the session module is readable");
+        // The production half of the module: the test half names the
+        // shape in this fixture, so it is not what the gate is about.
+        let production = source
+            .split_once("#[cfg(test)]\nmod tests {")
+            .map(|(head, _)| head)
+            .unwrap_or(&source);
+        assert!(
+            !production.contains("rule_pin"),
+            "the rule pin is gone from the production module"
+        );
+        assert!(
+            !production.contains("unpin_prompt_rule"),
+            "the take-down helper is gone from the production module"
+        );
+    }
+
     /// A headless turn with an approval pending **fails**; it does not
     /// wait for a keyboard that does not exist.
     ///
