@@ -491,14 +491,25 @@ pub(crate) fn render_report(reports: &[SessionReport]) -> String {
     rows.join("\n")
 }
 
+/// Escapes one TSV field.
+///
+/// The three escapes make a field separator-safe; every other character
+/// is copied through AS ITS OWN UTF-8 SELF. The walk used to be
+/// byte-wise (`push(byte as char)`), which mapped each UTF-8
+/// continuation byte onto its own Latin-1 scalar: a worker error naming
+/// a path with `é` (0xC3 0xA9) was written as `Ã©`, read back as four
+/// garbage scalars, and `eve fleet status` printed a path that was not
+/// the one the fleet failed on. Round-tripping stayed stable after that
+/// — the corruption was baked into the file — which made it look like
+/// the fleet had reported the string.
 fn escape(field: &str) -> String {
     let mut out = String::with_capacity(field.len());
-    for byte in field.bytes() {
-        match byte {
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            b'\t' => out.push_str("\\t"),
-            other => out.push(other as char),
+    for character in field.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
         }
     }
     out
@@ -506,18 +517,18 @@ fn escape(field: &str) -> String {
 
 fn unescape(field: &str) -> Result<String, String> {
     let mut out = String::with_capacity(field.len());
-    let mut bytes = field.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte != b'\\' {
-            out.push(byte as char);
+    let mut characters = field.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            out.push(character);
             continue;
         }
-        match bytes.next() {
-            Some(b'\\') => out.push('\\'),
-            Some(b'n') => out.push('\n'),
-            Some(b't') => out.push('\t'),
+        match characters.next() {
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
             Some(other) => {
-                return Err(format!("fleet status: bad escape \\{}", other as char));
+                return Err(format!("fleet status: bad escape \\{other}"));
             }
             None => return Err("fleet status: trailing backslash".to_string()),
         }
@@ -526,25 +537,27 @@ fn unescape(field: &str) -> Result<String, String> {
 }
 
 fn split_fields(line: &str) -> Result<Vec<String>, String> {
-    // Split on unescaped tabs: an escaped byte (including an escaped
-    // tab) belongs to its field, never to the separator.
+    // Split on unescaped tabs: an escaped character (including an
+    // escaped tab) belongs to its field, never to the separator. The
+    // walk is over characters, not bytes, so a multi-byte name survives
+    // the split exactly as `escape` wrote it.
     let mut fields = Vec::new();
     let mut current = String::new();
-    let mut bytes = line.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte == b'\\' {
-            let Some(next) = bytes.next() else {
+    let mut characters = line.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            let Some(next) = characters.next() else {
                 return Err("fleet status: trailing backslash".to_string());
             };
-            current.push(byte as char);
-            current.push(next as char);
+            current.push(character);
+            current.push(next);
             continue;
         }
-        if byte == b'\t' {
+        if character == '\t' {
             fields.push(std::mem::take(&mut current));
             continue;
         }
-        current.push(byte as char);
+        current.push(character);
     }
     fields.push(current);
     Ok(fields)
@@ -1115,8 +1128,12 @@ mod tests {
             calls_settled: 0,
             calls_failed: 0,
             calls_denied: 0,
-            // Tabs, newlines, and backslashes in errors must survive.
-            error: Some("open: weird\tpath\nwith\\both".to_string()),
+            // Tabs, newlines, backslashes AND multi-byte characters in
+            // errors must survive. The multi-byte half was the defect:
+            // the codec walked bytes and re-emitted each as a `char`,
+            // so `é` came back as `Ã©` and `status` printed a path the
+            // fleet never failed on.
+            error: Some("open: weird\tpath\nwith\\both é".to_string()),
         }];
         let (decoded, done) =
             decode_reports(&encode_reports(&reports, false)).expect("round trips");
