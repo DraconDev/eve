@@ -9,8 +9,8 @@
 //! refused before any socket opens.
 
 use eve_provider::{
-    CancelFlag, ChatMessage, ChatRequest, ChatRole, Chunk, FinishReason, OpenAiAdapter,
-    ProviderError, ProviderEvent, ThinkingLevel, ToolDef,
+    CancelFlag, ChatMessage, ChatRequest, Chunk, FinishReason, OpenAiAdapter, ProviderError,
+    ProviderEvent, ThinkingLevel, ToolDef,
 };
 use std::collections::BTreeMap;
 
@@ -229,9 +229,15 @@ fn retryable(error: &ProviderError) -> bool {
     }
 }
 
-/// Streams one user line without advertising tools. This compatibility
-/// wrapper preserves the original text-only API; live chat uses
-/// [`stream_turn_with_tools`] so complete tool plans can reach the loop.
+/// Streams one user line without advertising tools.
+///
+/// Test-only, like the whole text-only shape: the live path streams a
+/// turn's assembled history through [`stream_turn_with_history`],
+/// which advertises the tool defs and carries the session's own cancel
+/// latch. A production caller that reached for this wrapper (or for
+/// [`stream_turn_with_tools`]) would be starting an uncancellable turn
+/// — `stream_turn` builds a fresh [`CancelFlag`], so nothing can raise
+/// it.
 ///
 /// One event sink (not two closures) so a single `&mut` capture
 /// serves both fragments and retries without borrow fights.
@@ -258,7 +264,17 @@ pub enum TurnEvent<'a> {
 /// painted; `TurnEvent::Retry` fires before every retry so the
 /// caller can reset its line (e.g. `ChatView::restart_assistant`)
 /// and the retry repaints clean.
-#[allow(dead_code)]
+///
+/// Test-only on purpose. This wrapper builds its own [`CancelFlag`],
+/// so a turn it starts can never be cancelled — the bug
+/// [`run_turn`] documents having fixed. It was kept as `pub` behind
+/// `#[allow(dead_code)]`, which is exactly how a future production
+/// caller would have picked up an uncancellable turn: the retired
+/// fullscreen driver used to call it before the live path moved to
+/// [`stream_turn_with_history`]. The live path always passes the
+/// session's own cancel latch, so this shape exists only for the
+/// fixtures that stream a bare turn.
+#[cfg(test)]
 pub fn stream_turn(
     source: &mut dyn TurnSource,
     model: &str,
@@ -282,9 +298,14 @@ pub fn stream_turn(
 /// Stream one turn and assemble only complete, successful tool plans.
 /// Assembly state is recreated for every attempt, so a truncated or
 /// failed attempt can never leak a partial call into execution.
+///
+/// Test-only, like [`stream_turn`]: every production turn goes through
+/// [`stream_turn_with_history`], which is this body plus the assembled
+/// history and the caller's cancel latch.
 // The eight parameters are the request's parts plus the turn's
 // controls; bundling them would hide the call sites, not simplify
 // them.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn stream_turn_with_tools(
     source: &mut dyn TurnSource,
@@ -305,7 +326,7 @@ pub fn stream_turn_with_tools(
     let request = ChatRequest {
         model: model.to_string(),
         messages: vec![ChatMessage {
-            role: ChatRole::User,
+            role: eve_provider::ChatRole::User,
             content: user_text.to_string(),
             tool_call_id: None,
             tool_calls: Vec::new(),
