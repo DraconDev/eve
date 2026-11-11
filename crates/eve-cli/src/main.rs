@@ -233,7 +233,7 @@ fn main() {
                     flags_done = true;
                 } else if !flags_done && arg.starts_with("--") {
                     usage();
-                } else if !root_taken && words.is_empty() && !arg.starts_with('-') {
+                } else if !root_taken && words.is_empty() && !arg.starts_with('-') && !flags_done {
                     // The root is the first POSITIONAL, wherever the
                     // flags sit: the documented grammar is
                     // `eve exec [session-root] [--sandbox LEVEL] [--]
@@ -242,6 +242,14 @@ fn main() {
                     // `index == 0` instead meant any flag before it
                     // disqualified it, and the root was silently
                     // swallowed into the prompt.
+                    //
+                    // Crossing `--` ends the root position for good:
+                    // everything after it is the prompt by the
+                    // grammar's own `--` clause. Without the
+                    // `flags_done` guard `eve exec -- fix the bug`
+                    // took `fix` as a session root, so the model was
+                    // asked a truncated question and a stray `<cwd>/fix`
+                    // directory was minted.
                     if rest.len() > 1 {
                         root = arg.clone();
                         root_taken = true;

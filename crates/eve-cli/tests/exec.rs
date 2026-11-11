@@ -111,6 +111,42 @@ fn the_session_root_is_the_first_positional_wherever_the_flags_sit() {
     }
 }
 
+/// Crossing `--` ends the session-root position.
+///
+/// The grammar is `eve exec [session-root] [--sandbox LEVEL] [--]
+/// <prompt...>`, so everything after `--` is the prompt. The root
+/// branch tested neither `--` nor "a prompt has started", so `eve exec
+/// -- fix the bug` took `fix` as the root: the model was asked "the
+/// bug" (a truncated question) and a stray `<cwd>/fix` session root got
+/// its own journal, with nothing on stderr to say what happened.
+#[test]
+fn a_prompt_after_the_separator_is_never_the_session_root() {
+    let (dir, creds) = eve();
+    let out = run(&dir, &creds, &["--", "fix", "the", "bug"]);
+    assert!(
+        out.status.success(),
+        "the turn ran: {} ",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        stdout.contains("echo: fix the bug"),
+        "the whole prompt reaches the model: {stdout:?}"
+    );
+    assert!(
+        !dir.join("fix").exists(),
+        "no session root is minted from a prompt word: {:?}",
+        std::fs::read_dir(&dir)
+            .expect("root lists")
+            .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        dir.join(".eve-chat").is_dir(),
+        "the turn journals under the default root"
+    );
+}
+
 #[test]
 fn exec_turn_prints_reply_and_exits_zero() {
     let (dir, creds) = eve();

@@ -11769,9 +11769,7 @@ impl ChatSession {
         let resolved = eve_config::credentials::resolve(&entries, provider);
         let (api_key, base_url) = match &resolved {
             Ok(creds) => (creds.api_key.clone(), creds.base_url.clone()),
-            Err(_) if eve_provider::key_optional(provider) => {
-                (String::new(), String::new())
-            }
+            Err(_) if eve_provider::key_optional(provider) => (String::new(), String::new()),
             Err(error) => {
                 return Err(format!(
                     "{provider}: {error} — run `eve login {provider}` first"
@@ -36023,199 +36021,201 @@ mod tests {
         );
     }
 
-/// A steered message is a prompt, not a command — whatever the
-/// leading whitespace.
-///
-/// The guard compared the raw prefix while the dispatcher trims
-/// first, so " /quit" and " !echo hi" ran as a command and as a shell
-/// escape: another process that can write the session's steer inbox
-/// could end the session, or run a shell command with ambient user
-/// authority.
-#[test]
-fn a_steered_command_shaped_message_is_refused_whatever_the_whitespace() {
-    let scratch = scratch();
-    let path = scratch.as_path().join("steer.inbox");
-    let mut channel = SteerChannel {
-        path: path.clone(),
-        session: "s1".to_string(),
-        offset: 0,
-        seen: BTreeSet::new(),
-        queued: Vec::new(),
-    };
-    let shapes = ["/quit", " /quit", "  /quit", " !echo hi", "!"];
-    for (index, text) in shapes.iter().enumerate() {
-        let message = eve_core::inbox::InboxMessage {
-            token: format!("t{index}"),
+    /// A steered message is a prompt, not a command — whatever the
+    /// leading whitespace.
+    ///
+    /// The guard compared the raw prefix while the dispatcher trims
+    /// first, so " /quit" and " !echo hi" ran as a command and as a shell
+    /// escape: another process that can write the session's steer inbox
+    /// could end the session, or run a shell command with ambient user
+    /// authority.
+    #[test]
+    fn a_steered_command_shaped_message_is_refused_whatever_the_whitespace() {
+        let scratch = scratch();
+        let path = scratch.as_path().join("steer.inbox");
+        let mut channel = SteerChannel {
+            path: path.clone(),
             session: "s1".to_string(),
-            text: (*text).to_string(),
+            offset: 0,
+            seen: BTreeSet::new(),
+            queued: Vec::new(),
         };
-        eve_core::inbox::append(&path, &message).expect("the steer message is written");
-    }
-    let poll = channel.poll();
-    assert_eq!(
-        poll.refused.len(),
-        shapes.len(),
-        "every command-shaped steered message is refused: {:?}",
-        poll.refused
-    );
-    assert!(
-        poll.taken.is_empty(),
-        "no command-shaped steered message is carried into a turn: {:?}",
-        poll.taken
-    );
-}
-
-/// Read-only refuses a mutating or executing loadout tool by SHAPE.
-///
-/// The refusal used to name three tools, so every other mutating tool
-/// a loadout or plugin contributed (`git/commit`, `skill/run`) ran
-/// under read-only. The sandbox promise follows the classifier the
-/// approval gate already uses, so the two agree on what a name does.
-#[test]
-fn read_only_refuses_a_mutating_loadout_tool_by_shape() {
-    let sandbox = Sandbox {
-        level: SandboxLevel::ReadOnly,
-        root: std::path::PathBuf::from("/tmp"),
-    };
-    for name in ["fs/edit", "fs/write", "bash/run", "git/commit", "skill/run"] {
+        let shapes = ["/quit", " /quit", "  /quit", " !echo hi", "!"];
+        for (index, text) in shapes.iter().enumerate() {
+            let message = eve_core::inbox::InboxMessage {
+                token: format!("t{index}"),
+                session: "s1".to_string(),
+                text: (*text).to_string(),
+            };
+            eve_core::inbox::append(&path, &message).expect("the steer message is written");
+        }
+        let poll = channel.poll();
+        assert_eq!(
+            poll.refused.len(),
+            shapes.len(),
+            "every command-shaped steered message is refused: {:?}",
+            poll.refused
+        );
         assert!(
-            sandbox.check_loadout_tool(name).is_err(),
-            "read-only refuses the mutating tool {name}"
+            poll.taken.is_empty(),
+            "no command-shaped steered message is carried into a turn: {:?}",
+            poll.taken
         );
     }
-    for name in ["fs/read", "fs/list", "git/status"] {
+
+    /// Read-only refuses a mutating or executing loadout tool by SHAPE.
+    ///
+    /// The refusal used to name three tools, so every other mutating tool
+    /// a loadout or plugin contributed (`git/commit`, `skill/run`) ran
+    /// under read-only. The sandbox promise follows the classifier the
+    /// approval gate already uses, so the two agree on what a name does.
+    #[test]
+    fn read_only_refuses_a_mutating_loadout_tool_by_shape() {
+        let sandbox = Sandbox {
+            level: SandboxLevel::ReadOnly,
+            root: std::path::PathBuf::from("/tmp"),
+        };
+        for name in ["fs/edit", "fs/write", "bash/run", "git/commit", "skill/run"] {
+            assert!(
+                sandbox.check_loadout_tool(name).is_err(),
+                "read-only refuses the mutating tool {name}"
+            );
+        }
+        for name in ["fs/read", "fs/list", "git/status"] {
+            assert!(
+                sandbox.check_loadout_tool(name).is_ok(),
+                "read-only allows the read-only tool {name}"
+            );
+        }
+        // The same names dispatch under the other levels: the refusal is
+        // the read-only level's, not a global ban.
+        let workspace = Sandbox {
+            level: SandboxLevel::Workspace,
+            root: std::path::PathBuf::from("/tmp"),
+        };
         assert!(
-            sandbox.check_loadout_tool(name).is_ok(),
-            "read-only allows the read-only tool {name}"
+            workspace.check_loadout_tool("git/commit").is_ok(),
+            "workspace dispatches the mutating tool"
         );
     }
-    // The same names dispatch under the other levels: the refusal is
-    // the read-only level's, not a global ban.
-    let workspace = Sandbox {
-        level: SandboxLevel::Workspace,
-        root: std::path::PathBuf::from("/tmp"),
-    };
-    assert!(
-        workspace.check_loadout_tool("git/commit").is_ok(),
-        "workspace dispatches the mutating tool"
-    );
-}
 
-/// A failure names the provider the routing landed on.
-///
-/// A virtual selection is a routing marker; the operator is told to
-/// fix the provider that actually failed, not to log in to a provider
-/// named "virtual".
-#[test]
-fn a_virtual_failure_names_the_routed_provider() {
-    let routed = ("ra".to_string(), "ma".to_string());
-    assert_eq!(
-        failure_provider_name("virtual", Some(&routed)),
-        "ra",
-        "a routed failure names the physical provider"
-    );
-    assert_eq!(
-        failure_provider_name("openai", Some(&routed)),
-        "openai",
-        "a direct selection names itself"
-    );
-    assert_eq!(
-        failure_provider_name("virtual", None),
-        "virtual",
-        "a virtual selection that never landed names itself"
-    );
-}
+    /// A failure names the provider the routing landed on.
+    ///
+    /// A virtual selection is a routing marker; the operator is told to
+    /// fix the provider that actually failed, not to log in to a provider
+    /// named "virtual".
+    #[test]
+    fn a_virtual_failure_names_the_routed_provider() {
+        let routed = ("ra".to_string(), "ma".to_string());
+        assert_eq!(
+            failure_provider_name("virtual", Some(&routed)),
+            "ra",
+            "a routed failure names the physical provider"
+        );
+        assert_eq!(
+            failure_provider_name("openai", Some(&routed)),
+            "openai",
+            "a direct selection names itself"
+        );
+        assert_eq!(
+            failure_provider_name("virtual", None),
+            "virtual",
+            "a virtual selection that never landed names itself"
+        );
+    }
 
-/// A leftover temp file does not fail the cache write, and is not
-/// deleted by it.
-///
-/// The cache write used to name one temp file for every writer: a
-/// second writer's exclusive create failed, and the error arm then
-/// removed the temp file the FIRST writer was still filling — the
-/// first writer's rename failed too, so both refreshes reported
-/// failure for a fetch that had succeeded. A leftover file from an
-/// earlier run must not fail the write either, and a write must never
-/// delete a file it does not own.
-#[test]
-fn a_leftover_temp_file_does_not_fail_the_cache_write() {
-    let _guard = ENV_SERIAL.lock().expect("the env lock is not poisoned");
-    let scratch = scratch();
-    let credentials = scratch.as_path().join("credentials.env");
-    std::fs::write(&credentials, "").expect("the credentials file is writable");
-    std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &credentials);
-    let leftover = scratch.as_path().join("catalog-openai.json.tmp");
-    std::fs::write(&leftover, b"half-written").expect("the leftover file is writable");
+    /// A leftover temp file does not fail the cache write, and is not
+    /// deleted by it.
+    ///
+    /// The cache write used to name one temp file for every writer: a
+    /// second writer's exclusive create failed, and the error arm then
+    /// removed the temp file the FIRST writer was still filling — the
+    /// first writer's rename failed too, so both refreshes reported
+    /// failure for a fetch that had succeeded. A leftover file from an
+    /// earlier run must not fail the write either, and a write must never
+    /// delete a file it does not own.
+    #[test]
+    fn a_leftover_temp_file_does_not_fail_the_cache_write() {
+        let _guard = ENV_SERIAL.lock().expect("the env lock is not poisoned");
+        let scratch = scratch();
+        let credentials = scratch.as_path().join("credentials.env");
+        std::fs::write(&credentials, "").expect("the credentials file is writable");
+        std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &credentials);
+        let leftover = scratch.as_path().join("catalog-openai.json.tmp");
+        std::fs::write(&leftover, b"half-written").expect("the leftover file is writable");
 
-    write_model_cache("openai", &["m1".to_string()]).expect("the cache write succeeds");
-    assert!(
-        leftover.exists(),
-        "the write leaves a file it does not own alone"
-    );
-    let cached = std::fs::read_to_string(scratch.as_path().join("catalog-openai.json"))
-        .expect("the cache file is readable");
-    assert!(
-        cached.contains("m1"),
-        "the cache holds the written ids: {cached:?}"
-    );
-}
+        write_model_cache("openai", &["m1".to_string()]).expect("the cache write succeeds");
+        assert!(
+            leftover.exists(),
+            "the write leaves a file it does not own alone"
+        );
+        let cached = std::fs::read_to_string(scratch.as_path().join("catalog-openai.json"))
+            .expect("the cache file is readable");
+        assert!(
+            cached.contains("m1"),
+            "the cache holds the written ids: {cached:?}"
+        );
+    }
 
-/// The same for the remembered-model write: a leftover temp file must
-/// not swallow the operator's saved default.
-#[test]
-fn a_leftover_temp_file_does_not_fail_the_remembered_model_write() {
-    let _guard = ENV_SERIAL.lock().expect("the env lock is not poisoned");
-    let scratch = scratch();
-    let credentials = scratch.as_path().join("credentials.env");
-    std::fs::write(&credentials, "").expect("the credentials file is writable");
-    std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &credentials);
-    let project = scratch.as_path().join("project");
-    std::fs::create_dir_all(&project).expect("the project dir is creatable");
-    let leftover = scratch.as_path().join("last-model--leftover.json.tmp");
-    std::fs::write(&leftover, b"half-written").expect("the leftover file is writable");
+    /// The same for the remembered-model write: a leftover temp file must
+    /// not swallow the operator's saved default.
+    #[test]
+    fn a_leftover_temp_file_does_not_fail_the_remembered_model_write() {
+        let _guard = ENV_SERIAL.lock().expect("the env lock is not poisoned");
+        let scratch = scratch();
+        let credentials = scratch.as_path().join("credentials.env");
+        std::fs::write(&credentials, "").expect("the credentials file is writable");
+        std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &credentials);
+        let project = scratch.as_path().join("project");
+        std::fs::create_dir_all(&project).expect("the project dir is creatable");
+        let leftover = scratch.as_path().join("last-model--leftover.json.tmp");
+        std::fs::write(&leftover, b"half-written").expect("the leftover file is writable");
 
-    remember_model(&project, "openai", "gpt-x");
-    let remembered = scratch.as_path().join(format!("last-model--{}.json", project_tag(&project)));
-    assert!(
-        remembered.exists(),
-        "the remembered model is written despite the leftover"
-    );
-    assert!(
-        leftover.exists(),
-        "the write leaves a file it does not own alone"
-    );
-}
+        remember_model(&project, "openai", "gpt-x");
+        let remembered = scratch
+            .as_path()
+            .join(format!("last-model--{}.json", project_tag(&project)));
+        assert!(
+            remembered.exists(),
+            "the remembered model is written despite the leftover"
+        );
+        assert!(
+            leftover.exists(),
+            "the write leaves a file it does not own alone"
+        );
+    }
 
-/// The sandbox startup marker lives in a private directory.
-///
-/// The marker used to be a predictable file in the world-writable temp
-/// dir, written with a truncating redirect: another local user could
-/// plant a symlink there and the write would go through it as this
-/// user, and the host would read the planted file as "the sandbox
-/// started". The directory is this process's own (0700) and a second
-/// attempt never reuses it.
-#[test]
-fn the_sandbox_marker_directory_is_private_and_unique() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let first = create_sandbox_marker_dir(9_999).expect("the marker dir is creatable");
-    let mode = std::fs::metadata(&first)
-        .expect("the marker dir is readable")
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o700, "the marker dir is owner-only: {mode:o}");
-    let second = create_sandbox_marker_dir(9_999).expect("the marker dir is creatable");
-    assert_ne!(
-        first, second,
-        "a second attempt never reuses the first directory"
-    );
-    assert!(
-        std::fs::read_dir(&first)
+    /// The sandbox startup marker lives in a private directory.
+    ///
+    /// The marker used to be a predictable file in the world-writable temp
+    /// dir, written with a truncating redirect: another local user could
+    /// plant a symlink there and the write would go through it as this
+    /// user, and the host would read the planted file as "the sandbox
+    /// started". The directory is this process's own (0700) and a second
+    /// attempt never reuses it.
+    #[test]
+    fn the_sandbox_marker_directory_is_private_and_unique() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let first = create_sandbox_marker_dir(9_999).expect("the marker dir is creatable");
+        let mode = std::fs::metadata(&first)
             .expect("the marker dir is readable")
-            .next()
-            .is_none(),
-        "the marker dir starts empty"
-    );
-    let _ = std::fs::remove_dir_all(&first);
-    let _ = std::fs::remove_dir_all(&second);
-}
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "the marker dir is owner-only: {mode:o}");
+        let second = create_sandbox_marker_dir(9_999).expect("the marker dir is creatable");
+        assert_ne!(
+            first, second,
+            "a second attempt never reuses the first directory"
+        );
+        assert!(
+            std::fs::read_dir(&first)
+                .expect("the marker dir is readable")
+                .next()
+                .is_none(),
+            "the marker dir starts empty"
+        );
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
 }
