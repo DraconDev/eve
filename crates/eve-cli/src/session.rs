@@ -12379,6 +12379,31 @@ impl ChatSession {
                 .push_system("/model needs a live provider (`eve login` first)");
             return;
         };
+        // Only a provider startup discovery can actually offer back can
+        // be saved as a default. `select_live_provider` matches the
+        // remembered pair against the `ready` list, and `discover_live`
+        // fills that list with HTTP endpoint providers alone — a
+        // virtual selection is a routing marker whose landing is
+        // resolved per turn, and a contributed plugin provider has no
+        // credential to discover. Saving either wrote a file startup
+        // skips, so the confirmation ("new sessions offer it first")
+        // promised something the code never delivered.
+        if live.name == "virtual" || matches!(live.source, LiveSource::Virtual) {
+            self.view.show_error(
+                "/model save: a virtual selection cannot be a startup default \
+                 (startup discovery resolves providers, not routes) — \
+                 save the physical pair instead",
+            );
+            return;
+        }
+        if matches!(live.source, LiveSource::Plugin(_)) {
+            self.view.show_error(
+                "/model save: a contributed provider cannot be a startup default \
+                 (it has no credential startup discovery can find) — \
+                 save an endpoint provider instead",
+            );
+            return;
+        }
         remember_model(&self.root, &live.name, &live.model);
         self.view.push_system(&format!(
             "project default saved: {}/{} (new sessions offer it first)",
@@ -35472,6 +35497,86 @@ mod tests {
                 "round {round} text replays: {replayed:?}"
             );
         }
+    }
+
+    /// `/model save` refuses a pair startup discovery cannot offer back.
+    ///
+    /// The confirmation used to be unconditional ("new sessions offer
+    /// it first") for every live pair, but `select_live_provider` only
+    /// applies a remembered pair whose provider appears in `ready`, and
+    /// `discover_live` fills `ready` with HTTP endpoint providers alone.
+    /// A saved `virtual/<name>` or a contributed plugin provider was
+    /// therefore written to disk and silently ignored at the next
+    /// startup, where the catalogue's first model ran instead.
+    ///
+    /// The recorded decision on the sibling question (should a saved
+    /// default win over a catalogue that does not list its model id)
+    /// was "the operator's choice wins unconditionally". That answer is
+    /// about a STALE CATALOGUE, which is this repository's own catalogue
+    /// read; it is not about a provider the discovery walk never
+    /// produces, which no catalogue can rescue.
+    #[test]
+    fn model_save_refuses_a_pair_discovery_cannot_offer_back() {
+        let _guard = ENV_SERIAL.lock().expect("the env lock is not poisoned");
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("credentials.env"), "").expect("credentials write");
+        let virtual_pair = LiveProvider {
+            name: "virtual".to_string(),
+            model: "fast".to_string(),
+            source: LiveSource::Virtual,
+        };
+        let mut chat = session(&dir, Some(virtual_pair));
+        let mut draw = |_: &ChatView| {};
+        chat.run_slash("/model save", &mut draw);
+        assert!(
+            banner_text(&chat).contains("a virtual selection cannot be a startup default"),
+            "the refusal names why: {:?}",
+            banner_text(&chat)
+        );
+        assert!(
+            !last_model_path(&dir).exists(),
+            "and nothing was written for startup to skip: {}",
+            last_model_path(&dir).display()
+        );
+        // The same shape for a contributed provider: it has no
+        // credential the discovery walk can find.
+        let supervisor = eve_supervise::Supervisor::new(eve_supervise::SuperviseConfig {
+            handshake_deadline: std::time::Duration::from_secs(5),
+            shutdown_grace: std::time::Duration::from_millis(200),
+            stderr_cap_bytes: 4096,
+            max_restarts: 0,
+            restart_base: std::time::Duration::from_millis(10),
+            restart_max: std::time::Duration::from_millis(50),
+        });
+        let plugin = eve_core::ids::PluginId::new("fixture-provider").expect("a valid plugin id");
+        let contributed = LiveProvider {
+            name: "fixture_provider".to_string(),
+            model: "fixture-model".to_string(),
+            source: LiveSource::Plugin(crate::plugin_provider::PluginProvider::new(
+                std::sync::Arc::new(std::sync::Mutex::new(supervisor)),
+                plugin,
+                "fixture_provider".to_string(),
+            )),
+        };
+        // A second root: the first session still holds its kernel lock,
+        // and the lock is per root, not per provider.
+        let other = scratch();
+        let mut second = session(&other, Some(contributed));
+        second.run_slash("/model save", &mut draw);
+        assert!(
+            banner_text(&second).contains("a contributed provider cannot be a startup default"),
+            "the refusal names why: {:?}",
+            banner_text(&second)
+        );
+        assert!(
+            !last_model_path(&other).exists(),
+            "and nothing was written for startup to skip"
+        );
     }
 
     /// The bound ends the chain before it takes any queued message.
