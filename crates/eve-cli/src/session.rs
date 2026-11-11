@@ -2260,8 +2260,21 @@ fn sweep_session_scratch(root: &std::path::Path) -> Vec<String> {
     }
     #[cfg(target_os = "linux")]
     {
+        // The sweep covers every directory a scratch tree can be left
+        // in, and the journals are named by `JOURNAL_DIRS` so a journal
+        // added later is swept without a second edit here: the restore
+        // staging tree is created inside whichever journal dir
+        // `rewrite_journal` was handed, and the goal ledger's own quota
+        // scan roots at `<root>/goals`, so a staged copy left there is
+        // charged as journal bytes a second time against the goal
+        // budget.
+        let mut dirs: Vec<std::path::PathBuf> = JOURNAL_DIRS
+            .iter()
+            .map(|dir| root.join(dir))
+            .collect();
+        dirs.push(root.join("checkpoints"));
         let mut removed = Vec::new();
-        for dir in [root.join("segments"), root.join("checkpoints")] {
+        for dir in dirs {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
@@ -36915,6 +36928,15 @@ mod tests {
         let bytes = std::fs::read(&segment).expect("the live segment is readable");
         std::fs::write(staging.join("seg-000001.evej"), &bytes)
             .expect("the staged copy is written");
+        // The goal journal's staging tree, left by the same killed
+        // process: `restore_journals` stages inside every journal dir
+        // it restores, and the goal ledger runs its own quota scan
+        // rooted at `<root>/goals`, so this copy is charged twice just
+        // as the turn journal's is.
+        let goals_staging = root.join("goals").join(format!("staging~{dead}~"));
+        std::fs::create_dir_all(&goals_staging).expect("the goal staging tree is creatable");
+        std::fs::write(goals_staging.join("seg-000001.evej"), &bytes)
+            .expect("the staged goal copy is written");
         // The checkpoint store's own staging tree, left by the same
         // killed process.
         let checkpoint_staging = root.join("checkpoints").join(format!("staging~cp~{dead}"));
@@ -36922,8 +36944,8 @@ mod tests {
             .expect("the checkpoint staging tree is creatable");
         assert_eq!(
             charged() - once,
-            eve_core::quota::accounted_len(bytes.len() as u64),
-            "the staged copy of the journal is charged a second time"
+            2 * eve_core::quota::accounted_len(bytes.len() as u64),
+            "each staged copy of the journal is charged a second time"
         );
         drop(chat);
         // The next open sweeps the leftovers.
@@ -36932,6 +36954,11 @@ mod tests {
             !staging.exists(),
             "the leftover restore staging tree is swept: {}",
             staging.display()
+        );
+        assert!(
+            !goals_staging.exists(),
+            "the leftover goal staging tree is swept: {}",
+            goals_staging.display()
         );
         assert!(
             !checkpoint_staging.exists(),
