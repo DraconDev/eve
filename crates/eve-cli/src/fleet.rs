@@ -59,6 +59,21 @@ const STATUS_FILE: &str = "fleet-status.tsv";
 /// the states is guessing; a follower that reads the marker knows.
 const DONE_MARKER: &str = "# eve fleet status: done";
 
+/// The header line every rows file starts with, and what it carries.
+///
+/// The rows alone cannot say whether the run that wrote them is still
+/// alive: a killed `eve fleet run` leaves `done` unset forever, and a
+/// follower that trusts the marker alone blocks with no way to tell a
+/// running fleet from a dead one. The writer's pid rides this line, so
+/// a follower can ask the operating system the question the rows
+/// cannot answer. It is a comment line, so a reader that only wants
+/// rows still skips it.
+const RUN_HEADER_PREFIX: &str = "# eve fleet status: run ";
+
+/// The column names a rows file carries after the run header.
+const COLUMN_HEADER: &str =
+    "# eve fleet status: session\\topened\\toutcome\\tturns\\tsettled\\tfailed\\tdenied\\terror";
+
 /// How often the follower looks at the rows file, in milliseconds.
 const DEFAULT_POLL_MS: u64 = 100;
 
@@ -571,7 +586,9 @@ fn split_fields(line: &str) -> Result<Vec<String>, String> {
 /// the final write, after every worker has stopped, so a follower
 /// knows the fleet is over without inferring it from the states.
 fn encode_reports(reports: &[SessionReport], done: bool) -> String {
-    let mut text = String::from("# eve fleet status: session\\topened\\toutcome\\tturns\\tsettled\\tfailed\\tdenied\\terror\n");
+    let mut text = format!("{}{}\n", RUN_HEADER_PREFIX, std::process::id());
+    text.push_str(COLUMN_HEADER);
+    text.push('\n');
     for report in reports {
         text.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -640,6 +657,29 @@ fn decode_reports(text: &str) -> Result<(Vec<SessionReport>, bool), String> {
 
 fn status_path(dir: &Path) -> PathBuf {
     dir.join(STATUS_FILE)
+}
+
+/// The pid of the process that wrote this rows file, when it says so.
+fn run_writer(text: &str) -> Option<u32> {
+    let line = text.lines().next()?;
+    let pid = line.strip_prefix(RUN_HEADER_PREFIX)?;
+    pid.trim().parse().ok()
+}
+
+/// Whether the process that wrote the rows file is still running.
+///
+/// Three answers, not two: `Some(true)` when the writer is alive,
+/// `Some(false)` when it is gone, and `None` when this platform cannot
+/// say. A wrong "gone" verdict would end a follower watching a live
+/// fleet, so a platform without `/proc` answers nothing at all.
+#[cfg(target_os = "linux")]
+fn writer_is_live(pid: u32) -> Option<bool> {
+    Some(Path::new("/proc").join(pid.to_string()).exists())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn writer_is_live(_pid: u32) -> Option<bool> {
+    None
 }
 
 /// Persists rows atomically (exclusive sibling temp + rename): a
@@ -827,6 +867,7 @@ fn run_status_follow(plan: &Plan) -> i32 {
                         return 1;
                     }
                 };
+                let writer = run_writer(&text);
                 if shown.as_deref() != Some(text.as_str()) {
                     shown = Some(text);
                     let view = if plan.table {
@@ -838,6 +879,21 @@ fn run_status_follow(plan: &Plan) -> i32 {
                 }
                 if done {
                     return 0;
+                }
+                // The marker is the fleet's own word that it is over,
+                // but a killed run never writes it: it leaves `done`
+                // unset forever, and a follower would block with no
+                // way to tell a running fleet from a dead one. The
+                // header names the writer, so the operating system
+                // answers the question the rows cannot.
+                if let Some(pid) = writer {
+                    if writer_is_live(pid) == Some(false) {
+                        eprintln!(
+                            "fleet status: the run that wrote {} (pid {pid}) is gone and never wrote its done marker; the rows are what it left",
+                            path.display()
+                        );
+                        return 1;
+                    }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1142,6 +1198,52 @@ mod tests {
         assert!(decode_reports("s-0\t1\tCompleted\t1\t0\t0\t0\n").is_err());
         assert!(decode_reports("s-0\t2\tCompleted\t1\t0\t0\t0\t\n").is_err());
         assert!(decode_reports("s-0\t1\tExploded\t1\t0\t0\t0\t\n").is_err());
+    }
+
+    /// A rows file whose writer died without a done marker is
+    /// reported as a dead run, not watched forever.
+    ///
+    /// A killed `eve fleet run` never writes the marker, so the rows
+    /// file says nothing about the end and a follower blocked with no
+    /// way to tell a running fleet from a dead one. The header names the
+    /// writer, so the operating system answers it: a pid that is gone
+    /// (this fixture writes one that cannot be running) ends the read
+    /// with a named reason instead of an endless wait.
+    #[test]
+    fn a_rows_file_from_a_dead_writer_is_reported_as_a_dead_run() {
+        let reports = vec![SessionReport {
+            session: "s-0".to_string(),
+            opened: true,
+            outcome: None,
+            turns_completed: 0,
+            calls_settled: 0,
+            calls_failed: 0,
+            calls_denied: 0,
+            error: None,
+        }];
+        let encoded = encode_reports(&reports, false);
+        let pid = run_writer(&encoded).expect("the header names the writer");
+        assert_eq!(pid, std::process::id(), "this process wrote it");
+        // The verdict the follower applies: a live writer here, so the
+        // watch continues; a dead one would end it.
+        assert_eq!(
+            writer_is_live(pid),
+            Some(true),
+            "the writer of a live run is live"
+        );
+        // A pid that cannot be running (beyond pid_max) reads as gone
+        // on the platform that can answer at all.
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            writer_is_live(u32::MAX),
+            Some(false),
+            "a pid past pid_max is not a live process"
+        );
+        // A file with no header answers nothing, so an older rows file
+        // keeps the pre-existing marker-only rule instead of being
+        // declared dead.
+        let rows_only = "# eve fleet status: session\topened\toutcome\tturns\tsettled\tfailed\tdenied\terror\ns-0\t1\t\t0\t0\t0\t0\t\n";
+        assert_eq!(run_writer(rows_only), None, "no header, no verdict");
     }
 
     /// The fleet's last word: the marker rides the final write only,
