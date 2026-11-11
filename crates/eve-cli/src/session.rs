@@ -4755,6 +4755,16 @@ impl ChatSession {
         hard_deny_tools: BTreeSet<String>,
         policy_notice: Option<String>,
     ) -> Result<Self, String> {
+        // A hard kill leaves the CLI's own scratch trees behind, and the
+        // quota walk charges the staged copy of the journal as journal
+        // bytes a second time. The sweep has to run BEFORE anything scans
+        // the root: the turn journal's ledger is scanned by the loop open
+        // and the goal ledger's by `open_goal_ledger`, and a leftover
+        // inside either directory makes that scan refuse the session
+        // (`storage_quota_exceeded`) even though the disk has room — the
+        // first reopen after a kill then failed and only the second one
+        // worked, because the sweep had run in the failing open.
+        let scratch_notices = sweep_session_scratch(root);
         let calls: Rc<RefCell<Vec<CallSummary>>> = Rc::new(RefCell::new(Vec::new()));
         let call_rows: Rc<RefCell<std::collections::HashMap<String, usize>>> =
             Rc::new(RefCell::new(std::collections::HashMap::new()));
@@ -4883,11 +4893,6 @@ impl ChatSession {
         let recovery_notice = agent_loop.recovery_notice();
         let goals = Some(open_goal_ledger(root)?);
         let (checkpoints, checkpoint_notices) = load_checkpoints(root);
-        // A hard kill leaves the CLI's own scratch trees behind, and the
-        // quota walk charges the staged copy of the journal as journal
-        // bytes a second time. They are swept here, where the session
-        // lock says no other session owns this root.
-        let scratch_notices = sweep_session_scratch(root);
         let commands = CommandRegistry::builtins()
             .map_err(|error| format!("command registry unavailable: {error}"))?;
         let palette_commands: Vec<PaletteCommand> = commands
@@ -36967,6 +36972,56 @@ mod tests {
             charged(),
             once,
             "the journal is charged once the leftover is gone"
+        );
+    }
+
+    /// A leftover that exceeds a budget does not refuse the first
+    /// reopen.
+    ///
+    /// The sweep used to run after the loop open and after
+    /// `open_goal_ledger`, and those scans are what charge a leftover
+    /// against a budget. A killed session's staged copy of the journal
+    /// inside `goals/` is charged against the goal ledger's own 8 MiB,
+    /// so the first reopen after the kill refused the session with
+    /// `storage_quota_exceeded` even though the disk had room, and only
+    /// the second reopen worked — the failing open had already swept
+    /// the tree on its way out. A sweep at the top of the open removes
+    /// the tree before any scan sees it, so the first reopen works.
+    #[test]
+    fn a_scratch_leftover_does_not_refuse_the_first_reopen() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        type_line(&mut chat, "first turn");
+        let root = chat.root.clone();
+        drop(chat);
+        // Over the goal ledger's 8 MiB budget, left by a pid that is
+        // gone, inside the directory that budget is measured against.
+        let dead = 2_000_000_000u64;
+        let leftover = root.join("goals").join(format!("staging~{dead}~"));
+        std::fs::create_dir_all(&leftover).expect("the goal staging tree is creatable");
+        let filler = vec![0u8; 9 << 20];
+        std::fs::write(leftover.join("seg-000001.evej"), &filler)
+            .expect("the oversize staged copy is written");
+        // The open itself still succeeds with the sweep misplaced: the
+        // goal ledger only SANSCANS at open and refuses on the next
+        // admission, so the defect surfaces on the first goal write in
+        // the reopened session. `/goal open` is that write: with the
+        // sweep below the goal ledger's scan the session answers
+        // `goal journal: storage_quota_exceeded: requested 4096 with 0
+        // available` and no goal is opened.
+        let mut reopened = session(&dir, None);
+        type_line(&mut reopened, "/goal open sweep regression");
+        let opened = reopened
+            .view
+            .lines()
+            .iter()
+            .any(|line| line.text.contains("goal goal-1 opened: sweep regression"));
+        assert!(opened, "the first reopen opens a goal despite the leftover");
+        assert!(
+            !leftover.exists(),
+            "the first reopen sweeps the oversize leftover: {}",
+            leftover.display()
         );
     }
 
