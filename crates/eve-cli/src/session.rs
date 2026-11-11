@@ -1849,22 +1849,41 @@ fn restore_journals(root: &std::path::Path, files: &[(String, Vec<u8>)]) -> Resu
 }
 
 fn rewrite_journal(dir: &std::path::Path, files: &[(String, &[u8])]) -> Result<(), String> {
-    let current: Vec<String> = std::fs::read_dir(dir)
-        .map_err(|error| format!("restore read failed: {error}"))?
-        .filter_map(|entry| {
-            entry.ok().and_then(|entry| {
-                let path = entry.path();
-                if path.is_dir() {
-                    return None;
-                }
-                let name = path.file_name()?.to_str()?.to_string();
-                if name.ends_with(".lock") {
-                    return None;
-                }
-                Some(name)
+    // A journal directory the snapshot names but the session no longer
+    // has is an EMPTY journal, not a failed restore. `restore_journals`
+    // groups the snapshot by journal and visits the groups in name
+    // order ("goals" before "segments"), and the goal ledger's own
+    // supported repair — `eve goals quarantine` — renames `<root>/goals`
+    // away. Reading the missing directory as a hard error aborted the
+    // whole restore before the segment group was applied, so a
+    // snapshot whose turn journal was perfectly good rolled nothing
+    // back.
+    let current: Vec<String> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| {
+                entry.ok().and_then(|entry| {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        return None;
+                    }
+                    let name = path.file_name()?.to_str()?.to_string();
+                    if name.ends_with(".lock") {
+                        return None;
+                    }
+                    Some(name)
+                })
             })
-        })
-        .collect();
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // The snapshot names this journal, so restoring it is what
+            // the operator asked for: create the directory and treat the
+            // absent files as an empty journal.
+            std::fs::create_dir_all(dir)
+                .map_err(|error| format!("restore create failed: {error}"))?;
+            Vec::new()
+        }
+        Err(error) => return Err(format!("restore read failed: {error}")),
+    };
     // Restore is durable from the caller's perspective: a crash at any
     // point must leave the live journal either in the old state or the
     // new state, never a torn mix. The previous implementation removed
@@ -18072,6 +18091,52 @@ mod tests {
         type_line(&mut reopened, "/restore durable");
         let restored = snapshot_journals(&dir).expect("restore reads");
         assert_eq!(restored, frozen, "reopened restore is byte-identical");
+    }
+
+    /// A restore whose goal journal is gone still restores the turns.
+    ///
+    /// `restore_journals` visits the snapshot's groups in name order, so
+    /// `goals` is rewritten before `segments`, and `rewrite_journal`
+    /// treated a missing directory as a hard error. The supported goal
+    /// repair — `eve goals quarantine` — renames `<root>/goals` away, so
+    /// a checkpoint taken before that repair could not be restored at
+    /// all: the goal group aborted the whole call before the segment
+    /// group was applied, and the turn bytes never rolled back either.
+    ///
+    /// Driven through `restore_journals` directly, with the goal
+    /// directory removed between taking the snapshot and restoring it:
+    /// `/restore` reopens the session first, and reopening recreates the
+    /// ledger, so the session path cannot stage the state under test.
+    #[test]
+    fn a_restore_without_its_goal_journal_still_restores_the_turns() {
+        let dir = scratch();
+        let frozen = {
+            let mut first = session(&dir, None);
+            type_line(&mut first, "first turn");
+            type_line(&mut first, "/checkpoint durable");
+            snapshot_journals(&dir).expect("snapshot reads")
+        };
+        assert!(
+            frozen.iter().any(|(key, _)| journal_of(key) == "goals"),
+            "the snapshot covers both journals: {:?}",
+            frozen.iter().map(|(key, _)| key).collect::<Vec<_>>()
+        );
+        // The quarantined repair: the ledger directory is gone.
+        std::fs::remove_dir_all(dir.join("goals")).expect("the ledger is removed");
+        restore_journals(&dir, &frozen).expect("a missing goal journal is an empty one");
+        let restored = snapshot_journals(&dir).expect("restore reads");
+        let segments_of = |files: &[(String, Vec<u8>)]| {
+            files
+                .iter()
+                .filter(|(key, _)| journal_of(key) == "segments")
+                .map(|(key, bytes)| (key.clone(), bytes.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            segments_of(&restored),
+            segments_of(&frozen),
+            "the turn journal is restored even though its goal sibling was gone"
+        );
     }
 
     /// A checkpoint never captures live lock state, and a restore never
