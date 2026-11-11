@@ -8804,6 +8804,30 @@ impl ChatSession {
             if !self.pending_model_calls.is_empty() || self.pending_tool.is_some() {
                 return;
             }
+            // The bound is checked BEFORE any message is taken into the
+            // chain. `steer_running_turn` consumes the operator's queue
+            // and the supervisor's steered messages, journals their
+            // receipts and pushes them onto `chain.history` — and the
+            // bound path immediately below drops that history. Taking
+            // them first meant the message was never run, never seen by
+            // the model, and (for a supervisor's message) receipted in
+            // the journal as delivered: the steer contract says the
+            // journal is the proof of delivery, so the receipt was a
+            // lie. Left queued, the settle that follows the chain runs
+            // them as a turn of their own.
+            {
+                let rounds = self.followup.as_ref().map(|chain| chain.rounds);
+                let Some(rounds) = rounds else {
+                    return;
+                };
+                if rounds >= MAX_FOLLOWUP_ROUNDS {
+                    self.view.show_error(&format!(
+                        "follow-up bound reached ({MAX_FOLLOWUP_ROUNDS} rounds); partial history journaled"
+                    ));
+                    self.end_chain();
+                    return;
+                }
+            }
             // The operator's messages, written while the turn ran,
             // belong to the running turn: the chain's next request
             // carries them, so the model sees them mid-turn.
@@ -8819,6 +8843,9 @@ impl ChatSession {
             let provider = chain.provider.clone();
             let via = chain.via.clone();
             if rounds >= MAX_FOLLOWUP_ROUNDS {
+                // Unreachable in one pass: the bound is checked above
+                // before any message is taken. A chain cannot gain a
+                // round between those two reads.
                 self.view.show_error(&format!(
                     "follow-up bound reached ({MAX_FOLLOWUP_ROUNDS} rounds); partial history journaled"
                 ));
@@ -35445,6 +35472,67 @@ mod tests {
                 "round {round} text replays: {replayed:?}"
             );
         }
+    }
+
+    /// The bound ends the chain before it takes any queued message.
+    ///
+    /// `maybe_follow_up_with_pump` took the operator's queue and the
+    /// supervisor's steered messages into `chain.history` and journaled
+    /// their receipts, then checked the round bound — whose path drops
+    /// that history. The message was therefore never run, never seen by
+    /// the model, and (for a supervisor's message) receipted in the
+    /// journal as delivered, which is exactly what the steer contract
+    /// says the journal is proof of. The bound is now checked first,
+    /// so the message stays queued for the turn `settle_turn` runs
+    /// after the chain ends.
+    #[test]
+    fn the_followup_bound_does_not_swallow_a_queued_message() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.followup = Some(FollowupChain {
+            rounds: MAX_FOLLOWUP_ROUNDS,
+            history: vec![eve_provider::ChatMessage {
+                role: eve_provider::ChatRole::User,
+                content: "go".to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                images: Vec::new(),
+            }],
+            provider: "mock".to_string(),
+            model: "m1".to_string(),
+            via: None,
+        });
+        chat.steer.queued.push(Steered {
+            token: "t1".to_string(),
+            text: "one more thing".to_string(),
+        });
+        let mut draw = |_: &ChatView| {};
+        chat.maybe_follow_up_with_pump(&mut draw, &mut NullPump);
+        assert!(chat.followup.is_none(), "the bound ends the chain");
+        assert!(
+            banner_text(&chat).contains("follow-up bound reached"),
+            "the bound is loud: {:?}",
+            banner_text(&chat)
+        );
+        assert_eq!(
+            chat.steer.queued.len(),
+            1,
+            "the steered message is still owed, not swallowed by the closed chain"
+        );
+        assert_eq!(
+            chat.steer.queued[0].token, "t1",
+            "and it is the same message"
+        );
+        // The receipt must not exist: nothing delivered it.
+        let notes = crate::history::Conversation::read(&dir, chat.agent_loop.session_id());
+        assert!(
+            notes
+                .bounded(1 << 20)
+                .messages
+                .iter()
+                .all(|message| !message.content.contains("one more thing")),
+            "no delivery was journaled for a message the model never saw"
+        );
     }
 
     /// History past the context budget ends the chain before any
