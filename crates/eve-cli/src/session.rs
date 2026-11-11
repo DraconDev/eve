@@ -2279,7 +2279,16 @@ fn sweep_session_scratch(root: &std::path::Path) -> Vec<String> {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
-                if !name.starts_with("staging~") && !name.starts_with("trash~") {
+                // Only `staging~` trees are swept. A `trash~` tree in the
+                // checkpoint store is not garbage: `persist_checkpoint`
+                // parks the PREVIOUS snapshot under that name before
+                // renaming the new one into place, and
+                // `recover_checkpoint_swaps` either restores it (the live
+                // name is absent, so the swap was interrupted) or removes
+                // it (the new snapshot took the name). Sweeping it here
+                // would delete a recoverable snapshot, which is the one
+                // owner per name shape this filter exists to respect.
+                if !name.starts_with("staging~") {
                     continue;
                 }
                 let Some(pid) = scratch_owner_pid(name) else {
