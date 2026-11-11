@@ -14346,7 +14346,6 @@ fn rebuild_view_from_journal(
         let event = record.event();
         match event.kind {
             eve_core::EventKind::Message => {
-                stats.turns += 1;
                 // A message frame with a call id is that call's
                 // *output*; one without is the assistant's text. The
                 // live view puts the output in the call's row, and
@@ -14358,6 +14357,13 @@ fn rebuild_view_from_journal(
                 // join, so it stays an assistant line — the honest
                 // answer for a frame that says what came back and
                 // not what asked for it.
+                //
+                // Only the frames that become assistant LINES count
+                // as assistant turns. A tool output is a message
+                // frame too, and counting it inflates the number the
+                // operator reads ("restored 1 user line(s), 4
+                // assistant turn(s)") and feeds the `/compact`
+                // nudge a count that is not turns.
                 let text = String::from_utf8_lossy(&event.payload);
                 match event
                     .call
@@ -14366,6 +14372,7 @@ fn rebuild_view_from_journal(
                 {
                     Some(&row) => view.attach_result(row, &text),
                     None => {
+                        stats.turns += 1;
                         view.begin_assistant();
                         // An older echo carries the provider's envelope
                         // in the journal; the transcript does not show
@@ -29861,6 +29868,119 @@ mod tests {
                 .any(|tool| tool.name == "tool/shell" && tool.status == ToolStatus::Failed),
             "strip fails closed: {:?}",
             view.tools()
+        );
+        assert_eq!(
+            stats.turns, 0,
+            "a call frame is not an assistant turn either"
+        );
+    }
+
+    /// A tool output is not an assistant turn.
+    ///
+    /// Every `Message` frame used to count as one, so a call's own
+    /// output inflated the count the operator reads on resume
+    /// ("restored 1 user line(s), 4 assistant turn(s)" for a session
+    /// with one answer and three tool calls) and fed the `/compact`
+    /// nudge (`users + turns`) a number that is not turns.
+    ///
+    /// Staged frame by frame with the real encoding: the distinction
+    /// under test is which frames become assistant LINES, and a live
+    /// session cannot produce a call output without a real tool.
+    #[test]
+    fn a_tool_output_is_not_counted_as_an_assistant_turn() {
+        use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+        let dir = scratch();
+        let segdir = dir.join("segments");
+        std::fs::create_dir_all(&segdir).expect("segments dir");
+        let session_id = eve_core::SessionId::new("chat").expect("static session id");
+        let branch = eve_core::BranchId::new("b").expect("static branch");
+        let frame =
+            |sequence: u64, kind: eve_core::EventKind, call: Option<&str>, payload: Vec<u8>| {
+                eve_core::encode_envelope(&eve_core::EventEnvelope {
+                    session: session_id.clone(),
+                    branch: branch.clone(),
+                    sequence: eve_core::Sequence::new(sequence).expect("valid seq"),
+                    parent: (sequence > 1)
+                        .then(|| eve_core::Sequence::new(sequence - 1).expect("valid seq")),
+                    kind,
+                    call: call.map(|name| eve_core::CallId::new(name).expect("valid call")),
+                    plugin: matches!(kind, eve_core::EventKind::Custom)
+                        .then(|| eve_core::PluginId::new("eve-loop").expect("static plugin id")),
+                    schema: eve_core::SchemaVersion::V0,
+                    payload,
+                })
+                .into_bytes()
+            };
+        let mut note = eve_loop::USER_NOTE_SCHEMA.as_bytes().to_vec();
+        note.extend_from_slice(b"\none question");
+        let frames = vec![
+            frame(1, eve_core::EventKind::Custom, None, note),
+            frame(
+                2,
+                eve_core::EventKind::Message,
+                None,
+                b"the answer".to_vec(),
+            ),
+            frame(
+                3,
+                eve_core::EventKind::CallAdmitted,
+                Some("call-1"),
+                b"tool=bash/run".to_vec(),
+            ),
+            frame(
+                4,
+                eve_core::EventKind::Message,
+                Some("call-1"),
+                b"ok\n".to_vec(),
+            ),
+            frame(
+                5,
+                eve_core::EventKind::CallAdmitted,
+                Some("call-2"),
+                b"tool=bash/run".to_vec(),
+            ),
+            frame(
+                6,
+                eve_core::EventKind::Message,
+                Some("call-2"),
+                b"ok\n".to_vec(),
+            ),
+        ];
+        {
+            let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
+                &segdir,
+                session_id.clone(),
+                eve_core::writer::WriteMode::Strict,
+                SegmentConfig {
+                    max_segment_bytes: 1 << 20,
+                },
+                eve_core::quota::QuotaConfig {
+                    budget_bytes: 1 << 26,
+                },
+            )
+            .expect("writer opens");
+            for raw in frames {
+                writer.append(&raw).expect("frame appends");
+            }
+            writer.commit().expect("frames commit");
+        }
+        let mut view = ChatView::new();
+        let stats = rebuild_view_from_journal(&mut view, &dir, &session_id).expect("rebuilds");
+        assert_eq!(stats.users, 1, "one user line");
+        assert_eq!(
+            stats.turns, 1,
+            "one assistant turn: the two call outputs are not turns"
+        );
+        // Both outputs joined their call rows, so no assistant line was
+        // opened for them: the count and the transcript agree.
+        assert_eq!(
+            view.lines()
+                .iter()
+                .filter(|line| line.role == Role::Assistant)
+                .count(),
+            1,
+            "one assistant line, not one per message frame: {:?}",
+            view.lines()
         );
     }
 
