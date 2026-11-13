@@ -220,30 +220,46 @@ The replayed rows lose it because the rebuild pushes empty arguments
 from the journal's call arguments via `callargs::subject`
 (`crates/eve-cli/src/callargs.rs:84`).
 
-**Evidence:** `draw_tools` (`crates/eve-tui/src/render.rs:1168-1200`)
-draws name, subject, status/reason — but not `took`, the settled-call
-duration the view already carries
-(`crates/eve-frontend/src/view.rs:1206`, `pub took: Option<Duration>`).
-The view's own comment says why replayed rows have none: *"a replayed
-row has none because the journal does not carry one"*
-(`crates/eve-frontend/src/view.rs:1200-1205`). The result-preview seam
-exists and is unused by the strip: `RESULT_PREVIEW_LINES = 10`,
-`RESULT_CHORD = "Ctrl+T"` (`crates/eve-frontend/src/view.rs:988-1023`).
+**Evidence (the gap, before):** `draw_tools` drew name, subject,
+status/reason but not `took`; the replayed strip row had no elapsed
+because the rebuild's call-fact arm called `set_tool_detail` (which
+clears `took`) and never `settle_tool`, while the live strip writes it
+through `sync_tool_strip`. The result-preview seam
+(`RESULT_PREVIEW_LINES = 10`, `RESULT_CHORD = "Ctrl+T"`,
+`crates/eve-frontend/src/view.rs`) existed but had no render coverage.
 
-**Fix:** draw `took` on settled rows; carry the duration in the settle
-record so replay matches live (an added field on new journal records;
-old records read as `None` — the append-only journal stays backward
-compatible); replay passes the journal's real call arguments so the
-subject derives through `callargs::subject` instead of arriving empty;
-surface the collapsed result preview through the existing expand seam.
+**Fix (shipped across items 2–5):**
+- `draw_tools` draws `took` on settled rows
+  (`crates/eve-tui/src/render.rs:1206`, "Took {elapsed}").
+- The replay derives the subject from the journal's real call
+  arguments via `callargs::subject` (item 2), so a resumed row names
+  what the call acted on instead of arriving empty.
+- The replay's call-fact arm now writes the strip elapsed with
+  `settle_tool` after `set_tool_detail`
+  (`crates/eve-cli/src/session.rs:14983`), mirroring the live
+  `sync_tool_strip` (`crates/eve-cli/src/session.rs:9554`) — the
+  duration was already in the journal fact (`took_ms`); the gap was
+  that the replay never put it on the strip. Old records without a
+  duration still read as `None`; the append-only journal is unchanged.
+- The collapsed result preview rides the existing expand seam:
+  `attach_result` joins the output to the call's row live
+  (`crates/eve-cli/src/session.rs:8873`) and on replay
+  (`crates/eve-cli/src/session.rs:14907`), collapsed to
+  `RESULT_PREVIEW_LINES` and revealed whole by `toggle_results`.
 
-**Cost:** a journal settle-field, a renderer span, tests. The journal
-schema is internal — this is not the frozen plugin ABI.
+**Cost:** a replay settle call and render tests; no journal schema
+change was needed — `took_ms` was already carried.
 
 **Proof it shipped:** render tests assert a settled `fs/read` row shows
-its path subject and elapsed, the preview is collapsed by default
-within `RESULT_PREVIEW_LINES`, and the expand chord reveals the full
-result.
+its path subject and elapsed
+(`a_settled_fs_read_row_names_its_path_and_how_long_it_took`,
+`crates/eve-tui/src/render.rs:2266`), the preview is collapsed by default
+within `RESULT_PREVIEW_LINES`
+(`a_call_result_is_collapsed_to_a_preview_by_default`), and the expand
+chord reveals the full result (`the_expand_chord_reveals_the_full_result`).
+The replay-parity test (`replay_projects_the_same_rows_a_live_turn_draws`)
+now mirrors the live `settle_tool`, so it proves the resumed strip row
+carries the same elapsed as the live one.
 
 ### S5 — Transcript search is built and undrawn
 

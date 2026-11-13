@@ -2259,6 +2259,82 @@ mod tests {
         );
     }
 
+    /// A settled `fs/read` row names the path it acted on and how long
+    /// it took: the subject is the answer to "what did it read", the
+    /// elapsed the answer to "was it quick or stuck".
+    #[test]
+    fn a_settled_fs_read_row_names_its_path_and_how_long_it_took() {
+        let mut view = view_with_a_turn();
+        view.set_tool_detail("fs/read", ToolStatus::Running, "docs/roadmap.md", "");
+        view.settle_tool(
+            "fs/read",
+            ToolStatus::Done,
+            std::time::Duration::from_millis(300),
+        );
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            text.contains("fs/read  docs/roadmap.md  done  Took 0.3s"),
+            "the settled fs/read row names its path and elapsed: {text}"
+        );
+    }
+
+    /// A call's result is collapsed to a preview by default: at most
+    /// `RESULT_PREVIEW_LINES` lines of the output, then a marker that
+    /// names how many lines are hidden and the chord that shows them.
+    /// One call does not push the rest of the turn off the screen.
+    #[test]
+    fn a_call_result_is_collapsed_to_a_preview_by_default() {
+        use eve_frontend::view::RESULT_PREVIEW_LINES;
+        let mut view = view_with_a_turn();
+        let row = view.push_call("fs/read", "docs/roadmap.md");
+        let output: String = (1..=RESULT_PREVIEW_LINES + 5)
+            .map(|i| format!("row-{i:02}\n"))
+            .collect();
+        view.attach_result(row, &output);
+        let buffer = draw_view(&view, 80, 40);
+        let text = text_of(&buffer);
+        let last_shown = format!("row-{:02}", RESULT_PREVIEW_LINES);
+        let first_hidden = format!("row-{:02}", RESULT_PREVIEW_LINES + 1);
+        assert!(
+            text.contains(&last_shown),
+            "the preview shows the first {RESULT_PREVIEW_LINES} lines: {text}"
+        );
+        assert!(
+            !text.contains(&first_hidden),
+            "the preview hides the rest by default: {text}"
+        );
+        assert!(
+            text.contains("5 more lines, Ctrl+T to expand"),
+            "the marker names the hidden count and the chord: {text}"
+        );
+    }
+
+    /// The expand chord reveals the whole result: expanded, the row
+    /// carries every line and no marker, because nothing is hidden.
+    #[test]
+    fn the_expand_chord_reveals_the_full_result() {
+        use eve_frontend::view::RESULT_PREVIEW_LINES;
+        let mut view = view_with_a_turn();
+        let row = view.push_call("fs/read", "docs/roadmap.md");
+        let output: String = (1..=RESULT_PREVIEW_LINES + 5)
+            .map(|i| format!("row-{i:02}\n"))
+            .collect();
+        view.attach_result(row, &output);
+        view.toggle_results();
+        let buffer = draw_view(&view, 80, 40);
+        let text = text_of(&buffer);
+        let last = format!("row-{:02}", RESULT_PREVIEW_LINES + 5);
+        assert!(
+            text.contains(&last),
+            "the chord reveals the whole result: {text}"
+        );
+        assert!(
+            !text.contains("more lines, Ctrl+T to expand"),
+            "expanded, nothing is hidden: {text}"
+        );
+    }
+
     /// The approval question keeps its risk marker.
     ///
     /// A question cut off before "[destructive]" says the opposite of

@@ -14974,6 +14974,17 @@ pub(crate) fn rebuild_view_from_journal(
                                     subject
                                 };
                                 view.set_tool_detail(&name, status, &subject, &reason);
+                                // The strip's elapsed is a settle fact,
+                                // not a detail: set_tool_detail clears
+                                // it, so the replay writes it back the
+                                // way the live strip does — a resumed
+                                // row says how long the call took, just
+                                // as the live row did.
+                                view.settle_tool(
+                                    &name,
+                                    status,
+                                    std::time::Duration::from_millis(took_ms),
+                                );
                             }
                         }
                         Some(eve_loop::RunFact::Approval {
@@ -30745,6 +30756,14 @@ mod tests {
             took: std::time::Duration::from_millis(4200),
         });
         live.set_tool_detail("fs/read", ToolStatus::Done, &subject, "");
+        // The live strip writes the elapsed at settle (sync_tool_strip),
+        // so the projection mirrors it — the parity proves the resumed
+        // row says how long the call took, not just that it ended.
+        live.settle_tool(
+            "fs/read",
+            ToolStatus::Done,
+            std::time::Duration::from_millis(4200),
+        );
         live.push_approval(
             "fs/read",
             "docs/roadmap.md",
