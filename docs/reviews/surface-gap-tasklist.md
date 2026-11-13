@@ -17,9 +17,17 @@ What it ranks is the gap between what the returned fullscreen surface
 the operator meets first. Every gap below is wiring or taste against
 machinery that already exists in this tree; none is a new engine.
 
-Execution is a `/list` queue of eight short items: this record first,
+Execution is a `/list` queue of nine short items: this record first,
 then one item per gap, each its own commit and audit. The queue order
 is the ranking below.
+
+> **Amendment (2026-11-13, after the first audit):** the original S7
+> conflated two facts — the argv command ships, and the fullscreen
+> surface does not surface it — and kept only the first. The gap the
+> objective names is the second: the roadmap lists *surfacing the
+> completion script on the fullscreen surface* as open code work
+> (`docs/roadmap.md:115`, `:121`). S7 now records that gap with a
+> code-level fix; the stale comparison cell is its own entry, S8.
 
 ## The method
 
@@ -45,7 +53,8 @@ is the ranking below.
 | Tool rows | **Partly behind.** Live rows carry name/subject/status; the elapsed fact exists in the view but is not drawn, and replayed rows have no elapsed because the journal does not carry one. |
 | Search | **Built, undrawn.** `find.rs` is implemented and handled; the fullscreen surface has no chord and no UI. |
 | Palette | **Built, disabled.** The view and renderer carry `CommandPalette`; the driver switches it off because nothing draws it. |
-| Shell completion | **Shipped, misrecorded.** The command works; the comparison record still says "no". |
+| Shell completion, surface | **Built, unsurfaced.** The argv command works; the fullscreen surface has no palette entry, command or chord that reaches the generator. |
+| Shell completion, record | **Shipped, misrecorded.** The comparison cell still says "no" for the argv command. |
 
 ## The ranked gaps
 
@@ -57,8 +66,13 @@ screenshot — `call: fs/read path=docs/roadmap.md` followed by
 call, for fifty restored turns.
 
 **Evidence:** `replay_current_journal`
-(`crates/eve-cli/src/session.rs:14191`) pushes plain `Role::Call` /
-`Role::System` chat lines; the role tags are drawn verbatim
+(`crates/eve-cli/src/session.rs:14191`) delegates to
+`rebuild_view_from_journal` (`crates/eve-cli/src/session.rs:14687`),
+which pushes plain `Role::Call` / `Role::System` chat lines — the call
+push at `crates/eve-cli/src/session.rs:14870`
+(`view.push_call(&label, "")`, `push_call` defined at
+`crates/eve-frontend/src/view.rs:3279`), the custom-event push at
+`:14855`; the role tags are drawn verbatim
 (`crates/eve-frontend/src/view.rs:952-953`). The live path instead
 builds `ToolRow`, settle and result facts
 (`crates/eve-frontend/src/view.rs:1187`, `:3031`), which the renderer
@@ -141,7 +155,14 @@ switch/login hint, with no raw JSON blob in the transcript text.
 ### S4 — Tool rows: elapsed exists but is not drawn; replay has none
 
 **What the operator sees:** `fs/list done`, `git/status done` — no
-subject on the strip rows, no elapsed, no result preview in the frame.
+elapsed, no result preview in the frame, and no subject on the replayed
+rows. The bottom strip is per-tool-name by design
+(`crates/eve-frontend/src/view.rs:1182-1187`, `StripState` — a summary,
+not the per-call rows); the per-call rows do carry a subject when live.
+The replayed rows lose it because the rebuild pushes empty arguments
+(`crates/eve-cli/src/session.rs:14870`), and the subject is derivable
+from the journal's call arguments via `callargs::subject`
+(`crates/eve-cli/src/callargs.rs:84`).
 
 **Evidence:** `draw_tools` (`crates/eve-tui/src/render.rs:1168-1200`)
 draws name, subject, status/reason — but not `took`, the settled-call
@@ -156,8 +177,9 @@ exists and is unused by the strip: `RESULT_PREVIEW_LINES = 10`,
 **Fix:** draw `took` on settled rows; carry the duration in the settle
 record so replay matches live (an added field on new journal records;
 old records read as `None` — the append-only journal stays backward
-compatible); surface the collapsed result preview through the existing
-expand seam.
+compatible); replay passes the journal's real call arguments so the
+subject derives through `callargs::subject` instead of arriving empty;
+surface the collapsed result preview through the existing expand seam.
 
 **Cost:** a journal settle-field, a renderer span, tests. The journal
 schema is internal — this is not the frozen plugin ABI.
@@ -213,33 +235,76 @@ filtering over registry command names, and asserts selecting an entry
 dispatches that registry command; the design doc no longer lists the
 palette as absent.
 
-### S7 — Shell completion ships; the record says "no"
+### S7 — Shell completion is built; the fullscreen surface never surfaces it
 
-**What the operator sees:** nothing — this gap is in the record, not
-the binary. `eve completion zsh` prints a working script today.
+**What the operator sees:** nothing in the frame — and that is the
+gap. From inside the fullscreen surface there is no palette entry, no
+session command and no chord that reaches the completion generator;
+the operator must leave the surface and already know the argv command
+exists. The generator itself works: `eve completion zsh` prints a
+working script today.
 
-**Evidence:** the registry entry exists
+**Evidence:** the roadmap names this exact gap, in the same
+built-but-undrawn family as S5 and S6 —
+`docs/roadmap.md:115`: *"the transcript search engine and the
+shell-completion generator are built but not yet drawn back by the
+fullscreen surface"*; `docs/roadmap.md:121`: *"surfacing the completion
+script … on the fullscreen surface"*; and
+[`tui-return-v0.md`](../design/tui-return-v0.md):64-66, under *"a small
+set of shipped capabilities is locked behind a surface that never
+draws them back"*. The surface confirms it: the TUI palette carries
+session commands only — diff, model, trust, undo and their kin, no
+completion entry (`crates/eve-tui/src/render.rs:4384-4520`,
+`palette_commands`) — and the driver names no completion surface
+(`crates/eve-cli/src/tui.rs`). The argv half ships: the registry entry
 (`crates/eve-cli/src/command_registry.rs:312`, `:1072`), the dispatch
-exists (`crates/eve-cli/src/main.rs:167`), and the renderers exist
+(`crates/eve-cli/src/main.rs:167`), the renderers
 (`crates/eve-cli/src/argv_spec.rs`, `render_bash` at 675, `render_zsh`
 at 867, `render_fish` at 1061). Observed on the built binary:
 `eve completion zsh` exits 0 with a `#compdef eve` script;
-`eve completion bash` prints 119 lines. Yet
-[`cli-capability-comparison.md`](../research/cli-capability-comparison.md)
-still carries "Shell completion script | no", and the roadmap lists it
-missing — the same built-but-unrecorded pattern `tui-return-v0.md`
-names for search.
+`eve completion bash` prints 119 lines.
 
-**Fix:** correct the record — the comparison cell becomes "yes" with
-the command named, the roadmap entry closes. No code change is needed;
-the command count does not move, so the gate-pinned counts stay as
+**Fix:** surface the generator on the fullscreen surface — a
+registry-backed palette/session command (`completion <shell>`) that
+emits the script, or its install line, inside the TUI, reading the same
+registry entry the argv surface dispatches (one registry, no second
+command list). The roadmap entry closes only when the surface draws
+it; amend `tui-return-v0.md`'s planned-absence list in the same commit.
+
+**Cost:** one palette/session command wired to the existing renderers,
+and a TUI test. No new engine — the renderers and the registry entry
+already exist.
+
+**Proof it shipped:** a TUI test reaches the completion command through
+the surface's own command path, selects `completion zsh`, and asserts
+the emitted script mentions `eve` and carries the `#compdef` header;
+the roadmap's surfacing entry is closed in the same commit; the design
+doc no longer lists the generator as undrawn.
+
+### S8 — The comparison record says "no" for a shipped argv command
+
+**What the operator sees:** nothing — this half of the old S7 is in
+the record, not the binary, and it is separately scoped from S7: the
+argv command ships, and the field-comparison cell denies it.
+
+**Evidence:**
+[`cli-capability-comparison.md`](../research/cli-capability-comparison.md):163
+still carries `| Shell completion script | no |` while the binary
+ships the generator — observed: `eve completion zsh` exits 0 with a
+`#compdef eve` script, `eve completion bash` prints 119 lines (the
+citations are S7's). The command count does not move — the entry is
+already among the gate-pinned sixty-nine — so the count pins stay as
 they are.
 
-**Cost:** prose, in the gate-pinned docs, with the pins re-run.
+**Fix:** correct the cell to "yes" with the argv command named, and
+re-date the recheck. Prose only; the roadmap's *surfacing* entry is
+S7's to close, not this one's.
+
+**Cost:** prose in a gate-pinned doc, with the pins re-run.
 
 **Proof it shipped:** `cargo test --offline -p eve-cli comparison_claims
-pi_gap_claims` passes; `eve completion zsh` prints a non-empty script
-mentioning `eve`; the comparison cell reads "yes".
+pi_gap_claims` passes on the unchanged count pins; the comparison cell
+reads "yes" and names `eve completion`.
 
 ## Boundaries
 
@@ -252,7 +317,7 @@ mentioning `eve`; the comparison cell reads "yes".
   engines: every fix wires machinery already in this tree.
 - Images, the `@`-path picker, and the queue-row increment remain the
   documented planned absence in `tui-return-v0.md` unless a later item
-  takes them; S5 and S6 amend that list only for what they ship.
+  takes them; S5, S6 and S7 amend that list only for what they ship.
 - Existing pins are repaired by making the claim true, never by
   deleting the check; the return-contract gate
   (`crates/eve-community/tests/claim_loop.rs`) stays green throughout.
@@ -268,4 +333,5 @@ mentioning `eve`; the comparison cell reads "yes".
 | 5 | S4 | elapsed drawn and journaled; collapsed preview expandable |
 | 6 | S5 | search chord + UI; design doc amended |
 | 7 | S6 | palette drawn + wired; design doc amended |
-| 8 | S7 | the record says what ships; pins pass |
+| 8 | S7 | the fullscreen surface surfaces the generator; TUI test observes the script; roadmap entry closes |
+| 9 | S8 | the comparison cell says what ships; count pins pass unchanged |
