@@ -14928,20 +14928,11 @@ pub(crate) fn rebuild_view_from_journal(
                             decision,
                             detail,
                         }) => {
-                            if matches!(
-                                decision.as_str(),
-                                "AllowedByPolicy" | "AllowedBySession" | "AllowedByAsk"
-                            ) {
-                                // A grant drew its system line live;
-                                // the replay draws the same line.
-                                view.push_approval(&tool, &scope, &decision, &detail);
-                            } else {
-                                // A denial drew no system line live —
-                                // its assistant line replays from the
-                                // journaled turn — so the replay
-                                // records the fact without drawing one.
-                                view.record_approval(&tool, &scope, &decision, &detail);
-                            }
+                            // The view draws a human-decided approval
+                            // and keeps every fact; an automatic grant
+                            // or a denial draws no line. The journal
+                            // carries the verdict either way.
+                            view.push_approval(&tool, &scope, &decision, &detail);
                         }
                         None => {
                             view.push_system("unrecognised run fact; the report may miss a row");
@@ -14985,6 +14976,12 @@ pub(crate) fn rebuild_view_from_journal(
                     view.push_system(&format!("compacted history ({header})"));
                 } else if text.starts_with(eve_loop::TURN_MARKER_SCHEMA) {
                     // Loop bookkeeping, not transcript.
+                } else if text.starts_with("eve/") {
+                    // An internal protocol event — session-phase and
+                    // kin: machinery talking to itself. The journal
+                    // keeps the fact; the transcript is not its
+                    // surface. A plugin's own custom event is not
+                    // Eve's protocol, and still reads below.
                 } else {
                     view.push_system(&format!("custom: {text}"));
                 }
@@ -30610,6 +30607,150 @@ mod tests {
         );
     }
 
+    /// An automatic grant and an internal protocol event stay in the
+    /// journal and out of the transcript; a human-decided approval
+    /// still draws. The journal is the audit substrate — the filter is
+    /// a view rule, never a journal deletion.
+    #[test]
+    fn policy_grants_and_internal_events_stay_in_the_journal_not_the_transcript() {
+        let dir = scratch();
+        let segdir = dir.join("segments");
+        std::fs::create_dir_all(&segdir).expect("segments dir");
+        let session_id = eve_core::SessionId::new("chat").expect("static session id");
+        let branch = eve_core::BranchId::new("b").expect("static branch");
+        {
+            use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+            let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
+                &segdir,
+                session_id.clone(),
+                eve_core::writer::WriteMode::Strict,
+                SegmentConfig {
+                    max_segment_bytes: 1 << 20,
+                },
+                eve_core::quota::QuotaConfig {
+                    budget_bytes: 1 << 26,
+                },
+            )
+            .expect("writer opens");
+            let mut seq = 0u64;
+            let mut append = |kind: eve_core::EventKind, payload: Vec<u8>| {
+                seq += 1;
+                let event = eve_core::EventEnvelope {
+                    session: session_id.clone(),
+                    branch: branch.clone(),
+                    sequence: eve_core::Sequence::new(seq).expect("valid seq"),
+                    parent: if seq == 1 {
+                        None
+                    } else {
+                        Some(eve_core::Sequence::new(seq - 1).expect("valid seq"))
+                    },
+                    kind,
+                    call: None,
+                    plugin: matches!(kind, eve_core::EventKind::Custom)
+                        .then_some(eve_core::PluginId::new("eve-loop").expect("valid plugin")),
+                    schema: eve_core::SchemaVersion::V0,
+                    payload,
+                };
+                writer
+                    .append(&eve_core::encode_envelope(&event).into_bytes())
+                    .expect("frame appends");
+            };
+            let phase = format!(
+                "{}\n{{\"v\":1,\"phase\":\"FAILED\"}}",
+                eve_loop::SESSION_PHASE_SCHEMA
+            );
+            append(eve_core::EventKind::Custom, phase.into_bytes());
+            for (tool, scope, decision, detail) in [
+                (
+                    "fs/read",
+                    "docs/roadmap.md",
+                    "AllowedByPolicy",
+                    "policy allow",
+                ),
+                ("bash/run", "sleep 8", "AllowedByAsk", "approver allowed"),
+            ] {
+                let fact = eve_loop::RunFact::Approval {
+                    tool: tool.to_string(),
+                    scope: scope.to_string(),
+                    decision: decision.to_string(),
+                    detail: detail.to_string(),
+                };
+                let mut tagged = eve_loop::RUN_FACT_SCHEMA.as_bytes().to_vec();
+                tagged.push(b'\n');
+                tagged.extend_from_slice(fact.encode().expect("approval fact encodes").as_bytes());
+                append(eve_core::EventKind::Custom, tagged);
+            }
+            writer.commit().expect("frames commit");
+        }
+        // The journal keeps every fact: read it back through its own
+        // reader, not the raw segment bytes.
+        let payloads = {
+            use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+            let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
+                &segdir,
+                session_id.clone(),
+                eve_core::writer::WriteMode::Strict,
+                SegmentConfig {
+                    max_segment_bytes: 1 << 20,
+                },
+                eve_core::quota::QuotaConfig {
+                    budget_bytes: 1 << 26,
+                },
+            )
+            .expect("journal reopens");
+            let mut out = Vec::new();
+            writer
+                .replay(|item| {
+                    if let eve_core::journal::ReplayItem::Record(record) = item {
+                        out.push(String::from_utf8_lossy(&record.event().payload).into_owned());
+                    }
+                    true
+                })
+                .expect("journal replays");
+            out
+        };
+        let journal = payloads.join("\n");
+        assert!(
+            journal.contains("eve/session-phase-v0"),
+            "the phase fact is journaled"
+        );
+        assert!(
+            journal.contains("AllowedByPolicy"),
+            "the grant is journaled"
+        );
+        assert!(journal.contains("AllowedByAsk"), "the ask is journaled");
+
+        let mut view = ChatView::new();
+        rebuild_view_from_journal(&mut view, &dir, &session_id).expect("rebuilds");
+        let lines: Vec<&str> = view.lines().iter().map(|line| line.text.as_str()).collect();
+        assert!(
+            !lines.iter().any(|text| text.contains("custom:")),
+            "an internal protocol event draws no transcript line: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|text| text.contains("AllowedByPolicy")),
+            "an automatic grant draws no transcript line: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|text| text.contains("[approval bash/run: AllowedByAsk")),
+            "a human-decided approval still draws: {lines:?}"
+        );
+        assert!(
+            view.approvals()
+                .iter()
+                .any(|fact| fact.decision == "AllowedByPolicy"),
+            "the grant stays a fact the report can read"
+        );
+        assert!(
+            view.approvals()
+                .iter()
+                .any(|fact| fact.decision == "AllowedByAsk"),
+            "the ask stays a fact the report can read"
+        );
+    }
+
     /// A tool output is not an assistant turn.
     ///
     /// Every `Message` frame used to count as one, so a call's own
@@ -31917,7 +32058,9 @@ mod tests {
     }
 
     /// Default policy is Allow: the edit runs, the grant records
-    /// `AllowedByPolicy`, and the view names the authority.
+    /// `AllowedByPolicy`, and the view keeps the authority as a fact
+    /// without a transcript line — an automatic grant is a decision
+    /// nobody made at the keyboard.
     #[test]
     fn allow_runs_and_names_authority() {
         // `/edit` is a valid cataloged operation and the default Allow
@@ -31946,10 +32089,18 @@ mod tests {
             "grant authority recorded: {log:?}"
         );
         assert!(
-            system_lines(&session)
+            session
+                .view
+                .approvals()
                 .iter()
-                .any(|line| line.contains("AllowedByPolicy")),
-            "view names the authority"
+                .any(|fact| fact.decision == "AllowedByPolicy"),
+            "the view keeps the grant's authority as a fact"
+        );
+        assert!(
+            !system_lines(&session)
+                .iter()
+                .any(|line| line.contains("[approval")),
+            "an automatic grant draws no transcript line"
         );
     }
 

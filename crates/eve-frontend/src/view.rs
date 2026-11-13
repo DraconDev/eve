@@ -3163,7 +3163,16 @@ impl SessionView {
     /// (`AllowedByAsk`, `DeniedByPolicy`).
     pub fn push_approval(&mut self, tool: &str, scope: &str, decision: &str, detail: &str) {
         self.record_approval(tool, scope, decision, detail);
-        self.push_system(&format!("[approval {tool}: {decision} — {detail}]"));
+        // A grant the policy or the session gave is a decision nobody
+        // made at the keyboard: the fact is kept for the report and the
+        // audit, but the transcript does not carry a line per automatic
+        // grant — a hundred allowed reads are a hundred lines of noise.
+        // A human-decided approval still draws: the operator's own
+        // verdict is part of the conversation. Denials draw no line
+        // either; the refusal reads as the turn it stopped.
+        if decision == "AllowedByAsk" {
+            self.push_system(&format!("[approval {tool}: {decision} — {detail}]"));
+        }
     }
 
     /// Records an approval the gate decided, without drawing it.

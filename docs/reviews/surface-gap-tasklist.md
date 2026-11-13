@@ -113,33 +113,45 @@ policy allow]` line per auto-allowed call, and
 `sys: custom: eve/session-phase-v0 {"v":1,"phase":"FAILED"}` —
 machinery talking to itself in the transcript.
 
-**Evidence:** every approval decision becomes a system chat line
-(`crates/eve-frontend/src/view.rs:3157`,
+**Evidence (the gap, before item 3):** every approval decision became
+a system chat line (`crates/eve-frontend/src/view.rs:3174`,
 `push_system("[approval {tool}: {decision} — {detail}]")`), including
-`AllowedByPolicy` (`crates/eve-cli/src/session.rs:14799`). Custom
-plugin events are dumped verbatim
-(`crates/eve-cli/src/session.rs:14855`, `push_system("custom: {text}")`).
+`AllowedByPolicy`. Custom events were dumped verbatim
+(`crates/eve-cli/src/session.rs`, `push_system("custom: {text}")`,
+now guarded by the `eve/` skip at `:14979`).
 
 **Fix:** the transcript filters policy-allowed approvals and internal
 `eve/*` protocol events; human-decided approvals still render. The
 journal keeps every fact — the filter is a view rule, never a journal
 deletion. The journal is the audit substrate; the transcript is a view
-over it, and a view may choose what to draw.
+over it, and a view may choose what to draw. Shipped (item 3): the
+rule lives in `SessionView::push_approval`
+(`crates/eve-frontend/src/view.rs`) — only `AllowedByAsk` draws a line,
+every decision stays a fact — so both surfaces and both live and
+replay paths read one rule; the replay's custom-event catch-all skips
+the internal `eve/` protocol namespace
+(`crates/eve-cli/src/session.rs`) while a plugin's own custom events
+still read.
 
 **Cost:** a view-level filter and tests.
 
-**Pins to repair, not delete:** `crates/eve-cli/src/session.rs:31714-31745`
-asserts the approval line *names the authority* (`AllowedByPolicy`
-present in the view). The intent — an approval that rendered names who
-allowed it — survives for human-decided approvals; the pin is repaired
-to assert that intent on the lines that still render, not deleted.
-`crates/eve-frontend/src/view.rs:3493` and `:3509` skip `"[approval "`
+**Pins repaired, not deleted:** `allow_runs_and_names_authority`
+(`crates/eve-cli/src/session.rs`) now asserts the authority is named
+as a fact in `view.approvals()` and that an automatic grant draws no
+transcript line — the intent (the grant's authority is recorded and
+readable) survives on the fact, which is where the audit reads it.
+The model-Ask pin (`[approval tool/shell` after a `y` answer) is
+unchanged: a human-decided approval still draws.
+`crates/eve-frontend/src/view.rs:3511` and `:3527` skip `"[approval "`
 lines when reading system text; their intent (approval lines are not
 prose) is unchanged by the filter.
 
 **Proof it shipped:** a test asserts an `AllowedByPolicy` fact and an
 `eve/session-phase-v0` event are present in the journal but absent from
-the view's chat lines, while a human-decided approval still renders.
+the view's chat lines, while a human-decided approval still renders:
+`policy_grants_and_internal_events_stay_in_the_journal_not_the_transcript`
+(`crates/eve-cli/src/session.rs`), reading the journal back through its
+own reader.
 
 ### S3 — Provider errors dump raw JSON, twice
 
