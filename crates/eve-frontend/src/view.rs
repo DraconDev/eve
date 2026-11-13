@@ -1020,13 +1020,20 @@ fn result_marker(hidden: usize) -> String {
 ///
 /// The trailing newline a shell leaves behind is not a row of its own,
 /// so it does not become one here.
-fn result_row_text(header: &str, result: &str, expanded: bool) -> String {
+fn result_row_text(header: &str, result: &str, expanded: bool, hidden: bool) -> String {
     let body = result.trim_end_matches('\n');
     if body.is_empty() {
         return header.to_string();
     }
     if expanded {
         return format!("{header}\n{body}");
+    }
+    if hidden {
+        // A hidden result is never previewed: the header is the whole
+        // collapsed reading, and the chord is the only way the body
+        // surfaces. The marker still names how much is hidden and the
+        // key that shows it.
+        return format!("{header}\n{}", result_marker(body.lines().count()));
     }
     let lines: Vec<&str> = body.lines().collect();
     if lines.len() <= RESULT_PREVIEW_LINES {
@@ -1131,6 +1138,11 @@ struct CallResult {
     header: String,
     /// The result the executor produced, whole.
     text: String,
+    /// A hidden result is never previewed: collapsed, the row shows
+    /// only its header and the expand marker. A provider failure's
+    /// raw body uses this so no provider JSON leaks into the
+    /// transcript; a call's output previews normally (`false`).
+    hidden: bool,
 }
 
 /// A journal resume recorded at open, waiting for frame geometry.
@@ -3204,7 +3216,7 @@ impl SessionView {
     /// would eventually disagree with the screen about what the
     /// operator was shown.
     pub fn collapsed_result_text(header: &str, result: &str) -> String {
-        result_row_text(header, result, false)
+        result_row_text(header, result, false, false)
     }
 
     /// Settles one call the executor ran: its own row, its own
@@ -3247,6 +3259,7 @@ impl SessionView {
     pub fn call_results(&self) -> Vec<ResultFact> {
         self.results
             .iter()
+            .filter(|entry| !entry.hidden)
             .map(|entry| ResultFact {
                 header: entry.header.clone(),
                 bytes: entry.text.len(),
@@ -3402,6 +3415,27 @@ impl SessionView {
             row,
             header,
             text: result.to_string(),
+            hidden: false,
+        });
+        self.draw_result(row);
+    }
+
+    /// One provider failure: a single human line, with the raw
+    /// provider payload hidden behind the results chord.
+    ///
+    /// The transcript carries the actionable line only — provider,
+    /// status class, the switch/login hint. The raw body (which may be
+    /// a wall of provider JSON) is never a chat line and never
+    /// previewed: it rides behind [`RESULT_CHORD`] and in the journal.
+    /// Expanding the results reveals it; collapsing hides it again.
+    pub fn push_provider_error(&mut self, human: &str, raw: &str) {
+        self.push_system(human);
+        let row = self.lines.len().saturating_sub(1);
+        self.results.push(CallResult {
+            row,
+            header: human.to_string(),
+            text: raw.to_string(),
+            hidden: true,
         });
         self.draw_result(row);
     }
@@ -3411,7 +3445,12 @@ impl SessionView {
         let Some(entry) = self.results.iter().find(|entry| entry.row == row) else {
             return;
         };
-        let text = result_row_text(&entry.header, &entry.text, self.results_expanded);
+        let text = result_row_text(
+            &entry.header,
+            &entry.text,
+            self.results_expanded,
+            entry.hidden,
+        );
         let Some(line) = self.lines.get_mut(row) else {
             return;
         };
@@ -3453,7 +3492,7 @@ impl SessionView {
     pub fn result_text_at(&self, row: usize) -> Option<&str> {
         self.results
             .iter()
-            .find(|entry| entry.row == row)
+            .find(|entry| entry.row == row && !entry.hidden)
             .map(|entry| entry.text.as_str())
     }
 
@@ -3471,7 +3510,7 @@ impl SessionView {
         self.results
             .iter()
             .rev()
-            .find(|entry| entry.row >= since)
+            .find(|entry| entry.row >= since && !entry.hidden)
             .map(|entry| entry.text.as_str())
     }
 

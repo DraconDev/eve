@@ -108,6 +108,15 @@ pub const SESSION_PHASE_SCHEMA: &str = "eve/session-phase-v0";
 /// Version of the session-phase payload shape.
 pub const SESSION_PHASE_VERSION: u32 = 1;
 
+/// Schema tag of a journaled provider failure. Like the session-phase
+/// fact it rides the existing `Custom` envelope, so the frozen
+/// event-kind contract is unchanged. The transcript draws one human
+/// line; the raw provider payload is kept here and behind the results
+/// chord, never as a chat line.
+pub const PROVIDER_FAILURE_SCHEMA: &str = "eve/provider-failure-v0";
+/// Version of the provider-failure payload shape.
+pub const PROVIDER_FAILURE_VERSION: u32 = 1;
+
 /// The durable state of the latest submitted run. Each transition is
 /// an ordered journal fact, not a projection reconstructed from prose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,6 +486,62 @@ impl RunFact {
             }),
             _ => None,
         }
+    }
+}
+
+/// One provider failure, journaled whole.
+///
+/// `detail` is the human classification the transcript shows ("rate
+/// limited (HTTP 429)"); `raw` is the payload the provider returned,
+/// kept for the operator who expands the row and for the audit. The
+/// split is the point: the chat line carries the actionable human
+/// reading, and the raw body — which may be a wall of provider JSON —
+/// stays in this fact and behind the expand chord, not in the
+/// transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderFailure {
+    /// The provider the operator has to fix (the routed landing, not
+    /// a virtual selection marker).
+    pub provider: String,
+    /// The liveness class: `unreachable`, `failing`, or `cancelled`.
+    pub class: String,
+    /// The human classification drawn in the transcript line.
+    pub detail: String,
+    /// The raw provider payload, whole — the expand-chord and journal
+    /// reading, never a chat line.
+    pub raw: String,
+}
+
+impl ProviderFailure {
+    /// Encodes the versioned JSON body stored after the schema tag,
+    /// every free-text field escaped.
+    pub fn encode(&self) -> String {
+        format!(
+            "{{\"v\":{v},\"provider\":\"{provider}\",\"class\":\"{class}\",\"detail\":\"{detail}\",\"raw\":\"{raw}\"}}",
+            v = PROVIDER_FAILURE_VERSION,
+            provider = esc(&self.provider),
+            class = esc(&self.class),
+            detail = esc(&self.detail),
+            raw = esc(&self.raw),
+        )
+    }
+
+    /// Parses exactly what [`ProviderFailure::encode`] emits. An
+    /// unrecognised frame is `None`, never a guess.
+    pub fn parse(payload: &str) -> Option<Self> {
+        let body = payload.trim();
+        if !is_object_frame(body) {
+            return None;
+        }
+        if field_number(body, "\"v\":")? != u64::from(PROVIDER_FAILURE_VERSION) {
+            return None;
+        }
+        Some(Self {
+            provider: field_string(body, "\"provider\":\"")?,
+            class: field_string(body, "\"class\":\"")?,
+            detail: field_string(body, "\"detail\":\"")?,
+            raw: field_string(body, "\"raw\":\"")?,
+        })
     }
 }
 
@@ -2119,6 +2184,21 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
     /// the transition while the run is still in progress.
     pub fn append_session_phase(&mut self, phase: SessionPhase) -> Result<(), WriterError> {
         self.append_custom(SESSION_PHASE_SCHEMA, phase.encode_payload())?;
+        self.writer.commit()?;
+        Ok(())
+    }
+
+    /// Journals one provider failure and commits it before returning.
+    ///
+    /// The raw payload is kept here so the transcript never has to
+    /// carry it: the human line is the chat reading, and this fact is
+    /// the durable one an `eve events --follow` reader or a replay
+    /// reconstructs the expand-chord detail from.
+    pub fn append_provider_failure(
+        &mut self,
+        failure: &ProviderFailure,
+    ) -> Result<(), WriterError> {
+        self.append_custom(PROVIDER_FAILURE_SCHEMA, failure.encode().into_bytes())?;
         self.writer.commit()?;
         Ok(())
     }

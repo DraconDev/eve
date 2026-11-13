@@ -4140,6 +4140,41 @@ struct ProviderLiveness {
     detail: String,
 }
 
+/// The human classification of a provider failure — the words the
+/// transcript line carries in place of the raw payload.
+///
+/// A status code becomes the thing the operator can act on (a rate
+/// limit, a credential rejection, a server error); a transport or
+/// protocol failure becomes a plain phrase. The raw provider body —
+/// which may be a wall of JSON — is never here: it rides in the
+/// journal and behind the expand chord. The provider's own bounded
+/// head still reaches the operator through that chord, whole.
+fn provider_failure_detail(error: &eve_provider::ProviderError) -> String {
+    use eve_provider::ProviderError as E;
+    match error {
+        E::Transport(_) => "connection failed".to_string(),
+        E::Timeout => "timed out".to_string(),
+        E::Status { code, .. } => match code {
+            429 => "rate limited (HTTP 429)".to_string(),
+            401 | 403 => format!("credentials rejected (HTTP {code})"),
+            500..=599 => format!("provider server error (HTTP {code})"),
+            _ => format!("HTTP {code}"),
+        },
+        E::Protocol(_) => "malformed response".to_string(),
+        E::Refused { reason, .. } => format!("refused: {reason}"),
+        E::Cancelled => "cancelled".to_string(),
+    }
+}
+
+/// The one human line a provider failure draws: provider, status
+/// class, the classification, and the two ways out. Live and replay
+/// share it so a resumed session reads exactly what the live one said.
+fn provider_failure_line(provider: &str, class: &str, detail: &str) -> String {
+    format!(
+        "provider {provider} {class} ({detail}) — /model switches · eve login {provider} to fix"
+    )
+}
+
 impl ProviderLiveness {
     fn of(error: &eve_provider::ProviderError) -> Self {
         let class = match error {
@@ -4151,7 +4186,7 @@ impl ProviderLiveness {
         };
         Self {
             class,
-            detail: error.to_string(),
+            detail: provider_failure_detail(error),
         }
     }
 }
@@ -6159,13 +6194,36 @@ impl ChatSession {
             Some(live) => failure_provider_name(&live.name, self.routed.as_ref()),
             None => String::new(),
         };
+        let raw = error.to_string();
         if !provider.is_empty() {
-            self.view.push_system(&format!(
-                "provider {} {} ({}) — /model switches · eve login {} to fix",
-                provider, liveness.class, liveness.detail, provider
-            ));
+            // One human line; the raw payload rides behind the expand
+            // chord and in the journal, never in the transcript. The
+            // red error bar that used to repeat the raw body is gone —
+            // the status row carries the failure, this line carries
+            // the fix.
+            let human = provider_failure_line(&provider, liveness.class, &liveness.detail);
+            self.view.push_provider_error(&human, &raw);
         }
+        self.journal_provider_failure(&provider, liveness.class, &liveness.detail, &raw);
         self.live_failure = Some(liveness);
+    }
+
+    /// Journals the raw provider failure so the payload the transcript
+    /// no longer prints is still durable: a replay reconstructs the
+    /// expand-chord detail from it, and an `eve events` reader sees the
+    /// whole failure. Best-effort — a failure to record it is worth
+    /// one line, not a second failure path.
+    fn journal_provider_failure(&mut self, provider: &str, class: &str, detail: &str, raw: &str) {
+        let failure = eve_loop::ProviderFailure {
+            provider: provider.to_string(),
+            class: class.to_string(),
+            detail: detail.to_string(),
+            raw: raw.to_string(),
+        };
+        if let Err(error) = self.agent_loop.append_provider_failure(&failure) {
+            self.view
+                .push_system(&format!("could not journal the provider failure: {error}"));
+        }
     }
 
     /// The start card: what this session says about itself.
@@ -7973,8 +8031,6 @@ impl ChatSession {
                     }
                     Err(error) => {
                         self.note_provider_failure(&error);
-                        self.view
-                            .show_error(&format!("provider turn failed: {error}"));
                         self.update_status("provider", "failed");
                         self.clear_activity();
                         self.persist_ui_state();
@@ -9252,8 +9308,6 @@ impl ChatSession {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     self.note_provider_failure(&error);
-                    self.view
-                        .show_error(&format!("provider turn failed: {error}"));
                     self.update_status("provider", "failed");
                     self.end_chain();
                     return;
@@ -14976,6 +15030,24 @@ pub(crate) fn rebuild_view_from_journal(
                     view.push_system(&format!("compacted history ({header})"));
                 } else if text.starts_with(eve_loop::TURN_MARKER_SCHEMA) {
                     // Loop bookkeeping, not transcript.
+                } else if let Some(body) = text
+                    .strip_prefix(eve_loop::PROVIDER_FAILURE_SCHEMA)
+                    .and_then(|body| body.strip_prefix('\n'))
+                {
+                    // A provider failure replays as the live one drew
+                    // it: one human line, the raw payload behind the
+                    // expand chord. The fact carries both readings, so
+                    // a resumed session says exactly what the live one
+                    // said — and still keeps the raw body out of the
+                    // chat lines.
+                    if let Some(failure) = eve_loop::ProviderFailure::parse(body) {
+                        let human = provider_failure_line(
+                            &failure.provider,
+                            &failure.class,
+                            &failure.detail,
+                        );
+                        view.push_provider_error(&human, &failure.raw);
+                    }
                 } else if text.starts_with("eve/") {
                     // An internal protocol event — session-phase and
                     // kin: machinery talking to itself. The journal
@@ -28757,6 +28829,102 @@ mod tests {
         );
     }
 
+    /// A 429 draws one human line — the provider, the status class,
+    /// the switch/login hint — and no raw provider JSON in the
+    /// transcript. The raw payload stays in the journal and behind the
+    /// expand chord, and a replay reads it back the same way.
+    #[test]
+    fn a_rate_limit_draws_one_human_line_and_keeps_the_raw_payload_out_of_the_transcript() {
+        let dir = scratch();
+        let mut live = session(&dir, Some(mock_live("m1")));
+        let raw_head = r#"{"type":"error","error":{"type":"rate_limit_error","message":"per-minute rate limit exceeded"}}"#;
+        let status = eve_provider::ProviderError::Status {
+            code: 429,
+            head: raw_head.to_string(),
+        };
+        live.note_provider_failure(&status);
+
+        // Exactly one human error line: the provider and the two ways
+        // out, with a human classification rather than the raw body.
+        let lines: Vec<&str> = live.view.lines().iter().map(|l| l.text.as_str()).collect();
+        let human: Vec<&&str> = lines
+            .iter()
+            .filter(|t| {
+                t.contains("provider mock failing")
+                    && t.contains("/model")
+                    && t.contains("eve login")
+            })
+            .collect();
+        assert_eq!(human.len(), 1, "exactly one human error line: {lines:?}");
+        assert!(
+            human[0].contains("failing") && human[0].contains("rate limited"),
+            "the line names the class and a human classification: {}",
+            human[0]
+        );
+
+        // No raw provider JSON anywhere in the transcript text.
+        assert!(
+            !lines.iter().any(|t| t.contains("rate_limit_error")),
+            "no raw provider JSON in the transcript: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|t| t.contains("per-minute rate limit exceeded")),
+            "no raw provider JSON in the transcript: {lines:?}"
+        );
+
+        // The raw payload rides behind the expand chord: collapsed it
+        // is hidden, expanded it is whole, collapsing hides it again.
+        assert!(
+            lines.iter().any(|t| t.contains("Ctrl+T")),
+            "the collapsed row names the expand chord: {lines:?}"
+        );
+        live.view.toggle_results();
+        assert!(
+            live.view
+                .lines()
+                .iter()
+                .any(|l| l.text.contains("rate_limit_error")),
+            "the chord reveals the raw payload"
+        );
+        live.view.toggle_results();
+        assert!(
+            !live
+                .view
+                .lines()
+                .iter()
+                .any(|l| l.text.contains("rate_limit_error")),
+            "collapsing hides the raw payload again"
+        );
+
+        // The raw payload is journaled: a fresh view rebuilt from the
+        // journal carries the same human line, keeps the raw out of
+        // the transcript, and reveals it through the same chord.
+        let mut replayed = ChatView::new();
+        rebuild_view_from_journal(&mut replayed, &dir, live.agent_loop.session_id())
+            .expect("the journal rebuilds");
+        let rlines: Vec<&str> = replayed.lines().iter().map(|l| l.text.as_str()).collect();
+        assert!(
+            rlines.iter().any(|t| t.contains("provider mock failing")
+                && t.contains("/model")
+                && t.contains("eve login")),
+            "the failure replays as the human line: {rlines:?}"
+        );
+        assert!(
+            !rlines.iter().any(|t| t.contains("rate_limit_error")),
+            "the replay keeps the raw out of the transcript: {rlines:?}"
+        );
+        replayed.toggle_results();
+        assert!(
+            replayed
+                .lines()
+                .iter()
+                .any(|l| l.text.contains("rate_limit_error")),
+            "the replay's chord reveals the journaled raw payload"
+        );
+    }
+
     /// A recovered provider is live again: the next successful round
     /// clears the recorded failure, so the tips line says `is live` and
     /// the picker row says `current` — not `current · unreachable`.
@@ -36713,9 +36881,26 @@ mod tests {
             "the over-budget round sends nothing: {bodies:?}"
         );
         assert!(
-            banner_text(&session).contains("exceeds context budget"),
-            "budget breach is visible: {:?}",
-            session.view.banner()
+            session
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.text.contains("provider mock failing")),
+            "the breach is said as one human failure line: {:?}",
+            session.view.lines()
+        );
+        // The raw "exceeds context budget" body is no longer dumped
+        // into a banner or a chat line — it rides behind the expand
+        // chord, and the breach is still visible there.
+        session.view.toggle_results();
+        assert!(
+            session
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.text.contains("exceeds context budget")),
+            "budget breach is visible behind the expand chord: {:?}",
+            session.view.lines()
         );
         assert!(session.followup.is_none(), "breach ends the chain");
     }

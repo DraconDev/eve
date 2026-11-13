@@ -158,24 +158,55 @@ own reader.
 **What the operator sees:** the 429 in the screenshot — the full
 provider JSON as a `sys:` line *and* again as the red error bar.
 
-**Evidence:** the sys line is built at
-`crates/eve-cli/src/session.rs:6164`
-(`"provider {} {} ({}) — /model switches · eve login {} to fix"`), where
-the third slot is the raw provider payload; the error bar repeats it
-(`crates/eve-cli/src/session.rs:7977` and `:9256`,
-`show_error("provider turn failed: {error}")`). The actionable hint is
-already there; the JSON blob is the noise, and it is printed twice.
+**Evidence (the gap, before item 4):** the sys line's third slot was
+the raw provider payload (`ProviderLiveness.detail = error.to_string()`),
+and the red error bar repeated it
+(`show_error("provider turn failed: {error}")` at the two generic
+failure arms). The actionable hint was already there; the JSON blob
+was the noise, and it was printed twice.
 
-**Fix:** one human line — provider, status class, the existing hint —
-with the raw payload kept in the journal and behind the result-expand
-path, not in the transcript. The status classification already exists
-(`crates/eve-cli/src/session.rs:4134-4150`).
+**Fix (shipped, item 4):** one human line — provider, status class, a
+human classification, the existing switch/login hint — with the raw
+payload kept in the journal and behind the result-expand path, not in
+the transcript.
+- `provider_failure_detail` (`crates/eve-cli/src/session.rs:4152`)
+  turns the error variant into human words (a 429 is "rate limited
+  (HTTP 429)", a 401/403 "credentials rejected", a 5xx "provider server
+  error"); the raw body never enters the line.
+- `note_provider_failure` (`crates/eve-cli/src/session.rs:6186`) draws
+  that one line through `SessionView::push_provider_error`
+  (`crates/eve-frontend/src/view.rs:3431`) and journals the raw payload;
+  the raw `show_error` bar is gone from both failure arms — the status
+  row carries the failure, the line carries the fix.
+- The raw payload rides behind the existing results chord: a hidden
+  `CallResult` previews nothing collapsed and reveals the whole body
+  on `Ctrl+T`. Hidden results are excluded from the reply, report, and
+  journal-compare readers, so a failure is never mistaken for a call's
+  answer.
+- The raw payload is journaled as `eve/provider-failure-v0`
+  (`crates/eve-loop/src/lib.rs:116`, `ProviderFailure`), and the replay
+  reconstructs the same human line and hidden raw from it
+  (`crates/eve-cli/src/session.rs:15034`) — a resumed session reads
+  exactly what the live one said.
 
-**Cost:** one formatting function and a fixture test.
+**Pins repaired, not deleted:** the context-budget pin
+(`followup_history_over_budget_ends_chain_before_socket`) now asserts
+the breach is said as one human failure line and visible behind the
+expand chord — the raw "exceeds context budget" body moved out of the
+banner into the chord, which is the fix's design. The denied-call pin
+(`the_input_path_answers_a_pending_approval`) is unchanged in intent: a
+hidden failure is not a call result, so `last_result_text` still reads
+`None` for a call that never ran.
 
-**Proof it shipped:** a test feeds a 429 rate-limit fixture and asserts
-exactly one human-readable error line naming the provider and the
-switch/login hint, with no raw JSON blob in the transcript text.
+**Cost:** a classification function, a hidden-result carrier, a
+journal fact, and a fixture test.
+
+**Proof it shipped:** `a_rate_limit_draws_one_human_line_and_keeps_the_raw_payload_out_of_the_transcript`
+(`crates/eve-cli/src/session.rs:28837`) feeds a 429 whose body is provider
+JSON and asserts exactly one human-readable error line naming the
+provider and the switch/login hint, no raw JSON in the transcript text,
+the raw revealed only by the expand chord, and the same reading
+reconstructed from the journal on replay.
 
 ### S4 — Tool rows: elapsed exists but is not drawn; replay has none
 
