@@ -2,9 +2,9 @@
 //!
 //! The theme grammar already exists (`dist/themes/*.toml`, the
 //! active file at `~/.config/eve/styles.toml`); the full parser
-//! lives in the retired TUI crate, which this binary must not
-//! link. This is the line session's small reader for the same
-//! files: it pulls the four transcript roles the plain surface
+//! lives in the TUI crate; the line binary keeps this small reader so
+//! it can paint without linking the terminal renderer. This is the line
+//! session's reader for the same files: it pulls the four transcript roles the plain surface
 //! paints with (user, assistant, system, error) plus the start
 //! card's own four (card_title, card_border, card_label,
 //! card_value) and turns each into an ANSI prefix. Painting happens

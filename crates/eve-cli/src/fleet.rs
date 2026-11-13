@@ -920,8 +920,8 @@ fn run_status_follow(plan: &Plan) -> i32 {
 /// The repaint moves the cursor back over the rows the last paint
 /// wrote, so the table updates where it is instead of scrolling past.
 ///
-/// The sequences are written out rather than taken from a terminal
-/// crate: the dependency belonged to the retired fullscreen driver, and
+/// The sequences are written out rather than taken from the terminal
+/// crate: the dependency now lives in the restored fullscreen driver,
 /// the active shell/line views need only these two cursor operations.
 fn paint_viewport(view: &str, terminal: bool, painted: &mut usize) {
     if !terminal {

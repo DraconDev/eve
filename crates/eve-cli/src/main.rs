@@ -43,6 +43,8 @@ mod share;
 mod steer;
 mod stop;
 mod summary;
+#[cfg(feature = "tui")]
+mod tui;
 mod turn;
 mod ui;
 mod worktree;
@@ -135,8 +137,10 @@ fn usage() -> ! {
         "       eve ui --dir <session-root> --session <id> [--follow] [--poll-ms <milliseconds>]"
     );
     eprintln!("       eve completion <bash|zsh|fish>");
-    eprintln!("With no subcommand, eve runs the line-oriented prompt loop; `eve chat` is the same");
-    eprintln!("loop by name, and `eve exec` runs one pipe-safe one-shot turn.");
+    eprintln!("       eve tui [session-root]");
+    eprintln!("A bare `eve` on a terminal opens the fullscreen surface; `eve tui` is the");
+    eprintln!("same surface by name. `eve chat` is the line-oriented prompt loop, which");
+    eprintln!("pipes, redirects and scripts keep, and `eve exec` runs one pipe-safe turn.");
     eprintln!("`eve web` is retired; the browser workbench is gone, so the command");
     eprintln!("prints that notice and exits 2.");
     std::process::exit(2);
@@ -155,6 +159,7 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let implicit = invocation.implicit;
     let mut args = invocation.args.into_iter();
     match invocation.id {
         CommandId::Version => println!("eve {}", env!("CARGO_PKG_VERSION")),
@@ -200,17 +205,33 @@ fn main() {
                 .map(|dir| argv_path(dir, "chat", "eve [chat [session-root]]"))
                 .unwrap_or_else(|| PathBuf::from(".eve-chat"));
             let root = root.as_path();
-            // A bare `eve` is the plain prompt loop on every surface:
-            // a terminal, a pipe, a redirect, a script. The loop
-            // works with or without a terminal — piped stdin is read
-            // as prompts, EOF quits cleanly, and no escape sequence
-            // is ever emitted — so the default never needs to know
-            // which one it landed on.
+            // A bare `eve` is the one invocation whose surface is
+            // chosen by where it landed: both stdin and stdout on a
+            // terminal means a person can type and a frame can be
+            // drawn, so the fullscreen surface opens. `eve chat`
+            // names the line loop explicitly and never takes this
+            // branch, whatever the terminal says.
             //
-            // The line loop owns every invocation, including a real
-            // terminal: scripts, pipes and redirects keep the same
-            // prompt/result contract with no fullscreen branch.
-            run_plain(root);
+            // The line loop owns every other arrangement — a pipe, a
+            // redirect, a script — and it stays byte-for-byte the
+            // same contract: one prompt in, one settled result out,
+            // no escape sequence ever.
+            use std::io::IsTerminal;
+            if implicit && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                run_tui(root);
+            } else {
+                run_plain(root);
+            }
+        }
+        CommandId::Tui => {
+            let (dir, extra) = (args.next(), args.next());
+            if extra.is_some() {
+                usage();
+            }
+            let root = dir
+                .map(|dir| argv_path(dir, "tui", "eve tui [session-root]"))
+                .unwrap_or_else(|| PathBuf::from(".eve-chat"));
+            run_tui(root.as_path());
         }
         CommandId::Exec => {
             // `eve exec [root] [--sandbox LEVEL] [--] prompt words...`:
@@ -2434,12 +2455,58 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
     )
 }
 
-/// Non-interactive single turn for CI: opens the session, applies
-/// the sandbox level, runs one prompt headless, prints the reply.
-/// Exit 0: turn completed. Exit 1: turn refused or failed (reason
-/// on stderr). Exit 2: CLI usage (via `usage()`).
+/// Open the fullscreen terminal surface over `root`.
 ///
-/// `eve chat [session-root]`: the supported prompt loop. No
+/// The keyboard comes from stdin and the frame goes to stdout, so both
+/// have to be terminals. A stdout that is a file or a pipe would
+/// receive the frames as escape sequences, and the plain contract is
+/// that a redirected stream never sees one. stderr may be redirected
+/// freely: the frame never touches it, and the driver's own errors
+/// landing in a log is the right place for them.
+#[cfg(feature = "tui")]
+fn run_tui(root: &Path) {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        eprintln!(
+            "eve: the terminal surface needs a terminal; use `eve chat` for the plain \
+             prompt loop, or `eve exec` for a one-shot turn"
+        );
+        std::process::exit(2);
+    }
+    std::fs::create_dir_all(root).unwrap_or_else(|error| {
+        eprintln!("cannot create session root {}: {error}", root.display());
+        std::process::exit(1);
+    });
+    let live = discover_live(Some(root)).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+    let mut chat = session::ChatSession::open(root, live).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+    match tui::run(&mut chat) {
+        Ok(true) => {}
+        Ok(false) => std::process::exit(1),
+        Err(error) => {
+            eprintln!("eve: {}", plain::printable(&error));
+            std::process::exit(1);
+        }
+    }
+}
+
+/// A build without the `tui` feature still resolves the name and says
+/// where the same work lives, rather than reporting an unknown command.
+#[cfg(not(feature = "tui"))]
+fn run_tui(_root: &Path) {
+    eprintln!(
+        "eve: this build has no fullscreen terminal surface; use `eve chat` for the \
+         plain prompt loop, or `eve exec` for a one-shot turn"
+    );
+    std::process::exit(2);
+}
+
+/// `eve chat [session-root]`: the line-oriented prompt loop. No
 /// alternate screen or live transcript: settled replies print once
 /// on stdout, necessary questions print on stderr, and approval
 /// questions are answered explicitly via the same line input.

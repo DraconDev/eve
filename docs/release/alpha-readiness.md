@@ -23,13 +23,19 @@ pre-installed toolchains they invoke.
 - Lockfile v4, hash recorded in each bundle `manifest.json`.
 - Notices cover 200 vendored crates (`THIRD-PARTY-NOTICES`, generated offline).
 
-## Surface update (2026-10-29)
+## Surface update (2026-10-29, superseded 2026-11-12)
 
-This EVE-51 report predates the fullscreen-TUI retirement. The supported
-human surface is now the line-oriented `eve chat`/bare `eve` loop; `eve exec`
-remains the pipe-safe one-shot path, and `eve tui` is unknown. The terminal
-surface note under Known limits records the earlier run, not the current CLI.
-See `docs/design/plain-cli-v0.md` for the active contract.
+This EVE-51 report predates the fullscreen-TUI retirement. When it was
+written the supported human surface became the line-oriented
+`eve chat`/bare `eve` loop, and `eve tui` was unknown.
+
+**Superseded on 2026-11-12:** the fullscreen surface returned under
+`docs/design/tui-return-v0.md`. A bare `eve` on a terminal opens it, `eve
+tui [session-root]` opens it by name, and `eve chat`, pipes, redirects,
+scripts and `eve exec` keep the line loop described above. The known-limit
+note below about needing a terminal on stdin applies to the restored
+surface again, unchanged. See `docs/design/plain-cli-v0.md` for the line
+contract and `docs/design/tui-return-v0.md` for the fullscreen one.
 
 ## Gate results (this run)
 
@@ -76,8 +82,8 @@ any other triple as validated.
 - Debug and release package/smoke channels are both exercised by the
   Linux runner; only the build-machine target is validated.
 - At the time of this report, the fullscreen terminal surface needed a
-  terminal on stdin and stdout. That surface has since been retired; see
-  the dated surface update above for the current line-CLI contract.
+  terminal on stdin and stdout. That is true of the restored surface too
+  (`tui-return-v0.md`): the line CLI is the path that needs no terminal.
 
 ## Blocking issues
 

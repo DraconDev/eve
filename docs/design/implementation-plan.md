@@ -1,11 +1,14 @@
 # Eve implementation plan
 
-> **Current implementation note:** this plan is historical. The
-> fullscreen TUI and local web workbench are retired; the supported human
-> surface is the line CLI (`eve chat` or bare `eve`), with `eve exec` for
-> one-shot headless use and a read-only event-log seam. TUI and web/RPC
-> milestone language below is not an active gate. See
-> `docs/design/plain-cli-v0.md` for the current CLI contract and
+> **Current implementation note:** this plan is historical. The local web
+> workbench stays retired; the fullscreen TUI was retired on 2026-10-29 and
+> restored on 2026-11-12 under `docs/design/tui-return-v0.md`. The human
+> frontend now has two surfaces: a bare `eve` on a terminal (or `eve tui`)
+> opens the fullscreen one, and `eve chat`, a pipe, a redirect, or a script
+> runs the line CLI, with `eve exec` for one-shot headless use and a
+> read-only event-log seam. TUI and web/RPC milestone language below is not
+> an active gate. See `docs/design/plain-cli-v0.md` for the line contract,
+> `docs/design/tui-return-v0.md` for the fullscreen one, and
 > `docs/development.md` for active verification gates.
 
 Status: research and design complete; primary-source reviews integrated (pinned revisions); Designer checkpoint complete (proceed-with-changes, no P0 blockers) with all findings applied; contract-rehearsal findings addressed by the author, not independently re-approved; audit rounds 1–2 prompted the explicit lag→resync gate and lossless all-files quota/admission policy with storage failure gates. The research/design package was approved in audit round 3 on 2026-09-17 at 17:30:43 UTC ([archived record](../../.pi-glla/archive/20260917163205-2fpzgf.md#audit-history)); all implementation gates remain future work. Task dependencies and gate owners: [implementation-backlog.md](implementation-backlog.md). Architecture rationale: [`eve-architecture.md`](eve-architecture.md). Evidence standard: [`../research/harnesses.md`](../research/harnesses.md).

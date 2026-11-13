@@ -21,16 +21,27 @@ compatibility profile over the existing ABI-v0 `dist/loadout/default.json`
 bundle; it is strictly preflighted and transactionally activated, then
 its active catalog feeds the provider schema adapter and the existing
 `AgentLoop` approval/executor/journal/replay/usage path. One typed command
-registry serves `eve` argv and interactive slash commands. The supported
-human interface is the line CLI: `eve chat` and bare `eve` run the same
-prompt loop, while `eve exec` is the pipe-safe one-shot path.
+registry serves `eve` argv and interactive slash commands. The human
+interface has two surfaces: a bare `eve` on a terminal opens the
+**fullscreen terminal surface**, and every other path — `eve chat`, a pipe,
+a redirect, a script — runs the line-oriented prompt loop, while `eve exec`
+is the pipe-safe one-shot path.
 
-The fullscreen renderer and its CLI driver were retired on 2026-10-29;
-source, tests, captures, and TUI-specific design artifacts are preserved
-under `archive/tui/retirement-20261029/` with pre-cut provenance. The
-frozen `FrontendKind::Tui` v2 tag remains for compatibility fixtures only.
-The local web workbench was retired earlier; neither old UI is a supported
-surface. See `docs/design/plain-cli-v0.md` for current CLI behavior.
+The fullscreen renderer and its CLI driver were retired on 2026-10-29 and
+restored on 2026-11-12; source, tests, captures, and TUI-specific design
+artifacts remain recorded under `archive/tui/retirement-20261029/` with
+pre-cut provenance, and the restored surface is specified in
+`docs/design/tui-return-v0.md`. The frozen `FrontendKind::Tui` v2 tag still
+serves compatibility fixtures. The local web workbench stays retired: there
+is no browser UI. See `docs/design/plain-cli-v0.md` for CLI behavior and
+`docs/design/safety-yolo-v0.md` for the current approval posture.
+
+The human surface is no longer the gap. The line CLI carries the field's
+standard conveniences only as bytes — the fullscreen surface is where
+transcript search, the visible mid-turn queue, the `@`-path picker, images
+and a rebindable key set live. What is still behind the field is the
+single-session ergonomics list in `docs/reviews/pi-gap-tasklist.md`, and
+that is sequenced after the surface, one increment at a time.
 
 The current slice deliberately ends at a durable provider response plus
 complete, approved tool plans; provider follow-up turns, LSP/DAP, remote
@@ -47,13 +58,13 @@ sandboxed. The next phases are:
    seam to repo-local skills/templates/plugins, then add scoped recursive
    `AGENTS.md` discovery.
 4. **UX depth:** the fullscreen renderer shipped live status, tool
-   rows, approvals, completion, themes, and transcript presentation, then
-   was retired in 2026-10. Its implementation and evidence remain in
-   `archive/tui/retirement-20261029/`; those achievements are historical,
-   not current product behavior or active acceptance gates. Future UX work
-   targets the line CLI and must preserve its prompt/result and pipe-safe
-   contracts (`docs/design/plain-cli-v0.md`). The local web contract is
-   retired as well (`docs/design/web-retirement.md`).
+   rows, approvals, completion, themes, and transcript presentation, was
+   retired in 2026-10, and returned on 2026-11-12 under
+   `docs/design/tui-return-v0.md`; its source and captures remain in
+   `archive/tui/retirement-20261029/`. The line CLI stays a supported
+   surface with its prompt/result and pipe-safe contracts unchanged
+   (`docs/design/plain-cli-v0.md`). The local web contract is still
+   retired (`docs/design/web-retirement.md`).
 5. **Orchestration:** bounded background tasks, fresh-context review,
    and session-owned goal/checkpoint workflows over the existing journal.
 
@@ -91,26 +102,26 @@ closing the chat gap.
 
 [`docs/research/cli-capability-comparison.md`](../research/cli-capability-comparison.md)
 compares Eve against pi, Claude Code, Codex CLI, Aider, OpenCode and
-Goose, from each project's own documentation. The current line CLI has
-fuzzy Tab completion and bounded history, but is not a fullscreen
-transcript UI and does not have the field's full editor conveniences.
+Goose, from each project's own documentation. With the fullscreen surface
+restored (`docs/design/tui-return-v0.md`), the gap moves from "there is no
+fullscreen transcript UI" to "the restored surface does not yet draw every
+shipped capability". Several are now built and in the graph:
 
 - Ahead: the journal under everything (replay, resume, export, audit
   and the cost ledger read one record), one command registry for both
   command surfaces, a frozen plugin ABI with a conformance runner, an
   offline-first build with no distribution, and honesty about what the
   harness is not.
-- Behind: the composer is a line editor with word-wise motion, a kill ring, undo, and an external editor (`$VISUAL`/`$EDITOR`); the key set is remappable; there are no images,
-transcript search, visible mid-turn queue, shell completion script,
-or picker for `@` mentions, which are expanded on submit.
+- Behind: the composer is a line editor with word-wise motion, a kill ring, undo, and an external editor (`$VISUAL`/`$EDITOR`); the transcript search engine and the shell-completion generator are built but not yet drawn back by the fullscreen surface, while the mid-turn queue is built and the fullscreen surface now draws its row; images,
+and a picker for `@` mentions, which are expanded on submit, stay unimplemented.
 - Deliberately not: hosted surfaces (web, desktop, IDE, cloud) and a
   long provider list. The offline-first thesis is the point.
 
 The remaining UX opportunities are a richer editor, rebindable keys,
-a shell completion script, images/transcript search, and an `@`-path
-picker. The former fullscreen-only masked-key prompt is not a gap: the
-line CLI masks login input. Session branching has landed as a journal
-boundary rather than a file copy.
+surfacing the completion script, images and transcript search on the
+fullscreen surface, and an `@`-path picker. The masked-key prompt is
+not a gap: both surfaces mask login input. Session branching has landed
+as a journal boundary rather than a file copy.
 
 ### The gap to Pi, measured against the version that runs
 
@@ -119,8 +130,10 @@ against a **field**. Since then the gap to Pi itself has been measured
 against the Pi the operator actually runs — **1.4.0**
 (`pi --version`) — in
 [`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md).
-It carries seventeen ranked historical gaps; TUI-only references are
-not current shipped behavior or active work. Three findings change the
+It carries seventeen ranked historical gaps. The header's retirement
+note was superseded on 2026-11-12: the fullscreen surface returned under
+`docs/design/tui-return-v0.md`, so the TUI rows below describe a surface
+that ships again, not a retired one. Three findings change the
 picture:
 
 - **The gap to Pi is wider than the September record says.** Pi 1.4.0
@@ -200,13 +213,16 @@ fix, and the tasklist has been re-ranked to match:
    each finished branch merges back under one fleet-wide merge lock.
    Without `--project` the pool's workers stay the scripted fixtures
    that never touch a repository.
-5. **Former fullscreen separated-draft queue (retired):** the archived
-   TUI showed and edited a bounded queue while a turn ran (T14, preserved
-   under `../archive/tui/retirement-20261029/docs/design/pi-terminal-parity.md`).
-   The supported line CLI has no visible composer queue: terminal input
-   typed during a turn becomes the next prompt after the current turn
-   settles. External `eve steer` remains a separate prompt inbox, not a
-   substitute for a visible local queue.
+5. **The visible mid-turn queue:** the archived TUI showed and edited a
+   bounded queue while a turn ran (T14, recorded under
+   `../archive/tui/retirement-20261029/docs/design/pi-terminal-parity.md`).
+   The fullscreen surface draws that row again in a later increment of
+   `docs/design/tui-return-v0.md` — the view model already carries
+   `InputKey::RecallQueue` and the session already owns the bounded queue,
+   so the row is a projection, not new queue machinery. Until then, input
+   typed during a turn on the line surface becomes the next prompt after
+   the current turn settles. External `eve steer` remains a separate
+   prompt inbox, not a substitute for a visible local queue.
 6. **A supervisor that can speak** — the write side of the tower. The
    session's own queue lives in the session's memory, so a supervisor in
    another shell could watch a run but never say anything to it. Shipped:

@@ -1,11 +1,15 @@
 # Eve implementation backlog
 
 > **Current implementation note:** this backlog is a historical planning
-> record. The fullscreen TUI and web workbench are retired; `eve chat` and
-> bare `eve` use the line CLI, and `eve exec` is the one-shot headless path.
-> Old terminal/web acceptance rows are not active gates. See
-> `docs/design/plain-cli-v0.md` and `docs/development.md` for current
-> behavior and verification.
+> record. The web workbench stays retired; the fullscreen TUI was retired
+> on 2026-10-29 and restored on 2026-11-12 under
+> `docs/design/tui-return-v0.md`. A bare `eve` on a terminal (or `eve tui`)
+> opens the fullscreen surface; `eve chat`, a pipe, a redirect, or a script
+> runs the line CLI, and `eve exec` is the one-shot headless path. Old
+> terminal/web acceptance rows are not active gates. See
+> `docs/design/plain-cli-v0.md` for the line contract,
+> `docs/design/tui-return-v0.md` for the fullscreen one, and
+> `docs/development.md` for current behavior and verification.
 
 Status: execution roadmap for the 51 queued EVE items, 2026-09-17. This document is planning, not evidence that the implementation gates have passed. EVE-01 changes documentation only.
 
@@ -31,7 +35,7 @@ Initial development and local alpha validation target Linux on the available hos
 | File locks, fsync/directory sync, atomic replacement and allocation accounting | EVE-09–EVE-13 | EVE-22, EVE-50, EVE-51 | Native filesystem crash/locking/quota tests; disclose unsupported guarantees |
 | Process trees, shell argv and termination | EVE-16–EVE-17, EVE-24 | EVE-22, EVE-30, EVE-51 | Native descendant cleanup and cancel-ignored tests; no SIGKILL assumption in portable API |
 | Paths, symlinks and filesystem case behavior | EVE-23, EVE-33 | EVE-30, EVE-38, EVE-44 | Temporary-directory path/conflict/install rollback tests on each claimed OS |
-| CLI viewport, Unicode, resize and input (the "web" half retired with the workbench) | EVE-34 | EVE-38, EVE-46, EVE-51 | Projection tests plus supported CLI input evidence; workbench input evidence is historical per `docs/design/web-retirement.md` |
+| CLI viewport, Unicode, resize and input (the "web" half retired with the workbench) | EVE-34 | EVE-38, EVE-46, EVE-51 | Projection tests plus fullscreen-frame goldens and both-surface input evidence per `docs/design/tui-return-v0.md`; workbench input evidence is historical per `docs/design/web-retirement.md` |
 | WASM toolchain and host import support | EVE-40–EVE-42 | EVE-43, EVE-51 | Supported guest SDK/host-target matrix and native fixture conformance |
 | Process-tree RSS/CPU/FD metrics | EVE-49 | EVE-50, EVE-51 | Attributable native measurements; unavailable metrics explicitly unverified |
 
@@ -63,7 +67,7 @@ Every dependency is an EVE identifier. Milestone labels describe where the item'
 | EVE-18 | Public tool registry and approval policy | EVE-17 | M0 | Denial and unavailable approval prevent dispatch |
 | EVE-19 | Fake-provider core agent loop | EVE-18 | M0 | Deterministic turn/tool/cancel/restart behaviors |
 | EVE-20 | Library-independent frontend host contract | EVE-19 | M0 | Headless reference consumer and capabilities |
-| EVE-21 | Fullscreen terminal interface (shipped, then retired) | EVE-20 | M0 (historical) | Source archived; the frontend-v2 `tui` tag remains compatibility-only, and the line CLI contract is in `plain-cli-v0.md` |
+| EVE-21 | Fullscreen terminal interface (shipped, retired, restored) | EVE-20 | M0 (historical) | Source archived and restored per `tui-return-v0.md`; the frontend-v2 `tui` tag remains compatibility-only, and the line CLI contract is in `plain-cli-v0.md` |
 | EVE-22 | M0 integrated exit gate | EVE-21 | M0 exit | All M0 (a–l) and quality gates pass |
 | EVE-23 | Filesystem subprocess plugin | EVE-22 | M1 | Temporary-workspace edits, conflicts, paths and limits |
 | EVE-24 | Shell subprocess plugin | EVE-23 | M1 | Harmless command, exit, saturation and cancellation tests |

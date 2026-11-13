@@ -13,11 +13,13 @@ a rule about every surface, not a description of how one ended: this
 contract is not a widget toolkit or a rendering library, and it does not
 become one because a new surface renders through it.
 
-The former fullscreen terminal client is retired and preserved under
-`archive/tui/retirement-20261029/`. `FrontendKind::Tui` remains in the
-frozen v2 contract for compatibility fixtures only; there is no active
-TUI command or renderer. The supported CLI continues to use
-`ChatSession` as the execution owner.
+The former fullscreen terminal client was retired on 2026-10-29 and
+returned on 2026-11-12 under `docs/design/tui-return-v0.md`; its earlier
+source stays archived under `archive/tui/retirement-20261029/` with
+pre-cut provenance. `FrontendKind::Tui` remains in the frozen v2 contract,
+byte-for-byte unchanged, and the restored renderer is one of its
+consumers. The CLI continues to use `ChatSession` as the execution owner
+on both surfaces.
 
 ## Non-goals
 
@@ -157,9 +159,9 @@ See `docs/design/session-event-stream-v0.md`.
 ## Compatibility promise
 
 v1 readers accept exactly v1 tags. Version 2 is the current version
-and introduced the `tui` kind; that tag is now retained for compatibility
-only, with no active TUI command. Every v1 tag stays byte-for-byte
-unchanged, so a v1 frontend still works against a v1-capable host. Any
-future version bumps
+and introduced the `tui` kind; that tag stays frozen and the restored
+renderer plus compatibility fixtures read it. Every v1 tag stays
+byte-for-byte unchanged, so a v1 frontend still works against a
+v1-capable host. Any future version bumps
 `CONTRACT_VERSION` again, keeps the v1 and v2 tags frozen, and
 negotiates. The schema test pins every wire tag byte-for-byte.

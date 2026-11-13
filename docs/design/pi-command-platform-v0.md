@@ -1,19 +1,23 @@
 # CLI + web command platform v0
 
-Status: historical design snapshot. Both the local web workbench and
-fullscreen terminal client are retired. The supported interaction is the
-line CLI (`eve chat` or bare `eve`) plus pipe-safe `eve exec`; use
-`docs/design/plain-cli-v0.md` for its contract and active tests for
-registry behavior. Terminal and web/RPC interaction language below is
-historical, not a claim of a shipped surface.
+Status: historical design snapshot. The local web workbench stays retired.
+The fullscreen terminal client was retired on 2026-10-29 and returned on
+2026-11-12 under `docs/design/tui-return-v0.md`, so its interaction
+language below is historical design rather than a description of the
+current frame. The human frontend now has two surfaces: a bare `eve` on a
+terminal (or `eve tui`) opens the fullscreen one, and `eve chat`, a pipe,
+a redirect, or a script runs the line CLI, whose contract is
+`docs/design/plain-cli-v0.md`. `eve exec` remains pipe-safe and one-shot.
+Active tests pin registry behavior on both sides.
 
 ## Status and scope
 
 This document recorded the command-first local harness design. Eve's
-current human surface is the line CLI; the web workbench and fullscreen
-terminal surface it originally described are retired. `eve chat` and a
-bare `eve` run the same prompt loop, while `eve exec` is pipe-safe and
-one-shot. The shared runtime remains the existing typed command
+human surface has two forms again: the fullscreen terminal surface
+(restored 2026-11-12, `docs/design/tui-return-v0.md`) and the line CLI,
+while the web workbench it originally described stays retired. `eve chat`
+and a bare `eve` without a terminal run the same prompt loop, while `eve
+exec` is pipe-safe and one-shot. The shared runtime remains the existing typed command
 registry, `ChatSession`, durable `AgentLoop`, journal/replay path,
 approval policy, ABI-v0 plugin catalog, supervisor, and executor. The
 runtime has not forked into a second agent, plugin protocol, or
@@ -147,8 +151,10 @@ the code remains the final syntax authority.
 its test names record the earlier CLI/web/TUI taxonomy. At that point,
 `chat` was treated as an argv compatibility shim and `eve chat` pointed
 to the then-shipped fullscreen `eve tui`; both claims are superseded by
-the line-first cut. Today, `eve chat` and bare `eve` enter the same line
-prompt loop, and `eve tui` is refused as an unknown command. The active
+the line-first cut. Today, `eve chat` and bare `eve` on a terminal
+open the line prompt loop and fullscreen surface respectively;
+`eve tui` opens the fullscreen surface by name and is an argv-only
+command. The active
 contract and negative controls are documented in
 `docs/design/plain-cli-v0.md` and `crates/eve-cli/tests/`. The registry's
 current count is gated separately against the comparison document.

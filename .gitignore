@@ -164,3 +164,12 @@ target/
 # Those are tracked inputs, so re-include them after the block.
 !vendor/**/build/
 !vendor/**/gen/
+
+# Agent session exports and local harness state dropped at the repo
+# root — never shared, never build inputs. Root-anchored so they cannot
+# match tracked files elsewhere in the tree (dist/, vendor/). Placed
+# last so no managed-block negation re-includes them.
+/.opencode/
+/conversation-*.txt
+/pi-session-*.html
+/session-*.md

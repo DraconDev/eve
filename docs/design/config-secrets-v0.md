@@ -111,8 +111,8 @@ comma-separated plugin names), `plugins.dir` (default empty;
 absolute directory holding plugin binaries),
 `session.quota_bytes` (default 1073741824 = 1 GiB, minimum
 1048576), `policy.deny_tools` (default empty; comma-separated exact
-names that add immutable tool denials to the CLI's built-in
-`tool/shell` and `bash/run` names; user and project lists union;
+names that are the CLI's only tool denials — the host ships no
+built-in deny list; user and project lists union;
 `*` and `?` are literal characters, not patterns),
 `ui.completion_rows` (default 8, **clamped to 3–20** rather than
 refused: the completion list's visible height is the operator's taste,

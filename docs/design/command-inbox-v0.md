@@ -82,9 +82,10 @@ drift, and a drifted rule is a rule that lies.
 ## Where a command runs
 
 A command runs **between turns**, when the session reaches its next
-turn boundary. The fullscreen TUI's 120 ms idle poll was retired with
-that surface; the supported line CLI checks the inbox at its command/
-turn boundary rather than promising an independent idle UI tick.
+turn boundary. The fullscreen surface polls its command inbox on an
+idle tick again, per `docs/design/tui-return-v0.md`; the line CLI checks
+the inbox at its command/turn boundary rather than promising an
+independent idle UI tick.
 
 A command does **not** run while a turn is in flight. A turn owns the
 session's live state — a pending approval, a running call — and

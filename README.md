@@ -1,17 +1,24 @@
 # Eve
 
-A Rust coding-agent harness with a line-oriented CLI, extensive
-community-oriented runtime plugin support, and a tiny trusted core. The
+A Rust coding-agent harness with a fullscreen terminal surface, a line-oriented CLI for pipes and automation, extensive community-oriented runtime plugin support, and a tiny trusted core. The
 local web workbench was retired (per `docs/design/web-retirement.md`);
-there is no browser UI. The fullscreen TUI is retired: `eve tui` is an unknown command;
-its source, tests, captures, and design artifacts
-remain under `archive/tui/retirement-20261029/` with pre-cut provenance.
+there is no browser UI. The fullscreen terminal surface returned on
+2026-11-12 (per `docs/design/tui-return-v0.md`); its earlier source and
+captures remain under `archive/tui/retirement-20261029/` with pre-cut
+provenance.
 
-Bare `eve` and `eve chat` run the same line-oriented prompt loop on a
-terminal or not: each submitted line prints one settled result; necessary
-questions and actionable errors go to stderr, and the line loop never
+A bare `eve` on a terminal (stdin and stdout both tty) opens the
+fullscreen surface; `eve tui` opens
+it by name. `eve chat`, a pipe, a redirect, and a script run the
+line-oriented prompt loop, which prints one settled result per submitted
+line, sends necessary questions and actionable errors to stderr, and never
 emits an escape sequence, token animation, or live transcript. `eve exec`
 runs one pipe-safe one-shot turn.
+
+Eve ships no built-in tool deny list: cataloged tools run without a
+prompt unless the operator's own `policy.deny_tools` names them. Subprocess
+plugins run with ambient user authority — conformance is a wire audit,
+not a security audit.
 
 This repository contains the shipped workspace and the approved
 research/design documents. The implementation follows the gated
@@ -39,11 +46,11 @@ The rest are the plugin hosts (`eve-plugin-wasm`, `eve-mcp`,
 orchestration layers (`eve-fs`, `eve-bash`, `eve-git`, `eve-queue`,
 `eve-goals`, `eve-tasks`, `eve-loop`, `eve-fanout`, `eve-subagents`,
 `eve-supervise`, `eve-share`, `eve-fleet`), the frontends
-(`eve-frontend`), the command and hook layers
+(`eve-frontend`, `eve-tui`), the command and hook layers
 (`eve-commands`, `eve-hooks`), and the release surface
 (`eve-install`, `eve-config`, `eve-community`, `eve-conformance`,
 `eve-m0`, `eve-eval`, `eve-soak`, `eve-observe`, `eve-templates`).
-The workspace has thirty-five members; the full list is the member
+The workspace has thirty-six members; the full list is the member
 list in `Cargo.toml`.
 
 Dependency rule: `eve-core` and `eve-plugin-api` never depend on providers,

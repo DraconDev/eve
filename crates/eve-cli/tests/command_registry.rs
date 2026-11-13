@@ -358,12 +358,12 @@ fn state_resolves_on_both_surfaces_as_its_own_command() {
     );
 }
 
-/// The fullscreen command has left the active registry, while the
-/// documented prompt loop and the independent retired-web notice remain.
-/// Session completion draws from `session_specs`, so the same source
-/// proves `/tui` is not offered as a slash command.
+/// The fullscreen surface is an argv command again, and it is not a
+/// slash command: the argv usage names `eve tui`, the help listing
+/// shows the row marked `surface=argv`, session completion omits
+/// `/tui`, and the resolver names both openers.
 #[test]
-fn help_and_session_completion_omit_tui_but_preserve_chat_and_web_notice() {
+fn help_lists_tui_as_an_argv_command_but_not_a_session_command() {
     let registry = CommandRegistry::builtins().expect("built-in registry");
     let help = registry.help();
     assert!(help.contains("chat"), "help lists the prompt loop: {help}");
@@ -372,24 +372,35 @@ fn help_and_session_completion_omit_tui_but_preserve_chat_and_web_notice() {
         "the separate web retirement remains: {help}"
     );
     assert!(
-        !help.contains("eve tui"),
-        "help does not advertise eve tui: {help}"
+        help.contains("/tui [session-root]"),
+        "help lists the fullscreen surface: {help}"
+    );
+    assert!(
+        registry
+            .spec(CommandId::Tui)
+            .expect("the fullscreen surface has a spec")
+            .usage
+            .contains("eve tui"),
+        "the argv usage names the command by name: {}",
+        registry
+            .spec(CommandId::Tui)
+            .expect("the fullscreen surface has a spec")
+            .usage
     );
     assert!(
         registry
             .session_specs()
             .iter()
             .all(|spec| spec.canonical != "tui"),
-        "session command completion is projected from the registry and omits tui"
+        "session command completion is projected from the registry and omits /tui"
     );
-    assert!(
-        matches!(
-            registry.resolve_argv(&["tui".into()]),
-            Err(CommandError::Unknown { source: InvocationSource::Argv, token, .. }) if token == "tui"
-        ),
-        "eve tui is an unknown argv command"
-    );
+    let tui = registry
+        .resolve_argv(&["tui".into()])
+        .expect("eve tui is an argv command");
+    assert_eq!(tui.id, CommandId::Tui);
+    assert!(!tui.implicit, "a named command is never implicit");
     let bare = registry.resolve_argv(&[]).expect("bare eve resolves");
     assert_eq!(bare.id, CommandId::Chat, "bare eve runs the prompt loop");
+    assert!(bare.implicit, "and is the one implicit invocation");
     assert!(bare.args.is_empty(), "and takes no arguments");
 }

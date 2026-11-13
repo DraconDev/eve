@@ -1,10 +1,18 @@
-//! The retired-TUI documentation gate.
+//! The surface contract gate.
 //!
-//! The old claim loop policed an active fullscreen-renderer specification.
-//! That surface is now archived, so this gate protects the observable
-//! retirement contract: historical artifacts remain available, active
-//! manifests do not build them, shipped docs describe the line CLI, and the
-//! frozen frontend-v2 TUI tag remains available to compatibility fixtures.
+//! The fullscreen terminal surface was retired on 2026-10-29 and
+//! returned on 2026-11-12 under `docs/design/tui-return-v0.md`. This
+//! gate protects the observable contract on both sides of that
+//! change: the archive stays as historical reference with its
+//! pre-cut provenance, the renderer is present again as a workspace
+//! member behind a feature, the shipped docs describe the surfaces
+//! that actually exist, the line loop's byte contract is untouched,
+//! and the frozen frontend-v2 `Tui` tag stays byte-for-byte unchanged
+//! for the compatibility fixtures that read it.
+//!
+//! Each assertion names a claim that would be false if the code and
+//! the documentation drifted apart, because a gate that only checked
+//! that files exist would pass on a tree where the two disagree.
 
 use std::path::{Path, PathBuf};
 
@@ -24,8 +32,14 @@ fn read(path: &str) -> String {
         .unwrap_or_else(|error| panic!("{} is readable: {error}", path.display()))
 }
 
+/// The earlier source stays where it was, with the revision it was
+/// cut at.
+///
+/// A restore that deleted the archive would take the history with it,
+/// and the history is what says which tree the surface came back
+/// from. The provenance anchor does not move.
 #[test]
-fn the_retired_renderer_and_its_provenance_remain_archived() {
+fn the_earlier_renderer_and_its_provenance_remain_archived() {
     let root = workspace();
     let provenance = read("archive/tui/retirement-20261029/PROVENANCE.md");
     assert!(
@@ -51,68 +65,236 @@ fn the_retired_renderer_and_its_provenance_remain_archived() {
     }
 }
 
+/// The renderer is an active workspace member again, behind a
+/// feature.
+///
+/// The three facts that make the restore real are checked together:
+/// the workspace builds the crate, the CLI depends on it behind the
+/// default-on `tui` feature, and the lockfile carries the terminal
+/// crates that dependency pulls in. A manifest that named `eve-tui`
+/// without the lock carrying it would fail the offline build, and a
+/// lock that carried it without the manifest would be a stale
+/// artefact.
 #[test]
-fn active_manifests_and_lockfile_do_not_build_the_retired_renderer() {
+fn the_renderer_is_an_active_workspace_member_behind_the_tui_feature() {
     let root_manifest = read("Cargo.toml");
     let cli_manifest = read("crates/eve-cli/Cargo.toml");
     let lock = read("Cargo.lock");
-    for (name, manifest) in [
-        ("workspace", root_manifest.as_str()),
-        ("eve-cli", cli_manifest.as_str()),
-    ] {
-        assert!(
-            !manifest.contains("eve-tui")
-                && !manifest.contains("ratatui")
-                && !manifest.contains("crossterm"),
-            "the {name} manifest has no retired renderer dependency"
-        );
-    }
+
+    assert!(
+        root_manifest.contains("crates/eve-tui"),
+        "the workspace builds the renderer again"
+    );
+    assert!(
+        cli_manifest.contains("eve-tui")
+            && cli_manifest.contains("ratatui")
+            && cli_manifest.contains("crossterm"),
+        "the CLI depends on the renderer and the terminal crates"
+    );
+    assert!(
+        cli_manifest.contains("tui = [\"dep:eve-tui\", \"dep:ratatui\", \"dep:crossterm\"]"),
+        "the tui feature owns the renderer and terminal dependencies: {cli_manifest}"
+    );
+    assert!(
+        cli_manifest.contains("default = [\"tui\"]"),
+        "the feature is default-on: the human surface is what an operator opens"
+    );
     for package in ["eve-tui", "ratatui", "crossterm"] {
         let package_header = format!("name = {package:?}");
         assert!(
-            !lock.lines().any(|line| line == package_header),
-            "the active lockfile has no {package} package"
+            lock.lines().any(|line| line == package_header),
+            "the active lockfile carries {package}"
+        );
+    }
+    // The seam is only real if the terminal deps are optional: a
+    // `--no-default-features` build must drop them from the graph. A
+    // mandatory dep here would silently pull a terminal crate into the
+    // line binary, which is the regression this pins.
+    for dep in ["eve-tui", "ratatui", "crossterm"] {
+        let line = cli_manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with(&format!("{dep} = ")))
+            .unwrap_or_else(|| panic!("the CLI manifest names {dep}"));
+        assert!(
+            line.contains("optional = true"),
+            "{dep} must be optional so the feature-off line binary has no terminal crate: {line}"
+        );
+    }
+    // The renderer is pixels-only: it inherits the workspace lints and
+    // reaches no Eve crate that owns journal, loop or provider state.
+    let tui_manifest = read("crates/eve-tui/Cargo.toml");
+    assert!(
+        tui_manifest.contains("[lints]\nworkspace = true"),
+        "eve-tui inherits the workspace lints"
+    );
+    for forbidden in ["eve-core", "eve-loop", "eve-provider"] {
+        assert!(
+            !tui_manifest.contains(&format!("{forbidden} =")),
+            "the renderer is pixels-only and must not depend on {forbidden}"
         );
     }
 }
 
+/// The shipped docs describe the surfaces that exist.
+///
+/// The front page, the line contract, the development guidance and
+/// the release report each have to name the returned surface and the
+/// line loop that stayed. A doc that still said `eve tui` was an
+/// unknown command would send an operator looking for a command that
+/// works.
 #[test]
-fn active_surface_docs_and_negative_command_coverage_agree_on_retirement() {
+fn the_shipped_docs_describe_the_returned_surface_and_the_line_loop() {
     let readme = read("README.md");
     let plain = read("docs/design/plain-cli-v0.md");
     let development = read("docs/development.md");
     let alpha_readiness = read("docs/release/alpha-readiness.md");
+    let design = read("docs/design/tui-return-v0.md");
+    let roadmap = read("docs/roadmap.md");
+    let ui_contrib = read("docs/design/ui-contrib-v0.md");
+    let architecture = read("docs/design/eve-architecture.md");
+    let pi_gap = read("docs/reviews/pi-gap-tasklist.md");
+
+    assert!(
+        readme.contains("fullscreen terminal surface returned") && readme.contains("`eve tui`"),
+        "the front page names both openers: {readme}"
+    );
+    assert!(
+        !readme.contains("fullscreen TUI is retired"),
+        "the front page no longer claims the surface is retired"
+    );
+    assert!(
+        plain.contains("tui-return-v0.md")
+            && plain.contains("`eve chat [session-root]`")
+            && plain.contains("emit no terminal styling")
+            && plain.contains("stdin and stdout both tty"),
+        "the line contract binds the pipe/script path and names the terminal boundary: {plain}"
+    );
+    // The line editor's boundary is stdin and stderr (the code gates the
+    // editor on stderr), not stdout — the fullscreen rule is the one that
+    // needs stdout. A prose flip here is invisible to the count gates, so
+    // pin the editor sentence itself.
+    assert!(
+        plain.contains("stdin and stderr are terminals"),
+        "the line editor's boundary is stdin and stderr, not stdout: {plain}"
+    );
+    assert!(
+        development.contains("crates/eve-tui` is a workspace member again")
+            && development.contains("--no-default-features"),
+        "development guidance describes the restored crate and the feature that hides it"
+    );
+    assert!(
+        alpha_readiness.contains("Superseded on 2026-11-12")
+            && alpha_readiness.contains("tui-return-v0.md"),
+        "the release report labels its fullscreen description historical and states the current surface"
+    );
+    assert!(
+        design.contains("## The seam")
+            && design
+                .contains("crates/eve-cli/src/tui.rs` is the only module in the CLI that names")
+            && design.contains("both** stdin and stdout"),
+        "the contract names the one terminal module and the real frame boundary"
+    );
+    assert!(
+        roadmap.contains("returned")
+            && roadmap.contains("tui-return-v0.md")
+            && ui_contrib.contains("fullscreen terminal surface")
+            && architecture.contains("crates/eve-tui")
+            && pi_gap.contains("fullscreen surface returned"),
+        "the roadmap, contribution contract, architecture, and gap review all describe the returned surface"
+    );
+}
+
+/// The line loop's byte contract is untouched, and the fullscreen
+/// surface is an argv surface rather than a slash command.
+///
+/// The two claims are one boundary: the same registry holds both
+/// openers, so the line loop's bytes staying clean is what lets them
+/// share it. The fixtures that pin them live in the CLI's own suite;
+/// this gate checks that the negative controls survived the flip — a
+/// retired-command test that was simply deleted proves nothing.
+#[test]
+fn the_cli_suite_pins_both_openers_and_the_line_loops_bytes() {
     let registry_test = read("crates/eve-cli/tests/command_registry.rs");
     let surface_test = read("crates/eve-cli/tests/default_surface.rs");
 
     assert!(
-        readme.contains("fullscreen TUI is retired")
-            && readme.contains("`eve tui` is an unknown command"),
-        "the front page names the supported CLI and the retired command"
+        registry_test.contains("help_lists_tui_as_an_argv_command_but_not_a_session_command"),
+        "the registry suite pins the argv surface and the absent slash command"
     );
     assert!(
-        plain.contains("The fullscreen TUI is retired")
-            && plain.contains("archive/tui/retirement-20261029/"),
-        "the active CLI contract points at the historical archive"
+        surface_test.contains("bare_eve_on_a_terminal_opens_the_fullscreen_surface")
+            && surface_test.contains("eve_tui_on_a_pipe_refuses_and_creates_no_session_root"),
+        "the surface suite pins both openers and the refusal on a pipe"
     );
     assert!(
-        development.contains("The fullscreen renderer is retired")
-            && development.contains("not an active workspace package"),
-        "development guidance does not describe TUI dependencies or gates as active"
+        surface_test.contains("a_piped_bare_eve_runs_prompts_and_quits_cleanly")
+            && surface_test.contains("a_chat_on_a_terminal_runs_the_plain_prompt_loop"),
+        "and the line loop's own byte contract stays pinned"
     );
     assert!(
-        alpha_readiness.contains("predates the fullscreen-TUI retirement")
-            && alpha_readiness.contains("`eve tui` is unknown")
-            && alpha_readiness.contains("current line-CLI contract"),
-        "the release report labels its fullscreen description historical and states the current surface"
+        registry_test.contains("CommandId::Tui")
+            && registry_test.contains("surface=argv")
+            && registry_test.contains("bare eve runs the prompt loop"),
+        "the registry fixture pins the named argv opener and the implicit line opener"
+    );
+    // The fixture names alone would pass on a gutted body, so pin the
+    // bytes the surface fixtures actually assert: the alternate-screen
+    // escape is entered, and the pipe refusal creates no session root.
+    assert!(
+        surface_test.contains(r"\u{1b}[?1049h"),
+        "the fullscreen fixture asserts the alternate-screen byte, not just a test name"
     );
     assert!(
-        registry_test.contains("eve tui is an unknown argv command")
-            && surface_test.contains("eve_tui_is_an_unknown_command"),
-        "the active CLI suite keeps a negative control for the retired command"
+        surface_test.contains("!root.exists()"),
+        "the pipe-refusal fixture asserts no session root is created"
     );
 }
 
+/// The terminal lives in one module.
+///
+/// The archived boundary gate is restored as an active workspace
+/// test, and this is the community-side statement of the same rule: a
+/// terminal reference anywhere else in the CLI would put escape
+/// sequences one refactor away from the line loop's bytes.
+#[test]
+fn the_terminal_lives_in_one_module() {
+    let boundary = read("crates/eve-tui/tests/crossterm_boundary.rs");
+    let driver = read("crates/eve-cli/src/tui.rs");
+    assert!(
+        boundary.contains("crossterm")
+            && boundary.contains("crates")
+            && boundary.contains("eve-cli")
+            && boundary.contains("src")
+            && boundary.contains("tests")
+            && boundary.contains("DRIVER_MODULE")
+            && boundary.contains("TERMINAL_MODULE"),
+        "the restored boundary gate pins its walk roots and allow-list"
+    );
+    assert!(
+        driver.contains("//! The fullscreen terminal surface."),
+        "the driver module is the one the gate names"
+    );
+    assert!(
+        driver.contains("eve_tui::render::draw_in")
+            && driver.contains("eve_tui::term::guard_stdout"),
+        "the driver names the renderer and terminal lifecycle it owns"
+    );
+    assert!(
+        read("crates/eve-tui/src/render.rs").contains("pub fn draw_in("),
+        "the restored renderer exposes the frame entry point the driver uses"
+    );
+    assert!(
+        read("crates/eve-tui/src/term.rs").contains("EnterAlternateScreen")
+            && read("crates/eve-tui/src/term.rs").contains("DisableMouseCapture"),
+        "the terminal lifecycle enters the alternate screen and releases mouse capture"
+    );
+}
+
+/// The frontend-v2 `Tui` kind stays frozen for compatibility.
+///
+/// The wire tag predates both the retirement and the restore, and it
+/// is frozen: compatibility fixtures and a v1 frontend read it, so
+/// the restore neither changed it nor may change it.
 #[test]
 fn the_frontend_v2_tui_kind_stays_frozen_for_compatibility() {
     let source = read("crates/eve-frontend/src/lib.rs");
@@ -122,12 +304,16 @@ fn the_frontend_v2_tui_kind_stays_frozen_for_compatibility() {
             && source.contains("Self::Tui")
             && source.contains(r#"Self::Tui => "tui""#)
             && source.contains(r#""tui" => Ok(Self::Tui)"#),
-        "the retired surface's v2 wire kind stays parseable and unchanged"
+        "the surface's v2 wire kind stays parseable and unchanged"
     );
     assert!(
         contract_doc.contains("FrontendKind::Tui")
             && contract_doc.contains("compatibility")
-            && contract_doc.contains("no active TUI command"),
+            && contract_doc.contains("byte-for-byte unchanged"),
         "the public contract distinguishes compatibility from a shipped UI"
+    );
+    assert!(
+        !contract_doc.contains("no active TUI command"),
+        "and no longer claims there is no active renderer"
     );
 }

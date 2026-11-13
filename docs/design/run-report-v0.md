@@ -6,12 +6,13 @@ run's journal through the same renderer (`crate::report`).
 
 ## Problem
 
-Without the fullscreen TUI there is no single artifact showing what a run
-did. The transcript lives in the view, per-call durations live only in
-the retired TUI tool row (`ToolRow::took`,
-`../../archive/tui/retirement-20261029/docs/reviews/tui-parity-audit.md` F8),
-approvals live as inline `[y/n]` questions plus `sys:` verdict rows, and
-tokens/cost live in the usage ledger (`eve usage`). `eve replay` prints a
+Without a single surface there is no one artifact showing what a run
+did. The transcript lives in the view, per-call durations live in the
+tool row (`ToolRow::took`, recorded and restored for the fullscreen
+surface per
+`../../archive/tui/retirement-20261029/docs/reviews/tui-parity-audit.md`
+F8), approvals live as inline `[y/n]` questions plus `sys:` verdict rows,
+and tokens/cost live in the usage ledger (`eve usage`). `eve replay` prints a
 raw event census, not a rendered transcript. Line-CLI operators need one
 static page per run: transcript, calls, durations, approvals, and spend.
 

@@ -8,6 +8,7 @@ members = [
     "crates/eve-cli",
     "crates/eve-loop",
     "crates/eve-frontend",
+    "crates/eve-tui",
     "crates/eve-test-support",
     "crates/eve-m0",
     "crates/eve-fs",

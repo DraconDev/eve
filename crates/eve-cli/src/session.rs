@@ -63,12 +63,21 @@ impl eve_loop::Provider for QueueProvider {
 }
 
 /// The one tool the chat loop catalogs: local shell escapes.
-/// It is hard-denied in production, independently of the mutable
-/// approval default and per-tool rules.
+///
+/// It is an ordinary catalog entry under the same gate as every other
+/// tool: allowed without a prompt under the default `Allow` posture,
+/// prompted under `Ask`, refused under `Deny`, and denied ahead of the
+/// gate only when the operator names it in `policy.deny_tools`.
 const SHELL_TOOL: &str = "tool/shell";
-/// Exact tool names the host never dispatches. Config may add names
-/// through `policy.deny_tools`, but cannot remove these entries.
-const BUILTIN_HARD_DENY_TOOLS: [&str; 2] = [SHELL_TOOL, "bash/run"];
+/// The exact tool names the host never dispatches.
+///
+/// The shipped list is **empty**. Eve supplies no name of its own:
+/// every restriction is the operator's `policy.deny_tools`. The
+/// mechanism is unchanged — a name here is denied ahead of the
+/// approval gate and cannot be released by `/policy allow`, a per-tool
+/// rule, or a restored session grant — but the default content is
+/// nothing. See `docs/design/safety-yolo-v0.md`.
+const BUILTIN_HARD_DENY_TOOLS: [&str; 0] = [];
 /// File edits proposed through `/edit`, dispatched through the
 /// same gate: the Ask prompt shows the unified diff, the grant
 /// journals it as the call output.
@@ -208,10 +217,10 @@ fn command_line(text: &str) -> &str {
 /// Converts the active validated catalog into provider tool schemas,
 /// minus every tool the approval gate will never grant the model
 /// use of (`deny` peeks the gate's rule per tool). Advertising a
-/// hard-denied shell route only taught the model a word Eve would
-/// never execute — every attempt ended as a denial fed back as a
-/// tool result, so a greeting could consume the whole follow-up
-/// chain before the bound refused it.
+/// denied route only taught the model a word Eve would never
+/// execute — every attempt ended as a denial fed back as a tool
+/// result, so a greeting could consume the whole follow-up chain
+/// before the bound refused it.
 fn provider_tools(
     catalog: &ToolCatalog,
     deny: &impl Fn(&str) -> bool,
@@ -2959,7 +2968,12 @@ impl ChatSession {
     /// through the same trust gate as dispatch (`contrib_allowed`),
     /// so completion can never advertise a command the session
     /// would refuse.
-    #[cfg(test)]
+    /// `false` keeps `/` as an ordinary typed character, so the
+    /// fullscreen surface's completion list owns the completion
+    /// gesture instead of a modal that swallows the keystroke. The
+    /// line surface never draws a palette, so it leaves the default
+    /// on and never reads it.
+    #[cfg(any(test, feature = "tui"))]
     pub(crate) fn set_palette_on_slash(&mut self, on_slash: bool) {
         self.view.set_palette_on_slash(on_slash);
     }
@@ -5216,8 +5230,11 @@ impl ChatSession {
         Ok(session)
     }
 
-    /// Read the immutable host hard-deny names plus additive exact
-    /// restrictions from user and project config. A malformed or
+    /// Read the host hard-deny names plus additive exact restrictions
+    /// from user and project config.
+    ///
+    /// The host's own list is empty, so in a default install the
+    /// result is exactly what the operator wrote. A malformed or
     /// unreadable policy file prevents session startup rather than
     /// silently dropping a requested restriction.
     fn read_hard_deny_tools() -> Result<(BTreeSet<String>, Option<String>), String> {
@@ -5546,19 +5563,27 @@ impl ChatSession {
         }
     }
 
-    /// One-line safety posture: the mutable approval default, exact
-    /// hard-denied names, the project trust standing, and the boundary
+    /// One-line safety posture: the mutable approval default, the
+    /// exact denied names, the project trust standing, and the boundary
     /// Eve does not provide.
+    ///
+    /// The denied names come from the operator's `policy.deny_tools`
+    /// alone. An empty list is stated as `none` rather than left
+    /// blank, because a posture line that reads as if a name were
+    /// hidden is a line that lies.
     fn posture_facts(&self) -> String {
         let (_, approvals) = Self::approval_word(self.policy_rule);
-        let denied = self
-            .hard_deny_tools
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
+        let denied = if self.hard_deny_tools.is_empty() {
+            "none".to_string()
+        } else {
+            self.hard_deny_tools
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let (_, trust) = Self::trust_word(self.trust);
-        format!("{approvals}; hard-denied exact tools: {denied}; {trust}")
+        format!("{approvals}; denied exact tools: {denied}; {trust}")
     }
 
     fn posture_line(&self) -> String {
@@ -9737,6 +9762,8 @@ impl ChatSession {
             // Typing `/worktree` inside a live session is a category
             // error: the session it would prepare is the one running.
             | CommandId::Worktree
+            // A terminal cannot be opened from inside one.
+            | CommandId::Tui
             // A completion script is installed in the login shell;
             // printing one into the transcript would dump a hundred
             // lines where a session command belongs.
@@ -13199,7 +13226,7 @@ impl ChatSession {
     /// Shows or switches the mutable approval default: bare `/policy`
     /// reports the default, `/policy ask` asks before each tool until
     /// one `y` grants that tool for the session, and `/policy allow` or
-    /// `/policy deny` applies to non-hard-denied tools only.
+    /// `/policy deny` applies to tools the operator has not denied.
     fn cmd_policy(&mut self, arg: Option<&str>) {
         match arg {
             None => {
@@ -13220,7 +13247,7 @@ impl ChatSession {
                 };
                 self.apply_policy_rule(rule);
                 self.view.push_system(&format!(
-                    "tool approval default: {rule:?} (hard-denied tools remain unavailable)"
+                    "tool approval default: {rule:?} (denied tools remain unavailable)"
                 ));
                 self.update_status("session", "ready");
                 self.persist_ui_state();
@@ -21503,9 +21530,9 @@ mod tests {
     /// `coding_session::restored_ask_fails_headless_before_a_valid_edit_dispatches`;
     /// this unit fixture isolates `exec_turn` retaining the unapproved call.
     ///
-    /// The fixture uses ordinary `tool/edit`: the production hard-denied
-    /// `tool/shell` name cannot reach Ask. It asserts that headless exec
-    /// refuses instead of waiting and leaves the edit undispatched.
+    /// The fixture uses ordinary `tool/edit`: a name the operator
+    /// denied cannot reach Ask. It asserts that headless exec refuses
+    /// instead of waiting and leaves the edit undispatched.
     #[test]
     fn a_headless_turn_with_an_approval_pending_fails_instead_of_waiting() {
         let dir = scratch();
@@ -21749,6 +21776,7 @@ mod tests {
                 "run",
                 "skills",
                 "steer",
+                "tui",
                 "ui",
                 "version",
                 "web",
@@ -29490,14 +29518,15 @@ mod tests {
             "chat is unaffected by a missing project root"
         );
     }
-    /// Hard-denied tools never reach the provider's schema list:
-    /// `tool/shell` is in the host catalog but in the builtin
-    /// hard-deny set, so offering it only taught the model a word
-    /// the gate refuses forever — the follow-up chain would burn
-    /// its whole bound on denials for one greeting. The editable
-    /// tool beside it is still offered.
+    /// Denied tools never reach the provider's schema list.
+    ///
+    /// Offering a tool the gate refuses is teaching the model a word
+    /// it can never use — the follow-up chain would burn its whole
+    /// bound on denials for one greeting. The deny set is the
+    /// operator's, so the shell route is offered under the default
+    /// empty list and withheld under a list that names it.
     #[test]
-    fn offered_schemas_skip_hard_denied_tools() {
+    fn offered_schemas_skip_denied_tools() {
         let offered: Vec<String> = provider_tools(&chat_catalog(), &|name: &str| {
             BUILTIN_HARD_DENY_TOOLS.contains(&name)
         })
@@ -29505,12 +29534,26 @@ mod tests {
         .map(|tool| tool.name)
         .collect();
         assert!(
-            !offered.iter().any(|name| name == SHELL_TOOL),
-            "the hard-denied shell route is not offered: {offered:?}"
+            offered.iter().any(|name| name == SHELL_TOOL),
+            "the shell route is an ordinary catalog entry and is offered: {offered:?}"
         );
         assert!(
             offered.iter().any(|name| name == EDIT_TOOL),
             "the grantable edit tool still is: {offered:?}"
+        );
+
+        let withheld: Vec<String> =
+            provider_tools(&chat_catalog(), &|name: &str| name == SHELL_TOOL)
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect();
+        assert!(
+            !withheld.iter().any(|name| name == SHELL_TOOL),
+            "a denied tool is not offered: {withheld:?}"
+        );
+        assert!(
+            withheld.iter().any(|name| name == EDIT_TOOL),
+            "the other catalog entry is untouched by that denial: {withheld:?}"
         );
     }
 
@@ -32556,13 +32599,7 @@ mod tests {
         write_private(&project, "policy.deny_tools = tool/project, tool/shared\n");
         let (denies, notice) = ChatSession::hard_deny_tools_from_files(&user, &project)
             .expect("valid additive policy loads");
-        for name in [
-            SHELL_TOOL,
-            "bash/run",
-            "tool/custom",
-            "tool/project",
-            "tool/shared",
-        ] {
+        for name in ["tool/custom", "tool/project", "tool/shared"] {
             assert!(
                 denies.contains(name),
                 "missing exact deny {name}: {denies:?}"
@@ -32570,8 +32607,8 @@ mod tests {
         }
         assert_eq!(
             denies.len(),
-            5,
-            "duplicate and higher-layer entries only union"
+            3,
+            "duplicate and higher-layer entries only union, and the host adds none"
         );
         assert!(
             notice.is_some_and(|line| line.contains("deprecated and ignored")),
@@ -32628,15 +32665,20 @@ mod tests {
         );
     }
 
-    /// The immutable exact-name list outranks policy and session
-    /// grants, while ordinary tools still follow the Allow default.
+    /// A denied exact name outranks policy and session grants, while
+    /// ordinary tools still follow the Allow default.
+    ///
+    /// The deny set is the operator's own, so this fixture hosts its
+    /// own list rather than reading the host's — which is empty. The
+    /// mechanism is what is pinned here: a name the operator denied
+    /// cannot be released by `/policy allow`, a per-tool rule, or a
+    /// restored session grant, and it never reaches execution.
     #[test]
     fn hard_denies_cannot_be_overridden_or_dispatched() {
         let dir = scratch();
         let mut session = session(&dir, None);
-        let hard_denies: BTreeSet<String> = BUILTIN_HARD_DENY_TOOLS
-            .iter()
-            .map(|name| (*name).to_string())
+        let hard_denies: BTreeSet<String> = [SHELL_TOOL.to_string(), "bash/run".to_string()]
+            .into_iter()
             .collect();
         session.hard_deny_tools = hard_denies.clone();
         session
@@ -32664,17 +32706,64 @@ mod tests {
 
         let marker = dir.join("must-not-exist");
         type_line(&mut session, &format!("!touch {}", marker.display()));
-        assert!(
-            !marker.exists(),
-            "the hard-denied shell never reaches execution"
-        );
-        assert!(
-            session.view.permission().is_none(),
-            "hard deny does not ask"
-        );
+        assert!(!marker.exists(), "the denied shell never reaches execution");
+        assert!(session.view.permission().is_none(), "a denial does not ask");
         assert!(session.agent_loop.approval_log().iter().any(|record| {
             record.decision == eve_plugin_api::approval::ApprovalDecision::DeniedByHardDeny
         }));
+    }
+
+    /// The host ships no deny list of its own.
+    ///
+    /// This is the promise the posture change makes: the only names
+    /// the gate refuses ahead of the approval default are the ones
+    /// the operator wrote. With an empty built-in list there is no
+    /// name an operator cannot release, and — the other half of the
+    /// same promise — no name the host would refuse on its own.
+    #[test]
+    fn the_shipped_tool_deny_list_is_empty() {
+        assert!(
+            BUILTIN_HARD_DENY_TOOLS.is_empty(),
+            "the host ships no deny name: {BUILTIN_HARD_DENY_TOOLS:?}"
+        );
+        let (denies, _notice) = ChatSession::hard_deny_tools_from_files(
+            Path::new("/nonexistent/eve-user-config"),
+            Path::new("/nonexistent/eve-project-config"),
+        )
+        .expect("missing config files mean the default, which is empty");
+        assert!(
+            denies.is_empty(),
+            "a default install denies nothing: {denies:?}"
+        );
+    }
+
+    /// The empty deny list does not mean the shell is unreachable.
+    ///
+    /// Under the default `Allow` posture a cataloged tool runs without
+    /// a prompt, and the shell route is a cataloged tool. A user-typed
+    /// `!command` takes the same path as a model call to the same
+    /// name.
+    #[test]
+    fn a_shell_call_runs_under_the_allow_default() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        assert!(
+            session.hard_deny_tools.is_empty(),
+            "nothing is denied out of the box: {:?}",
+            session.hard_deny_tools
+        );
+        assert_eq!(
+            session.agent_loop.approval_rule(SHELL_TOOL),
+            PolicyRule::Allow,
+            "the shell route follows the ordinary default"
+        );
+
+        let marker = dir.join("ran");
+        type_line(&mut session, &format!("!touch {}", marker.display()));
+        assert!(
+            marker.exists(),
+            "the shell route runs under the Allow default"
+        );
     }
 
     /// The posture explicitly names the exact, immutable hard-deny
@@ -32683,21 +32772,26 @@ mod tests {
     fn posture_reports_default_allow_and_exact_hard_denies() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        let hard_denies: BTreeSet<String> = BUILTIN_HARD_DENY_TOOLS
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect();
-        chat.hard_deny_tools = hard_denies.clone();
-        chat.agent_loop
-            .set_approval_hard_denies(hard_denies.iter().cloned());
         let posture = chat.posture_line();
         assert!(
             posture.contains("non-denied tools run without prompts"),
             "the default is accurately described: {posture}"
         );
         assert!(
-            posture.contains("hard-denied exact tools: bash/run, tool/shell"),
-            "the exact fixed deny names are visible: {posture}"
+            posture.contains("denied exact tools: none"),
+            "an empty deny list is stated, not left blank: {posture}"
+        );
+
+        let hard_denies: BTreeSet<String> = ["bash/run".to_string(), SHELL_TOOL.to_string()]
+            .into_iter()
+            .collect();
+        chat.hard_deny_tools = hard_denies.clone();
+        chat.agent_loop
+            .set_approval_hard_denies(hard_denies.iter().cloned());
+        let posture = chat.posture_line();
+        assert!(
+            posture.contains("denied exact tools: bash/run, tool/shell"),
+            "the exact denied names are visible: {posture}"
         );
     }
 

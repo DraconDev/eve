@@ -46,6 +46,35 @@ fn run(dir: &std::path::Path, creds: &std::path::Path, args: &[&str]) -> std::pr
         .expect("eve runs")
 }
 
+/// The same child, with a project config that denies a tool by name.
+///
+/// Eve ships no deny list of its own, so a denial is always the
+/// operator's own `policy.deny_tools`. These fixtures write one.
+fn run_with_denied_tools(
+    dir: &std::path::Path,
+    creds: &std::path::Path,
+    denied: &str,
+    args: &[&str],
+) -> std::process::Output {
+    let exe = env!("CARGO_BIN_EXE_eve");
+    let config = dir.join("deny-config");
+    std::fs::write(&config, format!("policy.deny_tools = {denied}\n")).expect("fixture writes");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))
+            .expect("config file is made private");
+    }
+    Command::new(exe)
+        .arg("exec")
+        .args(args)
+        .current_dir(dir)
+        .env("EVE_CREDENTIALS_FILE", creds)
+        .env("EVE_PROJECT_CONFIG_FILE", &config)
+        .output()
+        .expect("eve runs")
+}
+
 /// The same child, same isolated credentials, some other subcommand.
 /// `run` hardcodes `exec`, and the claim below is about what the exec
 /// session is worth to the *rest* of the CLI.
@@ -379,7 +408,35 @@ fn exec_read_only_refuses_shell_before_dispatch() {
 }
 
 #[test]
-fn exec_workspace_cannot_relax_the_exact_shell_hard_deny() {
+fn exec_workspace_cannot_relax_the_exact_shell_denial() {
+    let (dir, creds) = eve();
+    let root = dir.join("sess");
+    let out = run_with_denied_tools(
+        &dir,
+        &creds,
+        "tool/shell",
+        &[
+            root.to_str().unwrap(),
+            "--sandbox",
+            "workspace",
+            "--",
+            "!echo hi",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "denied escape exits 1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("DeniedByHardDeny") && stderr.contains("tool/shell"),
+        "the workspace sandbox cannot release the exact denial: {stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("hi"),
+        "the shell command never ran"
+    );
+}
+
+#[test]
+fn exec_workspace_runs_the_shell_when_nothing_denies_it() {
     let (dir, creds) = eve();
     let root = dir.join("sess");
     let out = run(
@@ -393,21 +450,99 @@ fn exec_workspace_cannot_relax_the_exact_shell_hard_deny() {
             "!echo hi",
         ],
     );
-    assert_eq!(out.status.code(), Some(1), "denied escape exits 1");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("DeniedByHardDeny") && stderr.contains("tool/shell"),
-        "the workspace sandbox cannot release the exact hard deny: {stderr}"
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "an undenied shell escape runs: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        !String::from_utf8_lossy(&out.stdout).contains("hi"),
-        "the shell command never ran"
+        String::from_utf8_lossy(&out.stdout).contains("hi"),
+        "the shell command ran under the workspace sandbox"
+    );
+}
+
+/// The workspace sandbox contains a shell that actually runs.
+///
+/// This is the boundary the built-in deny used to mask: while
+/// `tool/shell` was refused outright, no shell ever reached the
+/// executor, so the namespace's containment was never exercised by a
+/// test. Now that the shell runs by default, the claim is testable —
+/// a symlink out of the project, a parent-directory escape, and a
+/// hardlink alias all stay inside.
+#[cfg(unix)]
+#[test]
+fn exec_workspace_contains_a_running_shell() {
+    use std::os::unix::fs::symlink;
+    let (dir, creds) = eve();
+    let root = dir.join("sess");
+    let outside = dir.join("outside.txt");
+    let link = dir.join("escape-link");
+    symlink(&outside, &link).expect("escape symlink creates");
+
+    let out = run(
+        &dir,
+        &creds,
+        &[
+            root.to_str().unwrap(),
+            "--sandbox",
+            "workspace",
+            "--",
+            "!printf escaped > /workspace/escape-link",
+        ],
+    );
+    assert!(
+        !outside.exists(),
+        "a symlink out of the project must not touch the host target: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A parent-directory escape stays in the namespace.
+    let escaped = dir.parent().expect("temp parent").join("eve-escaped");
+    let out = run(
+        &dir,
+        &creds,
+        &[
+            root.to_str().unwrap(),
+            "--sandbox",
+            "workspace",
+            "--",
+            "!cd .. && printf escaped > /eve-escaped",
+        ],
+    );
+    assert!(
+        !escaped.exists(),
+        "a parent escape must stay in the namespace: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A write-shaped command cannot reach a pre-existing hardlink
+    // alias of a file outside the namespace.
+    let hard_source = dir.join("hard-source.txt");
+    let hard_alias = dir.join("hard-alias.txt");
+    std::fs::write(&hard_source, "source").expect("hard source writes");
+    std::fs::hard_link(&hard_source, &hard_alias).expect("hard alias creates");
+    let _out = run(
+        &dir,
+        &creds,
+        &[
+            root.to_str().unwrap(),
+            "--sandbox",
+            "workspace",
+            "--",
+            "!printf changed > /workspace/hard-alias.txt",
+        ],
+    );
+    assert_eq!(
+        std::fs::read_to_string(&hard_source).expect("hard source reads"),
+        "source",
+        "the shell cannot modify a hardlink alias of an outside file"
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn exec_workspace_hard_denies_shell_independent_of_arguments() {
+fn exec_workspace_denies_shell_independent_of_arguments() {
     use std::os::unix::fs::symlink;
     let (dir, creds) = eve();
     let root = dir.join("sess");
@@ -418,9 +553,10 @@ fn exec_workspace_hard_denies_shell_independent_of_arguments() {
     // A path-targeting shell command is refused by tool name before
     // the executor can resolve the symlink target.
     let link_command = "!printf escaped > /workspace/escape-link";
-    let out = run(
+    let out = run_with_denied_tools(
         &dir,
         &creds,
+        "tool/shell",
         &[
             root.to_str().unwrap(),
             "--sandbox",
@@ -442,9 +578,10 @@ fn exec_workspace_hard_denies_shell_independent_of_arguments() {
 
     // Different shell syntax is denied by the same exact tool name.
     let escaped = dir.parent().expect("temp parent").join("eve-escaped");
-    let out = run(
+    let out = run_with_denied_tools(
         &dir,
         &creds,
+        "tool/shell",
         &[
             root.to_str().unwrap(),
             "--sandbox",
@@ -470,9 +607,10 @@ fn exec_workspace_hard_denies_shell_independent_of_arguments() {
     let hard_alias = dir.join("hard-alias.txt");
     std::fs::write(&hard_source, "source").expect("hard source writes");
     std::fs::hard_link(&hard_source, &hard_alias).expect("hard alias creates");
-    let out = run(
+    let out = run_with_denied_tools(
         &dir,
         &creds,
+        "tool/shell",
         &[
             root.to_str().unwrap(),
             "--sandbox",
@@ -493,21 +631,44 @@ fn exec_workspace_hard_denies_shell_independent_of_arguments() {
     );
 }
 
-/// The default sandbox does not release the immutable `tool/shell`
-/// deny, even when the user authored the command on the argv line.
+/// A denial the operator wrote holds even when the user authored the
+/// command on the argv line.
 #[test]
 fn exec_default_sandbox_blocks_invoked_shell_by_exact_name() {
     let (dir, creds) = eve();
     let root = dir.join("sess");
-    let out = run(&dir, &creds, &[root.to_str().unwrap(), "--", "!echo hi"]);
+    let out = run_with_denied_tools(
+        &dir,
+        &creds,
+        "tool/shell",
+        &[root.to_str().unwrap(), "--", "!echo hi"],
+    );
     assert_eq!(out.status.code(), Some(1), "denied escape exits 1");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("DeniedByHardDeny") && stderr.contains("tool/shell"),
-        "argv-originated shell is still an exact-name hard denial: {stderr}"
+        "argv-originated shell is still an exact-name denial: {stderr}"
     );
     assert!(
         !String::from_utf8_lossy(&out.stdout).contains("hi"),
         "the shell command never ran"
+    );
+}
+
+/// With nothing denied, the same argv-originated shell escape runs.
+#[test]
+fn exec_default_sandbox_runs_the_shell_when_nothing_denies_it() {
+    let (dir, creds) = eve();
+    let root = dir.join("sess");
+    let out = run(&dir, &creds, &[root.to_str().unwrap(), "--", "!echo hi"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "an undenied shell escape runs: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("hi"),
+        "the shell command ran"
     );
 }

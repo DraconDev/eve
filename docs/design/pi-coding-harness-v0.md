@@ -87,15 +87,17 @@ are bounded JSON objects, and IDs are unique. Partial state is discarded
 on every retry. Model-originated calls retain provider call IDs and enter
 the same approval gate, supervisor, executor, journal, replay, and usage
 paths as user-initiated calls. The production CLI default allows valid
-catalog calls except the immutable exact-name hard denies `tool/shell`
-and `bash/run`; user/project `policy.deny_tools` entries add exact
-denials and never grant. No destructive-name classification or
+catalog calls except the exact names user/project `policy.deny_tools`
+denies; those entries add exact denials and never grant. Eve ships no
+deny list of its own, so `tool/shell` and `bash/run` are ordinary
+catalog entries. No destructive-name classification or
 shell-argument pattern filter changes that default. Model-authored
 `tool/edit` calls follow the same default and are allowed unless an
-explicit `Ask`, `Deny`, or exact hard denial applies. A direct `!command`
-is also a `tool/shell` call and is hard-denied, including in
-`eve exec`; an Ask-ruled non-hard-denied call prints and waits in the
-line CLI, while headless `exec` fails closed rather than hanging.
+explicit `Ask`, `Deny`, or exact denial applies. A direct `!command`
+is also a `tool/shell` call and takes the same path as a model call to
+that name, including in `eve exec`; an Ask-ruled call prints and waits
+in the line CLI, while headless `exec` fails closed rather than
+hanging.
 
 A deliberately unresolved follow-up model turn is outside this first
 slice: provider response text and usage are journaled before dispatch,
@@ -107,9 +109,9 @@ contract without changing the existing loop or journal ABI.
 ## Safety boundary
 
 The mutable CLI approval default is Allow, independent of project
-trust. The immutable hard-deny set is `tool/shell` and `bash/run`, with
-additional exact names supplied only through `policy.deny_tools`; a
-configuration or per-tool Allow cannot release those names. The setting
+trust. The host ships no deny list of its own; the exact denied names
+come only through `policy.deny_tools`, and a configuration or per-tool
+Allow cannot release a name the operator denied. The setting
 matches tool names only and never inspects command arguments. Project
 trust remains an explicit seam for repository-local docs/assets, while
 command trust/destructive markers remain discoverability metadata.

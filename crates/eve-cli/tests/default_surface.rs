@@ -115,6 +115,20 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// Makes a file readable by its owner only.
+///
+/// A config file the host cannot read safely is a config file the host
+/// refuses to start on, so every fixture that writes one has to write
+/// it privately.
+fn protect_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .expect("config file is made private");
+    }
+}
+
 /// Runs `eve` on a real terminal, sends `Ctrl-D`, and reports what the
 /// terminal showed and what the process exited with.
 ///
@@ -239,36 +253,32 @@ fn wait_bounded(child: &mut Child) -> Option<i32> {
     }
 }
 
-/// Bare `eve` with a terminal runs the prompt loop.
+/// Bare `eve` on a terminal opens the fullscreen surface.
 ///
-/// The bytes are the claim: the `eve> ` prompt is printed, the
-/// alternate screen is never entered, and none of the workbench's URL
-/// is printed. A prompt is what "the loop started" means — a test
-/// that only checked the exit status would pass for a process that
-/// refused to start.
+/// The bytes are the claim: the alternate screen is entered and the
+/// line loop's `eve> ` prompt is never printed. `Ctrl-D` leaves the
+/// surface cleanly. A test that only checked the exit status would
+/// pass for a process that refused to start.
 #[test]
-fn bare_eve_with_a_terminal_runs_the_plain_prompt_loop() {
+fn bare_eve_on_a_terminal_opens_the_fullscreen_surface() {
     assert!(
         have_script(),
         "default-surface: `script(1)` is unavailable, so the terminal \
          this gate asserts on was never allocated. Install util-linux \
          `script` rather than reading this green as proof that bare \
-         `eve` prompts."
+         `eve` opens the fullscreen surface."
     );
     let dir = Scratch::new();
-    let (code, seen) = run_on_a_terminal(&[], dir.path());
+    let (code, seen) = run_on_a_terminal_expecting(&[], dir.path(), "\u{1b}[?1049h", &[0x04], &[]);
 
-    // A bare `eve` on a terminal is the plain prompt loop: the
-    // alternate screen is never entered, so the operator's scrollback
-    // stays theirs.
     assert!(
-        seen.contains("eve>"),
-        "the prompt is printed: {:?}",
+        seen.contains("\u{1b}[?1049h"),
+        "the alternate screen is entered: {:?}",
         seen.escape_debug()
     );
     assert!(
-        !seen.contains("\u{1b}[?1049h"),
-        "and the alternate screen is never entered: {:?}",
+        !seen.contains("eve> "),
+        "and the line loop's prompt is never printed: {:?}",
         seen.escape_debug()
     );
     assert!(
@@ -296,7 +306,7 @@ fn the_line_card_prints_the_sessions_inventory() {
     );
     let dir = Scratch::new();
     std::fs::write(dir.path().join("AGENTS.md"), "use tabs always\n").expect("write the doc");
-    let (code, seen) = run_on_a_terminal(&[], dir.path());
+    let (code, seen) = run_on_a_terminal(&["chat"], dir.path());
     for row in ["context", "commands", "extensions", "trust", "policy"] {
         assert!(
             seen.contains(row),
@@ -524,29 +534,57 @@ fn run_on_a_terminal_stepping(
     (status, out)
 }
 
-/// The real plain terminal never runs either built-in hard-denied
-/// shell route, even when the operator uses the `!` escape directly.
+/// The plain terminal's shell escape follows the ordinary approval
+/// gate: Eve ships no deny list, so under the default `Allow` posture
+/// the command runs, and a name the operator denied in
+/// `policy.deny_tools` is refused ahead of the gate.
+///
+/// Both halves are the same promise read from opposite ends: the
+/// host refuses nothing on its own, and everything the operator wrote
+/// is refused exactly.
 #[test]
-fn the_plain_surface_refuses_a_hard_denied_shell_escape() {
+fn the_plain_surface_refuses_only_what_the_operator_denied() {
+    // The default: nothing is denied, so the escape runs.
+    let dir = Scratch::new();
+    let marker = dir.path().join("ran");
+    let command = format!("!touch {}\n", marker.display());
+    let (_status, _out) = run_on_a_terminal_stepping(
+        &["chat", dir.path().join("sess").to_str().expect("path")],
+        dir.path(),
+        &[],
+        &[("eve> ", &command), ("[exit 0]", "/quit\n")],
+    );
+    assert!(
+        marker.exists(),
+        "the shell escape runs under the default Allow posture"
+    );
+
+    // The operator's own deny list: the same escape is refused.
     let dir = Scratch::new();
     let marker = dir.path().join("must-not-run");
+    let config = dir.path().join("project-config");
+    std::fs::write(&config, "policy.deny_tools = tool/shell\n").expect("fixture writes");
+    protect_private(&config);
     let command = format!("!touch {}\n", marker.display());
     let (status, out) = run_on_a_terminal_stepping(
         &["chat", dir.path().join("sess").to_str().expect("path")],
         dir.path(),
-        &[],
+        &[(
+            "EVE_PROJECT_CONFIG_FILE",
+            config.to_string_lossy().into_owned(),
+        )],
         &[("eve> ", &command), ("DeniedByHardDeny", "/quit\n")],
-    );
-    assert_eq!(
-        status,
-        Some(1),
-        "the hard-denied turn fails the run: {out:?}"
     );
     assert!(
         out.contains("denied tool/shell"),
-        "the host records the exact hard denial: {out:?}"
+        "the host records the exact denial: {out:?}"
     );
     assert!(!marker.exists(), "the command is never executed");
+    assert_eq!(
+        status,
+        Some(1),
+        "the denied turn remains a failed run after the operator leaves: {out:?}"
+    );
 }
 
 /// Approval answers dispatch only after an explicit `yes` at the
@@ -842,30 +880,35 @@ fn supported_help_no_longer_advertises_eve_web() {
     );
 }
 
-/// `eve tui` has been removed from the active command vocabulary.
-/// The process boundary ensures it is rejected before creating a session
-/// root or entering any terminal mode.
+/// `eve tui` on a pipe refuses: a frame cannot be drawn into a pipe,
+/// and the refusal names the surfaces that work. It happens before the
+/// session root is created, so a refused invocation leaves no trace.
 #[test]
-fn eve_tui_is_an_unknown_command() {
+fn eve_tui_on_a_pipe_refuses_and_creates_no_session_root() {
     let dir = Scratch::new();
     let root = dir.path().join("should-not-exist");
     let output = isolated_eve(dir.path())
         .args(["tui", root.to_str().expect("path")])
+        .stdin(Stdio::null())
         .output()
         .expect("eve runs");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         output.status.code(),
         Some(2),
-        "unknown commands refuse: {stderr}"
+        "a terminal surface without a terminal refuses: {stderr}"
     );
     assert!(
-        stderr.contains("unknown argv command") && stderr.contains("tui"),
-        "the resolver reports an unknown command, not a retired surface: {stderr}"
+        stderr.contains("needs a terminal"),
+        "the refusal says what is missing: {stderr}"
+    );
+    assert!(
+        stderr.contains("eve chat") && stderr.contains("eve exec"),
+        "and names the surfaces that need no terminal: {stderr}"
     );
     assert!(
         !root.exists(),
-        "refusing the name does not create a session root"
+        "refusing the surface does not create a session root"
     );
 }
 

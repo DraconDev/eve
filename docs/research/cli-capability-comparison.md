@@ -1,9 +1,11 @@
 # Eve vs. the other coding CLIs — a capability comparison
 
 Status: competitor documentation was read on 2026-10-20 to 2026-10-23;
-the Eve column was rechecked against the current line CLI on 2026-10-29.
-The fullscreen TUI has since been retired, so no row here describes an
-active fullscreen surface. This compares what a person can *do*, not how
+the Eve column was rechecked against the CLI on 2026-11-12, after the
+fullscreen terminal surface returned (`../design/tui-return-v0.md`). The
+input-experience rows below describe the line CLI, which is unchanged;
+the rows that were only ever true of a fullscreen surface are marked as
+such rather than as absent. This compares what a person can *do*, not how
 the code is arranged; the architecture comparison already exists in
 [`harnesses.md`](harnesses.md) and
 [`../design/pi-coding-harness-v0.md`](../design/pi-coding-harness-v0.md).
@@ -17,10 +19,10 @@ competitor was installed or run.
 - **Eve** — the shipped binary in this tree and the code behind it.
   The active key set was read from the line editor in
   `crates/eve-cli/src/plain.rs`; the command set is the registry in
-  `crates/eve-cli/src/command_registry.rs` (sixty-eight commands in seven
-  groups, counted on 2026-11-03). The separately dispatched `eve tui`
-  was not a registry entry, so its retirement does not change this
-  registry count. The
+  `crates/eve-cli/src/command_registry.rs` (sixty-nine commands in seven
+  groups, counted on 2026-11-12). `eve tui` is a registry entry on the
+  argv surface, so the fullscreen surface's return moved this registry
+  count by one. The
   provider list from `crates/eve-provider/src/shapes.rs` (twenty
   names: openai, anthropic, gemini, deepseek, xai, groq, mistral,
   openrouter, together, fireworks, cerebras, moonshot, minimax, qwen,
@@ -75,38 +77,42 @@ review claims, not automated gates.
 
 ## The input experience
 
-This is the part an operator feels first. Eve's entries describe the
-supported line CLI after the fullscreen renderer's retirement.
+This is the part an operator feels first. Eve has two surfaces: the
+fullscreen terminal surface and the supported line CLI; the rows below
+distinguish the two where their input behavior differs.
 
 | | Eve | Pi | Claude Code | Codex CLI | Aider | OpenCode | Goose |
 |---|---|---|---|---|---|---|---|
-| Terminal TUI | no | yes | yes | yes | no | yes | yes |
-| Alternate-screen (whole-window) UI | no | yes | yes | — | no | — | — |
-| Completion list under the caret | partial (line CLI shows slash suggestions under the prompt) | yes | — | yes | — | — | — |
+| Terminal TUI | yes (`eve tui` or bare `eve` on a terminal) | yes | yes | yes | no | yes | yes |
+| Alternate-screen (whole-window) UI | yes (fullscreen surface) | yes | yes | — | no | — | — |
+| Completion list under the caret | yes (fullscreen surface); line CLI shows slash suggestions under the prompt | yes | — | yes | — | — | — |
 | Completion is fuzzy, not prefix-only | yes (Tab) | — | — | — | — | — | — |
-| Completion says what each candidate is | no | — | — | — | — | — | — |
+| Completion says what each candidate is | yes (fullscreen surface) | — | — | — | — | — | — |
 | Completion offers file paths | yes (Tab) | — | — | — | — | — | — |
 | Command entry on `/` | yes | yes | yes | yes | — | — | — |
-| Multi-line input | no | yes | yes | — | yes | yes (`shift+enter`) | yes (`ctrl+j`) |
-| External editor | no | yes (`ctrl+g`) | — | yes (`ctrl+g`) | yes (`/editor`) | — | yes (`GOOSE_PROMPT_EDITOR`) |
-| Word-wise motion and kill | no | yes | yes | partial (`/vim`) | — | no | no |
-| Kill-ring, yank, undo | no | yes | yes | — | — | partial (a prompt stash) | — |
+| Multi-line input | yes (`shift+enter`) | yes | yes | — | yes | yes (`shift+enter`) | yes (`ctrl+j`) |
+| External editor | yes (line CLI, `$VISUAL`/`$EDITOR`) | yes (`ctrl+g`) | — | yes (`ctrl+g`) | yes (`/editor`) | — | yes (`GOOSE_PROMPT_EDITOR`) |
+| Word-wise motion and kill | yes (line CLI) | yes | yes | partial (`/vim`) | — | no | no |
+| Kill-ring, yank, undo | yes (line CLI) | yes | yes | — | — | partial (a prompt stash) | — |
 | History recall | yes | yes | yes | — | — | — | yes (`ctrl+r`) |
-| Remappable keys | no | yes | yes | yes (`/keymap`) | — | yes (`tui.json`) | partial (the newline key) |
+| Remappable keys | yes (line CLI) | yes | yes | yes (`/keymap`) | — | yes (`tui.json`) | partial (the newline key) |
 | `@`-file mentions | yes (`@path` expands on submit) | yes (`@file` as an argument) | yes | yes (`/mention`) | — | — | — |
 | Image input | no | — | yes (`ctrl+v`) | — | yes (`/paste`) | — | — |
-| Shell escapes (`!`) | no (hard-denied) | — | yes | yes | yes (`/run`) | — | — |
-| Tool output in the transcript, collapsed with a key to expand it | no | yes (`ctrl+o`) | — | — | — | — | — |
-| Transcript search | no | yes (`ctrl+shift+f`) | — | — | — | — | — |
-| Queued follow-up while a turn runs | partial (terminal line discipline holds input until the turn settles; no visible queue or mid-turn handoff) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
-| Shortcut help in the app | no | yes (`/hotkeys`) | yes (`?`) | — | — | — | — |
+| Shell escapes (`!`) | yes (cataloged; `policy.deny_tools` can refuse a name) | — | yes | yes | yes (`/run`) | — | — |
+| Tool output in the transcript, collapsed with a key to expand it | yes (fullscreen surface) | yes (`ctrl+o`) | — | — | — | — | — |
+| Transcript search | partial (line CLI search; no fullscreen chord yet) | yes (`ctrl+shift+f`) | — | — | — | — | — |
+| Queued follow-up while a turn runs | yes (line queue; fullscreen queue row, `Alt+Up` recall) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
+| Shortcut help in the app | yes (`/hotkeys`) | yes (`/hotkeys`) | yes (`?`) | — | — | — | — |
 
-Eve's active interface is the line CLI, not a fullscreen transcript.
-Its byte-wise editor provides fuzzy Tab completion, bounded history, and
-a short slash-command suggestion block below the prompt; it does not put
-the list beside a movable caret or show candidate descriptions. The
-composer remains narrower than Pi's and Claude Code's: there is no
-word-wise motion, kill ring, undo, or external editor.
+Eve's default on a terminal is the returned fullscreen surface; the
+line CLI remains the contract for pipes, redirects, scripts and `eve
+chat`. The line editor provides fuzzy Tab completion, bounded history,
+word-wise motion, a kill ring, undo, an external editor
+(`$VISUAL`/`$EDITOR`), remappable keys, and a short slash-command
+suggestion block below the prompt. The fullscreen surface puts the
+completion list under the caret and says what each candidate is. What
+Eve still lacks against Pi and Claude Code is images, a transcript-search
+chord, and an `@`-path picker menu.
 
 The line editor's Tab candidates come from the registry's commands and
 contributed commands, providers, model ids, session ids, named

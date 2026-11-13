@@ -96,10 +96,10 @@ driver over the existing adapter, journal, and approval seams.
    for a tool that is *not* yet approved this session stops the chain
    and prompts again under an explicit Ask default. The unit fixture
    `a_followup_round_plan_asks_again_behind_the_seam` opens without
-   production hard denies so it can exercise the generic gate on
-   `tool/shell` in round 0 and `tool/edit` in round 1; production
-   `tool/shell` is hard-denied before Ask, and production Ask coverage
-   uses non-hard-denied tools. A tool already granted for the session
+   any denied name so it can exercise the generic gate on
+   `tool/shell` in round 0 and `tool/edit` in round 1; a name the
+   operator denied is refused before Ask, and production Ask coverage
+   uses tools that are not denied. A tool already granted for the session
    is admitted as `AllowedBySession` without re-prompting — that is the
    documented session-grant rule, not a bypass, so the claim is about
    the seam and not about re-asking for a grant the operator already

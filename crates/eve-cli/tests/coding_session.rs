@@ -175,8 +175,8 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         requests[0]
     );
     assert!(
-        !requests[0].contains("bash/run"),
-        "the hard-denied executor is not offered: {}",
+        requests[0].contains("bash/run"),
+        "the executor is an ordinary offered tool — nothing denies it: {}",
         requests[0]
     );
     assert!(
@@ -249,7 +249,7 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
 }
 
 #[test]
-fn production_hard_deny_blocks_bash_run_with_executor_available() {
+fn a_denied_bash_run_is_blocked_with_the_executor_available() {
     let temp = TempDir::new("eve-hard-deny");
     let project = temp.path().join("project");
     let session_root = temp.path().join("session");
@@ -266,7 +266,9 @@ fn production_hard_deny_blocks_bash_run_with_executor_available() {
         r#"{"ids":["mock-model"],"fetched_at":1,"source":"loopback"}"#,
     )
     .expect("write model catalog");
-    fs::write(&config, "").expect("write config");
+    // Eve ships no deny list of its own, so the denial is the
+    // operator's own `policy.deny_tools`.
+    fs::write(&config, "policy.deny_tools = bash/run\n").expect("write config");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -301,7 +303,7 @@ fn production_hard_deny_blocks_bash_run_with_executor_available() {
             "run the command",
         ],
     );
-    assert!(!result.status.success(), "a hard-denied call fails exec");
+    assert!(!result.status.success(), "a denied call fails exec");
     server_thread
         .join()
         .expect("loopback provider thread")
@@ -314,17 +316,17 @@ fn production_hard_deny_blocks_bash_run_with_executor_available() {
     );
     assert!(
         !requests[0].contains("bash/run"),
-        "the hard-denied executor is not offered — the call comes from the scripted fixture, not the schema"
+        "the denied executor is not offered — the call comes from the scripted fixture, not the schema"
     );
     assert!(
         requests[1].contains("\"role\":\"tool\"") && requests[1].contains("call-denied"),
-        "the follow-up sees the hard-denied call result: {}",
+        "the follow-up sees the denied call result: {}",
         requests[1]
     );
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(
         stderr.contains("DeniedByHardDeny") && stderr.contains("bash/run"),
-        "the call is refused by the exact-name host hard deny: {stderr}"
+        "the call is refused by the exact-name denial: {stderr}"
     );
     assert!(!marker.exists(), "the available executor was never invoked");
 }

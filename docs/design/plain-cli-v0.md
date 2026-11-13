@@ -1,20 +1,31 @@
 # Line CLI prompt/result contract
 
-The supported human and full-auto surfaces are line-oriented. `eve chat`
-and bare `eve` run a prompt loop; `eve exec` runs one pipe-safe prompt and
-exits. The fullscreen TUI is retired: `eve tui` is an unknown command, and
-its source, tests, captures, and design artifacts are preserved under
+> **Surface update (2026-11-12):** the fullscreen terminal surface
+> returned under [`tui-return-v0.md`](tui-return-v0.md). A **bare `eve`
+> on a terminal** (stdin and stdout both tty) opens it; `eve tui
+> [session-root]` opens it by name. This document is unchanged and still
+> binds every path that is not those two: `eve chat [session-root]`, a
+> pipe, a redirect, a script, `eve exec`, and `eve events`. Those bytes
+> are the contract the fullscreen surface does not touch.
+
+The supported full-auto and non-terminal surfaces are line-oriented.
+`eve chat` and a bare `eve` with no terminal run a prompt loop; `eve exec`
+runs one pipe-safe prompt and exits. The fullscreen renderer's source,
+tests, captures, and design artifacts remain recorded under
 `archive/tui/retirement-20261029/` with the pre-cut revision in
-`PROVENANCE.md`. The archive is historical reference, not a supported UI.
+`PROVENANCE.md`; the surface is restored from that tree per
+`tui-return-v0.md`, and the archive stays as historical reference.
 
 ## Supported interaction
 
-- `eve chat [session-root]` and bare `eve` share the same session loop.
-  Each ordinary input line submits one prompt; slash commands remain
-  session commands; EOF and `/quit` leave cleanly. Intermediate model
-  fragments update session state but are not printed. The answer and
-  settled tool results print once, with actionable errors on refusal or
-  failure. No alternate screen or fullscreen repaint path is active.
+- `eve chat [session-root]` and a bare `eve` without a terminal share the
+  same session loop. Each ordinary input line submits one prompt; slash
+  commands remain session commands; EOF and `/quit` leave cleanly.
+  Intermediate model fragments update session state but are not printed.
+  The answer and settled tool results print once, with actionable errors
+  on refusal or failure. No alternate screen or fullscreen repaint path is
+  active on this surface; a bare `eve` on a terminal is the fullscreen
+  surface, per `tui-return-v0.md`.
 - When stdin and stderr are terminals, the prompt has a byte-wise editor
   with Tab completion, bounded history, and the word-wise motions and
   kills an operator's fingers reach for: `Alt-B`/`Alt-F` and
@@ -86,18 +97,23 @@ its source, tests, captures, and design artifacts are preserved under
 - A directory is a move, not an answer: Enter on `@src/` walks into it
   and leaves the line open, so the next menu is that directory's
   contents. Every other pick is submitted.
-- A user-typed `!command` maps to the exact `tool/shell` name and is
-  hard-denied, like model calls to `tool/shell` and `bash/run`. The denial
-  is uniform for every command string; Eve does not filter shell arguments
-  by pattern. Use a separate trusted shell when a command is required.
+- A user-typed `!command` maps to the exact `tool/shell` name, which the
+  gate treats like any cataloged tool. `tool/shell` and `bash/run` carry
+  no built-in hard denial: under the default `Allow` posture they run
+  without a prompt, `policy.deny_tools` can name either one, and `/policy
+  ask` prompts for each call. Eve does not filter shell arguments by
+  pattern. Subprocess plugins and shell calls run with ambient user
+  authority, so run untrusted repositories in a container or VM. The
+  posture change is specified in [`safety-yolo-v0.md`](safety-yolo-v0.md).
 - `eve exec [session-root] [--sandbox LEVEL] [--] <prompt...>` remains a
   one-shot, pipe-safe turn. It prints one settled result and exits with a
   failure status for a refused or failed call. It does not consume extra
   piped lines as approval answers; an unresolved Ask fails closed.
-- `eve tui` is not an alias and is not suggested in help or completion.
-  Shared `eve-frontend` state and the frozen `FrontendKind::Tui` v2 wire
-  contract remain for compatibility fixtures; that contract does not mean
-  a TUI implementation is shipped.
+- `eve tui [session-root]` opens the fullscreen surface by name and
+  requires a terminal: without one it says so and exits 2, naming the
+  surfaces that do not need one. It is an argv command, never a session
+  slash command. A bare `eve` with a terminal is the same surface;
+  `eve chat` is not. See `tui-return-v0.md`.
 
 ## Theme
 
@@ -121,11 +137,13 @@ accent), `high-contrast`, and `mono`.
 ## Approval and execution boundary
 
 The production CLI's mutable approval default is `Allow` for cataloged,
-schema-valid calls except the immutable exact-name hard denies `tool/shell`
-and `bash/run`. User/project `policy.deny_tools` entries may add exact
-denials and never grant. `/policy ask` prints a question and waits in the
-line CLI; headless `eve exec` cannot ask and fails closed. `/policy allow`
-changes only the mutable default and cannot release a hard-denied name.
+schema-valid calls except the exact names user/project
+`policy.deny_tools` denies. Eve ships no deny list of its own, so
+`tool/shell` and `bash/run` are ordinary catalog entries. Those
+entries may add exact denials and never grant. `/policy ask` prints a
+question and waits in the line CLI; headless `eve exec` cannot ask and
+fails closed. `/policy allow` changes only the mutable default and
+cannot release a denied name.
 
 `--sandbox off|workspace|read-only` retains its existing fail-closed
 scoping for supported tools. It does not override a hard denial and does
@@ -151,15 +169,16 @@ current invocation so a failing or empty turn cannot reprint an earlier
 answer. `eve exec` shares that execution path but has no interactive
 approver.
 
-TUI-only tests and claims were retired with the implementation they
-exercised; meaningful line CLI, approval, journal, event, frontend v2,
-plugin ABI-v0, and negative-gate checks remain active. The renderer crate,
-TUI driver, goldens, and captures are archived, not deleted. Vendored
-sources remain offline build inputs even when no active crate depends on
-them.
+The renderer crate, TUI driver, goldens, and captures were archived, not
+deleted, and are restored under `tui-return-v0.md`; their parity and
+boundary fixtures come back with them. Line CLI, approval, journal,
+event, frontend v2, plugin ABI-v0, and negative-gate checks remain
+active throughout. Vendored sources remain offline build inputs even when
+no active crate depends on them.
 
-The supported-surface contract is checked by the command registry and
-`eve tui` negative fixtures, the CLI prompt/exec tests, the event-reader
-fixtures, and the existing `eve-frontend` compatibility suite. Run the
-bounded workspace quality gate and negative controls after changes:
-`bash scripts/verify.sh` and `bash scripts/test-gates.sh`.
+The supported-surface contract is checked by the command registry fixtures
+for both openers, the CLI prompt/exec tests, the event-reader fixtures, the
+restored golden frames and terminal-boundary gate (`tui-return-v0.md`), and
+the existing `eve-frontend` compatibility suite. Run the bounded workspace
+quality gate and negative controls after changes: `bash scripts/verify.sh`
+and `bash scripts/test-gates.sh`.

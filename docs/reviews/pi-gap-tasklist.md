@@ -4,10 +4,15 @@
 revision `ca617d20` and the installed
 `@earendil-works/pi-coding-agent` **1.4.0** — the binary the operator
 actually runs (`pi --version` → `1.4.0`). The G4 command inventory was
-rechecked on 2026-10-29 after the line-first cut; the remaining TUI
-references describe the retired surface, not a currently shipped UI. See
-[`../design/plain-cli-v0.md`](../design/plain-cli-v0.md) for the current
-supported CLI contract.
+rechecked on 2026-10-29 after the line-first cut.
+
+> **Amendment (2026-11-12):** the line-first cut is superseded. The
+> fullscreen surface returned under
+> [`../design/tui-return-v0.md`](../design/tui-return-v0.md) — a bare `eve`
+> on a terminal opens it, `eve tui` opens it by name, and `eve chat`, pipes,
+> redirects, scripts and `eve exec` keep the line loop. The TUI rows below
+> are therefore live gaps again rather than descriptions of a retired
+> surface. The body is left as written so the record is dated, not rewritten.
 
 ## What this is
 
@@ -84,7 +89,7 @@ and documents **virtual models** (`docs/virtual-models.md:3`) and four
 |---|---|
 | The composer | **Well behind.** Pi's editor is a text editor — word-wise motion, word and line kills, a kill ring, snapshot undo, bracketed paste, a 100-entry history. Eve's is a line editor with a handful of chords. |
 | The keys | **Well behind.** Pi has 90 named actions, a `keybindings.json`, a disable convention, conflict detection and `/hotkeys` printing the *resolved* map. Eve has no binding file and no printable map of its own chords. |
-| The commands | **About level on reach, behind on count.** Eve's registry has 68 entries in seven groups, compared with Pi's 24 built-ins; **25 are argv-only**, so a third of the registry cannot be typed in a session. The retired standalone `eve tui` was not a registry entry and is excluded from the count. |
+| The commands | **About level on reach, behind on count.** Eve's registry has 69 entries in seven groups, compared with Pi's 24 built-ins; **26 are argv-only**, so a third of the registry cannot be typed in a session. `eve tui` is one of them: the fullscreen surface is a shell command, not a slash command. |
 | The context window | **Behind, and behind in the way that hurts.** Both compact. Pi asks the model to write the summary; Eve's policy throws the detail away and leaves a byte count. |
 | The turn | **Behind.** Pi steers a running turn and queues a follow-up. Eve preserves what was typed and replays it after the turn ends — the code says so itself. |
 | The session | **Behind on branching, ahead on durability.** Pi's session is a tree that can fork and clone; Eve's journal is linear but is replayable, auditable and exportable. |
@@ -263,14 +268,11 @@ over ten lines or a thousand characters
 A prompt history capped at 100 entries
 (`pi-tui src/components/editor.ts:428-438`).
 
-**What Eve does.** The composer's whole key vocabulary is the
-`InputKey` enum: `Char`, `Enter`, `ShiftEnter`, `Esc`, `Tab`, `Up`,
-`Down`, `Backspace`, `Left`, `Right`, `PageUp`, `PageDown`, `WheelUp`,
-`WheelDown`, `Home`, `End`, `ControlC`, `ControlD`, `ControlL`,
-`ControlO`, `ControlT` (`crates/eve-frontend/src/view.rs:10-100`).
-There is no word motion, no kill ring and no undo: the strings
-`kill_ring`, `word_motion`, `yank` and `undo_stack` appear nowhere in
-`crates/`. The line editor has the same ceiling
+**What Eve does.** The composer's `InputKey` vocabulary includes the
+line editor's word motions, kills, kill ring, and undo; the line
+editor implements them in `crates/eve-cli/src/plain.rs` and the
+fullscreen surface maps the same gestures in `crates/eve-cli/src/tui.rs`.
+The line editor has the same ceiling
 (`crates/eve-cli/src/plain.rs`, a byte-wise `Vec<char>` buffer).
 
 **The fix.** Grow the composer's key set into a text editor's: word
@@ -309,14 +311,11 @@ are recorded as a conflict (`pi-tui src/keybindings.ts:243-268`), and
 `/hotkeys` prints the **resolved** map as a table
 (`src/modes/interactive/interactive-mode.ts:6782-6894`).
 
-**What Eve does.** There is no binding file: `keybindings` appears
-nowhere in `crates/`. `/hotkeys` says the reason outright — *"There are
-no key bindings to list — the terminal owns line discipline"* — and
-lists the **line session's** answers only
-(`crates/eve-cli/src/session.rs:7075`, and its doc comment at
-`:7067-7074`). The fullscreen surface's chords (`ctrl+o`, `ctrl+l`,
-`ctrl+t`, `tab`, `ctrl+d`, `↑/↓`) exist only in the first paint's
-prose; there is no printable map of the effective bindings anywhere.
+**What Eve does.** The line CLI reads `keybindings.json` through
+`crates/eve-cli/src/keybindings.rs`; `/reload` re-reads it, conflicts
+refuse loudly, and `/hotkeys` prints the resolved line map. The
+fullscreen surface maps the same chords in its own driver, so the
+bindings are no longer absent from the repository.
 
 **The fix.** A named-action table over the chords that exist, a
 `keybindings.json` in the agent directory read with Pi's conventions
@@ -329,9 +328,9 @@ config file; `[]`/`""` unbinds; `/reload` re-reads with a count line;
 unknown actions, bad keys, fixed-key claims (Enter/Ctrl-C/Ctrl-D stay
 structural), and conflicts refuse the file with the name quoted; a
 broken file at open or reload keeps the working table with one notice;
-`/hotkeys` prints the resolved map, unbound actions shown. The
-fullscreen half of this gap is moot — that surface is retired, and the
-actions cover only the line editor's chords.
+`/hotkeys` prints the resolved map. The fullscreen surface maps the
+same chords in its driver; the line editor's actions remain the
+line-surface table.
 
 **Cost.** Medium. A table, a file, the dispatch that reads it, and the
 printable inventory.
@@ -385,7 +384,7 @@ echoed, and the transcript carries no trace of it.
 
 ---
 
-### G4. Twenty-four of sixty-seven commands cannot be typed in a session
+### G4. Twenty-six of sixty-nine commands cannot be typed in a session
 
 **What Pi does.** Every built-in is typed in the session: the 24 in
 `BUILTIN_SLASH_COMMANDS` (`src/core/slash-commands.ts:19-44`), plus
@@ -393,16 +392,17 @@ the extension, prompt and skill commands merged into one namespace
 with provenance.
 
 **What Eve does.** The command registry that produces help has
-**68 commands** in seven groups, each tagged with a surface. Rechecked on
-2026-11-08 (`default` is the 68th, argv-only; `answer` and `ui` are the 66th and 67th):
-**25 are `surface=argv`,
+**69 commands** in seven groups, each tagged with a surface. Rechecked on
+2026-11-12, when the fullscreen surface's return added `eve tui` as the
+69th entry (`default` is the 68th, argv-only; `answer` and `ui` are the 66th and 67th):
+**26 are `surface=argv`,
 9 are `surface=argv+session`,
-34 are `surface=session`**. The removed `eve tui` was a separate top-level
-dispatch, not a registry entry, so it does not change the gated count.
-The 25 argv-only commands are `/plugin`, `/skills`, `/auth`,
+34 are `surface=session`**. `eve tui` is a registry entry on the argv surface
+now, so the restore moves the gated count by one.
+The 26 argv-only commands are `/plugin`, `/skills`, `/auth`,
 `/logout`, `/default`, `/models`, `/chat`, `/cmd`, `/eval`, `/events`, `/exec`,
 `/fleet`, `/goals`, `/list`, `/queue`, `/replay`, `/run`, `/steer`, `/completion`,
-`/version`, `/web`, `/worker`, `/worktree`, `/answer` and `/ui`.
+`/version`, `/web`, `/worker`, `/worktree`, `/answer`, `/ui` and `/tui`.
 
 **Landed, first slice.** Every argv-only command now carries a
 **recorded decision** — why it cannot be typed in a session and where
@@ -428,13 +428,15 @@ something the session's cannot — the goal ledger's repair path, a
 named provider's catalogue, an arbitrary segments directory.
 `/auth`, `/logout`, `/skills` and `/plugin` are the shell's business
 outright: a credential store, an install, an approval. `/chat` is the
-supported line surface; `/tui` was retired and is no longer a command;
+supported line surface; `/tui` is the fullscreen surface and is a shell
+command rather than a slash command (`docs/design/tui-return-v0.md`);
 `/web` is retired, and `/version` is on the start card.
 
 **Current disposition.** The 2026-10-23 recommendation is historical:
 argv-only decisions are recorded and pinned against the registry by the
-active claim test. The retired `/tui` entry was removed from the current
-inventory; the meaningful registry/count checks remain in place.
+active claim test. `/tui` returned as an argv-only entry with the fullscreen
+surface on 2026-11-12, carrying its own recorded decision; the meaningful
+registry/count checks remain in place.
 
 **Cost.** Medium — one handler per command that earns one, and a
 decision recorded for the rest.

@@ -231,6 +231,16 @@ CLI / UX (all present in worktree):
 
 - Bare `eve` is plain CLI; TUI fully cut (`eve tui` unknown command).
 - YOLO default minus exact-name hard-deny set on both shells.
+
+> **Amendment (2026-11-12):** both decisions above were reversed. The
+> fullscreen surface returned under
+> [`../design/tui-return-v0.md`](../design/tui-return-v0.md) — a bare `eve`
+> on a terminal opens it and `eve tui` opens it by name — and the shipped
+> deny list is now **empty**: `tool/shell` and `bash/run` are ordinary
+> catalog entries, and every restriction is the operator's own
+> `policy.deny_tools` (see
+> [`../design/safety-yolo-v0.md`](../design/safety-yolo-v0.md)). The body
+> above is left as written so the record stays dated.
 - Pretty full-auto UX lives in the promoted line loop; orchestrators
   consume durable phase facts via `eve events`.
 - Phase facts are loop-owned custom journal records; EventKind set +

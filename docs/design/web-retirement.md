@@ -1,10 +1,14 @@
 # Web workbench retirement
 
-> **Later surface update (2026-10-29):** the fullscreen TUI was also
-> retired. The supported human interface is now the line CLI (`eve chat`
-> or bare `eve`), with `eve exec` for one-shot headless turns. Any
-> recommendation below to use `eve tui` is historical; see
-> `docs/design/plain-cli-v0.md` for the current contract.
+> **Later surface update (2026-10-29, partly superseded 2026-11-12):** the
+> fullscreen TUI was retired on that date and **restored on 2026-11-12**
+> under `docs/design/tui-return-v0.md`. The web workbench stays retired
+> exactly as this document says. The current human frontend has two
+> surfaces: a bare `eve` on a terminal (or `eve tui`) opens the fullscreen
+> one, and `eve chat`, a pipe, a redirect, or a script runs the line CLI
+> (`docs/design/plain-cli-v0.md`). Recommendations below to use `eve tui`
+> are current again for the argv surface; every recommendation to use
+> the web workbench remains historical.
 
 ## Status and scope
 

@@ -106,22 +106,36 @@ or absent timeout tooling fails closed. MSRV checks compilation, not full tests.
   post-1.95 language or library features, no new dependencies without
   vendoring.
 
-## Retired fullscreen surface
+## Retired and restored fullscreen surface
 
-The fullscreen renderer is retired and preserved with its CLI driver,
-TUI-only tests and goldens, capture scripts, and screenshots under
-`archive/tui/retirement-20261029/` is archived, not an active workspace package.
-Its `PROVENANCE.md` names the exact pre-cut revision; no tag was created.
-`eve-cli` has no `eve-tui`,
-`ratatui`, or `crossterm` dependency, and those archived sources are not
-compiled by the active gates.
+The fullscreen renderer was retired on 2026-10-29 and restored on
+2026-11-12 under `docs/design/tui-return-v0.md`. Its earlier source, CLI
+driver, TUI tests and goldens, capture scripts, and screenshots remain
+recorded under `archive/tui/retirement-20261029/`, whose `PROVENANCE.md`
+names the exact pre-cut revision; no tag was created and the anchor does
+not move. The archive is historical reference and the restore-source
+tree, not a build target. The restored goldens were regenerated after
+the renderer's user-role color change; the archived captures remain the
+pre-change record.
 
-The supported human interface is the line-oriented prompt/result CLI.
-`FrontendKind::Tui` remains the frozen v2 compatibility tag for existing
-fixtures; it does not imply an active TUI implementation. The active
-retirement and compatibility assertions live in
-`crates/eve-community/tests/claim_loop.rs`, while the command registry
-and default-surface tests keep `eve tui` as a negative control.
+`crates/eve-tui` is a workspace member again and `eve-cli` depends on it
+behind the default-on `tui` feature, so `cargo build -p eve-cli
+--no-default-features --offline` still yields a binary whose dependency
+graph contains no terminal crate. `docs/design/tui-return-v0.md` records
+the vendored-input audit: the restored lock's dependency graph is
+complete in `vendor/` for the offline build. Terminals
+live in `crates/eve-cli/src/tui.rs` and nowhere else in the CLI; the
+restored boundary gate fails on any terminal-crate use outside that module.
+
+The line-oriented prompt/result CLI remains a supported surface for
+`eve chat`, pipes, redirects, scripts and `eve exec`; the surface return
+leaves its prompt/result bytes unchanged — one settled result per
+submitted line, no escape sequence ever. The startup posture row's
+wording follows the deny-list decision in `docs/design/safety-yolo-v0.md`,
+not the surface return. `FrontendKind::Tui` remains the frozen v2 compatibility tag it
+always was. The archive and surface assertions live in
+`crates/eve-community/tests/claim_loop.rs`, while the command registry and
+default-surface tests pin both openers.
 
 ## Fixture conventions
 
@@ -148,14 +162,15 @@ and default-surface tests keep `eve tui` as a negative control.
   fixtures. Domain fake models, clocks, and storage fault seams belong to EVE-05;
   this goal defines conventions and gate fixtures, not those runtime implementations.
 
-## Retired-surface documentation gate
+## Surface documentation gate
 
-The former TUI claim-loop gate no longer treats renderer claims as
-active work. `crates/eve-community/tests/claim_loop.rs` now checks that
-source and capture artifacts remain archived with pre-cut provenance,
-active manifests and the lockfile exclude the renderer, current-facing
-docs describe the line CLI, `eve tui` remains refused, and the frozen
-`FrontendKind::Tui` v2 tag is still represented for compatibility.
+`crates/eve-community/tests/claim_loop.rs` checks the observable surface
+contract on both sides: source and capture artifacts remain archived with
+pre-cut provenance, the renderer is present again as a workspace member
+gated behind the `tui` feature, current-facing docs describe both surfaces
+and the line loop's byte contract, `eve tui` resolves as an argv command
+and stays absent from the session slash inventory, and the frozen
+`FrontendKind::Tui` v2 tag is still represented byte-for-byte.
 
 ## CI and platform coverage
 

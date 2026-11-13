@@ -3,9 +3,9 @@
 //! Pi's stead, cut to the surface Eve ships: named actions, a
 //! `keybindings.json` beside the config file, `[]` disables,
 //! `/reload` re-reads, conflicts refuse loudly, and `/hotkeys`
-//! prints the resolved map. The retired fullscreen surface stays
-//! retired — these are the line editor's chords only, all 23 of
-//! them, with the structural keys (submit, cancel, EOF) fixed and
+//! prints the resolved map. The fullscreen surface has its own key
+//! map in its driver; these are the line editor's chords only, all 23
+//! of them, with the structural keys (submit, cancel, EOF) fixed and
 //! unbindable.
 //!
 //! File shape (an object; unknown actions and bad keys refuse with

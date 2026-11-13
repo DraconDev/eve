@@ -10,6 +10,15 @@ license.workspace = true
 name = "eve"
 path = "src/main.rs"
 
+[features]
+# The fullscreen terminal surface. Default-on, because the human
+# surface is what an operator opens; a `--no-default-features` build
+# still produces the line binary with no terminal crate in its graph,
+# which keeps the offline-first, std-only thesis available for CI and
+# constrained hosts rather than quietly abandoning it.
+default = ["tui"]
+tui = ["dep:eve-tui", "dep:ratatui", "dep:crossterm"]
+
 [dependencies]
 eve-config = { path = "../eve-config" }
 eve-core = { path = "../eve-core" }
@@ -19,6 +28,14 @@ eve-install = { path = "../eve-install" }
 eve-plugin-api = { path = "../eve-plugin-api" }
 eve-frontend = { path = "../eve-frontend" }
 eve-loop = { path = "../eve-loop" }
+# The fullscreen terminal surface: the renderer, the frame buffer and
+# the terminal's own event source. The plain line surface names none
+# of them - it is the contract for pipes and scripts, and it writes
+# no escape sequence ever. Behind the `tui` feature so a
+# `--no-default-features` build has no terminal crate in its graph.
+eve-tui = { path = "../eve-tui", optional = true }
+ratatui = { version = "0.29", optional = true }
+crossterm = { version = "0.28.1", optional = true }
 # The provider-over-subprocess driver: a contributed provider is a
 # plugin the session's turns go to, and the driver is what speaks to
 # it.

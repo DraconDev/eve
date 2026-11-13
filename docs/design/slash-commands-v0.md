@@ -1,10 +1,13 @@
 # Slash commands (EVE-56)
 
 This file records the original EVE-56 navigation slice. Its fullscreen
-palette and web/RPC interaction descriptions are historical: the TUI and
-web workbench are retired. Current prompt behavior is specified in
-`docs/design/plain-cli-v0.md`; the typed command registry remains the
-source of command names, surfaces, trust, and destructive metadata.
+palette and web/RPC interaction descriptions are historical design: the
+web workbench stays retired, and the fullscreen surface was retired on
+2026-10-29 and restored on 2026-11-12 (`docs/design/tui-return-v0.md`),
+so a palette exists again in a later increment of that contract. Current
+prompt behavior is specified in `docs/design/plain-cli-v0.md`; the typed
+command registry remains the source of command names, surfaces, trust,
+and destructive metadata.
 
 Slash lines in the active line frontend dispatch to session commands;
 anything else submits

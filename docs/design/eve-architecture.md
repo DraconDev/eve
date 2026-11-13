@@ -1,12 +1,16 @@
 # Eve architecture
 
-> **Current implementation note:** the supported human surface is the
-> line-oriented CLI (`eve chat` or bare `eve`), with `eve exec` for a
-> pipe-safe one-shot turn and a read-only headless/event-log seam. Both
-> the fullscreen TUI and local web workbench are retired. The TUI source,
-> driver, tests, and captures are archived under
-> `archive/tui/retirement-20261029/`; the frozen frontend-v2 TUI tag is
-> compatibility-only. Remaining TUI and workbench references in this
+> **Current implementation note:** the human frontend has two surfaces —
+> a **fullscreen terminal surface** (what a bare `eve` on a terminal opens,
+> and `eve tui [session-root]` opens by name) and a **line-oriented CLI**
+> (`eve chat`, a pipe, a redirect, a script), with `eve exec` for a
+> pipe-safe one-shot turn and a read-only headless/event-log seam. The
+> fullscreen renderer was retired on 2026-10-29 and restored on 2026-11-12
+> under [`tui-return-v0.md`](tui-return-v0.md); its earlier source, driver,
+> tests, and captures remain archived under
+> `archive/tui/retirement-20261029/` with pre-cut provenance, and the
+> frozen frontend-v2 TUI tag is compatibility-only. The local web
+> workbench stays retired. Remaining TUI and workbench references in this
 > historical architecture document are superseded unless explicitly
 > labelled as past implementation or research context.
 
@@ -14,12 +18,13 @@ Status: research and design complete; Designer checkpoint complete — verdict *
 
 ## Goal shape
 
-Eve is a Rust coding-agent harness: a plain terminal CLI (the default a
-bare `eve` runs) and headless/automation modes that orchestrate
-LLM-driven agent sessions with tools. The local web workbench was
-retired on 2026-Q? per `docs/design/web-retirement.md`. Current
-priority is the terminal/headless contract, a tiny trusted core, and
-bounded long-session resource behavior.
+Eve is a Rust coding-agent harness: a fullscreen terminal surface (what
+a bare `eve` on a terminal opens), a line CLI for pipes, redirects,
+scripts, `eve chat` and `eve exec`, and headless/automation modes that
+orchestrate LLM-driven agent sessions with tools. The local web
+workbench was retired on 2026-Q? per `docs/design/web-retirement.md`.
+Current priority is the terminal/headless contract, a tiny trusted
+core, and bounded long-session resource behavior.
 
 ## Recommended architecture
 
@@ -114,7 +119,16 @@ The following **lossless v0 policy supersedes the snapshot-based history-retirem
 ## Open items (explicitly unresolved)
 
 1. JSON-RPC plugin protocol schema details — shaped by the reviewed contracts (Codex client handshake, DeepSeek loader entries, pi ExtensionAPI); finalized after the Designer checkpoint.
-2. The former fullscreen renderer shipped, then was retired in 2026-10. Its source and evidence are preserved under `archive/tui/retirement-20261029/`; `FrontendKind::Tui` remains only as a frozen compatibility tag. The supported frontend direction is the line CLI and headless/event readers, with details in `docs/design/plain-cli-v0.md`.
+2. The fullscreen renderer shipped, was retired in 2026-10, and returned
+   on 2026-11-12 under `docs/design/tui-return-v0.md`: the renderer crate
+   and CLI driver are workspace members again, the `crates/eve-tui`
+   renderer crate and the CLI driver are restored; the driver module is the
+   only place in the CLI that names a terminal library, and the feature is
+   default-on so a `--no-default-features` build still produces the
+   std-only line binary. Its archived source and evidence stay recorded
+   under `archive/tui/retirement-20261029/`; `FrontendKind::Tui` remains a
+   frozen compatibility tag. The line CLI and headless/event readers remain
+   supported surfaces, with details in `docs/design/plain-cli-v0.md`.
 3. WASM phase-2 scope: WIT components vs Extism-style manifest plugins — decide at M3 entry with SDK evidence.
 4. Registry/catalog: remote installation stays disabled; a future catalog may describe local materialization only, and any own registry remains deferred.
 5. Subagent/parallel-agent design: plugin over a session-orchestration contract (pi-subagents demonstrates viability, pinned `07bd09e`); the v0 contract is implemented in [`subagents-v0.md`](subagents-v0.md).

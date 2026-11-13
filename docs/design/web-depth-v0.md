@@ -4,10 +4,13 @@ Status: retired. The workbench was removed per
 `docs/design/web-retirement.md`; this document remains as a historical
 record of what was decided and when, not an active product contract.
 
-> Later surface update (2026-10-29): the fullscreen TUI was also retired.
-> References below to bare `eve` opening a terminal surface describe the
-> historical state at the time, not the current line CLI behavior. See
-> `docs/design/plain-cli-v0.md` for the supported interface.
+> Later surface update (2026-10-29, partly superseded 2026-11-12): the
+> fullscreen TUI was retired on that date and restored on 2026-11-12 under
+> `docs/design/tui-return-v0.md`, so references below to a bare `eve`
+> opening a terminal surface now describe shipped behavior again. The web
+> workbench stays retired and every web-specific decision below remains
+> historical. See `docs/design/plain-cli-v0.md` for the line contract and
+> `docs/design/tui-return-v0.md` for the fullscreen one.
 >
 > Historical record. This was the design as drafted for R2, amended in
 > place through 2026-09-28. The shipped contract was

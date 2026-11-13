@@ -166,6 +166,10 @@ pub const ARGV_ONLY_DECISIONS: &[(CommandId, &str)] = &[
         "skills install and run scripts, and the install is the shell's: run `eve skills` at a shell",
     ),
     (
+        CommandId::Tui,
+        "a terminal cannot be opened from inside one: run `eve tui` at a shell",
+    ),
+    (
         CommandId::Version,
         "the start card already names the version: run `eve version` at a shell",
     ),
@@ -196,6 +200,8 @@ pub fn argv_only_decision(id: CommandId) -> Option<&'static str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CommandId {
     Chat,
+    /// The fullscreen terminal surface, by name.
+    Tui,
     // `eve web` is retired: the browser workbench is gone (see
     // `docs/design/web-retirement.md`). The variant stays so the
     // registry still resolves the name and the argv handler can
@@ -274,6 +280,7 @@ impl CommandId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Chat => "chat",
+            Self::Tui => "tui",
             Self::Web => "web",
             Self::Exec => "exec",
             Self::Usage => "usage",
@@ -407,6 +414,15 @@ pub struct CommandInvocation {
     pub args: Vec<String>,
     pub raw_tail: Option<String>,
     pub source: InvocationSource,
+    /// Whether the operator typed nothing at all — a bare `eve`.
+    ///
+    /// This is the one piece of information the resolved id cannot
+    /// carry: `eve chat` and a bare `eve` both resolve to
+    /// [`CommandId::Chat`], and only the first is an explicit request
+    /// for the line loop. The surface chooser reads this flag, so the
+    /// distinction is recorded where the argv is parsed rather than
+    /// re-inferred from an empty argument list later.
+    pub implicit: bool,
 }
 
 /// Registry construction and lookup failures.
@@ -585,12 +601,13 @@ impl CommandRegistry {
 
     /// Resolve the first argv token. The returned tail is untouched so
     /// existing nested command parsers keep their documented syntax.
-    /// Bare `eve` is the plain prompt loop.
     ///
-    /// A bare `eve` resolves to the line-oriented prompt loop: piped
-    /// stdin is read as prompts and EOF quits cleanly. Terminal output
-    /// may use its selected theme, but no alternate screen or fullscreen
-    /// renderer is active; that renderer is archived, not a command.
+    /// A bare `eve` resolves to [`CommandId::Chat`] with
+    /// [`CommandInvocation::implicit`] set: the surface chooser opens
+    /// the fullscreen terminal surface when both stdin and stdout are
+    /// terminals, and the line loop otherwise. `eve chat` names the
+    /// line loop explicitly and is never implicit, whatever the
+    /// terminal says.
     pub fn resolve_argv(&self, args: &[String]) -> Result<CommandInvocation, CommandError> {
         let Some(first) = args.first() else {
             return Ok(CommandInvocation {
@@ -598,6 +615,7 @@ impl CommandRegistry {
                 args: Vec::new(),
                 raw_tail: None,
                 source: InvocationSource::Argv,
+                implicit: true,
             });
         };
         let id = if first == "--version" || first == "-V" {
@@ -628,6 +646,7 @@ impl CommandRegistry {
             args: args.iter().skip(1).cloned().collect(),
             raw_tail: (!args.is_empty()).then(|| args[1..].join(" ")),
             source: InvocationSource::Argv,
+            implicit: false,
         })
     }
 
@@ -651,6 +670,7 @@ impl CommandRegistry {
             args: tail.split_whitespace().map(str::to_string).collect(),
             raw_tail: (!tail.is_empty()).then(|| tail.to_string()),
             source: InvocationSource::Session,
+            implicit: false,
         })
     }
 
@@ -803,6 +823,14 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandSurface::Argv,
             "retired: the browser workbench is gone (use `eve chat` or `eve exec`)",
             "eve web [session-root] [--port <port>]  → retired, prints notice and exits 2",
+        ),
+        spec(
+            CommandId::Tui,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Argv,
+            "open the fullscreen terminal surface",
+            "eve tui [session-root]  → the fullscreen terminal surface",
         ),
         spec(
             CommandId::Exec,
@@ -1417,7 +1445,7 @@ fn spec(
     // intentionally exhaustive: adding a command cannot silently omit
     // its trust/effect classification.
     let (argument_hint, trust, destructive) = match id {
-        CommandId::Chat | CommandId::Exec => {
+        CommandId::Chat | CommandId::Tui | CommandId::Exec => {
             ("[session-root]", CommandTrust::Builtin, false)
         }
         CommandId::Web => (
@@ -1612,6 +1640,35 @@ mod tests {
         assert_eq!(session.id, CommandId::Model);
         assert_eq!(session.args, vec!["gpt-test"]);
         assert_eq!(argv.id, CommandId::Chat);
+    }
+
+    /// Only the empty argv is implicit.
+    ///
+    /// A bare `eve` and `eve chat` resolve to the same id, and the
+    /// surface chooser must still tell them apart: one may open the
+    /// fullscreen surface, the other is a request for the line loop.
+    #[test]
+    fn only_a_bare_eve_is_an_implicit_invocation() {
+        let registry = CommandRegistry::builtins().expect("builtins build");
+        let bare = registry.resolve_argv(&[]).expect("bare eve resolves");
+        assert_eq!(bare.id, CommandId::Chat);
+        assert!(bare.implicit, "a bare eve is implicit");
+        for argv in [
+            vec!["chat".to_string()],
+            vec!["tui".to_string()],
+            vec!["exec".to_string()],
+        ] {
+            let named = registry
+                .resolve_argv(&argv)
+                .expect("named command resolves");
+            assert!(
+                !named.implicit,
+                "`eve {}` names its command and is not implicit",
+                argv[0]
+            );
+        }
+        let session = registry.resolve_session("/model").expect("session form");
+        assert!(!session.implicit, "a session invocation is never implicit");
     }
 
     #[test]
@@ -1892,6 +1949,7 @@ mod tests {
                 "run",
                 "skills",
                 "steer",
+                "tui",
                 "ui",
                 "version",
                 "web",
