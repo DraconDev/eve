@@ -1865,7 +1865,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             // settle; the caller closes the turn as cancelled.
             return Ok(SettledAs::Skipped);
         }
-        let intent = self.intent_frame(&call_id, name)?;
+        let intent = self.intent_frame(&call_id, name, args)?;
         let token = match self.writer.admit_call(
             call_id.clone(),
             self.branch.clone(),
@@ -2267,8 +2267,23 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         Ok(sequence)
     }
 
-    fn intent_frame(&self, call: &CallId, tool: &str) -> Result<Vec<u8>, DispatchHalt> {
+    fn intent_frame(
+        &self,
+        call: &CallId,
+        tool: &str,
+        args: &[u8],
+    ) -> Result<Vec<u8>, DispatchHalt> {
         let sequence = self.peek_sequence().map_err(DispatchHalt::Writer)?;
+        // The admission carries the call's arguments after the tool
+        // name, on the second line, bounded like a run fact: a replayed
+        // row names what the call acted on from the moment it appears,
+        // as the live row does, even for a call that never settles. Old
+        // journals carry the name alone; the replay reads the second
+        // line only when it is there.
+        let payload = format!(
+            "tool={tool}\n{}",
+            bound_fact_text(&String::from_utf8_lossy(args), RUN_FACT_TEXT_BUDGET)
+        );
         let event = EventEnvelope {
             session: self.session.clone(),
             branch: self.branch.clone(),
@@ -2278,7 +2293,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             call: Some(call.clone()),
             plugin: None,
             schema: SchemaVersion::V0,
-            payload: format!("tool={tool}").into_bytes(),
+            payload: payload.into_bytes(),
         };
         Ok(encode_envelope(&event).into_bytes())
     }

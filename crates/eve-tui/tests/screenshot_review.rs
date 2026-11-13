@@ -775,8 +775,12 @@ fn the_live_run_frame_shows_the_call_with_its_arguments() {
         .collect();
     let call_row = rows
         .iter()
-        .find(|row| row.contains("call:"))
+        .find(|row| row.contains("fs/read"))
         .expect("the transcript carries the call's row");
+    assert!(
+        !call_row.contains("call:"),
+        "the call row is a record of what ran, not wire prose: {call_row:?}"
+    );
     assert!(
         call_row.contains("fs/read"),
         "the row names the tool that ran: {call_row:?}"

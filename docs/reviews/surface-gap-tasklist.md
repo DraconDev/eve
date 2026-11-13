@@ -83,7 +83,15 @@ structure.
 **Fix:** replay reconstructs the same view facts the live turn
 produces — tool rows with name/subject/status, settle records, result
 facts, approval facts — from the journal entries. One view, two
-sources; the renderer is unchanged.
+sources. Shipped (item 2): the admission frame carries the call's
+arguments after the tool name, so a replayed row names its subject
+from the moment it appears, even a call that never settles; the run
+fact's two argument shapes (the loop's raw JSON, the drain's named
+detail) both read as the live row's named detail; the strip's row
+gets the fact's subject; and the TUI's tag rule drops the wire tags
+(`call:`, `sys:` on approvals) from tool and approval rows — the row
+count reads the same rule, and the line CLI keeps its bytes. The
+renderer's model is unchanged; only the tag rule moved.
 
 **Cost:** the replay function and a resume-fixture test. The view API
 already exists; this is a projection, not a model change.
@@ -92,6 +100,11 @@ already exists; this is a projection, not a model change.
 replayed view's tool-row names/subjects/statuses equal the live-turn
 projection of the same facts; a render-level test asserts no raw
 `call:` / `sys:` tagged transcript lines for replayed tool calls.
+Both live in the tree: `replay_projects_the_same_rows_a_live_turn_draws`
+(`crates/eve-cli/src/session.rs`) and
+`replayed_tool_rows_render_without_wire_tags`
+(`crates/eve-cli/src/tui.rs`, the driver — the only CLI module that
+names a terminal crate).
 
 ### S2 — Approval and internal-event noise
 

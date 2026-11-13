@@ -544,12 +544,21 @@ pub fn wrapped_rows_at(text: &str, first_width: usize, width: usize) -> u16 {
 }
 
 /// The role tag a row carries, or `None` for a row that carries none.
-pub(crate) fn tag_for(role: Role) -> Option<&'static str> {
-    match role {
+///
+/// The tag is a conversation label — who is speaking. A tool call and
+/// an approval are not speakers: they are facts about what ran and what
+/// the gate decided, drawn in the turn's order. The wire tags (`call:`,
+/// `sys:`) would label the record as if it were machinery prose; the
+/// row's own text and styling say what it is. The line CLI keeps its
+/// tags — its bytes are a contract — so this rule lives here, in the
+/// surface that draws, and both the draw and the row count read it.
+pub(crate) fn tag_for(entry: &ChatLine) -> Option<&'static str> {
+    match entry.role {
         Role::User => Some("you:"),
         Role::Assistant => Some("eve:"),
+        Role::Call => None,
+        Role::System if eve_frontend::view::is_approval_text(&entry.text) => None,
         Role::System => Some("sys:"),
-        Role::Call => Some("call:"),
     }
 }
 
@@ -559,7 +568,7 @@ pub(crate) fn tag_for(role: Role) -> Option<&'static str> {
 /// The rows and the row count must agree on this, or a scroll clamps at
 /// a boundary the drawing never had.
 pub(crate) fn entry_text_width(entry: &ChatLine, width: usize) -> usize {
-    let indent = tag_for(entry.role).map_or(0, |tag| display_width(tag) + 1);
+    let indent = tag_for(entry).map_or(0, |tag| display_width(tag) + 1);
     width.saturating_sub(indent).max(1)
 }
 

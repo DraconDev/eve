@@ -293,4 +293,67 @@ mod tests {
             "a shifted up is still the caret"
         );
     }
+    /// The fullscreen surface draws a replayed call as a record of what
+    /// ran, not as wire prose: no `call:` tag on the tool row, no `sys:`
+    /// tag on the approval fact, and the rows still name the tool, its
+    /// subject and the gate's verdict.
+    #[test]
+    fn replayed_tool_rows_render_without_wire_tags() {
+        use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+        let dir = std::env::temp_dir().join(format!(
+            "eve-replay-render-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let session_id = crate::session::replay_parity_fixture(&dir);
+        let mut view = eve_frontend::view::ChatView::new();
+        crate::session::rebuild_view_from_journal(&mut view, &dir, &session_id).expect("rebuilds");
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal opens");
+        terminal
+            .draw(|frame| {
+                eve_tui::render::draw_in(
+                    frame,
+                    &view,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 100,
+                        height: 24,
+                    },
+                    &eve_tui::styles::Roles::defaults(),
+                );
+            })
+            .expect("frame draws");
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..24)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("call:"),
+            "a replayed tool row is a record, not wire prose: {text}"
+        );
+        assert!(
+            !text.contains("sys: [approval"),
+            "a replayed approval is a fact, not machinery prose: {text}"
+        );
+        assert!(text.contains("fs/read"), "the row names the tool: {text}");
+        assert!(
+            text.contains("path=docs/roadmap.md"),
+            "the row names what the call acted on: {text}"
+        );
+        assert!(
+            text.contains("AllowedByAsk"),
+            "the approval names the gate's verdict: {text}"
+        );
+    }
 }

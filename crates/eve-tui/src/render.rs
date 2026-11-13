@@ -928,7 +928,7 @@ fn entry_rows(entry: &ChatLine, width: u16, roles: &Roles) -> Vec<Line<'static>>
     crate::test_counting::note_count();
     let style = style_for(entry.role, roles);
     let width = usize::from(width);
-    let tag = tag_for(entry.role);
+    let tag = tag_for(entry);
     let first_width = entry_text_width(entry, width);
     // The markdown subset is for **assistant** lines and only assistant
     // lines. A user quoting a shell transcript or a system line carrying

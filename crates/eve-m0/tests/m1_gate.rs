@@ -475,6 +475,34 @@ fn hook_calls(hook_sup: &mut Supervisor) -> (u64, u64, u64) {
     eve_hooks::wire::parse_calls(&bytes).expect("parses")
 }
 
+/// Payloads of call-output frames only: `Message` records that carry a
+/// call id. An admission carries the call's arguments, so a check about
+/// what a call *printed* must read the output frames, not every payload
+/// — the command itself is a fact the journal keeps at admission.
+fn replay_call_output_payloads(set_dir: &Path, session: &SessionId) -> Vec<Vec<u8>> {
+    let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
+        set_dir,
+        session.clone(),
+        WriteMode::Strict,
+        segment(),
+        budget(),
+    )
+    .expect("reopens");
+    let mut out = Vec::new();
+    writer
+        .replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                let event = record.event();
+                if matches!(event.kind, eve_core::EventKind::Message) && event.call.is_some() {
+                    out.push(event.payload.clone());
+                }
+            }
+            true
+        })
+        .expect("replay works");
+    out
+}
+
 fn replay_payloads(set_dir: &Path, session: &SessionId) -> Vec<Vec<u8>> {
     let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
         set_dir,
@@ -841,7 +869,7 @@ fn cancel_settles_durable_unknown() {
     drop(agent_loop);
 
     // Reopen: dense history, high-water matches, no phantom facts.
-    let payloads = replay_payloads(&set_dir, &session);
+    let payloads = replay_call_output_payloads(&set_dir, &session);
     let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
         &set_dir,
         session.clone(),

@@ -14562,7 +14562,7 @@ impl SessionUsage {
 }
 
 /// Rebuilt-transcript statistics for resume notices.
-struct RebuildStats {
+pub(crate) struct RebuildStats {
     users: usize,
     turns: usize,
     summaries: usize,
@@ -14613,10 +14613,27 @@ fn call_seq(name: &str) -> Option<u64> {
 /// safely fall back to that identity.
 fn replay_tool_label(payload: &[u8], call: &str) -> String {
     let text = String::from_utf8_lossy(payload);
-    text.strip_prefix("tool=")
+    // The admission's first line is the tool name; a second line, when
+    // the journal carries one, is the call's arguments.
+    let first = text.lines().next().unwrap_or("");
+    first
+        .strip_prefix("tool=")
         .filter(|name| !name.is_empty() && name.len() <= 256)
         .map(str::to_string)
         .unwrap_or_else(|| call.to_string())
+}
+
+/// The arguments an admission frame carries after the tool name, when
+/// the journal has them. Older journals carry the name alone; the
+/// replay then learns the arguments from the settle's run fact.
+fn replay_admission_args(payload: &[u8]) -> Option<&[u8]> {
+    let newline = payload.iter().position(|&byte| byte == b'\n')?;
+    let rest = &payload[newline + 1..];
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest)
+    }
 }
 
 /// The echo fallback's tail: the pointer that says no provider
@@ -14684,7 +14701,99 @@ pub(crate) fn strip_provider_envelope(text: &str) -> String {
 /// terminal codec. Turn markers are loop bookkeeping (skipped);
 /// unknown customs stay system lines; usage frames stay billing
 /// facts for `eve usage`. Admissions with no settle fail closed.
-fn rebuild_view_from_journal(
+#[cfg(test)]
+/// A journal whose facts exercise both replay projections: an
+/// admission that carries its arguments, a settle whose run fact
+/// carries raw argument JSON and no subject (the loop's writer),
+/// an approval the gate decided, and a second call that never
+/// settles. The parity and render tests read the same fixture.
+pub(crate) fn replay_parity_fixture(dir: &Path) -> eve_core::SessionId {
+    let segdir = dir.join("segments");
+    std::fs::create_dir_all(&segdir).expect("segments dir");
+    let session_id = eve_core::SessionId::new("chat").expect("static session id");
+    let branch = eve_core::BranchId::new("b").expect("static branch");
+    let args = br#"{"path":"docs/roadmap.md"}"#;
+    let shell_args = br#"{"command":"sleep 8"}"#;
+    use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+    let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
+        &segdir,
+        session_id.clone(),
+        eve_core::writer::WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        eve_core::quota::QuotaConfig {
+            budget_bytes: 1 << 26,
+        },
+    )
+    .expect("writer opens");
+    let mut seq = 0u64;
+    let mut append = |kind: eve_core::EventKind, call: Option<&str>, payload: Vec<u8>| {
+        seq += 1;
+        let event = eve_core::EventEnvelope {
+            session: session_id.clone(),
+            branch: branch.clone(),
+            sequence: eve_core::Sequence::new(seq).expect("valid seq"),
+            parent: if seq == 1 {
+                None
+            } else {
+                Some(eve_core::Sequence::new(seq - 1).expect("valid seq"))
+            },
+            kind,
+            call: call.map(|call| eve_core::CallId::new(call).expect("valid call")),
+            plugin: matches!(kind, eve_core::EventKind::Custom)
+                .then_some(eve_core::PluginId::new("eve-loop").expect("valid plugin")),
+            schema: eve_core::SchemaVersion::V0,
+            payload,
+        };
+        writer
+            .append(&eve_core::encode_envelope(&event).into_bytes())
+            .expect("frame appends");
+    };
+    let mut admission = b"tool=fs/read\n".to_vec();
+    admission.extend_from_slice(args);
+    append(eve_core::EventKind::CallAdmitted, Some("call-1"), admission);
+    append(
+        eve_core::EventKind::Message,
+        Some("call-1"),
+        b"ok\n".to_vec(),
+    );
+    append(
+        eve_core::EventKind::CallSettled,
+        Some("call-1"),
+        vec![0, 0, 0, 0],
+    );
+    let fact = eve_loop::RunFact::Call {
+        call: "call-1".to_string(),
+        tool: "fs/read".to_string(),
+        subject: String::new(),
+        arguments: String::from_utf8_lossy(args).into_owned(),
+        status: "done".to_string(),
+        took_ms: 4200,
+        reason: String::new(),
+    };
+    let mut tagged = eve_loop::RUN_FACT_SCHEMA.as_bytes().to_vec();
+    tagged.push(b'\n');
+    tagged.extend_from_slice(fact.encode().expect("call fact encodes").as_bytes());
+    append(eve_core::EventKind::Custom, Some("call-1"), tagged);
+    let approval = eve_loop::RunFact::Approval {
+        tool: "fs/read".to_string(),
+        scope: "docs/roadmap.md".to_string(),
+        decision: "AllowedByAsk".to_string(),
+        detail: "approver allowed".to_string(),
+    };
+    let mut tagged = eve_loop::RUN_FACT_SCHEMA.as_bytes().to_vec();
+    tagged.push(b'\n');
+    tagged.extend_from_slice(approval.encode().expect("approval fact encodes").as_bytes());
+    append(eve_core::EventKind::Custom, None, tagged);
+    let mut admission = b"tool=bash/run\n".to_vec();
+    admission.extend_from_slice(shell_args);
+    append(eve_core::EventKind::CallAdmitted, Some("call-2"), admission);
+    writer.commit().expect("frames commit");
+    session_id
+}
+
+pub(crate) fn rebuild_view_from_journal(
     view: &mut ChatView,
     root: &Path,
     session: &eve_core::SessionId,
@@ -14767,25 +14876,50 @@ fn rebuild_view_from_journal(
                     match eve_loop::RunFact::parse(body) {
                         Some(eve_loop::RunFact::Call {
                             call,
+                            tool,
+                            subject,
                             arguments,
                             status,
                             took_ms,
                             reason,
-                            ..
                         }) => {
                             if let Some(&row) = call_rows.get(call.as_str()) {
                                 let done = status == "done";
+                                let status = if done {
+                                    ToolStatus::Done
+                                } else {
+                                    ToolStatus::Failed
+                                };
+                                // Two writers journal run facts: the
+                                // loop's dispatch carries the raw
+                                // argument JSON, the session's drain
+                                // carries the detail the live row
+                                // shows. The replay reads both as the
+                                // live row reads them — named detail,
+                                // never wire JSON — so a resumed row
+                                // and a live row say the same thing.
+                                let detail =
+                                    crate::callargs::detail(arguments.as_bytes(), CALL_ARGS_MAX)
+                                        .unwrap_or_else(|| arguments.clone());
                                 view.settle_call_fact(
                                     row,
-                                    &arguments,
-                                    if done {
-                                        ToolStatus::Done
-                                    } else {
-                                        ToolStatus::Failed
-                                    },
+                                    &detail,
+                                    status,
                                     &reason,
                                     Some(std::time::Duration::from_millis(took_ms)),
                                 );
+                                // The strip's row names what the call
+                                // acted on, as the live strip does;
+                                // the fact carries the subject the
+                                // live row drew, with the arguments
+                                // as the fallback for older facts.
+                                let name = admitted.get(call.as_str()).cloned().unwrap_or(tool);
+                                let subject = if subject.is_empty() {
+                                    crate::callargs::subject(&name, arguments.as_bytes())
+                                } else {
+                                    subject
+                                };
+                                view.set_tool_detail(&name, status, &subject, &reason);
                             }
                         }
                         Some(eve_loop::RunFact::Approval {
@@ -14862,12 +14996,24 @@ fn rebuild_view_from_journal(
                         stats.max_call_seq = stats.max_call_seq.max(seq);
                     }
                     let label = replay_tool_label(&event.payload, &call);
-                    view.set_tool(&label, ToolStatus::Running);
+                    // The admission carries the arguments when the
+                    // journal has them, so the replayed row names what
+                    // the call acted on from the moment it appears —
+                    // even a call that never settles. Older journals
+                    // carry the name alone; the run fact fills the
+                    // row at settle.
+                    let args = replay_admission_args(&event.payload);
+                    let subject = args
+                        .map(|args| crate::callargs::subject(&label, args))
+                        .unwrap_or_default();
+                    let detail = args
+                        .and_then(|args| crate::callargs::detail(args, CALL_ARGS_MAX))
+                        .unwrap_or_default();
+                    view.set_tool_detail(&label, ToolStatus::Running, &subject, "");
                     // The call is a row in the transcript, as it is in
-                    // the live view. The journal carries the tool's
-                    // name but not its arguments, so the replayed row
-                    // carries the name alone.
-                    let row = view.push_call(&label, "");
+                    // the live view: the same name and the same named
+                    // detail the live row drew.
+                    let row = view.push_call(&label, &detail);
                     call_rows.insert(call.clone(), row);
                     admitted.insert(call, label);
                 }
@@ -30401,6 +30547,66 @@ mod tests {
         assert_eq!(
             stats.turns, 0,
             "a call frame is not an assistant turn either"
+        );
+    }
+
+    /// Replay projects the same rows a live turn draws: the journal's
+    /// facts, read through the same projection the live path uses,
+    /// give the same call records, strip rows and approval facts —
+    /// including the call that never settled, whose subject comes
+    /// from the admission's own arguments. A resumed session and the
+    /// session that was recorded are one document, not two.
+    #[test]
+    fn replay_projects_the_same_rows_a_live_turn_draws() {
+        let dir = scratch();
+        let session_id = replay_parity_fixture(&dir);
+        let mut replayed = ChatView::new();
+        rebuild_view_from_journal(&mut replayed, &dir, &session_id).expect("rebuilds");
+
+        // The live projection of the same facts, through the live APIs.
+        let args = br#"{"path":"docs/roadmap.md"}"#;
+        let shell_args = br#"{"command":"sleep 8"}"#;
+        let mut live = ChatView::new();
+        let subject = crate::callargs::subject("fs/read", args);
+        let detail = crate::callargs::detail(args, CALL_ARGS_MAX).expect("named detail");
+        live.set_tool_detail("fs/read", ToolStatus::Running, &subject, "");
+        let row = live.push_call("fs/read", &detail);
+        live.attach_result(row, "ok\n");
+        live.settle_call_record(&eve_frontend::view::SettleRecord {
+            row: Some(row),
+            name: "fs/read".to_string(),
+            ok: true,
+            reason: String::new(),
+            took: std::time::Duration::from_millis(4200),
+        });
+        live.set_tool_detail("fs/read", ToolStatus::Done, &subject, "");
+        live.push_approval(
+            "fs/read",
+            "docs/roadmap.md",
+            "AllowedByAsk",
+            "approver allowed",
+        );
+        let shell_subject = crate::callargs::subject("bash/run", shell_args);
+        let shell_detail =
+            crate::callargs::detail(shell_args, CALL_ARGS_MAX).expect("named detail");
+        live.set_tool_detail("bash/run", ToolStatus::Running, &shell_subject, "");
+        live.push_call("bash/run", &shell_detail);
+        live.set_tool("bash/run", ToolStatus::Failed);
+
+        assert_eq!(
+            replayed.calls(),
+            live.calls(),
+            "call records match the live projection"
+        );
+        assert_eq!(
+            replayed.tools(),
+            live.tools(),
+            "strip rows match the live projection"
+        );
+        assert_eq!(
+            replayed.approvals(),
+            live.approvals(),
+            "approval facts match the live projection"
         );
     }
 

@@ -73,7 +73,9 @@ pub enum ScriptEvent {
 pub enum ExpectEvent {
     /// Assistant text chunk hash (`Message`, no call).
     TextHash(u64),
-    /// Tool admission by name (`CallAdmitted` payload is `tool={name}`).
+    /// Tool admission by name (`CallAdmitted` payload's first line is
+    /// `tool={name}`; a second line, when present, carries the call's
+    /// arguments).
     Admit(String),
     /// Tool output hash, call normalized by first appearance.
     Output { call: u32, hash: u64 },
@@ -509,8 +511,11 @@ fn observe(
                 observed.push(ExpectEvent::TextHash(fnv(&event.payload)));
             }
             EventKind::CallAdmitted => {
-                let name = String::from_utf8_lossy(&event.payload);
-                let name = name.strip_prefix("tool=").unwrap_or(&name).to_string();
+                let payload = String::from_utf8_lossy(&event.payload);
+                // The first line is the tool name; the arguments ride
+                // after it, and the verdict is about the name.
+                let name = payload.lines().next().unwrap_or("");
+                let name = name.strip_prefix("tool=").unwrap_or(name).to_string();
                 observed.push(ExpectEvent::Admit(name));
             }
             EventKind::Message => {

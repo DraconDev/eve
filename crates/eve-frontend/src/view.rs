@@ -955,6 +955,15 @@ impl Role {
     }
 }
 
+/// Whether a system line's text is an approval fact — the gate's
+/// verdict about a call, in the format [`SessionView::push_approval`]
+/// draws. The surfaces read this to tell an approval from machinery
+/// prose; the format lives in one place so the reader and the writer
+/// cannot drift.
+pub fn is_approval_text(text: &str) -> bool {
+    text.starts_with("[approval ")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolStatus {
     Pending,
