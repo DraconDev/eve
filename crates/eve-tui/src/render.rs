@@ -976,7 +976,23 @@ fn draw_transcript(
         row = row.saturating_add(u16::try_from(visible.len()).unwrap_or(u16::MAX));
         flat.extend(visible);
     }
-    frame.render_widget(Paragraph::new(flat), area);
+    // The conversation is anchored to the input, the way the field's
+    // other harnesses open: a short transcript sits just above the
+    // composer with the empty room at the TOP, not a void between the
+    // greeting and the prompt. A full window has no lead and is
+    // unchanged. The prompt zones were measured from the top, so they
+    // shift down by the same lead the text does.
+    let lead = usize::from(area.height).saturating_sub(flat.len());
+    if lead > 0 {
+        let lead = u16::try_from(lead).unwrap_or(0);
+        for zone in &mut zones {
+            zone.top = zone.top.saturating_add(lead);
+            zone.bottom = zone.bottom.saturating_add(lead);
+        }
+    }
+    let mut padded = vec![Line::default(); lead];
+    padded.extend(flat);
+    frame.render_widget(Paragraph::new(padded), area);
     // The scrollbar: visible while history reaches past the window,
     // so the transcript's extent is not invisible. It is the
     // vendored scrollbar in the transcript's right column, drawn
@@ -5347,7 +5363,13 @@ mod tests {
         assert_eq!(drawn, 56, "every bolded character is drawn once:\n{text}");
         // No `**` survives, and the total width is respected.
         assert!(!text.contains("**"), "the marker is stripped:\n{text}");
-        for y in 0..4u16 {
+        // The transcript is anchored to the input, so a short run sits
+        // low in the window; find where it actually starts rather than
+        // assuming the top row.
+        let first = (0..24u16)
+            .find(|y| row_has(&buffer, *y, Modifier::BOLD))
+            .expect("the run is drawn");
+        for y in first..first + 4 {
             let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
             assert!(
                 row.trim_end().chars().count() <= usize::from(width),
@@ -5356,16 +5378,16 @@ mod tests {
         }
         // And the style is continuous: bold on the first row, on the
         // continuation rows, and off past the end of the run.
-        let bold_rows: Vec<u16> = (0..5u16)
+        let bold_rows: Vec<u16> = (0..24u16)
             .filter(|y| row_has(&buffer, *y, Modifier::BOLD))
             .collect();
         assert_eq!(
             bold_rows,
-            vec![0, 1, 2, 3],
+            vec![first, first + 1, first + 2, first + 3],
             "the run stays bold across all four rows it spans:\n{text}"
         );
         assert!(
-            !row_has(&buffer, 4, Modifier::BOLD),
+            !row_has(&buffer, first + 4, Modifier::BOLD),
             "and stops at the end of the run:\n{text}"
         );
     }

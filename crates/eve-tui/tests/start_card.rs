@@ -1,11 +1,11 @@
-//! The start card is the oldest content of the frame.
+//! The start header is the oldest content of the frame.
 //!
 //! A greeting that stands over the conversation is a permanent header,
 //! and a header the operator cannot scroll past is a header that costs
-//! rows forever. The card is drawn whole while there is room for it and
-//! goes away with the conversation, so a long session does not carry
-//! it — and a card cut in half by the window is a broken box, so it is
-//! never drawn in pieces.
+//! rows forever. The header is drawn whole while there is room for it
+//! and goes away with the conversation, so a long session does not
+//! carry it — and a header cut in half by the window is a broken
+//! greeting, so it is never drawn in pieces.
 
 use eve_frontend::view::{start_block, SessionView};
 use ratatui::backend::TestBackend;
@@ -54,15 +54,21 @@ fn rows(buffer: &Buffer) -> Vec<String> {
 fn the_card_is_the_first_thing_a_fresh_session_shows() {
     let buffer = draw(&card());
     let rows = rows(&buffer);
+    // The header is compact and anchored to the input, so it sits just
+    // above the composer rather than at row 0; it is still the whole
+    // greeting a fresh session opens with.
     assert!(
-        rows[0].starts_with("┌ eve 0.1.0"),
-        "the card opens the frame: {:?}",
-        rows[0]
+        rows.iter().any(|row| row.contains("eve 0.1.0")),
+        "the header opens the session: {rows:?}"
     );
     assert!(
         rows.iter()
             .any(|row| row.contains("model  no provider yet")),
-        "the card files its facts: {rows:?}"
+        "the header files its model fact: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("Eve is not a sandbox")),
+        "the standing note is carried: {rows:?}"
     );
     assert!(
         !rows.iter().any(|row| row.contains("sys:")),
@@ -96,22 +102,28 @@ fn the_card_goes_away_with_the_conversation() {
 
 #[test]
 fn the_card_is_never_drawn_in_pieces() {
-    let mut view = card();
-    // A conversation that leaves room for all but the first row of
-    // the card: the frame cannot show the whole card, so it shows
-    // none of it rather than half a box.
-    for turn in 0..8 {
-        view.push_user(&format!("question {turn}"));
-        view.begin_assistant();
-        view.append_chunk(&format!("answer {turn}"));
+    // Across conversation lengths, the header is drawn whole or not at
+    // all: whenever the brand row is on screen, the model row and the
+    // standing note are with it. A header cut in half is a broken
+    // greeting, so a partial one must never appear.
+    for turns in 0..=12 {
+        let mut view = card();
+        for turn in 0..turns {
+            view.push_user(&format!("question {turn}"));
+            view.begin_assistant();
+            view.append_chunk(&format!("answer {turn}"));
+        }
+        let rows = rows(&draw(&view));
+        let brand = rows.iter().any(|row| row.contains("eve 0.1.0"));
+        let model = rows.iter().any(|row| row.contains("no provider yet"));
+        let note = rows.iter().any(|row| row.contains("Eve is not a sandbox"));
+        assert_eq!(
+            brand, model,
+            "at {turns} turns the header is whole or absent (brand/model): {rows:?}"
+        );
+        assert_eq!(
+            brand, note,
+            "at {turns} turns the header is whole or absent (brand/note): {rows:?}"
+        );
     }
-    let rows = rows(&draw(&view));
-    assert!(
-        !rows.iter().any(|row| row.contains("eve 0.1.0")),
-        "a card that does not fit is not drawn in pieces: {rows:?}"
-    );
-    assert!(
-        !rows.iter().any(|row| row.contains("no provider yet")),
-        "no half card: {rows:?}"
-    );
 }

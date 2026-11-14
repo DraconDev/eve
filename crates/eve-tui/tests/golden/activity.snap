@@ -1,5 +1,5 @@
 # 80x24
-row 00 | Cx2dd4bf-Bk-BD[you: ] Cx2dd4bf-Bk-B[run the tests                                                              ]
+row 00 | Rs-Rs--[                                                                                ]
 row 01 | Rs-Rs--[                                                                                ]
 row 02 | Rs-Rs--[                                                                                ]
 row 03 | Rs-Rs--[                                                                                ]
@@ -19,7 +19,7 @@ row 16 | Rs-Rs--[                                                               
 row 17 | Rs-Rs--[                                                                                ]
 row 18 | Rs-Rs--[                                                                                ]
 row 19 | Rs-Rs--[                                                                                ]
-row 20 | Rs-Rs--[                                                                                ]
+row 20 | Cx2dd4bf-Bk-BD[you: ] Cx2dd4bf-Bk-B[run the tests                                                              ]
 row 21 | Rs-Rs--[┌] Gy-Rs-I[⠋] Rs-Rs--[ ] Rs-Rs-B[running] Rs-Rs--[  bash/run  cargo test --workspace  ] Gy-Rs-I[4.0s] Rs-Rs--[─────────────────────────────┐]
 row 22 | Rs-Rs--[│] Rs-Rs-DR[A] Rs-Rs-D[sk anything…  ·  / for commands  ·  Enter to send] Rs-Rs--[                            │]
 row 23 | Rs-Rs--[└──────────────────────────────────────────────────────────────────────────────┘]

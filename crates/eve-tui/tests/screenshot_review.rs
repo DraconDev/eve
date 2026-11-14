@@ -741,20 +741,22 @@ fn short_resume_to_tsv() {
 #[test]
 fn fresh_first_paint_carries_no_role_tag() {
     let buffer = render_at(&fresh_first_paint(), HEIGHT_FRESH);
-    // The greeting is a card, not a transcript line: the first row is
-    // the card's border with the brand set into it, and no role tag
-    // sits in front of it. A `sys:` tag in front of the greeting is
-    // the shape the operator reported as weak.
-    let first_row: String = (0..WIDTH)
-        .map(|x| buffer[(x, 0)].symbol().to_string())
-        .collect();
+    // The greeting is a header, not a transcript line: the brand row
+    // carries no role tag in front of it. A `sys:` tag in front of the
+    // greeting is the shape the operator reported as weak. The header
+    // is compact and anchored to the input, so find the brand row
+    // rather than assuming it is the first row of the window.
+    let brand_row: String = (0..HEIGHT_FRESH)
+        .map(|y| {
+            (0..WIDTH)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .find(|row| row.trim_start().starts_with("eve "))
+        .expect("the brand header is drawn");
     assert!(
-        first_row.starts_with("\u{250c} eve "),
-        "the first row is the card's border with the brand: {first_row:?}"
-    );
-    assert!(
-        !first_row.contains("sys:"),
-        "the greeting carries no role tag: {first_row:?}"
+        !brand_row.contains("sys:") && !brand_row.contains("you:"),
+        "the greeting carries no role tag: {brand_row:?}"
     );
 }
 
