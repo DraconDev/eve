@@ -181,10 +181,6 @@ pub const ARGV_ONLY_DECISIONS: &[(CommandId, &str)] = &[
         CommandId::Worker,
         "a worker is what a fan-out starts; typing one here would start a child nobody holds a handle to: run `eve worker` at a shell",
     ),
-    (
-        CommandId::Completion,
-        "a completion script is installed in the login shell, and the session already completes with Tab: run `eve completion <shell>` at a shell",
-    ),
 ];
 
 /// The decision recorded for an argv-only command, if there is one.
@@ -1068,7 +1064,12 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandId::Completion,
             &[],
             CommandCategory::Session,
-            CommandSurface::Argv,
+            // Both surfaces: the argv form prints the script at a
+            // shell, and the session form (`/completion <shell>`)
+            // emits the same script into the transcript, so the
+            // fullscreen surface can reach the generator without
+            // leaving it. One registry entry, one set of renderers.
+            CommandSurface::Both,
             "print a shell completion script generated from the argv spec",
             "eve completion <bash|zsh|fish>",
         ),
@@ -1929,32 +1930,9 @@ mod tests {
         assert_eq!(
             argv_only,
             [
-                "answer",
-                "auth",
-                "chat",
-                "cmd",
-                "completion",
-                "default",
-                "eval",
-                "events",
-                "exec",
-                "fleet",
-                "goals",
-                "list",
-                "logout",
-                "models",
-                "plugin",
-                "queue",
-                "replay",
-                "run",
-                "skills",
-                "steer",
-                "tui",
-                "ui",
-                "version",
-                "web",
-                "worker",
-                "worktree",
+                "answer", "auth", "chat", "cmd", "default", "eval", "events", "exec", "fleet",
+                "goals", "list", "logout", "models", "plugin", "queue", "replay", "run", "skills",
+                "steer", "tui", "ui", "version", "web", "worker", "worktree",
             ],
             "the argv-only set is exact: a command added here must have a \
              session-side handler, and flipping one in must update this \

@@ -9759,6 +9759,7 @@ impl ChatSession {
             CommandId::Resume => self.cmd_resume(invocation.raw_tail.as_deref()),
             CommandId::Diff => self.cmd_diff(),
             CommandId::Find => self.cmd_find(invocation.raw_tail.as_deref()),
+            CommandId::Completion => self.cmd_completion(&invocation.args),
             CommandId::Undo => self.cmd_undo(),
             CommandId::Loadout => self.cmd_loadout(invocation.args.first().map(String::as_str)),
             CommandId::Tools => self.cmd_tools(),
@@ -9846,10 +9847,6 @@ impl ChatSession {
             | CommandId::Worktree
             // A terminal cannot be opened from inside one.
             | CommandId::Tui
-            // A completion script is installed in the login shell;
-            // printing one into the transcript would dump a hundred
-            // lines where a session command belongs.
-            | CommandId::Completion
             | CommandId::Version => {
                 self.view
                     .show_error("command is not available in an interactive session");
@@ -10113,6 +10110,33 @@ impl ChatSession {
         let total = rows.len();
         self.view.set_palette_commands(rows);
         Some(format!("commands: {total} ({contributed} contributed)"))
+    }
+
+    /// `/completion <bash|zsh|fish>` — emit the shell completion
+    /// script into the transcript. The same registry entry and the
+    /// same `argv_spec` renderers the argv surface dispatches
+    /// (`eve completion <shell>`), so the two surfaces cannot disagree
+    /// about what the script completes — one registry, no second
+    /// command list. The script's own header carries the install
+    /// line, so the operator can copy it straight out of the
+    /// transcript into the login shell's rc file.
+    fn cmd_completion(&mut self, args: &[String]) {
+        let [shell] = args else {
+            self.view.show_error("usage: /completion <bash|zsh|fish>");
+            return;
+        };
+        let script = match shell.as_str() {
+            "bash" => crate::argv_spec::render_bash(),
+            "zsh" => crate::argv_spec::render_zsh(),
+            "fish" => crate::argv_spec::render_fish(),
+            other => {
+                self.view.show_error(&format!(
+                    "unknown shell {other:?}; expected bash, zsh, or fish"
+                ));
+                return;
+            }
+        };
+        self.view.push_system(&script);
     }
 
     /// `/hotkeys` — list the keyboard shortcuts currently
@@ -17960,6 +17984,84 @@ pub(crate) mod tests {
         );
     }
 
+    /// `/completion <shell>` emits the same script the argv surface
+    /// prints, from the same renderers — the generator is reachable
+    /// without leaving the session, and the palette lists it because
+    /// the one registry now advertises it on both surfaces. Unknown
+    /// shells and wrong arity report cleanly and emit nothing.
+    #[test]
+    fn slash_completion_emits_the_argv_script_and_refuses_unknown_shells() {
+        let mut draw = |_: &ChatView| {};
+        let dir = scratch();
+        let mut session = session(&dir, None);
+
+        // The registry advertises completion on the session surface,
+        // so the palette's projection includes it (one registry, no
+        // second list).
+        let registry = CommandRegistry::builtins().expect("the builtin registry");
+        assert!(
+            registry
+                .session_specs()
+                .iter()
+                .any(|spec| spec.canonical == "completion"),
+            "the palette's projection includes completion"
+        );
+
+        session.run_slash("/completion zsh", &mut draw);
+        let joined = session
+            .view
+            .lines()
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("#compdef eve"),
+            "the zsh script was emitted into the transcript"
+        );
+        assert!(
+            joined.contains("compdef _eve eve"),
+            "the script's install tail came with it"
+        );
+
+        session.run_slash("/completion fish", &mut draw);
+        let joined = session
+            .view
+            .lines()
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("eve completion for fish"),
+            "the fish script was emitted"
+        );
+
+        // Unknown shell, missing shell, extra argument: a clean error
+        // banner and no new transcript line.
+        let before = session.view.lines().len();
+        session.run_slash("/completion tcsh", &mut draw);
+        assert!(
+            matches!(session.view.banner(), Some(Banner::Error(message)) if message.contains("unknown shell")),
+            "an unknown shell reports cleanly"
+        );
+        session.run_slash("/completion", &mut draw);
+        assert!(
+            matches!(session.view.banner(), Some(Banner::Error(message)) if message.contains("usage")),
+            "a missing shell reports the usage"
+        );
+        session.run_slash("/completion zsh extra", &mut draw);
+        assert!(
+            matches!(session.view.banner(), Some(Banner::Error(message)) if message.contains("usage")),
+            "an extra argument reports the usage"
+        );
+        assert_eq!(
+            session.view.lines().len(),
+            before,
+            "a refused completion emits no transcript line"
+        );
+    }
+
     /// `/import` opens a permission-shaped prompt; `Esc` must
     /// dismiss it the same way it dismisses any other modal —
     /// the T04 contract names "open modal" as one word, and
@@ -22245,38 +22347,26 @@ pub(crate) mod tests {
         session_only.sort();
         assert_eq!(
             both,
-            vec!["fanout", "help", "login", "mcp", "report", "resume", "share", "state", "usage",],
+            vec![
+                "completion",
+                "fanout",
+                "help",
+                "login",
+                "mcp",
+                "report",
+                "resume",
+                "share",
+                "state",
+                "usage",
+            ],
             "exactly these resolve from a shell and inside a session"
         );
         assert_eq!(
             argv_only,
             vec![
-                "answer",
-                "auth",
-                "chat",
-                "cmd",
-                "completion",
-                "default",
-                "eval",
-                "events",
-                "exec",
-                "fleet",
-                "goals",
-                "list",
-                "logout",
-                "models",
-                "plugin",
-                "queue",
-                "replay",
-                "run",
-                "skills",
-                "steer",
-                "tui",
-                "ui",
-                "version",
-                "web",
-                "worker",
-                "worktree"
+                "answer", "auth", "chat", "cmd", "default", "eval", "events", "exec", "fleet",
+                "goals", "list", "logout", "models", "plugin", "queue", "replay", "run", "skills",
+                "steer", "tui", "ui", "version", "web", "worker", "worktree"
             ],
             "`chat` is here, not in both: it is the default line-loop alias \
              command and exists to be typed at a shell, and `exec` is here \

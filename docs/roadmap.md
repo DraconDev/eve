@@ -112,14 +112,13 @@ shipped capability". Several are now built and in the graph:
   command surfaces, a frozen plugin ABI with a conformance runner, an
   offline-first build with no distribution, and honesty about what the
   harness is not.
-- Behind: the composer is a line editor with word-wise motion, a kill ring, undo, and an external editor (`$VISUAL`/`$EDITOR`); the transcript search engine and the shell-completion generator are built but not yet drawn back by the fullscreen surface, while the mid-turn queue is built and the fullscreen surface now draws its row; images,
+- Behind: the composer is a line editor with word-wise motion, a kill ring, undo, and an external editor (`$VISUAL`/`$EDITOR`); the transcript search engine, the shell-completion generator, and the mid-turn queue are built and the fullscreen surface now draws them back (search by chord, completion by a palette-listed registry command, the queue by its row); images,
 and a picker for `@` mentions, which are expanded on submit, stay unimplemented.
 - Deliberately not: hosted surfaces (web, desktop, IDE, cloud) and a
   long provider list. The offline-first thesis is the point.
 
 The remaining UX opportunities are a richer editor, rebindable keys,
-surfacing the completion script, images and transcript search on the
-fullscreen surface, and an `@`-path picker. The masked-key prompt is
+images on the fullscreen surface, and an `@`-path picker. The masked-key prompt is
 not a gap: both surfaces mask login input. Session branching has landed
 as a journal boundary rather than a file copy.
 

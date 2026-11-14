@@ -393,6 +393,63 @@ mod tests {
             "the second match moved the window: {at_first} -> {at_second}"
         );
     }
+
+    /// The completion generator is reachable from the fullscreen
+    /// surface without leaving it: typing `/completion zsh` opens the
+    /// palette on the slash, filters it to the registry's completion
+    /// row, and Enter dispatches the command — the generated script
+    /// lands in the transcript and is drawn in a real frame, from the
+    /// same renderers the argv surface uses.
+    #[test]
+    fn completion_zsh_dispatches_from_the_palette_and_draws_the_script() {
+        use crate::session::tests::{scratch, session};
+        use crate::session::NullPump;
+        use ratatui::{backend::TestBackend, Terminal};
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let mut draw = |_: &SessionView| {};
+        for character in "/completion zsh".chars() {
+            chat.handle_key_with_pump(InputKey::Char(character), &mut draw, &mut NullPump);
+        }
+        assert!(chat.view.palette_is_open(), "the slash opened the palette");
+        assert_eq!(
+            chat.view
+                .palette_selected()
+                .map(|command| command.name.as_str()),
+            Some("completion"),
+            "the palette filtered to the registry's completion row"
+        );
+        chat.handle_key_with_pump(InputKey::Enter, &mut draw, &mut NullPump);
+        assert!(!chat.view.palette_is_open(), "selecting closed the palette");
+
+        // The script is drawn in a real frame: the transcript is
+        // bottom-stuck, so the script's install tail is on screen.
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal opens");
+        terminal
+            .draw(|frame| {
+                eve_tui::render::draw_in(
+                    frame,
+                    &chat.view,
+                    frame.area(),
+                    &eve_tui::styles::Roles::defaults(),
+                );
+            })
+            .expect("frame draws");
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..24)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("compdef _eve eve"),
+            "the zsh script is drawn in the surface: {text}"
+        );
+    }
     /// The fullscreen surface draws a replayed call as a record of what
     /// ran, not as wire prose: no `call:` tag on the tool row, no `sys:`
     /// tag on the approval fact, and the rows still name the tool, its

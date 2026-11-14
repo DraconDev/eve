@@ -54,8 +54,8 @@ multi-panel, pre-hooked surface — opencode, codex, claude code, pi, omp.
 The roadmap already measured this against the field and wrote it down
 (`docs/roadmap.md`): the line CLI is "not a fullscreen transcript UI" and
 is behind on "images, transcript search, visible mid-turn queue… or
-picker for `@` mentions". Two of those were already **built**; one is
-now drawn on the fullscreen surface, one is still invisible:
+picker for `@` mentions". Two of those were already **built**; both
+are now drawn on the fullscreen surface:
 
 - **Transcript search** is implemented — `crates/eve-cli/src/find.rs`
   (compile, match, collect, excerpt) wired to a session handler
@@ -64,12 +64,16 @@ now drawn on the fullscreen surface, one is still invisible:
   engine's hits scroll into view, and `Up`/`Down` step them. The line
   command `/find` is unchanged.
 - **Shell completion** is implemented — `crates/eve-cli/src/argv_spec.rs`
-  generates bash, zsh and fish scripts (`render_bash` at line 675,
-  `render_zsh` at line 867, `render_fish` at line 1061) — and the
-  roadmap still lists it as missing for the same reason.
+  generates bash, zsh and fish scripts (`render_bash`, `render_zsh`,
+  `render_fish`) — and, since the completion command was promoted to
+  `argv+session`, the fullscreen surface emits them too: `/completion
+  <shell>` prints the same script into the transcript, and the palette
+  lists it because it projects the one registry.
 
-The honest reading: a small set of shipped capabilities is locked behind
-a surface that never draws them back when they change.
+The honest reading: those shipped capabilities are no longer locked
+away — the surface draws them back (search by chord, completion by a
+palette-listed registry command), and what remains absent is named
+below rather than silent.
 
 ## What the archive gives back
 
@@ -238,6 +242,13 @@ recompiled against the moved view model.
   command rows, and a session test drives the chord through filtering
   to a dispatched command. The line CLI's `/`-on-empty-composer palette
   is unchanged.
+- **Shell completion** — `/completion <bash|zsh|fish>` (registry
+  surface `argv+session`) emits the same script the argv form prints,
+  from the same `argv_spec` renderers, into the transcript; the palette
+  lists it because `session_specs()` projects the one registry. A
+  driver test types the slash line through the palette and asserts the
+  script is drawn in a real frame; the argv `eve completion` is
+  unchanged.
 
 ### Still planned absence, in this order
 

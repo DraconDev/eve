@@ -89,7 +89,7 @@ and documents **virtual models** (`docs/virtual-models.md:3`) and four
 |---|---|
 | The composer | **Well behind.** Pi's editor is a text editor — word-wise motion, word and line kills, a kill ring, snapshot undo, bracketed paste, a 100-entry history. Eve's is a line editor with a handful of chords. |
 | The keys | **Well behind.** Pi has 90 named actions, a `keybindings.json`, a disable convention, conflict detection and `/hotkeys` printing the *resolved* map. Eve has no binding file and no printable map of its own chords. |
-| The commands | **About level on reach, behind on count.** Eve's registry has 69 entries in seven groups, compared with Pi's 24 built-ins; **26 are argv-only**, so a third of the registry cannot be typed in a session. `eve tui` is one of them: the fullscreen surface is a shell command, not a slash command. |
+| The commands | **About level on reach, behind on count.** Eve's registry has 69 entries in seven groups, compared with Pi's 24 built-ins; **25 are argv-only**, so a third of the registry cannot be typed in a session. `eve tui` is one of them: the fullscreen surface is a shell command, not a slash command. |
 | The context window | **Behind, and behind in the way that hurts.** Both compact. Pi asks the model to write the summary; Eve's policy throws the detail away and leaves a byte count. |
 | The turn | **Behind.** Pi steers a running turn and queues a follow-up. Eve preserves what was typed and replays it after the turn ends — the code says so itself. |
 | The session | **Behind on branching, ahead on durability.** Pi's session is a tree that can fork and clone; Eve's journal is linear but is replayable, auditable and exportable. |
@@ -384,7 +384,7 @@ echoed, and the transcript carries no trace of it.
 
 ---
 
-### G4. Twenty-six of sixty-nine commands cannot be typed in a session
+### G4. Twenty-five of sixty-nine commands cannot be typed in a session
 
 **What Pi does.** Every built-in is typed in the session: the 24 in
 `BUILTIN_SLASH_COMMANDS` (`src/core/slash-commands.ts:19-44`), plus
@@ -393,15 +393,18 @@ with provenance.
 
 **What Eve does.** The command registry that produces help has
 **69 commands** in seven groups, each tagged with a surface. Rechecked on
-2026-11-12, when the fullscreen surface's return added `eve tui` as the
-69th entry (`default` is the 68th, argv-only; `answer` and `ui` are the 66th and 67th):
-**26 are `surface=argv`,
-9 are `surface=argv+session`,
+2026-11-14, when `/completion` was promoted from argv-only to
+`argv+session` so the fullscreen surface can emit the completion script
+without leaving it (the total is unchanged; `eve tui` had been the 69th
+entry, added 2026-11-12, with `default` the 68th, argv-only, and `answer`
+and `ui` the 66th and 67th):
+**25 are `surface=argv`,
+10 are `surface=argv+session`,
 34 are `surface=session`**. `eve tui` is a registry entry on the argv surface
 now, so the restore moves the gated count by one.
-The 26 argv-only commands are `/plugin`, `/skills`, `/auth`,
+The 25 argv-only commands are `/plugin`, `/skills`, `/auth`,
 `/logout`, `/default`, `/models`, `/chat`, `/cmd`, `/eval`, `/events`, `/exec`,
-`/fleet`, `/goals`, `/list`, `/queue`, `/replay`, `/run`, `/steer`, `/completion`,
+`/fleet`, `/goals`, `/list`, `/queue`, `/replay`, `/run`, `/steer`,
 `/version`, `/web`, `/worker`, `/worktree`, `/answer`, `/ui` and `/tui`.
 
 **Landed, first slice.** Every argv-only command now carries a
@@ -414,10 +417,13 @@ command promoted to the session surface without losing its entry, or
 an entry left behind for a command that is no longer argv-only, fails
 the suite.
 
-One command was **promoted** rather than excused: `/usage` is now
+Two commands were **promoted** rather than excused: `/usage` is now
 `argv+session`, because the shell form reads any session root's
 ledger and the session form reads *this* session's own — the one the
-operator is looking at when they ask what it has cost.
+operator is looking at when they ask what it has cost. `/completion`
+is `argv+session` too (2026-11-14): the session form emits the same
+script the shell form prints, from the same `argv_spec` renderers, so
+the fullscreen surface reaches the generator without leaving it.
 
 The rest are decided, not excused. `/run`, `/worker`, `/exec`,
 `/queue`, `/fleet`, `/events`, `/steer`, `/worktree`, `/replay` and
@@ -435,8 +441,9 @@ command rather than a slash command (`docs/design/tui-return-v0.md`);
 **Current disposition.** The 2026-10-23 recommendation is historical:
 argv-only decisions are recorded and pinned against the registry by the
 active claim test. `/tui` returned as an argv-only entry with the fullscreen
-surface on 2026-11-12, carrying its own recorded decision; the meaningful
-registry/count checks remain in place.
+surface on 2026-11-12, carrying its own recorded decision; `/completion`
+left the argv-only set on 2026-11-14 when the fullscreen surface began
+emitting the script; the meaningful registry/count checks remain in place.
 
 **Cost.** Medium — one handler per command that earns one, and a
 decision recorded for the rest.
@@ -1267,14 +1274,16 @@ These are differences, not deficits. They are listed so nobody
 
 ## Not a gap against Pi — a gap against the field
 
-**No shell completion script.** The workspace has **no clap at all**:
-`argv` is hand-parsed (`crates/eve-cli/src/main.rs:93`), so there is
-no `clap_complete` and no machine-readable command specification to
-generate a script from. Codex (`codex completion zsh`) and Goose
-(`goose completion bash`) ship one. This is not a Pi gap — Pi does not
-ship one either — but it is the cheapest visible win in the field
-comparison, and it needs the argv spec to be lifted out of the
-hand-rolled parser first.
+**Shell completion script — shipped.** The argv spec was lifted out
+of the hand-rolled parser into `crates/eve-cli/src/argv_spec.rs`, and
+`eve completion <bash|zsh|fish>` generates the scripts from it (no
+clap, no `clap_complete` — the spec is the registry's own). Since
+2026-11-14 the session form `/completion <shell>` emits the same
+script into the transcript, so the fullscreen surface reaches the
+generator too. Codex (`codex completion zsh`) and Goose
+(`goose completion bash`) ship the same capability; Pi does not.
+This was the cheapest visible win in the field comparison, and it is
+now closed.
 
 ## Record corrections
 

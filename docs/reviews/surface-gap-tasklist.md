@@ -367,7 +367,7 @@ the operator must leave the surface and already know the argv command
 exists. The generator itself works: `eve completion zsh` prints a
 working script today.
 
-**Evidence:** the roadmap names this exact gap, in the same
+**Evidence (the gap, before):** the roadmap names this exact gap, in the same
 built-but-undrawn family as S5 and S6 —
 `docs/roadmap.md:115`: *"the transcript search engine and the
 shell-completion generator are built but not yet drawn back by the
@@ -387,22 +387,49 @@ at 867, `render_fish` at 1061). Observed on the built binary:
 `eve completion zsh` exits 0 with a `#compdef eve` script;
 `eve completion bash` prints 119 lines.
 
-**Fix:** surface the generator on the fullscreen surface — a
-registry-backed palette/session command (`completion <shell>`) that
-emits the script, or its install line, inside the TUI, reading the same
-registry entry the argv surface dispatches (one registry, no second
-command list). The roadmap entry closes only when the surface draws
-it; amend `tui-return-v0.md`'s planned-absence list in the same commit.
+**Fix (shipped, item 8):** the generator is surfaced on the fullscreen
+surface — the registry entry was promoted from argv-only to
+`argv+session`, and the session form emits the script into the
+transcript, reading the same registry entry and the same `argv_spec`
+renderers the argv surface dispatches (one registry, no second command
+list).
+- `CommandSurface::Both` on the completion spec
+  (`crates/eve-cli/src/command_registry.rs`); the argv-only decision
+  entry was removed with the promotion, and the palette lists
+  `/completion` because `session_specs()` projects the one registry.
+- `/completion <bash|zsh|fish>` emits the script into the transcript
+  (`cmd_completion`, `crates/eve-cli/src/session.rs:10123`); the
+  script's own header carries the install line. Unknown shells and
+  wrong arity report a clean error and emit nothing. The argv
+  `eve completion` is unchanged.
+- The gate-pinned counts moved with the promotion: G4 in
+  [`pi-gap-tasklist.md`](pi-gap-tasklist.md) now reads 25 argv-only /
+  10 argv+session / 34 session (total unchanged at 69), `/completion`
+  left the argv-only list, and the recheck is re-dated 2026-11-14.
+  [`cli-capability-comparison.md`](../research/cli-capability-comparison.md)
+  no longer claims Eve lacks a completion script (the table cell, the
+  gap item, and the ranked move are corrected, re-dated the same day).
+- [`tui-return-v0.md`](../design/tui-return-v0.md) records the
+  generator as drawn, and [`roadmap.md`](../roadmap.md)'s surfacing
+  entry is closed, in the same commit.
 
-**Cost:** one palette/session command wired to the existing renderers,
-and a TUI test. No new engine — the renderers and the registry entry
-already exist.
+**Cost:** a surface promotion, one session handler wired to the
+existing renderers, and tests. No new engine — the renderers and the
+registry entry already existed.
 
-**Proof it shipped:** a TUI test reaches the completion command through
-the surface's own command path, selects `completion zsh`, and asserts
-the emitted script mentions `eve` and carries the `#compdef` header;
-the roadmap's surfacing entry is closed in the same commit; the design
-doc no longer lists the generator as undrawn.
+**Proof it shipped:** a driver test types `/completion zsh` through the
+surface's own command path — the slash opens the palette, the query
+filters to the registry's completion row, Enter dispatches — and
+asserts the emitted script is drawn in a real frame
+(`completion_zsh_dispatches_from_the_palette_and_draws_the_script`,
+`crates/eve-cli/src/tui.rs:404`); a session test asserts the zsh script
+carries the `#compdef eve` header and the install tail, that fish comes
+from the same renderers, and that unknown shells / wrong arity emit
+nothing (`slash_completion_emits_the_argv_script_and_refuses_unknown_shells`,
+`crates/eve-cli/src/session.rs:17993`). The claim gates
+(`comparison_claims`, `pi_gap_claims`) pass on the updated pins; the
+roadmap's surfacing entry is closed and the design doc no longer lists
+the generator as undrawn.
 
 ### S8 — The comparison record says "no" for a shipped argv command
 

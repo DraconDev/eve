@@ -1,8 +1,10 @@
 # Eve vs. the other coding CLIs — a capability comparison
 
 Status: competitor documentation was read on 2026-10-20 to 2026-10-23;
-the Eve column was rechecked against the CLI on 2026-11-12, after the
-fullscreen terminal surface returned (`../design/tui-return-v0.md`). The
+the Eve column was rechecked against the CLI on 2026-11-14, after the
+fullscreen terminal surface returned (`../design/tui-return-v0.md`) and
+began drawing its built capabilities back (transcript search, command
+palette, shell completion). The
 input-experience rows below describe the line CLI, which is unchanged;
 the rows that were only ever true of a fullscreen surface are marked as
 such rather than as absent. This compares what a person can *do*, not how
@@ -20,7 +22,7 @@ competitor was installed or run.
   The active key set was read from the line editor in
   `crates/eve-cli/src/plain.rs`; the command set is the registry in
   `crates/eve-cli/src/command_registry.rs` (sixty-nine commands in seven
-  groups, counted on 2026-11-12). `eve tui` is a registry entry on the
+  groups, counted on 2026-11-14). `eve tui` is a registry entry on the
   argv surface, so the fullscreen surface's return moved this registry
   count by one. The
   provider list from `crates/eve-provider/src/shapes.rs` (twenty
@@ -160,7 +162,7 @@ larger than Pi's.
 | Usage and cost reporting | yes | yes | yes (`--max-budget-usd`) | yes (`/usage`) | yes (`/tokens`) | — | — |
 | Non-interactive mode | `eve exec`, `eve queue run` | `--print`, `--mode json` | `-p`, `--output-format json` | `codex exec` | — | CLI | — |
 | Embeddable protocol | no | RPC, TypeScript SDK | Agent SDK | app-server | — | server, SDK | — |
-| Shell completion script | no | — | — | yes | — | — | yes |
+| Shell completion script | yes (`eve completion`, `/completion`) | — | — | yes | — | — | yes |
 | Model/provider breadth | 19 named providers | many, plus custom providers | Anthropic-first, third-party on the terminal | OpenAI-first, configurable | many | many | many |
 
 The **journal** row is the one that is Eve's alone. Every other tool
@@ -219,21 +221,19 @@ coding session, weighted by how cheap the fix is.
    a printable inventory of the actions, and the dispatch that reads
    them — pi's `keybindings.json` is the reference, and an empty list
    disables an action there.
-3. **No shell completion script.** Codex (`codex completion zsh`) and
-   Goose (`goose completion bash`) ship one; Eve does not, so `eve
-   <tab>` at a shell prompt does nothing. *Cost:* an hour, and the
-   cheapest visible win in this list.
-4. **No images, transcript search, or picker for `@` mentions.** Eve
+3. **No images or picker for `@` mentions.** Eve
    expands `@path` on submit and names what it included, but has no
-   picker for paths under `@`, no image input, and no transcript search.
+   picker for paths under `@` and no image input. Transcript search is
+   no longer missing: `/find` searches the journal in the line CLI and
+   `Ctrl+Shift+F` searches the fullscreen transcript.
    Input typed while a turn runs is held by the terminal line discipline
    and becomes the next prompt after the turn; there is no visible queue
    or mid-turn handoff. Each missing item is a feature rather than a fix.
-6. **No hosted surfaces.** No web, desktop, IDE or cloud. That is the
+4. **No hosted surfaces.** No web, desktop, IDE or cloud. That is the
    offline-first thesis and a deliberate non-goal, but it costs reach:
    Claude Code's users work from a phone and a browser, and Codex's
    users work from an IDE.
-7. **A new provider is a code change.** Eve names twenty
+5. **A new provider is a code change.** Eve names twenty
    providers, and a custom OpenAI-compatible endpoint is a login
    argument (`eve login <provider> [base-url]`), but a provider that
    needs its own request shape — Anthropic's and Gemini's are code —
@@ -250,8 +250,7 @@ coding session, weighted by how cheap the fix is.
    undo, multiline insert, and an external editor.
 2. **Rebindable keys** — a `keybindings.json` in the agent directory,
    with `eve /hotkeys` printing the effective map.
-3. **A shell completion script** for bash, zsh, and fish.
-4. **Images, transcript search, and an `@`-path picker.**
+3. **Images and an `@`-path picker.**
 
 The old fullscreen-only masked-key prompt and visible mid-turn queue
 are not current gaps: the supported line CLI masks login input, and
