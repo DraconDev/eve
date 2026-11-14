@@ -345,19 +345,6 @@ fn help_label(height: usize, total: usize) -> String {
     "up/down scrolls · esc closes".to_string()
 }
 
-/// The command reference: every command, grouped by category, coloured by
-/// what each field means.
-///
-/// The panel reads [`eve_frontend::view::HelpEntry`] fields directly — name,
-/// argument, summary, markers — rather than a formatted line. The registry
-/// knows all four separately, and a panel that recovered them by parsing
-/// the text `eve help` prints would be a second reader of a format that
-/// has one author.
-///
-/// Category headings are drawn wherever the category changes rather than
-/// stored as rows: the registry hands the entries over already grouped and
-/// sorted, so the heading is a property of the *order* and re-deriving it
-/// per frame costs nothing and cannot disagree with the list it heads.
 /// The transcript search bar: one row at the foot of the transcript,
 /// showing the query, the caret's position among the hits, and the
 /// current excerpt. Opened by Ctrl+Shift+F; the host runs the engine,
@@ -418,6 +405,19 @@ fn draw_search(frame: &mut Frame, view: &SessionView, area: Rect) {
     frame.render_widget(Paragraph::new(line), bar);
 }
 
+/// The command reference: every command, grouped by category, coloured by
+/// what each field means.
+///
+/// The panel reads [`eve_frontend::view::HelpEntry`] fields directly — name,
+/// argument, summary, markers — rather than a formatted line. The registry
+/// knows all four separately, and a panel that recovered them by parsing
+/// the text `eve help` prints would be a second reader of a format that
+/// has one author.
+///
+/// Category headings are drawn wherever the category changes rather than
+/// stored as rows: the registry hands the entries over already grouped and
+/// sorted, so the heading is a property of the *order* and re-deriving it
+/// per frame costs nothing and cannot disagree with the list it heads.
 fn draw_help(frame: &mut Frame, view: &SessionView, area: Rect) {
     if !view.help_is_open() || area.height == 0 || area.width == 0 {
         return;

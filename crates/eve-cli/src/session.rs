@@ -14366,26 +14366,15 @@ impl ChatSession {
         self.view.diff_mut().open();
     }
 
-    /// The view-versus-journal consistency check `/diff` used to be.
-    /// `/find <phrase> [--regex]` — search the journal transcript.
-    ///
-    /// The transcript is the journal's own text (user notes,
-    /// assistant text, tool outputs); each hit prints with its
-    /// journal position `#<sequence>/<line>`. Matching is a
-    /// case-sensitive literal, or the documented subset engine
-    /// with `--regex` (see `crate::find`). `/find --next` and
-    /// `/find --prev` step the caret through the last search with
-    /// wraparound; stepping spells are flags so `/find next`
-    /// still searches for the phrase "next". A bare `/find`
-    /// reprints the caret, or the usage when no search ran. No
-    /// match reports cleanly and clears the state; nothing about
-    /// a search journals.
-    /// Runs the transcript search engine over the view's own lines and
-    /// installs the hits on the overlay. The line command (`/find`)
-    /// searches the journal; the fullscreen chord searches what is on
-    /// screen, so a hit maps straight to the row navigation scrolls to.
-    /// Both share `find.rs` — the matcher, the budget, the excerpt — so
-    /// the two surfaces agree about what a match is.
+    /// Runs the fullscreen transcript search: the shared `find.rs`
+    /// literal matcher over `view.lines()` — what is on screen, not
+    /// the journal — installing the hits on the search overlay so a
+    /// hit maps straight to the row navigation scrolls to. The
+    /// chord's query is a plain phrase: no `--regex`/`--next`/`--prev`
+    /// flags and no `#<sequence>/<line>` journal positions; those
+    /// belong to the line command `/find` (`cmd_find`), which is
+    /// unchanged. Both surfaces share `find.rs` — the matcher, the
+    /// budget, the excerpt — so they agree about what a match is.
     fn run_transcript_search(&mut self) {
         let query = self.view.search().query().to_string();
         if query.trim().is_empty() {
@@ -14428,6 +14417,20 @@ impl ChatSession {
         }
     }
 
+    /// The view-versus-journal consistency check `/diff` used to be.
+    /// `/find <phrase> [--regex]` — search the journal transcript.
+    ///
+    /// The transcript is the journal's own text (user notes,
+    /// assistant text, tool outputs); each hit prints with its
+    /// journal position `#<sequence>/<line>`. Matching is a
+    /// case-sensitive literal, or the documented subset engine
+    /// with `--regex` (see `crate::find`). `/find --next` and
+    /// `/find --prev` step the caret through the last search with
+    /// wraparound; stepping spells are flags so `/find next`
+    /// still searches for the phrase "next". A bare `/find`
+    /// reprints the caret, or the usage when no search ran. No
+    /// match reports cleanly and clears the state; nothing about
+    /// a search journals.
     fn cmd_find(&mut self, tail: Option<&str>) {
         let tail = tail.unwrap_or("").trim();
         let words: Vec<&str> = tail.split_whitespace().collect();
