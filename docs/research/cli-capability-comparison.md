@@ -162,7 +162,7 @@ larger than Pi's.
 | Usage and cost reporting | yes | yes | yes (`--max-budget-usd`) | yes (`/usage`) | yes (`/tokens`) | — | — |
 | Non-interactive mode | `eve exec`, `eve queue run` | `--print`, `--mode json` | `-p`, `--output-format json` | `codex exec` | — | CLI | — |
 | Embeddable protocol | no | RPC, TypeScript SDK | Agent SDK | app-server | — | server, SDK | — |
-| Shell completion script | yes (`eve completion`, `/completion`) | — | — | yes | — | — | yes |
+| Shell completion script | yes (`eve completion` for bash, zsh, fish; `/completion` in-session) | — | — | yes | — | — | yes |
 | Model/provider breadth | 19 named providers | many, plus custom providers | Anthropic-first, third-party on the terminal | OpenAI-first, configurable | many | many | many |
 
 The **journal** row is the one that is Eve's alone. Every other tool
