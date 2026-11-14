@@ -17,8 +17,13 @@
 //! over it.
 
 use eve_frontend::view::{StartBlock, START_MODEL_LABEL, START_NOTICE_LABEL};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+
+/// The theme's teal accent, the same `#2dd4bf` the default role table
+/// and `dist/themes/default.toml` use, so the header's brand reads as
+/// the session's accent rather than a plain white label.
+const ACCENT: Color = Color::Rgb(0x2d, 0xd4, 0xbf);
 
 /// The header's rows at a width: the brand, the model row, and the
 /// standing note. Borderless, so it reads as a heading rather than a
@@ -27,7 +32,7 @@ pub(crate) fn card_rows(block: &StartBlock, width: u16) -> Vec<Line<'static>> {
     let inner = usize::from(width).max(1);
     let mut rows = vec![Line::from(Span::styled(
         block.brand.clone(),
-        Style::default().add_modifier(Modifier::BOLD),
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
     ))];
     for fact in &block.facts {
         if fact.label == START_MODEL_LABEL {

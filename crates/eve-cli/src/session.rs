@@ -5098,6 +5098,7 @@ impl ChatSession {
         // a killed-and-reopened session shows what the dead one
         // showed. Replay trouble never blocks open — the journal
         // stays intact and the notice says so.
+        let mut restored_history = false;
         if session.root.join("segments").exists() {
             // Resume framing (first-paint parity): the replayed lines
             // below are restored history, not fresh output, so the
@@ -5133,14 +5134,7 @@ impl ChatSession {
             let root = session.root.clone();
             match rebuild_view_from_journal(&mut session.view, &root, &loop_id) {
                 Ok(stats) => {
-                    // The first line that must stay visible below the
-                    // resume fold: everything the replay just appended
-                    // (and the "resumed" notice above it) is history the
-                    // opening card should not bury. The fullscreen
-                    // surface finalizes this against the first frame's
-                    // geometry; the line surface never finalizes and so
-                    // keeps the replay verbatim.
-                    let replay_end = session.view.lines().len();
+                    restored_history = stats.users + stats.turns + stats.summaries > 0;
                     // The journal's steer notes are the receipts: a
                     // message the journal already carries was
                     // delivered, and a session that restarts must not
@@ -5196,11 +5190,6 @@ impl ChatSession {
                             stats.admitted_failed
                         ));
                     }
-                    // A clean start: fold the whole replay behind one
-                    // boundary row so the first paint is the start card
-                    // plus the restore notices, not a wall of raw tool
-                    // rows. The verbatim replay stays in scrollback.
-                    session.view.set_pending_resume_fold(replay_end);
                 }
                 Err(error) => {
                     // Keep the session usable for text, but never infer
@@ -5275,6 +5264,17 @@ impl ChatSession {
         // Capture the first-paint surface so a later reload-paint
         // cannot re-derive stale failure wording.
         session.capture_start_snapshot();
+        // A clean start: fold the whole restored head — the replay and
+        // the restore notices alike — behind one boundary row, so the
+        // first paint is the header plus a single subtle line, not a
+        // wall of raw tool rows and system messages. The verbatim
+        // history stays in scrollback. Only the fullscreen surface
+        // finalizes this; the line surface keeps its verbatim replay.
+        if restored_history {
+            session
+                .view
+                .set_pending_resume_fold(session.view.lines().len());
+        }
         Ok(session)
     }
 

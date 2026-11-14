@@ -557,8 +557,11 @@ pub(crate) fn tag_for(entry: &ChatLine) -> Option<&'static str> {
         Role::User => Some("you:"),
         Role::Assistant => Some("eve:"),
         Role::Call => None,
-        Role::System if eve_frontend::view::is_approval_text(&entry.text) => None,
-        Role::System => Some("sys:"),
+        // System lines are chrome, not a speaker: they read as subtle
+        // untagged notes (the fold boundary, a restore notice) rather
+        // than machinery prose labelled `sys:`. The line CLI keeps its
+        // tags — its bytes are a contract.
+        Role::System => None,
     }
 }
 

@@ -22,6 +22,11 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
+/// The theme's teal accent (`#2dd4bf`, the default role table's accent),
+/// used for the composer's border so the input reads as the session's
+/// one accented, modern frame against the dark transcript.
+const ACCENT: Color = Color::Rgb(0x2d, 0xd4, 0xbf);
+
 /// Draws one frame from the regions for this view state.
 ///
 /// There is no retained layout between frames: the caller recomputes
@@ -1636,7 +1641,13 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) 
     if area.height == 0 {
         return;
     }
-    let mut block = Block::default().borders(Borders::ALL);
+    // The border wears the theme's accent (the call role's colour), so
+    // a monochrome theme keeps a colourless box while the default reads
+    // as the session's one teal frame.
+    let accent = roles.call.fg.map(Color::from).unwrap_or(ACCENT);
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(accent));
     let inner_width = usize::from(area.width.saturating_sub(2)).max(1);
     // The block is already sized for the draft; drawing more rows than
     // fit would be clipped by the widget, so the draft is truncated to
@@ -2693,11 +2704,13 @@ mod tests {
             view.begin_assistant();
             view.push_call("fs/read", &format!("path=file{turn}.md"));
         }
-        let replay_end = view.lines().len();
-        view.set_pending_resume_fold(replay_end);
         view.push_system(
             "restored 15 user line(s), 15 assistant turn(s), 0 summar(ies) from journal",
         );
+        // The fold is recorded after the restore notices, as the open
+        // path does, so the whole restored head folds behind one row.
+        let replay_end = view.lines().len();
+        view.set_pending_resume_fold(replay_end);
         fitted(&mut view, 80, 24);
         assert!(
             view.resume_fold_boundary().is_some(),
@@ -2706,15 +2719,19 @@ mod tests {
         let text = text_of(&draw_view(&view, 80, 24));
         assert!(
             text.contains("eve 0.1.0"),
-            "the opening is the start card: {text}"
+            "the opening is the start header: {text}"
         );
         assert!(
             text.contains("resumed history folded above"),
             "one boundary row marks the fold: {text}"
         );
         assert!(
-            text.contains("restored 15 user line(s)"),
-            "the restore notice stays visible: {text}"
+            !text.contains("restored 15 user line(s)"),
+            "the restore notices fold with the replay: {text}"
+        );
+        assert!(
+            !text.contains("sys:"),
+            "the opening carries no system-message tag: {text}"
         );
         assert!(
             !text.contains("fs/read"),
@@ -3218,7 +3235,7 @@ mod tests {
         // Five rows of content, a four-row window.
         let mut view = SessionView::new();
         view.push_user("oldest question");
-        view.push_system("alpha beta gamma delta epsilon zeta eta theta iota kappa");
+        view.push_user("alpha beta gamma delta epsilon zeta eta theta iota kappa");
         view.push_user("newest question");
         view.begin_assistant();
         view.append_chunk("the newest answer");
@@ -3242,7 +3259,7 @@ mod tests {
             vec![
                 // The scrollbar owns the last column: on an exactly-full
                 // row it takes a text cell. This row is that case.
-                "sys: alpha beta gamma delta epsilon zet".to_string(),
+                "you: alpha beta gamma delta epsilon zet".to_string(),
                 "eta theta iota kappa".to_string(),
                 "you: newest question".to_string(),
                 "eve: the newest answer".to_string(),
@@ -3438,7 +3455,7 @@ mod tests {
     fn a_long_tagged_line_keeps_every_word_it_was_given() {
         let mut view = SessionView::new();
         let words: Vec<String> = (0..40).map(|index| format!("w{index}")).collect();
-        view.push_system(&words.join(" "));
+        view.push_user(&words.join(" "));
         let buffer = draw_view(&view, 24, 12);
         let text = text_of(&buffer);
         let rendered: String = text
@@ -3453,7 +3470,7 @@ mod tests {
             );
         }
         // And the tag is still on the first row, with the narrower text.
-        assert!(text.contains("sys: w0 w1"), "tagged first row: {text}");
+        assert!(text.contains("you: w0 w1"), "tagged first row: {text}");
         assert!(
             text.lines().all(|row| row.chars().count() <= 24),
             "no row is laid out wider than the window: {text}"
