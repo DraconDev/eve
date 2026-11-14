@@ -312,22 +312,50 @@ chord as absent.
 **What the operator sees:** no command palette; the field's surfaces
 open one on a chord.
 
-**Evidence:** the driver disables it explicitly —
-`crates/eve-cli/src/tui.rs:181-182`,
-`chat.set_palette_on_slash(false)`, with the comment *"because it draws
-no palette at all"*. The view carries `CommandPalette` and the renderer
-imports it (`crates/eve-tui/src/render.rs:15`); the machinery survived
-the retirement.
+**Evidence (the gap, before):** the driver disabled the slash opener
+(`chat.set_palette_on_slash(false)`) and no chord opened the command
+palette. The widget (`CommandPalette`), its draw path (`draw_palette`),
+and its selection-executes path (`PaletteAction::Dispatch` ->
+`run_slash_with_pump`) all already existed — the model/provider pickers
+were the only live use of the widget; the command list itself had no
+opener.
 
-**Fix:** draw the palette and wire an opener chord; selection executes
-the registry command — one registry, no second command list. Amend
-`tui-return-v0.md`'s planned-absence list in the same commit.
+**Fix (shipped, item 7):** an opener chord; the draw and dispatch paths
+were already present and are reused, not rebuilt.
+- `Ctrl+P` maps to `InputKey::ControlP`
+  (`crates/eve-cli/src/tui.rs:80`); the session opens the palette over
+  the registry (`open_command_palette`,
+  `crates/eve-cli/src/session.rs:14382`), reprojecting the rows from
+  `CommandRegistry::builtins().session_specs()` plus trusted
+  contributions on open — the same registry the slash router
+  dispatches, so the list and the dispatcher cannot disagree (one
+  registry, no second command list).
+- The query fuzzy-filters the registry names (`CommandPalette::filtered`,
+  `crates/eve-frontend/src/view.rs`); the existing `draw_palette`
+  renders the rows under a "commands" title, and selecting a row
+  dispatches that command through `run_slash_with_pump`, the same path
+  a typed line uses.
+- The line CLI is unchanged: `plain.rs` uses its own `EscapeKey`
+  mechanism and never produces `ControlP`; its `/`-on-empty-composer
+  palette is untouched.
+- [`tui-return-v0.md`](../design/tui-return-v0.md)'s planned-absence
+  list no longer names the palette; it is recorded as shipped.
 
-**Cost:** an opener, the draw path re-enabled, a TUI test.
+**Cost:** an opener chord and a session method; the widget, draw path,
+and dispatch were already built. Tests pin the chord, the filtering,
+the dispatch, and the drawn rows.
 
-**Proof it shipped:** a TUI test opens the palette, asserts fuzzy
-filtering over registry command names, and asserts selecting an entry
-dispatches that registry command; the design doc no longer lists the
+**Proof it shipped:** a session test opens the palette via the chord,
+asserts the rows are the registry's commands, that a query fuzzy-filters
+them, and that selecting a row dispatches that registry command
+(`ctrl_p_opens_the_registry_palette_filters_and_dispatches`,
+`crates/eve-cli/src/session.rs:17873` — selecting `help` opens the help
+overlay); a driver test pins the chord
+(`the_palette_chord_is_ctrl_p_and_a_bare_p_still_types`,
+`crates/eve-cli/src/tui.rs:336`); a render test pins the command rows
+under the "commands" title
+(`the_command_palette_draws_registry_rows_under_a_commands_title`,
+`crates/eve-tui/src/render.rs:2367`). The design doc no longer lists the
 palette as absent.
 
 ### S7 — Shell completion is built; the fullscreen surface never surfaces it

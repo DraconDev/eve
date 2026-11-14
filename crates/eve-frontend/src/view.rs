@@ -129,6 +129,23 @@ pub enum InputKey {
     /// with the modifiers stripped is an ordinary letter that belongs
     /// in a draft.
     Search,
+    /// Ctrl+P: the command palette's chord.
+    ///
+    /// The references spend a chord on the palette — the fuzzy,
+    /// registry-backed list of every command — and Eve's widget
+    /// (`CommandPalette`), its draw path, and its selection-executes
+    /// path all already existed; only the opener was missing on the
+    /// fullscreen surface. Ctrl+P is the quick-open chord every other
+    /// surface of this shape spends on it, and it is unbound here.
+    /// A distinct variant for the same reason as [`Self::ControlL`]:
+    /// the session answers it, and a `Char('p')` with CONTROL stripped
+    /// is an ordinary letter that belongs in a draft.
+    ///
+    /// Not a quit, and not a picker over models: it opens the command
+    /// list itself, closable with Esc, and selecting a row dispatches
+    /// that registry command through the same slash router a typed
+    /// line uses — one registry, no second command list.
+    ControlP,
 }
 
 /// How many rows one wheel notch moves the transcript.
@@ -738,6 +755,11 @@ impl CommandPalette {
             // palette is the modal top: Escape closes, and the chord
             // applies again on the composer underneath.
             InputKey::Search => PaletteAction::Ignored,
+            // Ctrl+P opens the command palette, and an open palette is
+            // already the modal top: re-opening would clear the query
+            // the operator is typing. Escape closes, and the chord
+            // applies again on the composer underneath.
+            InputKey::ControlP => PaletteAction::Ignored,
             InputKey::PageUp | InputKey::PageDown | InputKey::Home | InputKey::End => {
                 PaletteAction::Ignored
             }
@@ -2827,6 +2849,12 @@ impl SessionView {
             }
             InputKey::Search => {
                 // The search overlay is the session's to open; the
+                // view clears the half-armed navigation letter and
+                // leaves the draft alone, exactly as for Ctrl+L.
+                self.pending = None;
+            }
+            InputKey::ControlP => {
+                // The command palette is the session's to open; the
                 // view clears the half-armed navigation letter and
                 // leaves the draft alone, exactly as for Ctrl+L.
                 self.pending = None;

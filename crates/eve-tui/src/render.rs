@@ -2359,6 +2359,64 @@ mod tests {
         );
     }
 
+    /// The command palette draws the registry's command names under a
+    /// "commands" title with a filter prompt — the modal the Ctrl+P
+    /// chord opens, distinct from the model/provider pickers that reuse
+    /// the same widget.
+    #[test]
+    fn the_command_palette_draws_registry_rows_under_a_commands_title() {
+        use eve_frontend::view::PaletteCommand;
+        let mut view = view_with_a_turn();
+        view.set_palette_commands(vec![
+            PaletteCommand::new(
+                "help",
+                "",
+                "show the command reference",
+                "session",
+                "session",
+                "trusted",
+                false,
+            ),
+            PaletteCommand::new(
+                "diff",
+                "",
+                "show this session's edits",
+                "session",
+                "session",
+                "trusted",
+                false,
+            ),
+            PaletteCommand::new(
+                "model",
+                "[id]",
+                "switch the live model",
+                "session",
+                "session",
+                "trusted",
+                false,
+            ),
+        ]);
+        view.open_palette();
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            text.contains("commands —"),
+            "the palette is titled commands: {text}"
+        );
+        assert!(
+            text.contains("filter commands"),
+            "the empty query prompts a filter: {text}"
+        );
+        assert!(
+            text.contains("help"),
+            "the palette lists the help command: {text}"
+        );
+        assert!(
+            text.contains("diff"),
+            "the palette lists the diff command: {text}"
+        );
+    }
+
     /// A settled `fs/read` row names the path it acted on and how long
     /// it took: the subject is the answer to "what did it read", the
     /// elapsed the answer to "was it quick or stuck".

@@ -227,19 +227,24 @@ recompiled against the moved view model.
   (`scroll_to_line`), and `Up`/`Down` step them with wraparound. The
   line `/find` is unchanged; the search render test pins the bar and a
   session test drives the chord through to a scrolled match.
+- **Command palette** — `Ctrl+P` (`InputKey::ControlP`) opens the
+  fuzzy, registry-backed list of every command over the palette widget
+  (`open_command_palette`, `CommandPalette`); the rows are the same
+  `CommandRegistry` the slash router dispatches (builtins plus trusted
+  contributions), so the list and the dispatcher cannot disagree — one
+  registry, no second command list. Selecting a row dispatches that
+  command through `run_slash_with_pump`, the same path a typed line
+  uses; the `palette` frame pins the widget, a render test pins the
+  command rows, and a session test drives the chord through filtering
+  to a dispatched command. The line CLI's `/`-on-empty-composer palette
+  is unchanged.
 
 ### Still planned absence, in this order
 
-1. **The full command palette** — the slash-triggered list of every
-   command has no opener here: the driver sets `palette_on_slash(false)`
-   so a `/` completes inline, and no chord opens `CommandPalette`. The
-   renderer carries the drawing (the `palette` frame) but the command
-   surface is dormant; the picker above is the only live use of the
-   widget.
-2. **The `@`-path picker**, already specified and shipped in the line
+1. **The `@`-path picker**, already specified and shipped in the line
    CLI (`plain-cli-v0.md`), promoted to a menu over the same resolver
    rules (regular files only, secret shapes and escapes never offered).
-3. **Images** in the transcript, through the provider input-limits
+2. **Images** in the transcript, through the provider input-limits
    path rather than a second image stack.
 
 ## Long conversations: three folds, none of them destructive

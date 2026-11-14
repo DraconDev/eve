@@ -73,6 +73,11 @@ fn input_key(key: KeyEvent) -> Option<InputKey> {
         KeyCode::Char('l') if control => Some(InputKey::ControlL),
         KeyCode::Char('o') if control => Some(InputKey::ControlO),
         KeyCode::Char('t') if control => Some(InputKey::ControlT),
+        // Ctrl+P is the command palette's chord: the fuzzy,
+        // registry-backed list of every command. The widget, its draw
+        // path, and selection-executes already existed; this is the
+        // opener the fullscreen surface was missing.
+        KeyCode::Char('p') if control => Some(InputKey::ControlP),
         // Ctrl+Shift+F is the transcript search chord. Terminals report
         // it as a shifted 'f' with CONTROL, or as an uppercase 'F' with
         // CONTROL; both mean the same key, so both map to the search.
@@ -321,6 +326,23 @@ mod tests {
             input_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)),
             Some(InputKey::Char('f')),
             "a bare f is still a letter"
+        );
+    }
+
+    /// The palette chord is Ctrl+P; a bare 'p' stays a letter that
+    /// belongs in a draft. Ctrl+P is unbound elsewhere on this surface,
+    /// so the chord opens the command palette without stealing a key.
+    #[test]
+    fn the_palette_chord_is_ctrl_p_and_a_bare_p_still_types() {
+        assert_eq!(
+            input_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            Some(InputKey::ControlP),
+            "ctrl+p is the command palette"
+        );
+        assert_eq!(
+            input_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)),
+            Some(InputKey::Char('p')),
+            "a bare p is still a letter"
         );
     }
 

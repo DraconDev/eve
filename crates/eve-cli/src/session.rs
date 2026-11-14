@@ -7278,6 +7278,11 @@ impl ChatSession {
             draw(&self.view);
             return KeyResult::redraw();
         }
+        if key == InputKey::ControlP {
+            self.open_command_palette();
+            draw(&self.view);
+            return KeyResult::redraw();
+        }
         if key == InputKey::ControlO {
             self.show_help_overlay();
             draw(&self.view);
@@ -14366,6 +14371,23 @@ impl ChatSession {
         self.view.diff_mut().open();
     }
 
+    /// Ctrl+P opens the command palette over the registry: the same
+    /// `CommandRegistry` the slash router dispatches, projected to rows
+    /// (builtins plus trusted contributions), so the list and the
+    /// dispatcher cannot disagree about what commands exist — one
+    /// registry, no second command list. The widget (`CommandPalette`),
+    /// its draw path (`draw_palette`), and its selection-executes path
+    /// (`PaletteAction::Dispatch` -> `run_slash_with_pump`) already
+    /// existed; this is the opener the fullscreen surface was missing.
+    fn open_command_palette(&mut self) {
+        // Reproject from the registry on open so the rows are current
+        // (a command contributed since the last refresh is in the
+        // list). The returned string is the `/commands` banner's
+        // status line, not the opener's — opening is silent.
+        let _ = self.refresh_palette_commands();
+        self.view.open_palette();
+    }
+
     /// Runs the fullscreen transcript search: the shared `find.rs`
     /// literal matcher over `view.lines()` — what is on screen, not
     /// the journal — installing the hits on the search overlay so a
@@ -17838,6 +17860,103 @@ pub(crate) mod tests {
         assert!(
             !session.view.palette_is_open(),
             "and the palette is dismissed, not stranded"
+        );
+    }
+
+    /// Ctrl+P opens the command palette over the registry, the query
+    /// fuzzy-filters the registry's command names, and selecting a row
+    /// dispatches that registry command through the same slash router a
+    /// typed line uses — one registry, no second command list. The
+    /// widget, draw path, and dispatch already existed; this pins the
+    /// opener that brings them to the fullscreen surface.
+    #[test]
+    fn ctrl_p_opens_the_registry_palette_filters_and_dispatches() {
+        let mut draw = |_: &ChatView| {};
+        let dir = scratch();
+        let mut session = session(&dir, None);
+
+        // The chord opens the palette, and the rows are the registry's
+        // own session commands — not a second list.
+        assert!(!session.view.palette_is_open(), "the palette starts closed");
+        session.handle_key_with_pump(InputKey::ControlP, &mut draw, &mut NullPump);
+        assert!(
+            session.view.palette_is_open(),
+            "Ctrl+P opens the command palette"
+        );
+        let registry = CommandRegistry::builtins().expect("the builtin registry");
+        let registry_names: Vec<&str> = registry
+            .session_specs()
+            .iter()
+            .map(|spec| spec.canonical)
+            .collect();
+        let palette_names: Vec<String> = session
+            .view
+            .palette_commands()
+            .iter()
+            .map(|command| command.name.clone())
+            .collect();
+        for name in &registry_names {
+            assert!(
+                palette_names.iter().any(|row| row == name),
+                "the palette lists the registry command {name}"
+            );
+        }
+        let total = session.view.palette().filtered().len();
+        assert!(
+            total >= registry_names.len(),
+            "the unfiltered palette shows every registry command"
+        );
+
+        // Fuzzy filtering narrows the registry names: a prefix of
+        // "diff" keeps diff and drops the commands that do not match.
+        for character in "dif".chars() {
+            session.handle_key_with_pump(InputKey::Char(character), &mut draw, &mut NullPump);
+        }
+        assert_eq!(session.view.palette_query(), "dif");
+        let filtered: Vec<String> = session
+            .view
+            .palette()
+            .filtered()
+            .iter()
+            .map(|command| command.name.clone())
+            .collect();
+        assert!(
+            filtered.iter().any(|row| row == "diff"),
+            "the fuzzy filter keeps diff: {filtered:?}"
+        );
+        assert!(
+            !filtered.iter().any(|row| row == "help"),
+            "and drops help, which does not match: {filtered:?}"
+        );
+        assert!(filtered.len() < total, "the filter narrowed the list");
+        assert!(
+            session.view.input().is_empty(),
+            "the query stayed out of the composer"
+        );
+
+        // Selecting a row dispatches that registry command: filter to
+        // "help", Enter, and the help overlay opens — the same effect a
+        // typed `/help` has, through the same router.
+        for _ in 0.."dif".len() {
+            session.handle_key_with_pump(InputKey::Backspace, &mut draw, &mut NullPump);
+        }
+        for character in "help".chars() {
+            session.handle_key_with_pump(InputKey::Char(character), &mut draw, &mut NullPump);
+        }
+        let selected = session
+            .view
+            .palette_selected()
+            .expect("a row under the caret");
+        assert_eq!(selected.name, "help", "the caret is on the help row");
+        assert!(!session.view.help_is_open(), "help is not open yet");
+        session.handle_key_with_pump(InputKey::Enter, &mut draw, &mut NullPump);
+        assert!(
+            !session.view.palette_is_open(),
+            "selecting closes the palette"
+        );
+        assert!(
+            session.view.help_is_open(),
+            "selecting the help row dispatched /help"
         );
     }
 
