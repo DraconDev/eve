@@ -79,6 +79,79 @@ pub(crate) fn card_height(block: &StartBlock, width: u16) -> u16 {
     u16::try_from(card_rows(block, width).len()).unwrap_or(u16::MAX)
 }
 
+/// The block-font "eve" mark, in the theme's accent. Box-drawing glyphs
+/// are single-width, so centering by display columns is exact.
+const LOGO: [&str; 6] = [
+    "███████╗██╗   ██╗███████╗",
+    "██╔════╝██║   ██║██╔════╝",
+    "█████╗  ██║   ██║█████╗  ",
+    "██╔══╝  ╚██╗ ██╔╝██╔══╝  ",
+    "███████╗ ╚████╔╝ ███████╗",
+    "╚══════╝  ╚═══╝  ╚══════╝",
+];
+
+/// The centered start hero: the accent logo, the brand and model, a
+/// usage hint, and the standing note — vertically and horizontally
+/// centered in the transcript, the way the field's CLIs open. It is
+/// drawn only while the session is at rest; the first input or scroll
+/// dismisses it. Every row is centered by display columns and the whole
+/// block is bounded by the frame, so a narrow or short window degrades
+/// to fewer centered lines rather than overflowing.
+pub(crate) fn hero_rows(block: &StartBlock, width: u16, height: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width);
+    let height = usize::from(height);
+    let mut content: Vec<(String, Style)> = Vec::new();
+    let logo_width = LOGO
+        .iter()
+        .map(|l| crate::layout::display_width(l))
+        .max()
+        .unwrap_or(0);
+    if width >= logo_width + 4 {
+        for row in LOGO {
+            content.push((
+                row.to_string(),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ));
+        }
+        content.push((String::new(), Style::default()));
+    }
+    // Brand · model on one centered line.
+    let model = block
+        .facts
+        .iter()
+        .find(|f| f.label == START_MODEL_LABEL)
+        .map(|f| f.value.clone())
+        .unwrap_or_default();
+    content.push((
+        format!("{}  ·  {}", block.brand, model),
+        Style::default().fg(ACCENT),
+    ));
+    content.push((
+        "type a message · / for commands · Enter to send".to_string(),
+        Style::default().add_modifier(Modifier::DIM),
+    ));
+    if let Some(note) = block.facts.iter().find(|f| f.label == START_NOTICE_LABEL) {
+        for row in wrap_columns(&note.value, width.saturating_sub(4).max(1)) {
+            content.push((row, Style::default().add_modifier(Modifier::DIM)));
+        }
+    }
+    // Trim to the frame, then center vertically and horizontally.
+    content.truncate(height);
+    let lead = height.saturating_sub(content.len()) / 2;
+    let mut rows: Vec<Line<'static>> = vec![Line::default(); lead];
+    for (text, style) in content {
+        let used = crate::layout::display_width(&text);
+        let pad = width.saturating_sub(used) / 2;
+        let mut spans = Vec::new();
+        if pad > 0 {
+            spans.push(Span::raw(" ".repeat(pad)));
+        }
+        spans.push(Span::styled(text, style));
+        rows.push(Line::from(spans));
+    }
+    rows
+}
+
 /// Word-wrap `text` to `width` display columns, breaking long words by
 /// columns so a wide glyph never overflows the frame.
 fn wrap_columns(text: &str, width: usize) -> Vec<String> {

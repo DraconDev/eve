@@ -795,6 +795,17 @@ fn draw_transcript(
     if area.height == 0 || area.width == 0 {
         return Vec::new();
     }
+    // At rest the session opens on the centered hero, not the replayed
+    // tail: a clean, accented welcome in the shape the field's CLIs use.
+    // The first input or scroll clears it (the view's re_stick / scroll
+    // mutators) and the conversation draws in its place.
+    if view.hero() && view.scroll_offset() == 0 {
+        if let Some(block) = view.start() {
+            let rows = crate::start::hero_rows(block, area.width, area.height);
+            frame.render_widget(Paragraph::new(rows), area);
+            return Vec::new();
+        }
+    }
     let lines = view.lines();
     let budget = usize::from(area.height);
     // A finalized resume fold: `lines[..boundary]` stay in scrollback
@@ -2746,6 +2757,63 @@ mod tests {
         assert!(
             back.contains("question 0") && back.contains("fs/read"),
             "scrollback still holds the replay verbatim: {back}"
+        );
+    }
+
+    /// At rest the session opens on the centered hero — the accent logo
+    /// and a couple of centered facts — not the replayed tool tail or a
+    /// wall of system lines. The first scroll or input dismisses it into
+    /// the conversation.
+    #[test]
+    fn the_start_hero_is_centered_and_dismisses_on_input() {
+        let mut view = SessionView::new();
+        view.set_start(eve_frontend::view::start_block(
+            "eve 0.1.0",
+            "openai/mock is live".to_string(),
+            "type to prompt".to_string(),
+            "Eve is not a sandbox",
+        ));
+        for turn in 0..15 {
+            view.push_user(&format!("question {turn}"));
+            view.begin_assistant();
+            view.push_call("fs/read", &format!("path=file{turn}.md"));
+        }
+        view.set_pending_resume_fold(view.lines().len());
+        view.set_hero(true);
+        fitted(&mut view, 80, 24);
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(text.contains("███████╗"), "the accent logo draws: {text}");
+        assert!(
+            text.contains("eve 0.1.0"),
+            "the brand is on the hero: {text}"
+        );
+        assert!(
+            !text.contains("fs/read") && !text.contains("sys:"),
+            "no tool wall and no system tags on the hero: {text}"
+        );
+        // Centered: the brand row is indented, not flush left.
+        let brand_row = text
+            .lines()
+            .find(|row| row.contains("eve 0.1.0"))
+            .expect("brand row");
+        assert!(
+            brand_row.starts_with(' '),
+            "the hero is horizontally centered: {brand_row:?}"
+        );
+        // Scrolling dismisses the hero into the verbatim conversation.
+        view.scroll_up(1);
+        let back = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            !back.contains("███████╗"),
+            "the hero is gone once reading back: {back}"
+        );
+        // A fresh input also dismisses it.
+        view.set_hero(true);
+        view.push_user("hello");
+        let after = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            !after.contains("███████╗"),
+            "the hero is gone once the operator types: {after}"
         );
     }
 

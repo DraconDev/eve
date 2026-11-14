@@ -1911,6 +1911,10 @@ pub struct SessionView {
     pending_resume: Option<PendingResume>,
     /// The finalized fold, if the resume was taller than the viewport.
     resume_fold: Option<ResumeFold>,
+    /// The centered start hero, shown while the session is at rest
+    /// (fresh or just restored). Any transcript addition or scroll
+    /// dismisses it, revealing the conversation.
+    hero: bool,
     /// Rows the transcript region last had, which is what a page is.
     viewport: u16,
     /// Columns the transcript region last had: the width the row
@@ -2269,6 +2273,7 @@ impl Default for SessionView {
             scroll: 0,
             pending_resume: None,
             resume_fold: None,
+            hero: false,
             viewport: 0,
             viewport_width: 0,
             max_scroll: 0,
@@ -3167,6 +3172,7 @@ impl SessionView {
     }
 
     pub fn scroll_up(&mut self, rows: u16) {
+        self.hero = false;
         self.scroll = self.scroll.saturating_add(rows).min(self.max_scroll);
     }
 
@@ -3182,6 +3188,7 @@ impl SessionView {
     /// The top of the history: as many rows up as the transcript has
     /// above the window, which is what the last frame measured.
     pub fn scroll_to_top(&mut self) {
+        self.hero = false;
         self.scroll = self.max_scroll;
     }
 
@@ -3190,6 +3197,7 @@ impl SessionView {
     /// operator is reading history scrolls past the thing they are
     /// reading.
     fn re_stick(&mut self) {
+        self.hero = false;
         self.scroll = 0;
     }
 
@@ -3506,6 +3514,18 @@ impl SessionView {
     ///
     /// It is not a transcript line: the greeting is not something the
     /// operator said, and the journal does not carry it.
+    /// Show or dismiss the centered start hero. The open path enables
+    /// it once the session is at rest; the first input or scroll clears
+    /// it (see `re_stick` and the scroll mutators).
+    pub fn set_hero(&mut self, on: bool) {
+        self.hero = on;
+    }
+
+    /// Whether the centered start hero should draw this frame.
+    pub fn hero(&self) -> bool {
+        self.hero
+    }
+
     pub fn set_start(&mut self, block: StartBlock) {
         self.start = Some(block);
     }

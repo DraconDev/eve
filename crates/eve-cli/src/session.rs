@@ -5275,6 +5275,9 @@ impl ChatSession {
                 .view
                 .set_pending_resume_fold(session.view.lines().len());
         }
+        // Open on the centered hero while the session is at rest; the
+        // first input or scroll dismisses it into the conversation.
+        session.view.set_hero(true);
         Ok(session)
     }
 
