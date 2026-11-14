@@ -73,6 +73,11 @@ fn input_key(key: KeyEvent) -> Option<InputKey> {
         KeyCode::Char('l') if control => Some(InputKey::ControlL),
         KeyCode::Char('o') if control => Some(InputKey::ControlO),
         KeyCode::Char('t') if control => Some(InputKey::ControlT),
+        // Ctrl+Shift+F is the transcript search chord. Terminals report
+        // it as a shifted 'f' with CONTROL, or as an uppercase 'F' with
+        // CONTROL; both mean the same key, so both map to the search.
+        KeyCode::Char('f') if control && shift => Some(InputKey::Search),
+        KeyCode::Char('F') if control => Some(InputKey::Search),
         // The two chords the view already names in another shape.
         KeyCode::Char('a') if control => Some(InputKey::Home),
         KeyCode::Char('e') if control => Some(InputKey::End),
@@ -291,6 +296,79 @@ mod tests {
             input_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT)),
             Some(InputKey::Up),
             "a shifted up is still the caret"
+        );
+    }
+
+    /// The search chord is Ctrl+Shift+F, however the terminal reports
+    /// it: a shifted 'f' with CONTROL, or an uppercase 'F' with
+    /// CONTROL. A bare 'f' stays a letter that belongs in a draft.
+    #[test]
+    fn the_search_chord_is_ctrl_shift_f_and_a_bare_f_still_types() {
+        assert_eq!(
+            input_key(KeyEvent::new(
+                KeyCode::Char('f'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            )),
+            Some(InputKey::Search),
+            "ctrl+shift+f is the search"
+        );
+        assert_eq!(
+            input_key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::CONTROL)),
+            Some(InputKey::Search),
+            "a terminal that reports an uppercase F still means the search"
+        );
+        assert_eq!(
+            input_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)),
+            Some(InputKey::Char('f')),
+            "a bare f is still a letter"
+        );
+    }
+
+    /// Navigation scrolls the transcript to the match: with real frame
+    /// geometry (the driver's to measure), stepping the search caret
+    /// moves the window to the hit's row. This is the driver-level half
+    /// of the search contract — the session answers the keys, the
+    /// driver owns the rows they scroll to.
+    #[test]
+    fn search_navigation_scrolls_the_transcript_to_the_match() {
+        use crate::session::tests::{scratch, session};
+        use crate::session::NullPump;
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let mut draw = |_: &SessionView| {};
+        for i in 0..5 {
+            chat.view.push_user(&format!("filler head {i}"));
+        }
+        chat.view.push_user("the zebra-marker appears here first");
+        for i in 0..49 {
+            chat.view.push_user(&format!("filler mid {i}"));
+        }
+        chat.view.push_user("the zebra-marker appears here second");
+        for i in 0..5 {
+            chat.view.push_user(&format!("filler tail {i}"));
+        }
+        // The driver measures the frame before it reads a key.
+        let _ = eve_tui::layout::fit_scroll(&mut chat.view, Rect::new(0, 0, 80, 24));
+        assert!(chat.view.max_scroll() > 0, "the transcript scrolls");
+        assert_eq!(chat.view.scroll_offset(), 0, "stuck to the newest output");
+
+        chat.handle_key_with_pump(InputKey::Search, &mut draw, &mut NullPump);
+        for character in "zebra-marker".chars() {
+            chat.handle_key_with_pump(InputKey::Char(character), &mut draw, &mut NullPump);
+        }
+        chat.handle_key_with_pump(InputKey::Enter, &mut draw, &mut NullPump);
+        assert_eq!(chat.view.search().hits().len(), 2, "two matches");
+        let at_first = chat.view.scroll_offset();
+        assert!(
+            at_first > 0,
+            "the first match scrolled the transcript up: {at_first}"
+        );
+
+        chat.handle_key_with_pump(InputKey::Down, &mut draw, &mut NullPump);
+        let at_second = chat.view.scroll_offset();
+        assert!(
+            at_second < at_first,
+            "the second match moved the window: {at_first} -> {at_second}"
         );
     }
     /// The fullscreen surface draws a replayed call as a record of what

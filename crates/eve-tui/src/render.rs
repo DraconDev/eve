@@ -53,6 +53,10 @@ pub(crate) fn draw(
     draw_help(frame, view, areas.transcript);
     draw_diff(frame, view, areas.transcript);
     draw_palette(frame, view, areas.transcript, roles);
+    // The search bar rides the transcript's bottom row: a query, a
+    // counter, and the current excerpt, over the conversation it
+    // searches. Last, so it is readable over whatever is beneath.
+    draw_search(frame, view, areas.transcript);
     zones
 }
 
@@ -354,6 +358,66 @@ fn help_label(height: usize, total: usize) -> String {
 /// stored as rows: the registry hands the entries over already grouped and
 /// sorted, so the heading is a property of the *order* and re-deriving it
 /// per frame costs nothing and cannot disagree with the list it heads.
+/// The transcript search bar: one row at the foot of the transcript,
+/// showing the query, the caret's position among the hits, and the
+/// current excerpt. Opened by Ctrl+Shift+F; the host runs the engine,
+/// the view carries the hits, and this draws them.
+fn draw_search(frame: &mut Frame, view: &SessionView, area: Rect) {
+    if !view.search_is_open() || area.height == 0 || area.width == 0 {
+        return;
+    }
+    let search = view.search();
+    let status = if let Some(error) = search.error() {
+        error.to_string()
+    } else if search.hits().is_empty() {
+        if search.query().is_empty() {
+            "type a query, Enter to search".to_string()
+        } else if search.searched() > 0 {
+            format!("0 hits in {} line(s)", search.searched())
+        } else {
+            "Enter to search".to_string()
+        }
+    } else {
+        format!(
+            "{}/{}{}",
+            search.index() + 1,
+            search.hits().len(),
+            if search.skipped() > 0 {
+                format!(" ({} skipped)", search.skipped())
+            } else {
+                String::new()
+            }
+        )
+    };
+    let excerpt = search
+        .current()
+        .map(|hit| hit.excerpt.as_str())
+        .unwrap_or("");
+    let mut text = format!(" search: {}  [{}]", search.query(), status);
+    if !excerpt.is_empty() {
+        text.push_str("  ");
+        text.push_str(excerpt);
+    }
+    text.push_str("  (Enter search · Up/Down step · Esc close)");
+    // One row, clipped to the width: the bar is a glance, not a panel.
+    let width = usize::from(area.width);
+    let clipped: String = text.chars().take(width).collect();
+    let bar = Rect {
+        x: area.x,
+        y: area.y + area.height - 1,
+        width: area.width,
+        height: 1,
+    };
+    let line = Line::from(Span::styled(
+        clipped,
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    ));
+    frame.render_widget(Paragraph::new(line), bar);
+}
+
 fn draw_help(frame: &mut Frame, view: &SessionView, area: Rect) {
     if !view.help_is_open() || area.height == 0 || area.width == 0 {
         return;
@@ -2256,6 +2320,42 @@ mod tests {
         assert!(
             text.contains("bash/run  sleep 8  done  Took 4.2s"),
             "the settled row says how long the call took: {text}"
+        );
+    }
+
+    /// The search bar draws the query, the caret's position among the
+    /// hits, and the current excerpt — the match/excerpt UI the chord
+    /// opens, readable over the conversation it searches.
+    #[test]
+    fn the_search_bar_draws_the_query_and_the_current_hit() {
+        use eve_frontend::view::SearchHit;
+        let mut view = view_with_a_turn();
+        view.open_search();
+        for character in "hi".chars() {
+            view.search_push_char(character);
+        }
+        view.set_search_results(
+            vec![SearchHit {
+                row: 1,
+                label: "assistant:0".to_string(),
+                excerpt: "hi there".to_string(),
+            }],
+            2,
+            0,
+        );
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            text.contains("search: hi"),
+            "the bar shows the query: {text}"
+        );
+        assert!(
+            text.contains("[1/1]"),
+            "the bar shows the caret among the hits: {text}"
+        );
+        assert!(
+            text.contains("hi there"),
+            "the bar shows the current excerpt: {text}"
         );
     }
 

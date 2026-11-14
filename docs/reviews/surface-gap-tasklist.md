@@ -266,23 +266,46 @@ carries the same elapsed as the live one.
 **What the operator sees:** no way to search the fullscreen
 transcript; Pi binds `ctrl+shift+f`.
 
-**Evidence:** `crates/eve-cli/src/find.rs` (682 lines: compile, match,
-collect, excerpt) is wired to a session handler
-(`crates/eve-cli/src/session.rs:14306`, `cmd_find`); the fullscreen
-driver names neither find nor search
-(`crates/eve-cli/src/tui.rs` — zero matches). The capability exists;
-nothing draws it.
+**Evidence (the gap, before):** `crates/eve-cli/src/find.rs`
+(compile, match, collect, excerpt) was wired to a session handler
+(`cmd_find`) but the fullscreen driver named neither find nor search;
+the capability existed and nothing drew it.
 
-**Fix:** a chord and a match/excerpt UI in `eve-tui`, Pi's
-`ctrl+shift+f` as the reference. The line CLI's `/find` is unchanged.
-Amend [`tui-return-v0.md`](../design/tui-return-v0.md)'s planned-absence
-list in the same commit.
+**Fix (shipped, item 6):** a chord and a match/excerpt UI, Pi's
+`ctrl+shift+f` as the reference; the line CLI's `/find` is unchanged.
+- `Ctrl+Shift+F` maps to `InputKey::Search`
+  (`crates/eve-cli/src/tui.rs`, both the shifted-`f` and uppercase-`F`
+  reports); the session opens a modal search overlay that owns the
+  keyboard while open.
+- The query is edited in the view (`SearchState`,
+  `crates/eve-frontend/src/view.rs`); Enter runs the shared engine over
+  the view's own lines (`run_transcript_search`,
+  `crates/eve-cli/src/session.rs:14389`), so a hit maps straight to the
+  row navigation scrolls to. The matcher, budget, and excerpt are
+  `find.rs`'s — the two surfaces agree about what a match is.
+- The bar draws the query, the caret among the hits, and the current
+  excerpt (`draw_search`, `crates/eve-tui/src/render.rs:365`); `Up`/`Down`
+  step with wraparound and scroll the transcript to the match
+  (`scroll_to_line`, `crates/eve-frontend/src/view.rs:2985`, using the
+  frame's row counts the driver measures).
+- [`tui-return-v0.md`](../design/tui-return-v0.md)'s planned-absence
+  list no longer names the search chord; it is recorded as shipped.
 
-**Cost:** a chord, a small UI region, a TUI test.
+**Cost:** a chord, a search overlay state, a one-row bar, a
+scroll-to-line, and tests. The session stays terminal-free: the
+scroll-geometry test lives in the driver, the only module that may
+name a terminal crate.
 
-**Proof it shipped:** a TUI test drives the chord, asserts the search
-UI opens, a query produces matches, and navigation moves the transcript
-to a match; the design doc no longer lists the chord as absent.
+**Proof it shipped:** a session test drives the chord and asserts the
+search UI opens, a query produces matches, and the caret steps them
+(`ctrl_shift_f_searches_the_transcript_and_steps_the_hits`,
+`crates/eve-cli/src/session.rs:17449`); a driver test asserts navigation
+scrolls the transcript to the match
+(`search_navigation_scrolls_the_transcript_to_the_match`,
+`crates/eve-cli/src/tui.rs:333`); a render test pins the bar
+(`the_search_bar_draws_the_query_and_the_current_hit`,
+`crates/eve-tui/src/render.rs:2330`). The design doc no longer lists the
+chord as absent.
 
 ### S6 — The palette is built and switched off
 

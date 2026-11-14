@@ -119,6 +119,16 @@ pub enum InputKey {
     /// the view answers it, and a `Char('t')` is an ordinary letter
     /// that belongs in a draft.
     ControlT,
+    /// Ctrl+Shift+F: the transcript search chord.
+    ///
+    /// The reference implementation spends `ctrl+shift+f` on searching
+    /// the conversation, and the engine (`find.rs`) already existed as
+    /// a line command — this is the chord that brings it to the
+    /// fullscreen surface. A distinct variant for the same reason as
+    /// [`Self::ControlL`]: the session answers it, and a `Char('f')`
+    /// with the modifiers stripped is an ordinary letter that belongs
+    /// in a draft.
+    Search,
 }
 
 /// How many rows one wheel notch moves the transcript.
@@ -314,6 +324,67 @@ pub enum PaletteAction {
     /// provider names are not slash commands and must not reach the
     /// registry.
     SelectProvider(String),
+}
+
+/// One transcript search hit, as the overlay shows it.
+///
+/// Plain data: the row the match lives on (so navigation can scroll to
+/// it), a label, and the excerpt with the match in context. The engine
+/// that found it lives in the host (`find.rs`), not in this pixels-only
+/// crate — the view carries the result, never the search itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    /// The transcript row the match lives on.
+    pub row: usize,
+    /// A short label: the role and the line within it.
+    pub label: String,
+    /// The matching line, excerpted around the match.
+    pub excerpt: String,
+}
+
+/// The transcript search overlay's state.
+///
+/// The query is edited here; the host runs the engine and installs the
+/// hits; navigation steps the caret and scrolls the transcript to the
+/// match. The overlay is modal while open: the composer does not see
+/// the keystrokes that belong to the query.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchState {
+    open: bool,
+    query: String,
+    hits: Vec<SearchHit>,
+    index: usize,
+    searched: usize,
+    skipped: usize,
+    error: Option<String>,
+}
+
+impl SearchState {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+    pub fn hits(&self) -> &[SearchHit] {
+        &self.hits
+    }
+    pub fn index(&self) -> usize {
+        self.index
+    }
+    pub fn searched(&self) -> usize {
+        self.searched
+    }
+    pub fn skipped(&self) -> usize {
+        self.skipped
+    }
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+    /// The hit the caret is on, if any.
+    pub fn current(&self) -> Option<&SearchHit> {
+        self.hits.get(self.index)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -663,6 +734,10 @@ impl CommandPalette {
             // closes, and the chord applies again on the composer
             // underneath.
             InputKey::ControlT => PaletteAction::Ignored,
+            // The search chord is the session's to open, and an open
+            // palette is the modal top: Escape closes, and the chord
+            // applies again on the composer underneath.
+            InputKey::Search => PaletteAction::Ignored,
             InputKey::PageUp | InputKey::PageDown | InputKey::Home | InputKey::End => {
                 PaletteAction::Ignored
             }
@@ -1801,6 +1876,8 @@ pub struct SessionView {
     input: String,
     cursor: usize,
     palette: CommandPalette,
+    /// The transcript search overlay (Ctrl+Shift+F).
+    search: SearchState,
     /// Rows the operator has scrolled up from the bottom. Zero is
     /// "stuck to the newest output".
     scroll: u16,
@@ -1812,6 +1889,10 @@ pub struct SessionView {
     resume_fold: Option<ResumeFold>,
     /// Rows the transcript region last had, which is what a page is.
     viewport: u16,
+    /// Columns the transcript region last had: the width the row
+    /// counts are keyed by, so a search hit can be scrolled to without
+    /// the renderer being asked again.
+    viewport_width: u16,
     /// How far up the history actually reaches, in rows: what the last
     /// frame's transcript had above the window.
     ///
@@ -2160,10 +2241,12 @@ impl Default for SessionView {
             input: String::new(),
             cursor: 0,
             palette: CommandPalette::default(),
+            search: SearchState::default(),
             scroll: 0,
             pending_resume: None,
             resume_fold: None,
             viewport: 0,
+            viewport_width: 0,
             max_scroll: 0,
             pending: None,
             row_counts: RowCounts::default(),
@@ -2742,6 +2825,12 @@ impl SessionView {
                 // navigation letter and leave the draft alone.
                 self.pending = None;
             }
+            InputKey::Search => {
+                // The search overlay is the session's to open; the
+                // view clears the half-armed navigation letter and
+                // leaves the draft alone, exactly as for Ctrl+L.
+                self.pending = None;
+            }
             InputKey::ControlT => {
                 // The results chord is the view's own: the results
                 // live here, and the flag that says whether they are
@@ -2798,6 +2887,114 @@ impl SessionView {
 
     pub fn viewport_height(&self) -> u16 {
         self.viewport
+    }
+
+    /// The transcript region's width, told by the same frame that tells
+    /// the height: the key the row counts are stored under, so a search
+    /// hit can be scrolled to without re-asking the renderer.
+    pub fn set_viewport_width(&mut self, cols: u16) {
+        self.viewport_width = cols;
+    }
+
+    /// Whether the transcript search overlay is open.
+    pub fn search_is_open(&self) -> bool {
+        self.search.open
+    }
+
+    /// The search overlay's state, for the renderer and the host.
+    pub fn search(&self) -> &SearchState {
+        &self.search
+    }
+
+    /// Opens the search overlay over whatever is on screen.
+    pub fn open_search(&mut self) {
+        self.search.open = true;
+    }
+
+    /// Closes the search overlay; the query and hits are kept so a
+    /// reopen reads where the operator left off.
+    pub fn close_search(&mut self) {
+        self.search.open = false;
+    }
+
+    /// Types a character into the query.
+    pub fn search_push_char(&mut self, character: char) {
+        self.search.query.push(character);
+    }
+
+    /// Deletes the query's last character.
+    pub fn search_backspace(&mut self) {
+        self.search.query.pop();
+    }
+
+    /// Installs the engine's results: the caret resets to the first
+    /// hit and the transcript scrolls to it. An empty result is a
+    /// valid answer (no matches), not an error.
+    pub fn set_search_results(&mut self, hits: Vec<SearchHit>, searched: usize, skipped: usize) {
+        self.search.hits = hits;
+        self.search.index = 0;
+        self.search.searched = searched;
+        self.search.skipped = skipped;
+        self.search.error = None;
+        self.scroll_to_search_hit();
+    }
+
+    /// Records a search that could not run (a bad pattern, an empty
+    /// query): the overlay says why rather than showing stale hits.
+    pub fn set_search_error(&mut self, message: String) {
+        self.search.hits.clear();
+        self.search.index = 0;
+        self.search.error = Some(message);
+    }
+
+    /// Steps the caret to the next hit, wrapping, and scrolls to it.
+    pub fn search_next(&mut self) {
+        if self.search.hits.is_empty() {
+            return;
+        }
+        self.search.index = (self.search.index + 1) % self.search.hits.len();
+        self.scroll_to_search_hit();
+    }
+
+    /// Steps the caret to the previous hit, wrapping, and scrolls to it.
+    pub fn search_prev(&mut self) {
+        if self.search.hits.is_empty() {
+            return;
+        }
+        let total = self.search.hits.len();
+        self.search.index = (self.search.index + total - 1) % total;
+        self.scroll_to_search_hit();
+    }
+
+    /// Scrolls the transcript to the caret's hit.
+    fn scroll_to_search_hit(&mut self) {
+        if let Some(hit) = self.search.hits.get(self.search.index) {
+            self.scroll_to_line(hit.row);
+        }
+    }
+
+    /// Scrolls the transcript so logical line `line` sits at the top of
+    /// the window, using the last frame's row counts.
+    ///
+    /// The window's top row is `max_scroll - scroll` rows down from the
+    /// transcript's head; putting line `line` there means scrolling up
+    /// by `max_scroll - (rows above line)`. A line near the newest
+    /// output clamps to zero (stuck to the bottom), which still shows
+    /// it. Without geometry (no frame yet) this is a no-op: a scroll
+    /// bound measured against nothing would be a bound that lies.
+    pub fn scroll_to_line(&mut self, line: usize) {
+        let width = self.viewport_width;
+        if width == 0 {
+            return;
+        }
+        let Some((valid, rows, _)) = self.row_counts().for_width(width) else {
+            return;
+        };
+        let above = rows
+            .iter()
+            .take(line.min(valid))
+            .fold(0u16, |acc, &rows| acc.saturating_add(rows));
+        self.scroll = self.max_scroll.saturating_sub(above);
     }
 
     /// Record a journal replay for later folding, from the open path.

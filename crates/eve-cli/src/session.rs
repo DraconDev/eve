@@ -7239,6 +7239,24 @@ impl ChatSession {
             }
             return KeyResult::from_redraw(redraw);
         }
+        // The search overlay owns the keyboard while it is open: the
+        // query is typed here, not into the composer, and Enter runs
+        // the engine rather than submitting a turn. It sits below the
+        // help/diff/palette branches for the same reason they sit below
+        // an approval — the top overlay answers first.
+        if self.view.search_is_open() {
+            match key {
+                InputKey::Esc => self.view.close_search(),
+                InputKey::Enter => self.run_transcript_search(),
+                InputKey::Backspace => self.view.search_backspace(),
+                InputKey::Up => self.view.search_prev(),
+                InputKey::Down => self.view.search_next(),
+                InputKey::Char(character) => self.view.search_push_char(character),
+                _ => {}
+            }
+            draw(&self.view);
+            return KeyResult::redraw();
+        }
         // Ctrl+L is the model picker's chord (T06), and it is placed
         // below every modal branch above on purpose: an approval, an
         // import prompt, the help or diff panel, or an open palette
@@ -7255,6 +7273,11 @@ impl ChatSession {
         // does *not* push the help text into the transcript: the
         // reference is what the operator reads, and journaling it on
         // a keystroke would bury the conversation it belongs to.
+        if key == InputKey::Search {
+            self.view.open_search();
+            draw(&self.view);
+            return KeyResult::redraw();
+        }
         if key == InputKey::ControlO {
             self.show_help_overlay();
             draw(&self.view);
@@ -14357,6 +14380,54 @@ impl ChatSession {
     /// reprints the caret, or the usage when no search ran. No
     /// match reports cleanly and clears the state; nothing about
     /// a search journals.
+    /// Runs the transcript search engine over the view's own lines and
+    /// installs the hits on the overlay. The line command (`/find`)
+    /// searches the journal; the fullscreen chord searches what is on
+    /// screen, so a hit maps straight to the row navigation scrolls to.
+    /// Both share `find.rs` — the matcher, the budget, the excerpt — so
+    /// the two surfaces agree about what a match is.
+    fn run_transcript_search(&mut self) {
+        let query = self.view.search().query().to_string();
+        if query.trim().is_empty() {
+            self.view
+                .set_search_error("nothing to search for".to_string());
+            return;
+        }
+        let transcript: Vec<crate::find::TranscriptLine> = self
+            .view
+            .lines()
+            .iter()
+            .enumerate()
+            .map(|(row, line)| crate::find::TranscriptLine {
+                seq: row as u64,
+                role: match line.role {
+                    eve_frontend::view::Role::User => "user",
+                    eve_frontend::view::Role::Assistant => "assistant",
+                    eve_frontend::view::Role::System => "system",
+                    eve_frontend::view::Role::Call => "call",
+                }
+                .to_string(),
+                text: line.text.clone(),
+            })
+            .collect();
+        match crate::find::search(&transcript, &query, false) {
+            Ok(report) => {
+                let hits = report
+                    .hits
+                    .iter()
+                    .map(|hit| eve_frontend::view::SearchHit {
+                        row: hit.seq as usize,
+                        label: format!("{}:{}", hit.role, hit.line),
+                        excerpt: crate::find::excerpt(&hit.text, hit.start, hit.end),
+                    })
+                    .collect();
+                self.view
+                    .set_search_results(hits, report.searched, report.skipped);
+            }
+            Err(error) => self.view.set_search_error(error),
+        }
+    }
+
     fn cmd_find(&mut self, tail: Option<&str>) {
         let tail = tail.unwrap_or("").trim();
         let words: Vec<&str> = tail.split_whitespace().collect();
@@ -16527,7 +16598,7 @@ fn shell_args_codec_accepts_only_the_command_object_and_not_its_neighbours() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use eve_cli::command_registry::{CommandError, InvocationSource};
     use eve_frontend::view::{RESULT_CHORD, RESULT_PREVIEW_LINES};
@@ -17367,6 +17438,82 @@ mod tests {
             !session.view.help_is_open(),
             "and the overlay is dismissed, not stranded"
         );
+    }
+
+    /// Ctrl+Shift+F opens the transcript search, a query produces
+    /// matches, and stepping the caret moves through them — the chord
+    /// brings the implemented `find.rs` engine to the fullscreen
+    /// surface. The scroll-to-match geometry is the driver's to prove
+    /// (it owns the terminal); here the session answers the keys.
+    #[test]
+    fn ctrl_shift_f_searches_the_transcript_and_steps_the_hits() {
+        let mut draw = |_: &ChatView| {};
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        // A transcript tall enough to scroll, with two matches far
+        // apart: one near the head, one near the tail.
+        for i in 0..5 {
+            session.view.push_user(&format!("filler head {i}"));
+        }
+        session
+            .view
+            .push_user("the zebra-marker appears here first");
+        for i in 0..49 {
+            session.view.push_user(&format!("filler mid {i}"));
+        }
+        session
+            .view
+            .push_user("the zebra-marker appears here second");
+        for i in 0..5 {
+            session.view.push_user(&format!("filler tail {i}"));
+        }
+        // The chord opens the search UI.
+        assert!(!session.view.search_is_open(), "no search before the chord");
+        session.handle_key_with_pump(InputKey::Search, &mut draw, &mut NullPump);
+        assert!(
+            session.view.search_is_open(),
+            "Ctrl+Shift+F opens the search UI"
+        );
+
+        // Typing belongs to the query, not the composer.
+        for character in "zebra-marker".chars() {
+            session.handle_key_with_pump(InputKey::Char(character), &mut draw, &mut NullPump);
+        }
+        assert_eq!(session.view.search().query(), "zebra-marker");
+        assert!(
+            session.view.input().is_empty(),
+            "the composer saw none of it"
+        );
+
+        // Enter runs the engine: two matches, caret on the first.
+        session.handle_key_with_pump(InputKey::Enter, &mut draw, &mut NullPump);
+        assert_eq!(
+            session.view.search().hits().len(),
+            2,
+            "the query produces matches: {:?}",
+            session.view.search().hits()
+        );
+        assert_eq!(session.view.search().index(), 0);
+        assert_eq!(
+            session.view.search().hits()[0].row,
+            5,
+            "the first match's row"
+        );
+        assert_eq!(
+            session.view.search().hits()[1].row,
+            55,
+            "the second match's row"
+        );
+
+        // Down steps to the second match; Up steps back.
+        session.handle_key_with_pump(InputKey::Down, &mut draw, &mut NullPump);
+        assert_eq!(session.view.search().index(), 1, "the caret stepped");
+
+        // Up steps back; Esc closes the overlay.
+        session.handle_key_with_pump(InputKey::Up, &mut draw, &mut NullPump);
+        assert_eq!(session.view.search().index(), 0, "the caret steps back");
+        session.handle_key_with_pump(InputKey::Esc, &mut draw, &mut NullPump);
+        assert!(!session.view.search_is_open(), "Esc closes the search UI");
     }
 
     /// Esc closes an open overlay, never leaves the surface on its own.
@@ -18224,12 +18371,12 @@ mod tests {
     /// their guards could run. Uniqueness (pid + nanoseconds + counter) is
     /// what makes that sweep safe: it can only ever reclaim a directory
     /// whose owning process is gone.
-    fn scratch() -> eve_test_support::scratch::Scratch {
+    pub(crate) fn scratch() -> eve_test_support::scratch::Scratch {
         sweep_stale_scratch();
         eve_test_support::scratch::scratch("eve56-sess")
     }
 
-    fn session(dir: &Path, live: Option<LiveProvider>) -> ChatSession {
+    pub(crate) fn session(dir: &Path, live: Option<LiveProvider>) -> ChatSession {
         // Fork-inherited fds (proven by strace): any sibling test's
         // `!` spawn inherits every open lock fd process-wide until
         // exec; dropping our session while such a child is pre-exec
@@ -21736,7 +21883,7 @@ mod tests {
         // The production half of the module: the test half names the
         // shape in this fixture, so it is not what the gate is about.
         let production = source
-            .split_once("#[cfg(test)]\nmod tests {")
+            .split_once("#[cfg(test)]\npub(crate) mod tests {")
             .map(|(head, _)| head)
             .unwrap_or(&source);
         assert!(

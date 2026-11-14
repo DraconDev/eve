@@ -54,13 +54,15 @@ multi-panel, pre-hooked surface — opencode, codex, claude code, pi, omp.
 The roadmap already measured this against the field and wrote it down
 (`docs/roadmap.md`): the line CLI is "not a fullscreen transcript UI" and
 is behind on "images, transcript search, visible mid-turn queue… or
-picker for `@` mentions". Two of those are already **built** and
-invisible:
+picker for `@` mentions". Two of those were already **built**; one is
+now drawn on the fullscreen surface, one is still invisible:
 
 - **Transcript search** is implemented — `crates/eve-cli/src/find.rs`
-  (682 lines: compile, match, collect, excerpt) wired to a session
-  handler at `crates/eve-cli/src/session.rs:14306`. It has no key chord
-  and no UI, so it is a gap only because nothing draws it.
+  (compile, match, collect, excerpt) wired to a session handler
+  (`cmd_find`) and, since the search chord shipped, to the fullscreen
+  surface: `Ctrl+Shift+F` opens a query bar over the transcript, the
+  engine's hits scroll into view, and `Up`/`Down` step them. The line
+  command `/find` is unchanged.
 - **Shell completion** is implemented — `crates/eve-cli/src/argv_spec.rs`
   generates bash, zsh and fish scripts (`render_bash` at line 675,
   `render_zsh` at line 867, `render_fish` at line 1061) — and the
@@ -219,6 +221,12 @@ recompiled against the moved view model.
   provider list when there is no live pair, over the palette widget
   (`open_model_or_providers`, `PaletteCommand`); the `palette` frame
   pins the widget's drawing.
+- **Transcript search** — `Ctrl+Shift+F` (`InputKey::Search`) opens a
+  query bar over the transcript (`draw_search`, `SearchState`); the
+  host runs `find.rs` over the view's lines, the hits scroll into view
+  (`scroll_to_line`), and `Up`/`Down` step them with wraparound. The
+  line `/find` is unchanged; the search render test pins the bar and a
+  session test drives the chord through to a scrolled match.
 
 ### Still planned absence, in this order
 
@@ -228,12 +236,10 @@ recompiled against the moved view model.
    renderer carries the drawing (the `palette` frame) but the command
    surface is dormant; the picker above is the only live use of the
    widget.
-2. **Transcript search on a chord** — `crates/eve-cli/src/find.rs` is
-   already the engine; this gives it a surface.
-3. **The `@`-path picker**, already specified and shipped in the line
+2. **The `@`-path picker**, already specified and shipped in the line
    CLI (`plain-cli-v0.md`), promoted to a menu over the same resolver
    rules (regular files only, secret shapes and escapes never offered).
-4. **Images** in the transcript, through the provider input-limits
+3. **Images** in the transcript, through the provider input-limits
    path rather than a second image stack.
 
 ## Long conversations: three folds, none of them destructive

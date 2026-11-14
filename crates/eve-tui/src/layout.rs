@@ -746,6 +746,7 @@ pub(crate) fn transcript_rows_readonly(view: &SessionView, width: u16) -> u16 {
 pub fn fit_scroll(view: &mut SessionView, area: Rect) -> Regions {
     let regions = regions(area, view);
     view.set_viewport_height(regions.transcript.height);
+    view.set_viewport_width(regions.transcript.width);
     let height = regions.transcript.height;
     let width = regions.transcript.width;
     let total = transcript_rows(view, width);
