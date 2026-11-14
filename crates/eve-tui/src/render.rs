@@ -900,8 +900,13 @@ fn draw_transcript(
         let card_rows = u16::try_from(card.len()).unwrap_or(u16::MAX);
         // Scrolled past, the card is above the window and is not
         // drawn; too tall for the room left, it is not drawn either —
-        // a card cut in half by the window is a broken box.
-        if card_rows > skipped && usize::from(card_rows) <= budget_left {
+        // a card cut in half by the window is a broken box. When a
+        // resume fold is stuck to the bottom the card is drawn in the
+        // head instead (the clean opening), so it is not doubled here.
+        if !(stuck_to_bottom && fold_boundary.is_some())
+            && card_rows > skipped
+            && usize::from(card_rows) <= budget_left
+        {
             blocks.push((None, card));
         }
     }
@@ -916,14 +921,27 @@ fn draw_transcript(
     let mut skipped = 0usize;
     let mut head: Vec<(Option<usize>, Vec<Line>)> = Vec::new();
     if stuck_to_bottom && fold_boundary.is_some() {
-        if let Some(frame) = fold_frame.as_ref() {
-            let frame_rows = entry_rows(frame, area.width, roles);
-            let room = budget.saturating_sub(frame_rows.len());
-            let total: usize = ordered.iter().map(|(_, block)| block.len()).sum();
-            skipped = total.saturating_sub(room);
-            if !frame_rows.is_empty() {
-                head.push((None, frame_rows));
+        // The clean opening: the start card above the fold boundary,
+        // then the boundary row, then the restore notices. The card is
+        // drawn whole or not at all — a card cut in half is a broken
+        // box — so it joins the head only when it fits beside the frame.
+        let frame_rows = fold_frame
+            .as_ref()
+            .map(|frame| entry_rows(frame, area.width, roles))
+            .unwrap_or_default();
+        let mut opening: Vec<Line> = Vec::new();
+        if let Some(block) = view.start() {
+            let card = crate::start::card_rows(block, area.width);
+            if card.len() + frame_rows.len() <= budget {
+                opening.extend(card);
             }
+        }
+        opening.extend(frame_rows);
+        let room = budget.saturating_sub(opening.len());
+        let total: usize = ordered.iter().map(|(_, block)| block.len()).sum();
+        skipped = total.saturating_sub(room);
+        if !opening.is_empty() {
+            head.push((None, opening));
         }
     }
     // Walk the final order, dropping the trimmed head rows, and note
@@ -2639,6 +2657,62 @@ mod tests {
         assert!(
             text.contains("resumed history folded above"),
             "the frame sits at the boundary when the window reaches it: {text}"
+        );
+    }
+
+    /// A restored session opens on the start card plus one boundary
+    /// row and the restore notices — not the raw wall of replayed tool
+    /// rows. The verbatim replay stays in scrollback (replay parity).
+    #[test]
+    fn a_restored_session_opens_on_the_start_card_not_the_raw_replay() {
+        let mut view = SessionView::new();
+        view.set_start(eve_frontend::view::start_block(
+            "eve 0.1.0",
+            "openai/mock-model is live".to_string(),
+            "type to prompt".to_string(),
+            "note",
+        ));
+        for turn in 0..15 {
+            view.push_user(&format!("question {turn}"));
+            view.begin_assistant();
+            view.push_call("fs/read", &format!("path=file{turn}.md"));
+        }
+        let replay_end = view.lines().len();
+        view.set_pending_resume_fold(replay_end);
+        view.push_system(
+            "restored 15 user line(s), 15 assistant turn(s), 0 summar(ies) from journal",
+        );
+        fitted(&mut view, 80, 24);
+        assert!(
+            view.resume_fold_boundary().is_some(),
+            "a replay taller than the viewport folds"
+        );
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            text.contains("eve 0.1.0"),
+            "the opening is the start card: {text}"
+        );
+        assert!(
+            text.contains("resumed history folded above"),
+            "one boundary row marks the fold: {text}"
+        );
+        assert!(
+            text.contains("restored 15 user line(s)"),
+            "the restore notice stays visible: {text}"
+        );
+        assert!(
+            !text.contains("fs/read"),
+            "the raw tool wall leaves the first paint: {text}"
+        );
+        assert!(
+            !text.contains("question 0"),
+            "the folded head leaves the bottom-anchored window: {text}"
+        );
+        view.scroll_to_top();
+        let back = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            back.contains("question 0") && back.contains("fs/read"),
+            "scrollback still holds the replay verbatim: {back}"
         );
     }
 

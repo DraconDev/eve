@@ -1252,7 +1252,9 @@ struct CallResult {
 /// live session and stay below the boundary.
 #[derive(Debug, Clone)]
 struct PendingResume {
-    /// Transcript line index where the journal replay began.
+    /// First transcript line that must remain visible below the fold.
+    /// On a resume this is the replay's end, so the whole replay folds
+    /// and the opening card plus the restore notices stay in view.
     replay_start: usize,
 }
 
@@ -3027,10 +3029,11 @@ impl SessionView {
 
     /// Record a journal replay for later folding, from the open path.
     ///
-    /// `replay_start` is the transcript line index where the replay
-    /// began. Nothing folds yet: the first `fit_scroll` with a real
-    /// viewport calls [`Self::finalize_resume_fold`], which leaves a
-    /// short replay verbatim and folds a tall one behind the frame.
+    /// `replay_start` is the first transcript line that must stay
+    /// visible below the fold (the replay's end on a resume). Nothing
+    /// folds yet: the first `fit_scroll` with a real viewport calls
+    /// [`Self::finalize_resume_fold`], which leaves a short replay
+    /// verbatim and folds a tall one behind the frame.
     pub fn set_pending_resume_fold(&mut self, replay_start: usize) {
         self.pending_resume = Some(PendingResume { replay_start });
     }
