@@ -2866,6 +2866,18 @@ pub struct KeyResult {
 ///
 /// The candidates live in the view, which draws them; the span lives
 /// here, because replacing the token is the session's job and the
+/// What Enter did with the completion popup's pick, when the popup
+/// was open. A bare slash fragment followed by Enter takes the pick
+/// (the line contract) — it does not submit the fragment.
+enum EnterPick {
+    /// Nothing was taken; submit what was typed.
+    None,
+    /// A directory pick landed in the draft; the line stays open.
+    Took,
+    /// The pick is in the draft; submit it as the answer.
+    Answer,
+}
+
 /// view holds no idea where a token starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingCompletion {
@@ -7312,9 +7324,14 @@ impl ChatSession {
             return result;
         }
         // Tab is the completion key: it accepts the candidate the
-        // popup has picked. Enter keeps its own meaning — it submits
-        // — so a draft is never rewritten by a key the operator
-        // pressed to send it.
+        // popup has picked. Enter agrees with it for the same case the
+        // line surface fixed (its `Enter — take the menu's picked
+        // command when the line is one bare name` rule): when the
+        // popup is offering a single answer for the word the operator
+        // is typing and the caret is at the end, Enter takes the pick
+        // and submits that instead of a fragment no command answers
+        // to. A caret inside a word, a multi-argument line, or an
+        // already-exact name submits what was typed, as before.
         if key == InputKey::Tab {
             let result = self.accept_completion();
             self.refresh_completion();
@@ -7324,6 +7341,18 @@ impl ChatSession {
             return result;
         }
         if key == InputKey::Enter {
+            match self.completion_pick_on_enter() {
+                EnterPick::Took => {
+                    self.refresh_completion();
+                    draw(&self.view);
+                    return KeyResult::redraw();
+                }
+                EnterPick::Answer => {
+                    let text = self.view.take_input();
+                    return self.submit_line(text, draw, pump);
+                }
+                EnterPick::None => {}
+            }
             let text = self.view.take_input();
             if text.trim().is_empty() {
                 return KeyResult::NOTHING;
@@ -7369,6 +7398,63 @@ impl ChatSession {
         // typed past.
         self.refresh_completion();
         KeyResult::from_redraw(changed)
+    }
+
+    /// Enter's completion behaviour, in the line surface's shape.
+    ///
+    /// `Took` — a directory pick landed in the draft (`@src/`); the
+    /// operator keeps walking into it and the line stays open.
+    /// `Answer` — the pick was taken and the draft now holds a whole
+    /// answer (`/mo` + Enter → `/model`); the caller submits it.
+    /// `None` — nothing to take: an empty draft, a caret inside a
+    /// word, a pick that is already exactly the typed word, a no-match
+    /// popup, or a stale span that no longer matches the draft.
+    fn completion_pick_on_enter(&mut self) -> EnterPick {
+        let Some(pending) = self.completion else {
+            return EnterPick::None;
+        };
+        let Some(candidate) = self.view.completion_selected().cloned() else {
+            return EnterPick::None;
+        };
+        let line = self.view.input().to_string();
+        // A caret inside a word is editing, not choosing.
+        if self.view.cursor() != line.chars().count() {
+            return EnterPick::None;
+        }
+        let start = pending.start.min(line.len());
+        let end = pending.end.min(line.len());
+        if !line.is_char_boundary(start) || !line.is_char_boundary(end) || start > end {
+            return EnterPick::None;
+        }
+        let head = &line[..start];
+        let typed = &line[start..end];
+        // The line surface's rule: a bare command or mention is a
+        // name, and a pick that does not restate the marker is not a
+        // command at all. An argument position has a head that is not
+        // a marker-led name, so any pick may complete it.
+        if head.is_empty() && !candidate.text.starts_with('/') && !candidate.text.starts_with('@') {
+            return EnterPick::None;
+        }
+        // Already the answer: taking it would rewrite the word into
+        // itself, so submit what was typed.
+        if typed == candidate.text {
+            return EnterPick::None;
+        }
+        if !self.view.replace_draft_range(start, end, &candidate.text) {
+            // The span no longer names a span of the draft: stale.
+            self.view.clear_completion();
+            self.completion = None;
+            self.completion_shown.clear();
+            return EnterPick::None;
+        }
+        self.view.clear_completion();
+        self.completion = None;
+        self.completion_shown.clear();
+        if candidate.text.ends_with('/') {
+            EnterPick::Took
+        } else {
+            EnterPick::Answer
+        }
     }
 
     /// Accept the completion the popup has picked.
@@ -28859,9 +28945,10 @@ pub(crate) mod tests {
     ///
     /// The popup is the reference implementation's shape: a list
     /// under the caret, ranked, with the best match picked, and the
-    /// arrow keys moving the pick. Tab accepts; Enter keeps its own
-    /// meaning, so a draft is never rewritten by the key that sends
-    /// it.
+    /// arrow keys moving the pick. Tab accepts the picked row; Enter
+    /// takes the whole-line pick when the draft is one bare command
+    /// fragment (the line surface's rule) and submits what was typed
+    /// otherwise.
     #[test]
     fn the_composer_offers_completions_and_tab_accepts_the_picked_one() {
         let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
@@ -28907,6 +28994,72 @@ pub(crate) mod tests {
             chat.view.input(),
             expected,
             "Tab replaced the token with the candidate the pick was on"
+        );
+    }
+
+    /// Enter takes the completion popup's pick when the line is one
+    /// bare command fragment — the line surface's rule.
+    ///
+    /// The operator typed `/mo` and the popup showed `/model` with
+    /// the pick on it. The fullscreen surface used to submit the
+    /// fragment anyway: `error: unknown session command "mo"`. The
+    /// pick was on screen, so the pick is the operator's answer.
+    #[test]
+    fn enter_takes_the_completion_pick_when_the_line_is_a_bare_fragment() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let mut draw = |_: &ChatView| {};
+        chat.set_palette_on_slash(false);
+        for character in "/mo".chars() {
+            chat.handle_key_with_pump(InputKey::Char(character), &mut draw, &mut NullPump);
+        }
+        assert_eq!(chat.view.input(), "/mo", "the draft is what was typed");
+        assert!(
+            chat.view.completion_is_open(),
+            "the popup is open: the token has candidates"
+        );
+        assert_eq!(
+            chat.view.completion_selected().map(|c| c.text.as_str()),
+            Some("/model"),
+            "the best match is picked"
+        );
+        chat.handle_key_with_pump(InputKey::Enter, &mut draw, &mut NullPump);
+        assert!(
+            !matches!(
+                chat.view.banner(),
+                Some(Banner::Error(message)) if message.contains("unknown session command")
+            ),
+            "the fragment was taken as the pick, not refused as a command"
+        );
+        // `/model` with no live provider opens the provider picker:
+        // the command ran — proof the draft was completed first, not
+        // submitted as a fragment.
+        assert!(
+            chat.view.palette_is_open(),
+            "the completed command ran (the provider picker is open)"
+        );
+    }
+
+    /// Their probers' suggestions after a typo reach for a prefix.
+    ///
+    /// `mo` is `model` and `models`, not a distance-ranked shuffle of
+    /// whichever two-character names happen to be within edit
+    /// distance three — `cmd`, `h`, a couple of single letters —
+    /// which is what raw distance produced. Prefix names answer first;
+    /// distance only fills the tail.
+    #[test]
+    fn suggestions_prefer_a_prefix_of_the_typo() {
+        let registry = CommandRegistry::builtins().expect("builtins build");
+        let suggestions = registry.suggestions("mo");
+        assert!(
+            suggestions.starts_with(&["model".to_string(), "models".to_string()]),
+            "model and models answer the typo: {suggestions:?}"
+        );
+        let typoed = registry.suggestions("modle");
+        assert!(
+            typoed.contains(&"model".to_string()),
+            "an ordinary typo still finds model: {typoed:?}"
         );
     }
 

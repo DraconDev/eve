@@ -294,17 +294,39 @@ fn fuzzy_match(candidate: &str, token: &str) -> Option<Match> {
 
 /// The candidates that match `token`, best first.
 ///
-/// The score decides the order and the name breaks a tie, so the list
-/// is stable between two keystrokes: a candidate that starts with
+/// Ordering: prefix matches outrank subsequence matches, and within a
+/// tier the score decides the order and the name breaks a tie, so the
+/// list is stable between two keystrokes: a candidate that starts with
 /// what was typed comes before one that merely contains it, a tight
 /// match before a loose one, and equal matches alphabetically.
-fn rank<'a>(values: impl Iterator<Item = &'a Candidate>, token: &str) -> Vec<Candidate> {
+///
+/// `prefix_only`: when at least one candidate starts with the token,
+/// keep only those. The slash-command menu behaves like the rest of
+/// the field — typing `/mo` offers `model` and `models`, not a
+/// subsequence match inside `import` — while argument menus keep the
+/// fuzzy fallback (`/styles so` shows `solar` first, `show` below).
+fn rank<'a>(
+    values: impl Iterator<Item = &'a Candidate>,
+    token: &str,
+    prefix_only: bool,
+) -> Vec<Candidate> {
     let mut matched: Vec<(Match, &Candidate)> = values
         .filter_map(|value| fuzzy_match(&value.text, token).map(|score| (score, value)))
         .collect();
+    if prefix_only {
+        let lower = token.to_lowercase();
+        let prefix = |candidate: &str| candidate.to_lowercase().starts_with(&lower);
+        if matched.iter().any(|(_, value)| prefix(&value.text)) {
+            matched.retain(|(_, value)| prefix(&value.text));
+        }
+    }
     matched.sort_by(|left, right| {
-        left.0
-            .cmp(&right.0)
+        let lower = token.to_lowercase();
+        let left_prefix = left.1.text.to_lowercase().starts_with(&lower);
+        let right_prefix = right.1.text.to_lowercase().starts_with(&lower);
+        right_prefix
+            .cmp(&left_prefix)
+            .then_with(|| left.0.cmp(&right.0))
             .then_with(|| left.1.text.cmp(&right.1.text))
     });
     matched
@@ -335,7 +357,7 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
             // Ranked on the bare name, then dressed with the slash:
             // the slash is how the command is typed, not part of the
             // name the operator is typing into.
-            let ranked = rank(ctx.commands.iter().chain(ctx.contrib.iter()), name);
+            let ranked = rank(ctx.commands.iter().chain(ctx.contrib.iter()), name, true);
             let all: Vec<Candidate> = ranked
                 .into_iter()
                 .map(|candidate| {
@@ -420,26 +442,26 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
                 .map(|verb| Candidate::described(*verb, "theme verb"))
                 .collect();
             verbs.extend(ctx.styles.iter().cloned());
-            Source::new(rank(verbs.iter(), token)).menu("themes")
+            Source::new(rank(verbs.iter(), token, false)).menu("themes")
         }
         "resume" | "continue" if arg_index == 0 => {
-            Source::new(rank(ctx.sessions.iter(), token)).menu("sessions")
+            Source::new(rank(ctx.sessions.iter(), token, false)).menu("sessions")
         }
         "restore" if arg_index == 0 => {
-            Source::new(rank(ctx.checkpoints.iter(), token)).menu("checkpoints")
+            Source::new(rank(ctx.checkpoints.iter(), token, false)).menu("checkpoints")
         }
         // `/login <provider>` completes the provider names, so the
         // operator never has to know one exactly: a prefix of the name
         // they half-remember is enough, and the list says which are
         // already logged in.
         "login" if arg_index == 0 => {
-            Source::new(rank(ctx.providers.iter(), token)).menu("providers")
+            Source::new(rank(ctx.providers.iter(), token, false)).menu("providers")
         }
         // `/fork <turn>` completes the turn numbers the tree lists, so
         // the operator reads them instead of counting back through the
         // transcript. The numbers come from the journal the session
         // already has open, so a fork names a turn that exists.
-        "fork" if arg_index == 0 => Source::new(rank(ctx.turns.iter(), token)).menu("turns"),
+        "fork" if arg_index == 0 => Source::new(rank(ctx.turns.iter(), token, false)).menu("turns"),
         // A path is not a menu: its list is the filesystem, and the
         // operator is usually mid-word rather than choosing.
         "edit" | "import" | "export" if arg_index == 0 => Source::new(path_candidates(ctx, token)),
@@ -453,7 +475,7 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
             (0, _) => Source::fixed(&["connect", "list", "disconnect"], token, "mcp verb")
                 .menu("mcp verbs"),
             (1, Some("disconnect")) => {
-                Source::new(rank(ctx.mcp_servers.iter(), token)).menu("servers")
+                Source::new(rank(ctx.mcp_servers.iter(), token, false)).menu("servers")
             }
             _ if path_like(token) => Source::new(path_candidates(ctx, token)),
             _ => Source::new(Vec::new()),
@@ -579,7 +601,7 @@ fn fixed(values: &[&str], prefix: &str, detail: &str) -> Vec<Candidate> {
         .iter()
         .map(|value| Candidate::described(*value, detail))
         .collect();
-    rank(values.iter(), prefix)
+    rank(values.iter(), prefix, false)
 }
 
 fn model_candidates(
@@ -602,13 +624,13 @@ fn model_candidates(
             if let Some(live) = &ctx.live_provider {
                 values.extend(models_for(ctx, live).iter().cloned());
             }
-            rank(values.iter(), token)
+            rank(values.iter(), token, false)
         }
         1 => {
             let Some(provider) = prior_args.first() else {
                 return Vec::new();
             };
-            rank(models_for(ctx, provider).iter(), token)
+            rank(models_for(ctx, provider).iter(), token, false)
         }
         _ => Vec::new(),
     }

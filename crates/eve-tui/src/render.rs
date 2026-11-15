@@ -226,7 +226,7 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
     // much of it is left, and the pick's position is the one number
     // the operator cannot see.
     let title = format!(
-        " completions · {}/{} — ↑/↓ pick · Tab accept ",
+        " completions · {}/{} — ↑/↓ pick · Enter or Tab accept ",
         selected + 1,
         candidates.len()
     );

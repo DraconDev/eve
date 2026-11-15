@@ -30,9 +30,9 @@ pub enum InputKey {
     /// Tab accepts the candidate the completion popup has picked, and
     /// does nothing else: a key that means one thing on this surface
     /// has to mean that thing everywhere, and "accept the completion"
-    /// is what every editor's Tab means. Enter keeps its own meaning
-    /// — it submits — so a draft is never rewritten by a key the
-    /// operator pressed to send it.
+    /// is what every editor's Tab means. Enter agrees with Tab when the
+    /// popup is offering a whole-line pick for the word being typed —
+    /// the line surface's rule — and submits what was typed otherwise.
     Tab,
     Up,
     Down,

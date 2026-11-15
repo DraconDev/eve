@@ -671,17 +671,34 @@ impl CommandRegistry {
     }
 
     /// Stable, deterministic close-name suggestions for command errors.
+    ///
+    /// Prefix matches first — `mo` is `model` and `models`, not a
+    /// distance-ranked shuffle of short names that happen to be close.
+    /// A name whose common prefix holds answers with no distance cap;
+    /// the rest of the list is filled by edit distance, capped at
+    /// three, so a typo like `modle` still finds `model`.
     pub fn suggestions(&self, token: &str) -> Vec<String> {
-        let mut scored: Vec<(usize, String)> = self
+        let lower = token.to_ascii_lowercase();
+        let mut scored: Vec<(u8, usize, String)> = self
             .names
             .keys()
             .filter_map(|name| {
                 let distance = edit_distance(token, name);
-                (distance <= 3).then_some((distance, name.clone()))
+                if name.to_ascii_lowercase().starts_with(&lower) {
+                    Some((0u8, distance, name.clone()))
+                } else if distance <= 3 {
+                    Some((1u8, distance, name.clone()))
+                } else {
+                    None
+                }
             })
             .collect();
-        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        scored.into_iter().take(3).map(|(_, name)| name).collect()
+        scored.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+        scored
+            .into_iter()
+            .take(3)
+            .map(|(_, _, name)| name)
+            .collect()
     }
 
     /// Render all commands in one category, sorted by canonical name.

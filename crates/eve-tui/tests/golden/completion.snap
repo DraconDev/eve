@@ -18,7 +18,7 @@ row 15 | Rs-Rs--[                                                               
 row 16 | Cx2dd4bf-Rs--[┌──────────────────────────────────────────────────────────────────────────────┐]
 row 17 | Cx2dd4bf-Rs--[│] Rs-Rs--[/] Rs-Rs-R[ ] Rs-Rs--[                                                                            ] Cx2dd4bf-Rs--[│]
 row 18 | Cx2dd4bf-Rs--[└──────────────────────────────────────────────────────────────────────────────┘]
-row 19 | Rs-Rs--[┌ completions · 1/3 — ↑/↓ pick · Tab accept ───────────────────────────────────┐]
+row 19 | Rs-Rs--[┌ completions · 1/3 — ↑/↓ pick · Enter or Tab accept ──────────────────────────┐]
 row 20 | Rs-Rs--[│] Bk-Cx2dd4bf-B[/model        ] Rs-Rs-D[<provider/model>  switch the live model] Rs-Rs--[                         │]
 row 21 | Rs-Rs--[│] Gy-Rs-I[/models       ] Rs-Rs-D[              list the cached catalogs] Rs-Rs--[                          │]
 row 22 | Rs-Rs--[│] Gy-Rs-I[/owner/thing  ] Rs-Rs-D[<args>        [project\] do the contributed thing] Rs-Rs--[                │]
