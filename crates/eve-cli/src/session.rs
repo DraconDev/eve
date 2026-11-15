@@ -3322,8 +3322,24 @@ impl ChatSession {
         self.view.clear_banner();
         let first_line = self.view.lines().len();
         let first_call = self.calls.borrow().len();
+        // The TUI is not the CLI: a bare `login` typed into the
+        // composer names a command the way the slash does, the way
+        // other TUIs answer a bare word that is exactly a command
+        // name. Only an exact, case-insensitive match — "please
+        // login for me" is still a prompt. The registry stays the
+        // resolver: the alias is rewritten to the slash form and
+        // dispatched through the same path, so the command count,
+        // trust and surface checks all still apply. `logout` stays
+        // argv-only: the registry refuses it in a session by design,
+        // so aliasing it here would only rename the refusal.
+        let alias = (command.to_ascii_lowercase().as_str() == "login").then_some("login");
         if command.starts_with('/') {
             let result = self.run_slash_with_pump(command, draw, pump);
+            if result.quit {
+                return result;
+            }
+        } else if let Some(name) = alias {
+            let result = self.run_slash_with_pump(&format!("/{name}"), draw, pump);
             if result.quit {
                 return result;
             }
@@ -9890,9 +9906,20 @@ impl ChatSession {
             // that reaches this arm is driven by a surface with no
             // key prompt (headless exec), so name the working path.
             CommandId::Login => {
-                self.view.push_system(
-                    "/login runs in `eve chat`: type /login <provider> and paste the key at the masked prompt (or `eve login <provider>` in a shell)",
-                );
+                // The fullscreen surface is a TUI, not a CLI: a bare
+                // `/login` opens the provider picker — every known
+                // provider, marked logged in or not — so the operator
+                // sees where they can log in, the way `/model` browses
+                // first. A named provider goes straight to its row:
+                // logged in, it fetches; not, it prints the exact
+                // `eve login <name>` command. The key itself is never
+                // asked for in a composer that journals and recalls
+                // everything typed into it — masked stdin entry
+                // belongs to `eve login` in a shell.
+                match invocation.args.first().map(String::as_str) {
+                    Some(name) => return self.select_provider(name),
+                    None => return self.open_provider_picker(),
+                }
             }
             // These IDs are deliberately session-only in argv, but
             // exhaustive dispatch keeps future additions from being
@@ -25842,7 +25869,7 @@ pub(crate) mod tests {
         assert_eq!(unpriced, None, "an unpriced model is null, not a free call");
     }
 
-    /// `/model <id>` switches with no cached catalog (marked
+    /// `/login <id>` switches with no cached catalog (marked
     /// unverified); bare `/model` then browses providers instead of
     /// re-reporting the pair — the picker is where the operator acts.
     #[test]
@@ -25869,6 +25896,83 @@ pub(crate) mod tests {
         assert!(
             session.view.palette().is_provider_picker(),
             "bare /model with no cache browses providers"
+        );
+    }
+
+    /// Bare `/login` opens the provider picker — the TUI's "where can
+    /// I log in" surface, the same browse-first flow `/model` uses —
+    /// and a named provider goes straight to its row.
+    #[test]
+    fn bare_login_opens_the_provider_picker() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        let mut session = session(&dir, None);
+        // Bare /login: the picker opens, listing every known provider.
+        let mut noop = |_: &ChatView| {};
+        session.run_slash("/login", &mut noop);
+        assert!(
+            session.view.palette().is_provider_picker(),
+            "bare /login opens the provider picker"
+        );
+        let rows = session.view.palette_commands();
+        assert!(!rows.is_empty(), "the picker lists the providers");
+        assert!(
+            rows.iter().any(|row| row.name == "openai"),
+            "a known provider is on the list: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.argument_hint.contains("needs login")),
+            "rows say which need a login: {rows:?}"
+        );
+        // A named provider goes straight to its row: not logged in,
+        // so it prints the exact login command and remembers the pick.
+        // (The palette was closed first, the way the picker's Enter
+        // closes it before dispatching — a fresh typed line in the
+        // real surface.)
+        session.view.close_palette();
+        let mut noop = |_: &ChatView| {};
+        session.run_slash("/login openai", &mut noop);
+        assert!(
+            !session.view.palette().is_provider_picker(),
+            "a named provider does not re-open the list"
+        );
+        let said = system_lines(&session);
+        assert!(
+            said.iter().any(|line| line.contains("eve login openai")),
+            "the row names the exact shell command: {said:?}"
+        );
+        // And the loop closes next time the picker opens: the pending
+        // provider is remembered, so opening the picker again goes
+        // straight to it once credentials exist.
+        assert!(
+            session.pending_provider.as_deref() == Some("openai"),
+            "the choice is remembered for the next open"
+        );
+    }
+
+    /// A bare `login` typed into the composer — no slash — is the same
+    /// dispatch, the way other TUIs answer a bare word that is exactly
+    /// a command name. "please login for me" is still a prompt.
+    #[test]
+    fn bare_login_word_aliases_to_the_command() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        let mut session = session(&dir, None);
+        type_line(&mut session, "login");
+        assert!(
+            session.view.palette().is_provider_picker(),
+            "a bare login word opens the provider picker"
         );
     }
 
