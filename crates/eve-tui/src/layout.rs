@@ -871,8 +871,16 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
     let banner_height = u16::from(u8::from(view.banner().is_some())).min(remaining);
     remaining -= banner_height;
 
-    // A tool row per call, clamped to what the frame has left.
-    let tool_rows = u16::try_from(view.tools().len()).unwrap_or(u16::MAX);
+    // A tool row per call, clamped to what the frame has left. While the
+    // start hero is up the session is at rest: the restored last turn's
+    // settled calls are history, not live activity, so they must not
+    // stack lines above the composer. The strip returns once the hero
+    // dismisses and a run is live.
+    let tool_rows = if view.hero() && view.scroll_offset() == 0 {
+        0
+    } else {
+        u16::try_from(view.tools().len()).unwrap_or(u16::MAX)
+    };
     let tools_height = tool_rows.min(remaining);
     remaining -= tools_height;
 

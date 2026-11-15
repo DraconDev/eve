@@ -2817,6 +2817,40 @@ mod tests {
         );
     }
 
+    /// The restored last turn's settled calls are history, not live
+    /// activity: while the hero is up they must not stack lines above
+    /// the composer. Once the hero dismisses, the strip returns.
+    #[test]
+    fn the_tool_strip_is_hidden_while_the_hero_is_up() {
+        let mut view = SessionView::new();
+        view.set_start(eve_frontend::view::start_block(
+            "eve 0.1.0",
+            "openai/mock is live".to_string(),
+            "type to prompt".to_string(),
+            "Eve is not a sandbox",
+        ));
+        view.set_tool_detail(
+            "fs/list",
+            eve_frontend::view::ToolStatus::Done,
+            "docs/design",
+            "",
+        );
+        view.set_tool_detail("git/status", eve_frontend::view::ToolStatus::Done, "", "");
+        view.set_hero(true);
+        fitted(&mut view, 80, 24);
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            !text.contains("fs/list") && !text.contains("git/status"),
+            "no tool lines above the composer at rest: {text}"
+        );
+        view.push_user("go");
+        let after = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            after.contains("fs/list"),
+            "the strip returns once the hero dismisses: {after}"
+        );
+    }
+
     /// Six replayed rows against a 24-row terminal: the pending fold
     /// dissolves in `fit_scroll` and the paint is verbatim, no frame.
     #[test]
