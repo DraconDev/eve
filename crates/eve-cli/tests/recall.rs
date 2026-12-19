@@ -70,15 +70,17 @@ fn write_creds(path: &Path, base_url: &str) {
 ///
 /// The body is returned so the test can read exactly what the model
 /// was shown; `requests` counts the calls, which is the claim.
-fn serve_once(listener: &TcpListener, reply: &str) -> (String, u32) {
-    let mut body = String::new();
+fn serve_once(listener: &TcpListener, reply: &str) -> (Vec<String>, u32) {
+    let mut bodies: Vec<String> = Vec::new();
     let mut requests = 0;
     listener.set_nonblocking(true).expect("nonblocking");
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         match listener.accept() {
             Ok((stream, _)) => {
+                let mut body = String::new();
                 read_request(&stream, &mut body);
+                bodies.push(body);
                 requests += 1;
                 respond(stream, reply);
             }
@@ -88,7 +90,7 @@ fn serve_once(listener: &TcpListener, reply: &str) -> (String, u32) {
             Err(_) => break,
         }
     }
-    (body, requests)
+    (bodies, requests)
 }
 
 fn read_request(stream: &TcpStream, body: &mut String) {
@@ -173,7 +175,8 @@ fn the_whole_journal_goes_in_one_request() {
         .arg("which markers were planted?")
         .output()
         .expect("run recall");
-    let (body, requests) = server.join().expect("server");
+    let (bodies, requests) = server.join().expect("server");
+    let body = bodies.last().cloned().unwrap_or_default();
 
     assert!(
         out.status.success(),
@@ -238,7 +241,8 @@ fn the_subq_provider_path_carries_the_whole_transcript() {
         .arg("what marker is in the journal?")
         .output()
         .expect("run recall");
-    let (body, requests) = server.join().expect("server");
+    let (bodies, requests) = server.join().expect("server");
+    let body = bodies.last().cloned().unwrap_or_default();
 
     assert!(
         out.status.success(),
@@ -314,4 +318,99 @@ fn a_dry_run_measures_without_calling_anything() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("would send"), "{text}");
     assert!(text.contains("in one request"), "{text}");
+}
+
+#[test]
+fn the_baseline_shows_what_compression_dropped() {
+    let scratch = Scratch::new("baseline");
+    let dir = scratch.path();
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).expect("proj");
+    let creds = dir.join("credentials.env");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    write_creds(&creds, &format!("http://127.0.0.1:{port}"));
+    let root = proj.join(".eve-chat");
+    seed(
+        &root,
+        &creds,
+        "day one the retries were blamed on the cache",
+    );
+    seed(
+        &root,
+        &creds,
+        "day two the migrations ran in the wrong order",
+    );
+
+    let server = std::thread::spawn(move || serve_once(&listener, "an answer"));
+    let out = isolated_cmd(&proj, &creds)
+        .args(["recall", "--session-root"])
+        .arg(&root)
+        .args(["--provider", "openai", "--model", "gpt-4o-mini"])
+        .args(["--baseline", "summary"])
+        .arg("--")
+        .arg("what did the two days share?")
+        .output()
+        .expect("run recall");
+    let (bodies, requests) = server.join().expect("server");
+
+    assert!(
+        out.status.success(),
+        "baseline run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Three legs, and each one is what it says it is: compress, answer
+    // from the compression, answer from the journal.
+    assert_eq!(requests, 3, "the comparison is three requests");
+    assert!(
+        bodies[0].contains("day one the retries were blamed on the cache"),
+        "the compression reads the whole journal"
+    );
+    assert!(
+        bodies[1].contains("Session summary (compressed)"),
+        "the baseline answers from the summary, not the journal: {}",
+        bodies[1]
+    );
+    assert!(
+        !bodies[1].contains("day two the migrations"),
+        "the baseline must not be handed the journal it is supposed to have lost"
+    );
+    assert!(
+        bodies[2].contains("day two the migrations"),
+        "the recall leg reads the whole journal again"
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("baseline · answer from the compressed session"),
+        "{text}"
+    );
+    assert!(
+        text.contains("recall · answer from the whole session"),
+        "{text}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("baseline kept"), "{err}");
+    assert!(err.contains("comparison · 3 requests"), "{err}");
+}
+
+#[test]
+fn a_baseline_with_no_value_is_refused() {
+    let scratch = Scratch::new("baseline-bad");
+    let dir = scratch.path();
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).expect("proj");
+    let creds = dir.join("credentials.env");
+    write_creds(&creds, "http://127.0.0.1:9");
+    let root = proj.join(".eve-chat");
+    seed(&root, &creds, "anything");
+    let out = isolated_cmd(&proj, &creds)
+        .args(["recall", "--session-root"])
+        .arg(&root)
+        .args(["--baseline", "rag"])
+        .arg("--")
+        .arg("q")
+        .output()
+        .expect("run recall");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--baseline takes one value: summary"));
 }

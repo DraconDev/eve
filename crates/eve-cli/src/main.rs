@@ -200,6 +200,7 @@ fn main() {
             let mut provider = None;
             let mut model = None;
             let mut dry_run = false;
+            let mut baseline = false;
             let mut question: Vec<String> = Vec::new();
             let mut index = 0;
             while index < rest.len() {
@@ -207,11 +208,22 @@ fn main() {
                     "--help" | "-h" => {
                         println!(
                             "usage: eve recall [--session-root <dir>] [--budget-kb <n>] \
-                             [--provider <p>] [--model <m>] [--dry-run] <question>"
+                             [--provider <p>] [--model <m>] [--dry-run] \\
+                             [--baseline summary] <question>"
                         );
                         return;
                     }
                     "--dry-run" => dry_run = true,
+                    "--baseline" => {
+                        index += 1;
+                        match rest.get(index).map(String::as_str) {
+                            Some("summary") => baseline = true,
+                            _ => {
+                                eprintln!("eve recall: --baseline takes one value: summary");
+                                std::process::exit(2);
+                            }
+                        }
+                    }
                     "--session-root" | "--budget-kb" | "--provider" | "--model" => {
                         let flag = rest[index].clone();
                         index += 1;
@@ -271,19 +283,74 @@ fn main() {
                 eprintln!("eve recall: {error}");
                 std::process::exit(2);
             });
-            let answer = recall::send(&plan, &adapter, &model, |fragment| {
-                use std::io::Write as _;
-                print!("{fragment}");
-                let _ = std::io::stdout().flush();
-            })
-            .unwrap_or_else(|error| {
-                eprintln!("\neve recall: {error}");
-                std::process::exit(1);
-            });
+            let ask = |request: &eve_provider::ChatRequest, echo: bool| -> String {
+                let cancel = eve_provider::CancelFlag::new();
+                let mut text = String::new();
+                let mut failure = None;
+                let finish = adapter.stream(request, &cancel, &mut |chunk| {
+                    if let eve_provider::Chunk::Text(fragment) = chunk {
+                        text.push_str(&fragment);
+                        if echo {
+                            use std::io::Write as _;
+                            print!("{fragment}");
+                            let _ = std::io::stdout().flush();
+                        }
+                    }
+                });
+                if let Err(error) = finish {
+                    failure = Some(error.to_string());
+                }
+                if let Some(error) = failure {
+                    eprintln!("\neve recall: {error}");
+                    std::process::exit(1);
+                }
+                text
+            };
+            let mut summary_len = 0u64;
+            let answer = if baseline {
+                // The comparison the angle rests on: the same session, the
+                // same question, once from a compression of it and once
+                // from all of it. Three requests, and each one is named.
+                eprintln!(
+                    "baseline: compressing {} of session first (request 1 of 3)…",
+                    recall::human(plan.transcript_bytes)
+                );
+                let summary = ask(&recall::summary_request(&plan, &model), false);
+                summary_len = summary.len() as u64;
+                if summary.trim().is_empty() {
+                    eprintln!("eve recall: the model wrote no summary; nothing to compare");
+                    std::process::exit(1);
+                }
+                println!("── baseline · answer from the compressed session ──");
+                let from_summary =
+                    ask(&recall::baseline_request(&summary, &question, &model), true);
+                if !from_summary.ends_with('\n') {
+                    println!();
+                }
+                eprintln!(
+                    "baseline kept {:.1}% of the session ({} → {}, request 2 of 3)",
+                    recall::kept_percent(plan.transcript_bytes, summary.len() as u64),
+                    recall::human(plan.transcript_bytes),
+                    recall::human(summary.len() as u64)
+                );
+                println!("\n── recall · answer from the whole session ──");
+                ask(&recall::request(&plan, &model), true)
+            } else {
+                ask(&recall::request(&plan, &model), true)
+            };
             if !answer.ends_with('\n') {
                 println!();
             }
             eprintln!("{}", plan.receipt(&provider, &model));
+            if baseline {
+                // Three requests were made, so a bare "1 request" receipt
+                // would be true of one leg and misleading about the run.
+                eprintln!(
+                    "comparison · 3 requests · baseline answered from {:.1}% of the session · \
+                     recall answered from all of it",
+                    recall::kept_percent(plan.transcript_bytes, summary_len)
+                );
+            }
         }
         CommandId::Web => {
             let rest: Vec<String> = args.collect();

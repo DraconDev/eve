@@ -29,8 +29,7 @@ use std::io::Write;
 use std::path::Path;
 
 use eve_provider::{
-    CancelFlag, ChatMessage, ChatRequest, ChatRole, Chunk, OpenAiAdapter, ProviderConfig,
-    ThinkingLevel,
+    ChatMessage, ChatRequest, ChatRole, OpenAiAdapter, ProviderConfig, ThinkingLevel,
 };
 
 use crate::find::{collect_transcript, TranscriptLine};
@@ -97,9 +96,9 @@ impl RecallPlan {
             _ => "none".to_string(),
         };
         format!(
-            "recall · 1 request · {} frame(s) {span} · {} KB · no chunking, no retrieval, no summary · {provider}/{model}",
+            "recall · 1 request · {} frame(s) {span} · {} · no chunking, no retrieval, no summary · {provider}/{model}",
             self.frames.len(),
-            self.transcript_bytes / 1024,
+            human(self.transcript_bytes),
         )
     }
 }
@@ -187,34 +186,6 @@ pub fn request(plan: &RecallPlan, model: &str) -> ChatRequest {
         tools: Vec::new(),
         thinking: ThinkingLevel::Off,
     }
-}
-
-/// Sends the plan as exactly one request and returns the answer.
-///
-/// `on_text` receives the answer as it streams.
-pub fn send(
-    plan: &RecallPlan,
-    adapter: &OpenAiAdapter,
-    model: &str,
-    mut on_text: impl FnMut(&str),
-) -> Result<String, String> {
-    let request = request(plan, model);
-    let cancel = CancelFlag::new();
-    let mut answer = String::new();
-    let mut failure = None;
-    let finish = adapter.stream(&request, &cancel, &mut |chunk| {
-        if let Chunk::Text(fragment) = chunk {
-            answer.push_str(&fragment);
-            on_text(&fragment);
-        }
-    });
-    if let Err(error) = finish {
-        failure = Some(error.to_string());
-    }
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    Ok(answer)
 }
 
 /// Prints the answer, or the measured refusal, and returns the exit code.
@@ -310,5 +281,114 @@ mod tests {
         let receipt = plan.receipt("loopback", "m");
         assert!(receipt.contains("#9"), "{receipt}");
         assert!(!receipt.contains("#9-#9"), "{receipt}");
+    }
+}
+
+/// The prompt the baseline asks for: the lossy machine, on purpose.
+///
+/// `--baseline summary` does what every harness without a giant window
+/// does — compress first, answer second — so the two answers can be
+/// compared on the same session and the same question. It is not a
+/// straw man: it is the ordinary practice, and the compression target is
+/// the ordinary one.
+pub const SUMMARY_SYSTEM: &str = "\
+Compress this session for another engineer who has to continue the work. \
+Keep: the goal, the constraints, what was tried, what failed and why, \
+the decisions made and the current state. Be dense and specific; name \
+files, commands and error text. You are compressing, so a detail that \
+does not obviously matter yet should be dropped.";
+
+/// The instruction that keeps the baseline honest: the summary is the
+/// only context it gets.
+const BASELINE_SYSTEM: &str = "\
+Answer the operator's question from the session summary below. The \
+summary was written by compressing the session, so answer only what it \
+supports and name any gap it leaves. Do not infer the missing frames.";
+
+/// A recall's request built from an arbitrary context instead of the
+/// journal — the baseline half of `--baseline summary`.
+pub fn from_context(system: &str, context: &str, question: &str, model: &str) -> ChatRequest {
+    ChatRequest {
+        model: model.to_string(),
+        messages: vec![
+            ChatMessage {
+                role: ChatRole::System,
+                content: system.to_string(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                images: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: context.to_string(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                images: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: format!("Question: {}", question.trim()),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                images: Vec::new(),
+            },
+        ],
+        tools: Vec::new(),
+        thinking: ThinkingLevel::Off,
+    }
+}
+
+/// The compression request: one message carrying the whole transcript.
+pub fn summary_request(plan: &RecallPlan, model: &str) -> ChatRequest {
+    from_context(
+        SUMMARY_SYSTEM,
+        &plan.message,
+        "Compress this session.",
+        model,
+    )
+}
+
+/// The baseline's answer request: the summary, then the question.
+pub fn baseline_request(summary: &str, question: &str, model: &str) -> ChatRequest {
+    let context = format!("Session summary (compressed):\n\n{summary}");
+    from_context(BASELINE_SYSTEM, &context, question, model)
+}
+
+/// A byte count the way an operator reads it.
+///
+/// A receipt is a claim about size, so "0 KB" for a small session would
+/// be a claim the measurement does not support.
+pub fn human(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// How much of the session the baseline kept, as a percentage.
+///
+/// The number the comparison exists for: the compressed context is what
+/// the ordinary harness would have put in front of the model, and the
+/// operator never sees how small it was.
+pub fn kept_percent(transcript_bytes: u64, summary_bytes: u64) -> f64 {
+    if transcript_bytes == 0 {
+        return 0.0;
+    }
+    (summary_bytes as f64 / transcript_bytes as f64) * 100.0
+}
+
+#[cfg(test)]
+mod human_tests {
+    use super::human;
+
+    #[test]
+    fn a_receipt_never_rounds_a_real_session_to_zero() {
+        assert_eq!(human(0), "0 B");
+        assert_eq!(human(812), "812 B");
+        assert_eq!(human(4096), "4 KB");
+        assert_eq!(human(3_686_400), "3.5 MB");
     }
 }

@@ -18,6 +18,24 @@ link the public repo, be true. Post first, then fill the entry form.
 > repo: https://github.com/DraconDev/eve
 > @subquadratic #BuiltWithSavant #contest
 
+## A2 — delete the layer (the sharpest version of the angle)
+
+> Every coding agent ships a memory machine: compact, summarise, retrieve.
+> It exists because windows were small. It is lossy by construction.
+>
+> With Savant I deleted it. `eve recall` sends the whole session — 3.6 MB,
+> 240 frames, every tool output — in ONE request. Over budget it refuses;
+> it never silently falls back to the lossy machine.
+>
+> So I built the comparison into the harness: `--baseline summary` compresses
+> the same session, answers from the compression, then answers from the whole
+> thing. Baseline kept 1.4%. The recall answer cites `#412`; the compressed one
+> cites nothing it can't see.
+>
+> 3 requests, both answers side by side, one command
+> repo: https://github.com/DraconDev/eve
+> @subquadratic #BuiltWithSavant #contest
+
 ## B — the refusal angle (shorter, sharper)
 
 > Every other long-session harness trades history for context window:

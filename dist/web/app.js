@@ -2199,7 +2199,7 @@ function openAbout() {
     list.append(element('dt', term), element('dd', value));
   }
   panel.append(
-    element('p', 'Eve is a local coding harness: one durable journal per chat, tools that ask before they act, and a browser companion that ships with the binary.', 'about-lede'),
+    element('p', 'Eve is a local coding harness: a durable journal per chat, tools that ask before they act, and a browser companion that ships in the binary. When a session grows long, Eve does not get vaguer — it reads the whole thing, or says it cannot.', 'about-lede'),
     list,
     element('p', 'Tools run with your own authority in the folder above. There is no sandbox and no telemetry: nothing leaves this machine except the model calls you configure.', 'meta')
   );

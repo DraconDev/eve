@@ -34,6 +34,65 @@ recall · 1 request · 240 frame(s) #2-#598 · 3599 KB · no chunking, no retrie
 
 3.6 MB of session, one request, no retrieval, no summary, no chunking.
 
+## The angle: delete the context-management layer
+
+Every coding harness ships a memory machine — compact, summarise, embed,
+retrieve, re-rank. None of it is a feature anyone asked for. It exists
+because windows were small, and it is **lossy by construction**: the
+summary is a model's account of the turns it replaced, and the retrieval
+never knows what it did not surface.
+
+Eve's bet is that this layer is a *choice*, not a law:
+
+- the journal is append-only, so the whole session still exists;
+- `/recall` sends that entire session in **one request**;
+- and when it does not fit, it **refuses** — it never switches, silently,
+  to the lossy machine.
+
+So the honest claim is not "we handle big context". It is: **with Savant
+you can delete the layer, and you can tell the difference.** The tell is
+in the answer — a citation like `#412` in a session 240 frames deep means
+the reader was there, not near.
+
+Read the failure the other way: a harness that compacts, then answers,
+produces an answer of exactly the same shape and confidence as one that
+read everything. The operator cannot tell which they got. That is the
+thing this entry refuses to do, and the refusal is a line of code:
+
+```sh
+$ eve recall --session-root .eve-chat --budget-kb 1 "what changed?"
+eve recall: refused: the whole transcript is 79 KB and the budget is 1 KB —
+recall reads everything or sends nothing
+```
+
+### Show the loss, don't assert it
+
+`--baseline summary` runs the ordinary harness next to this one on the
+same session and the same question: compress first (request 1), answer
+from the compression (request 2), answer from the whole journal
+(request 3). It prints both answers and how much of the session the
+baseline kept.
+
+```
+baseline kept 1.4% of the session (3.5 MB → 49 KB, request 2 of 3)
+comparison · 3 requests · baseline answered from 1.4% of the session ·
+recall answered from all of it
+```
+
+The baseline is not a straw man — it is the ordinary practice, written
+in the harness that also refuses it. Run the pair and read the two
+answers: the compressed one is confident and thin, the recall one cites
+`#412`.
+
+Judged against Subquadratic's first criterion — *"if your project would
+work just as well on a small context model, it won't win"* — the burden
+is to show a question that a retrieval harness cannot answer. The
+cross-cutting one is easy to state and hard to fake: *which single file
+is implicated in the most distinct failures across three days, and what
+one change prevents the most of them?* Answering it needs the retries,
+the flipped tests, the reverts and the operator's asides **together**.
+Chunked, it is a pile of locally reasonable guesses.
+
 ## Why this is not a small-context idea wearing a big-context hat
 
 Every other reading of a long session trades history for room:
