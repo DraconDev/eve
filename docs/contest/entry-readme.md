@@ -133,6 +133,42 @@ session, and the operator could not tell which they got. So the refusal
 is the feature: on Savant the budget is not the binding constraint, and
 on a small model the command tells you so instead of pretending.
 
+
+## Why their two instructions do not actually conflict
+
+The brief says *harnesses, multi-agent systems and long-horizon
+workflows*, then says *if it would work on a small context model it
+won't win*. Read as a copy writer's collision that sounds contradictory;
+read as a rubric it is two different questions:
+
+- the **lane** names the kind of thing you submit (tool, app, harness,
+  workflow);
+- the **gate** is criterion 1, and it is the only one that decides
+  whether the entry competes at all — ties are even broken on it.
+
+There is a real tension underneath, though, and it is worth naming:
+multi-agent and long-horizon designs are *usually* built out of
+compaction and handoff, because windows were small. The canonical
+shape is summarise-and-relay, and every relay is a loss. So "multi-agent"
+and "Savant must be critical" pull opposite ways for most builders — the
+more agents, the more summaries.
+
+The only place they meet is the aggregate read: a coordinator that holds
+every worker's journal at once, and therefore has nothing to relay.
+
+```sh
+eve recall --session-root .eve-chat --children \
+  "which worker hit the flake, and what did it see?"
+```
+
+That is one request over the coordinator's journal **and** every worker
+journal the board started beside it, each section headed by its session
+name because two journals both have a `#2`. The workers invent the
+volume; Savant removes the reason to compress it.
+
+So: submit in the agent-workflow lane, score on the one-request gate,
+and let the team read be the second beat rather than the hook.
+
 ## What Savant does in this project
 
 - `/recall` (and `eve recall` at a shell) — the whole-session question. One request, the entire

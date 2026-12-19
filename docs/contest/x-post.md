@@ -75,6 +75,45 @@ dropped. EVE makes memory a setting: --memory whole sends the entire
 github.com/DraconDev/eve @subquadratic #BuiltWithSavant #contest
 ```
 
+### Variant T — lead with the team (agent-workflow lane)
+
+Use this if you want the category to read as "agent workflow" first and
+the context gate second. Three posts, all under 280.
+
+**1/3**
+
+```
+Three coding agents worked a bug for two days. Every harness I know
+relays them through summaries — agent A's notes become agent B's
+context, lossy at each hop.
+
+I gave the coordinator the whole team instead: every worker journal,
+one request. @subquadratic #BuiltWithSavant #contest
+```
+
+**2/3**
+
+```
+eve recall --children sends the coordinator's journal AND every worker's
+in ONE request, each section headed by its session name because two
+journals both have a #2.
+
+No handoff prose. No per-agent summary. The finding that crossed workers
+is still in the text.
+```
+
+**3/3**
+
+```
+The same command with --memory summary is the ordinary relay, labelled
+and measured: "kept 1.4% of the session". You pick. The harness never
+picks silently.
+
+MIT · local · github.com/DraconDev/eve
+```
+
+---
+
 ### Media (post 2 carries it)
 
 - terminal still of the measured line:

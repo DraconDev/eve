@@ -291,7 +291,8 @@ fn main() {
                 let kids = recall::children(&root);
                 if kids.is_empty() {
                     eprintln!(
-                        "eve recall: no worker journals beside {} — nothing to add (they                          appear as {}-board-<id>)",
+                        "eve recall: no worker journals beside {} — start a task on the board first \
+                         (worker journals are named {}-board-<id>)",
                         root.display(),
                         root.file_name().and_then(|n| n.to_str()).unwrap_or(".eve-chat")
                     );
