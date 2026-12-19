@@ -943,12 +943,12 @@ fn subq_and_pi_bridges_resolve_without_copying_secrets() {
     }
 
     let subq_key_path = dir.join("subq-key");
-    let subq_secret = "sk-subq-bridge-fixture-only\n";
+    let subq_secret = "fixture-subq-bridge-only\n";
     std::fs::write(&subq_key_path, subq_secret).expect("subq key");
 
     let pi_auth_path = dir.join("pi-auth.json");
-    let or_secret = "sk-or-pi-bridge-fixture";
-    let kilo_secret = "kilo-oauth-pi-bridge";
+    let or_secret = "fixture-or-pi-bridge";
+    let kilo_secret = "fixture-kilo-oauth-bridge";
     std::fs::write(
         &pi_auth_path,
         format!(

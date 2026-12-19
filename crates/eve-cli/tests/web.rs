@@ -1059,11 +1059,11 @@ fn web_bridges_subq_savant_and_pi_providers_and_routes_prompts() {
 
     let (mock_base, mock_handle) = start_mock_openai(vec![sse_reply("SubQ Savant OK")]);
     let subq_key = dir.join("subq-key");
-    let subq_secret = "sk-subq-web-secret-only";
+    let subq_secret = "fixture-subq-web-secret";
     std::fs::write(&subq_key, format!("{subq_secret}\n")).expect("subq key");
 
     let pi_auth = dir.join("pi-auth.json");
-    let pi_secret = "sk-or-web-secret-only";
+    let pi_secret = "fixture-or-web-secret";
     std::fs::write(
         &pi_auth,
         format!(r#"{{"openrouter":{{"type":"api_key","key":"{pi_secret}"}}}}"#),
@@ -1251,7 +1251,7 @@ fn web_configures_chatgpt_gemini_claude_providers_in_browser_and_redacts_keys() 
     assert!(!bad_body.contains("sk-ant-bad"));
 
     // 2. Connect Anthropic (Claude) and verify presets + claude family + key redaction + 0600 mode.
-    let secret = "sk-ant-web-secret-only-1234";
+    let secret = "fixture-ant-web-secret-1234";
     let (st, ok_body) = http_call(
         addr,
         "POST",
