@@ -2062,8 +2062,8 @@ mod tests {
             argv_only,
             [
                 "answer", "auth", "chat", "cmd", "default", "eval", "events", "exec", "fleet",
-                "goals", "list", "logout", "models", "plugin", "queue", "recall", "replay", "run",
-                "skills", "steer", "tui", "ui", "version", "web", "worker", "worktree",
+                "goals", "list", "logout", "models", "plugin", "queue", "replay", "run", "skills",
+                "steer", "tui", "ui", "version", "web", "worker", "worktree",
             ],
             "the argv-only set is exact: a command added here must have a \
              session-side handler, and flipping one in must update this \
