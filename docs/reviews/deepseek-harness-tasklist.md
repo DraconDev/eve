@@ -134,14 +134,22 @@ a partial build is still open work.
 - [x] **DSH-012 Plugin lifecycle contract** — Document discovery, enablement,
   trust, removal and reload behavior. Check: no UI implies installation,
   registry, remote publishing or sandboxing that Eve does not provide.
-  Evidence: `docs/design/pi-command-platform-v0.md:506` discover → list/status →
-  explicit enable → allowlist → preflight · `:520` transactional activation with
-  reverse-order rollback · `:540` “Enable/disable changes apply to the next
-  session; there is no hot reload in v0” · `:589` no hosted registry, index,
-  upload, auto-update or network distribution ·
-  `docs/community/plugin-guide.md:55` ambient authority, `:121` idempotent
-  atomic enable/disable/remove, `:125` lifecycle and error codes ·
-  `dist/web/app.js:2265` “There is no sandbox and no telemetry”.
+  Evidence: install-level steps, each with its command and its refusal, at
+  `docs/design/plugin-loadout-v0.md:97` (discover · enable · disable ·
+  replace · upgrade · rollback · refuse) with the store layout and the two
+  honest limits at `:114`; the author-facing twin is
+  `docs/community/plugin-guide.md:125`, and its quoted frames/limits/codes
+  stay byte-exact (`cargo test -p eve-community --test guide`, 4 passed) ·
+  activation-level contract (discover → list/status → explicit enable →
+  allowlist → preflight → transactional activation) at
+  `docs/design/pi-command-platform-v0.md:506`, `:520`, `:540`, `:589` ·
+  enable is gated by the user allowlist and a static ABI-v0 descriptor
+  (`crates/eve-cli/src/main.rs:1716`, `:1727`) · rollback is library-only and
+  one generation (`crates/eve-install/src/lib.rs:2224`), unavailable without
+  a retained backup (`:181`) · ambient authority, no certification, no
+  sandbox claim: `docs/community/plugin-guide.md:55`,
+  `docs/design/plugin-loadout-v0.md:114`, `:130` ·
+  `dist/web/app.js:2364` “There is no sandbox and no telemetry”.
 
 ## P2 — workflow depth
 

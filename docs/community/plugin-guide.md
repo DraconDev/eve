@@ -122,6 +122,53 @@ Enable/disable/remove are idempotent and atomic (temp + rename +
 fsync). Removing an enabled plugin disables it first. A second
 `Installer` on the same directory fails fast with `Locked{holder}`.
 
+## 2b. Lifecycle as shipped
+
+One step, one command, one refusal. The table is the contract: if a
+command here stops matching the binary, that is a doc bug the same way a
+wrong frame is.
+
+| Step | Command | Refusal when it says no |
+|------|---------|-------------------------|
+| Discover | `eve plugin list [plugins-dir]` · `eve plugin status <name> [plugins-dir]` | `install: unknown plugin "<name>"` — discovery is inert and starts nothing |
+| Enable | `eve plugin enable <name> [plugins-dir]` | `plugin "<name>" is not allowlisted in the user layer`, then `plugin "<name>" has no valid static ABI-v0 descriptor or still needs build approval` |
+| Disable | `eve plugin disable <name> [plugins-dir]` | `install: unknown plugin "<name>"` — a typo never passes |
+| Replace | `eve plugin add … --replace` | `installed version "0.2.0" differs; pass replace:true to swap` |
+| Upgrade | `eve plugin update <name> <source> [plugins-dir]` | `"0.1.0" is older than installed "0.2.0"; pass allow_downgrade:true to force` |
+| Remove | `eve plugin remove <name> [plugins-dir]` | none — removing an absent plugin reports `was not installed` and exits 0 |
+
+Notes that keep the table honest:
+
+- **Enable is a gate, not an activation.** It writes the store's
+  `enabled` file; the next session is the first thing that can act on it.
+  Nothing reloads a running session, and `list`/`status` between the two
+  shows the file's state, not a live child.
+- **There is no `eve plugin rollback`.** The installer keeps one retained
+  backup per upgrade (`.backup/<name>`, which survives a reopen) and swaps it
+  back in when the library is driven directly — one generation only, a second
+  call toggles forward again. From the CLI the way back is `add --replace`
+  with the older source. Crashed staging is swept on the next installer open, which
+  reports each repair (`recovered: discarded staging …`, `recovered:
+  restored … from backup`, `recovered: dropped committed backup …`) rather
+  than silently cleaning up.
+- **A refusal leaves the store as it was.** Staging is extracted beside the
+  target and renamed into place, so `checksum mismatch for "<path>"`,
+  `bad manifest: …`, `install conflict …`, and `install locked by another
+  installer: <holder>` all exit 1 with the previous copy intact and
+  enabled-state unchanged. `add`/`update` print them as `plugin store
+  failed: …`; the other verbs use their own name.
+- **`.install.lock` covers one mutation at a time.** A second installer on
+  the same directory fails fast instead of interleaving.
+
+The store is `<plugins-dir>/<name>/` plus `enabled` (one name per line),
+`.backup/<name>/`, `.staging/`, `.pins/`, and `.install.lock`. Default
+`plugins-dir` is `.eve-plugins` under the working directory; `plugins.dir`
+in the user config (absolute only) or a trailing positional overrides it.
+
+Every step above runs the plugin's files as data until a session activates
+them, and a subprocess plugin then runs with the user's ambient authority —
+this table is lifecycle bookkeeping, never isolation.
+
 ## 3. Lifecycle and errors
 
 ### Wire
