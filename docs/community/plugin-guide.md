@@ -143,14 +143,17 @@ Notes that keep the table honest:
   `enabled` file; the next session is the first thing that can act on it.
   Nothing reloads a running session, and `list`/`status` between the two
   shows the file's state, not a live child.
-- **There is no `eve plugin rollback`.** The installer keeps one retained
-  backup per upgrade (`.backup/<name>`, which survives a reopen) and swaps it
-  back in when the library is driven directly — one generation only, a second
-  call toggles forward again. From the CLI the way back is `add --replace`
-  with the older source. Crashed staging is swept on the next installer open, which
-  reports each repair (`recovered: discarded staging …`, `recovered:
-  restored … from backup`, `recovered: dropped committed backup …`) rather
-  than silently cleaning up.
+- **There is no `eve plugin rollback`.** Only an upgrade parks the previous
+  copy (`.backup/<name>`, which survives a reopen); `add --replace` is still an
+  install and clears any parked backup at commit. When the library is driven
+  directly, `rollback` swaps that copy back in — one generation only, a second
+  call toggles forward again. From the CLI the way back is `add --replace` with
+  the older source. A crashed store is repaired on the next `Installer::open`,
+  which returns the work as a `RecoveryReport` (`discarded_staging`,
+  `restored_from_backup`, `dropped_backup`); the CLI prints each entry as
+  `recovered: …` (`recovered: discarded staging …`, `recovered: restored …
+  from backup`, `recovered: dropped committed backup …`) rather than cleaning
+  up silently.
 - **A refusal leaves the store as it was.** Staging is extracted beside the
   target and renamed into place, so `checksum mismatch for "<path>"`,
   `bad manifest: …`, `install conflict …`, and `install locked by another

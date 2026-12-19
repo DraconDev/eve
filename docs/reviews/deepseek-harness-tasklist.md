@@ -148,7 +148,7 @@ a partial build is still open work.
   one generation (`crates/eve-install/src/lib.rs:2224`), unavailable without
   a retained backup (`:181`) · ambient authority, no certification, no
   sandbox claim: `docs/community/plugin-guide.md:55`,
-  `docs/design/plugin-loadout-v0.md:114`, `:132` ·
+  `docs/design/plugin-loadout-v0.md:114`, `:133` ·
   `dist/web/app.js:2364` “There is no sandbox and no telemetry”.
 
 ## P2 — workflow depth
