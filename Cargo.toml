@@ -46,7 +46,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
 publish = false
-license = "AGPL-3.0-only"
+license = "MIT"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

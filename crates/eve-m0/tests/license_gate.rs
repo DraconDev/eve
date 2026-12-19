@@ -98,10 +98,7 @@ fn every_crate_declares_the_workspace_license() {
         std::fs::read_to_string(root.join("Cargo.toml")).expect("root manifest readable");
     let license = section_value(&root_manifest, "[workspace.package]", "license")
         .expect("workspace license declared");
-    assert_eq!(
-        license, "\"AGPL-3.0-only\"",
-        "workspace license is AGPL-3.0-only"
-    );
+    assert_eq!(license, "\"MIT\"", "workspace license is MIT");
     // Members and excluded nested workspaces are both in this repository
     // and both ship; coverage is the union, cross-checked against disk.
     let mut declared: Vec<String> = workspace_paths(&root_manifest, "members");
@@ -128,7 +125,7 @@ fn every_crate_declares_the_workspace_license() {
                 .expect("nested workspace license declared");
             assert_eq!(
                 nested,
-                "\"AGPL-3.0-only\"",
+                "\"MIT\"",
                 "{} disagrees with the root license",
                 manifest.display()
             );
@@ -137,7 +134,7 @@ fn every_crate_declares_the_workspace_license() {
             panic!("{} declares no license", manifest.display());
         });
         assert!(
-            declared == "workspace = true" || declared == "\"AGPL-3.0-only\"",
+            declared == "workspace = true" || declared == "\"MIT\"",
             "{} declares {declared}, not the workspace license",
             manifest.display()
         );
@@ -171,24 +168,33 @@ fn every_crate_declares_the_workspace_license() {
 
 /// The LICENSE file is the license of record, so its identity is part
 /// of the contract, not just its existence: the gate used to assert
-/// only that the file was there, so replacing 662 lines of AGPLv3 with
-/// any other license kept it green.
+/// only that the file was there, so replacing the full text with any
+/// other license kept it green.
+///
+/// MIT is three clauses and a disclaimer, so the identity check is the
+/// grant, the disclaimer and the copyright line — the parts a stub
+/// would not carry — rather than a line count.
 #[test]
-fn the_license_file_is_the_gnu_agpl_v3_text() {
+fn the_license_file_is_the_mit_text() {
     let root = workspace_root();
     let text = std::fs::read_to_string(root.join("LICENSE")).expect("LICENSE readable");
-    let head: String = text.lines().take(6).collect::<Vec<_>>().join("\n");
+    let head: String = text.lines().take(3).collect::<Vec<_>>().join("\n");
+    assert!(head.contains("MIT License"), "LICENSE names MIT: {head}");
     assert!(
-        head.contains("GNU AFFERO GENERAL PUBLIC LICENSE"),
-        "LICENSE names the Affero GPL: {head}"
+        text.contains("without restriction, including without limitation the rights"),
+        "LICENSE carries the grant, not a stub"
     );
     assert!(
-        head.contains("Version 3"),
-        "LICENSE names version 3: {head}"
+        text.contains("THE SOFTWARE IS PROVIDED \"AS IS\""),
+        "LICENSE carries the warranty disclaimer"
     );
     assert!(
-        text.lines().count() > 100,
-        "LICENSE carries the full text, not a stub: {} lines",
+        text.contains("Copyright (c) 2026 DraconDev"),
+        "LICENSE names the holder"
+    );
+    assert!(
+        text.lines().count() >= 15,
+        "LICENSE carries the whole MIT body: {} lines",
         text.lines().count()
     );
 }

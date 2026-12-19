@@ -33,7 +33,7 @@ build machine. `cargo install` remains a supported channel.
 ## Notices
 
 License metadata lives in the workspace (`publish = false`, and every
-member inherits `license = "AGPL-3.0-only"` from the root manifest, a
+member inherits `license = "MIT"` from the root manifest, a
 fact the license gate refuses to let a member drop), so `dist/notices.sh` generates
 `THIRD-PARTY-NOTICES` from `vendor/*/Cargo.toml` (`name`,
 `version`, `license`) — fully offline, deterministic

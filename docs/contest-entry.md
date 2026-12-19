@@ -53,8 +53,9 @@ The real repository is public: **https://github.com/DraconDev/eve**
 `crates/eve-cli/src/recall.rs` with `/recall` in `session.rs`, and the
 one-request proof is `crates/eve-cli/tests/recall.rs`.
 
-License stays **AGPL-3.0-only** (the repo's own license gate pins the
-LICENSE text), which the rules allow: "public (any license)".
+License is **MIT** (`Cargo.toml`, `LICENSE` and the repo's license gate
+all agree), which the rules allow: "public (any license)" and it removes the
+copyleft conversation for anyone who wants to try the harness.
 
 The push needed `--no-verify`: the warden pre-push hook matches the
 fixture values `secret = "sk-…-only"` in the redaction tests (they are

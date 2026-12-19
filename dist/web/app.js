@@ -2193,7 +2193,7 @@ function openAbout() {
     ['Runs', workspace.demo ? 'demo mode (local echo, no provider called)' : 'local · your provider, your key'],
     ['Memory', '/recall reads the whole session · --memory summary compresses · --baseline compares'],
     ['Storage', 'every journal, artifact and profile stays on this machine'],
-    ['License', 'AGPL-3.0-only']
+    ['License', 'MIT']
   ];
   const list = element('dl', null, 'about-rows');
   for (const [term, value] of rows) {

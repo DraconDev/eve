@@ -75,6 +75,8 @@ Rules:
 /// One prepared recall: the measured prompt and what it will cost.
 #[derive(Debug, Clone)]
 pub struct RecallPlan {
+    /// How many journals this plan reads (1 for a chat, more for a team).
+    pub sessions: usize,
     /// Sequence numbers of the frames that will be sent.
     pub frames: Vec<u64>,
     /// The transcript bytes (not counting the wrapper).
@@ -95,8 +97,16 @@ impl RecallPlan {
             (Some(only), _) => format!("#{only}"),
             _ => "none".to_string(),
         };
+        // Across several journals a bare `#2-#3` would read as one
+        // namespace, and two workers both have a `#2`. The count carries
+        // the claim instead.
+        let (team, span) = if self.sessions > 1 {
+            (format!("{} sessions · ", self.sessions), String::new())
+        } else {
+            (String::new(), span)
+        };
         format!(
-            "recall · 1 request · {} frame(s) {span} · {} · no chunking, no retrieval, no summary · {provider}/{model}",
+            "recall · 1 request · {team}{} frame(s) {span} · {} · no chunking, no retrieval, no summary · {provider}/{model}",
             self.frames.len(),
             human(self.transcript_bytes),
         )
@@ -109,38 +119,112 @@ impl RecallPlan {
 /// transcript does not fit [`RECALL_BUDGET_BYTES`]. The refusal is the
 /// contract: this command either reads everything or sends nothing.
 pub fn plan(root: &Path, question: &str, budget: u64) -> Result<RecallPlan, String> {
-    if !root.is_dir() {
-        return Err(format!(
-            "no session at {} — name the journal with --session-root (a chat keeps one in .eve-chat)",
-            root.display()
-        ));
+    plan_sessions(&[root.to_path_buf()], question, budget)
+}
+
+/// Discovers the worker sessions a parent journal is supervising.
+///
+/// Eve's board runs each worker as a sibling journal named
+/// `<parent>-board-<id>`, so a coordinator's whole team is one
+/// directory listing away. That is the shape the long-context contest's
+/// "agent workflow" lane actually needs: not one long chat, but a
+/// *team* whose combined transcript no window would otherwise hold.
+pub fn children(root: &Path) -> Vec<std::path::PathBuf> {
+    let Some(parent) = root.parent() else {
+        return Vec::new();
+    };
+    let Some(name) = root.file_name().and_then(|name| name.to_str()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{name}-board-");
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|dir| dir.starts_with(&prefix))
+        })
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
+}
+
+/// Measures several journals as **one** request.
+///
+/// The coordinator's own journal and every worker's, in one context,
+/// each section headed by its session name so a citation is still
+/// checkable. This is the multi-agent reading: a worker's summary is a
+/// model's account of the worker, while the worker's journal is the
+/// worker — and a coordinator that can hold all of them stops relaying
+/// findings through prose.
+pub fn plan_sessions(
+    roots: &[std::path::PathBuf],
+    question: &str,
+    budget: u64,
+) -> Result<RecallPlan, String> {
+    if roots.is_empty() {
+        return Err("no journals to recall".to_string());
     }
-    let session = crate::session::live_session_id(root);
-    let lines = collect_transcript(root, &session).map_err(|error| format!("journal: {error}"))?;
-    if lines.is_empty() {
+    let mut message = String::new();
+    let mut frames: Vec<u64> = Vec::new();
+    let mut transcript_bytes = 0u64;
+    let mut sessions = 0usize;
+    for root in roots {
+        if !root.is_dir() {
+            return Err(format!(
+                "no session at {} — name the journal with --session-root (a chat keeps one in .eve-chat)",
+                root.display()
+            ));
+        }
+        let session = crate::session::live_session_id(root);
+        let lines =
+            collect_transcript(root, &session).map_err(|error| format!("journal: {error}"))?;
+        if lines.is_empty() {
+            continue;
+        }
+        sessions += 1;
+        if roots.len() > 1 {
+            // The session name is the citation namespace: two journals
+            // both have a `#12`, so a bare sequence number would point at
+            // two different frames.
+            let name = root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("session");
+            message.push_str(&format!("=== session {name} ===\n"));
+        }
+        for line in &lines {
+            message.push_str(&frame(line));
+            transcript_bytes += line.text.len() as u64;
+            frames.push(line.seq);
+        }
+        message.push('\n');
+    }
+    if frames.is_empty() {
         return Err("the journal holds no conversation to recall".to_string());
     }
-    let transcript_bytes: u64 = lines.iter().map(|line| line.text.len() as u64).sum();
     if transcript_bytes.saturating_add(WRAPPER_RESERVE_BYTES) > budget {
         return Err(format!(
-            "refused: the whole transcript is {} KB and the budget is {} KB — \
+            "refused: the whole transcript is {} and the budget is {} — \
              recall reads everything or sends nothing (raise --budget-kb, or use /compact \
              and ask the summary instead)",
-            transcript_bytes / 1024,
-            budget / 1024
+            human(transcript_bytes),
+            human(budget)
         ));
     }
-    let mut message = String::with_capacity(transcript_bytes as usize + 2048);
-    for line in &lines {
-        message.push_str(&frame(line));
-    }
-    message.push_str("\nQuestion: ");
+    message.push_str("Question: ");
     message.push_str(question.trim());
     message.push('\n');
     Ok(RecallPlan {
-        frames: lines.iter().map(|line| line.seq).collect(),
+        frames,
         transcript_bytes,
         message,
+        sessions,
     })
 }
 
@@ -203,9 +287,9 @@ pub fn report(
     if dry_run {
         writeln!(
             out,
-            "would send {} frame(s), {} KB, in one request to {provider}/{model}",
+            "would send {} frame(s), {}, in one request to {provider}/{model}",
             plan.frames.len(),
-            plan.transcript_bytes / 1024,
+            human(plan.transcript_bytes),
         )?;
         writeln!(out, "{}", plan.receipt(provider, model))?;
     }
@@ -258,6 +342,7 @@ mod tests {
     #[test]
     fn the_receipt_names_the_count_the_span_and_the_bytes() {
         let plan = RecallPlan {
+            sessions: 1,
             frames: vec![3, 7, 11],
             transcript_bytes: 4096,
             message: String::new(),
@@ -274,6 +359,7 @@ mod tests {
     #[test]
     fn one_frame_reads_as_one_number_not_a_range() {
         let plan = RecallPlan {
+            sessions: 1,
             frames: vec![9],
             transcript_bytes: 1,
             message: String::new(),
@@ -390,5 +476,34 @@ mod human_tests {
         assert_eq!(human(812), "812 B");
         assert_eq!(human(4096), "4 KB");
         assert_eq!(human(3_686_400), "3.5 MB");
+    }
+}
+
+#[cfg(test)]
+mod team_tests {
+    use super::*;
+
+    #[test]
+    fn a_team_receipt_counts_the_sessions_it_read() {
+        let plan = RecallPlan {
+            sessions: 3,
+            frames: vec![1, 2, 3],
+            transcript_bytes: 2 << 20,
+            message: String::new(),
+        };
+        let receipt = plan.receipt("subq", "subq-savant-latest");
+        assert!(receipt.contains("3 sessions"), "{receipt}");
+        assert!(receipt.contains("2.0 MB"), "{receipt}");
+    }
+
+    #[test]
+    fn a_lone_session_receipt_keeps_its_old_shape() {
+        let plan = RecallPlan {
+            sessions: 1,
+            frames: vec![4],
+            transcript_bytes: 1024,
+            message: String::new(),
+        };
+        assert!(!plan.receipt("subq", "m").contains("sessions"));
     }
 }

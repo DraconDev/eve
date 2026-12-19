@@ -205,6 +205,9 @@ fn main() {
             // silently by the harness: whole journal, or a compression of
             // it. Same session, same question, two answers on purpose.
             let mut memory = "whole";
+            // Include the board's worker journals: a coordinator reading
+            // its whole team, not a summary of each worker.
+            let mut with_children = false;
             let mut question: Vec<String> = Vec::new();
             let mut index = 0;
             while index < rest.len() {
@@ -213,11 +216,13 @@ fn main() {
                         println!(
                             "usage: eve recall [--session-root <dir>] [--budget-kb <n>] \
                              [--provider <p>] [--model <m>] [--dry-run] \\
-                             [--memory whole|summary] [--baseline summary] <question>"
+                             [--children] [--memory whole|summary] \\
+                             [--baseline summary] <question>"
                         );
                         return;
                     }
                     "--dry-run" => dry_run = true,
+                    "--children" => with_children = true,
                     "--memory" => {
                         index += 1;
                         match rest.get(index).map(String::as_str) {
@@ -279,7 +284,21 @@ fn main() {
                 session::recall_model(&root).unwrap_or(("openai".to_string(), String::new()));
             let provider = provider.unwrap_or(default_provider);
             let model = model.unwrap_or(default_model);
-            let plan = recall::plan(&root, &question, budget_kb.saturating_mul(1024))
+            // The journals this one question reads: this session, and with
+            // `--children` every worker journal the board started beside it.
+            let mut roots = vec![root.clone()];
+            if with_children {
+                let kids = recall::children(&root);
+                if kids.is_empty() {
+                    eprintln!(
+                        "eve recall: no worker journals beside {} — nothing to add (they                          appear as {}-board-<id>)",
+                        root.display(),
+                        root.file_name().and_then(|n| n.to_str()).unwrap_or(".eve-chat")
+                    );
+                }
+                roots.extend(kids.iter().cloned());
+            }
+            let plan = recall::plan_sessions(&roots, &question, budget_kb.saturating_mul(1024))
                 .unwrap_or_else(|error| {
                     eprintln!("eve recall: {error}");
                     std::process::exit(3);

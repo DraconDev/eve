@@ -135,6 +135,32 @@ fn respond(mut stream: TcpStream, reply: &str) {
     let _ = stream.flush();
 }
 
+/// The sibling discovery the command uses, mirrored here so the test can
+/// assert it without a second process.
+fn team_children(root: &Path) -> Vec<PathBuf> {
+    let Some(parent) = root.parent() else {
+        return Vec::new();
+    };
+    let Some(name) = root.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{name}-board-");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|d| d.starts_with(&prefix))
+        })
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    found
+}
+
 fn seed(root: &Path, creds: &Path, prompt: &str) {
     let out = isolated_cmd(root.parent().expect("parent"), creds)
         .args(["exec", "--demo", "--session-root"])
@@ -489,4 +515,66 @@ fn a_memory_policy_that_is_not_a_policy_is_refused() {
         .expect("run recall");
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--memory takes whole or summary"));
+}
+
+#[test]
+fn a_coordinator_reads_its_whole_team_in_one_request() {
+    // The agent-workflow shape: the parent journal and every worker
+    // journal the board started beside it, in one request. A worker's
+    // summary is a model's account of the worker; this is the worker.
+    let scratch = Scratch::new("team");
+    let dir = scratch.path();
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).expect("proj");
+    let creds = dir.join("credentials.env");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    write_creds(&creds, &format!("http://127.0.0.1:{port}"));
+    let root = proj.join(".eve-chat");
+    seed(&root, &creds, "coordinator dispatched two workers");
+    seed(
+        &proj.join(".eve-chat-board-1"),
+        &creds,
+        "worker one found the missing index",
+    );
+    seed(
+        &proj.join(".eve-chat-board-2"),
+        &creds,
+        "worker two saw it only under load",
+    );
+
+    assert_eq!(crate::team_children(&proj.join(".eve-chat")).len(), 2);
+
+    let server = std::thread::spawn(move || serve_once(&listener, "an answer"));
+    let out = isolated_cmd(&proj, &creds)
+        .args(["recall", "--session-root"])
+        .arg(&root)
+        .arg("--children")
+        .args(["--provider", "openai", "--model", "gpt-4o-mini"])
+        .arg("--")
+        .arg("what did the team find?")
+        .output()
+        .expect("run recall");
+    let (bodies, requests) = server.join().expect("server");
+
+    assert!(
+        out.status.success(),
+        "team recall failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(requests, 1, "the team is still one request");
+    let body = &bodies[0];
+    for marker in [
+        "coordinator dispatched two workers",
+        "worker one found the missing index",
+        "worker two saw it only under load",
+    ] {
+        assert!(body.contains(marker), "missing {marker} from {body}");
+    }
+    // Two journals both have a `#2`, so the section header is the
+    // citation namespace.
+    assert!(body.contains("=== session .eve-chat-board-1 ==="), "{body}");
+    let receipt = String::from_utf8_lossy(&out.stderr);
+    assert!(receipt.contains("3 sessions"), "{receipt}");
+    assert!(receipt.contains("1 request"), "{receipt}");
 }

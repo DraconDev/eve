@@ -597,7 +597,7 @@ async function runCodingSmoke(browser) {
     if(process.env.EVE_SCREENSHOTS) await page.screenshot({path:path.join(process.env.EVE_SCREENSHOTS,'about.png')});
     const aboutText=await page.locator('#panel').innerText();
     assert(aboutText.includes(fs.realpathSync(repo)) || aboutText.includes(repo),'about names the folder: '+aboutText);
-    assert(/AGPL-3\.0/.test(aboutText),'about names the license');
+    assert(/\bMIT\b/.test(aboutText),'about names the license');
     assert.equal(await page.locator('#panel .about-link').count(),3);
     assert.equal(await page.getAttribute('#about','aria-current'),'page');
     await page.click('#close');

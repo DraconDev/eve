@@ -442,7 +442,7 @@ core is hardened (workspace lints, O_EXCL placement, bounded reads,
 0600-atomic secret stores, 1.95 MSRV). Left for owners:
 
 - **EVE-81: Eve license (done).** The tracked `LICENSE` is
-  AGPL-3.0; the workspace manifest declares `AGPL-3.0-only`, every
+  MIT; the workspace manifest declares `MIT`, every
   member crate inherits it, and `license_gate` refuses any crate
   without (or contradicting) the declaration. Four stale
   MIT/Apache scaffold lines were unified to the workspace license.

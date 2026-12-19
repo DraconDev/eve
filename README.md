@@ -160,8 +160,9 @@ until separately authorized.
 
 ## License
 
-AGPL-3.0-only (decided, EVE-81: `Cargo.toml` declares `AGPL-3.0-only` and the
-tracked `LICENSE` is AGPL-3.0; see `docs/design/plugin-loadout-v0.md` and
-`docs/roadmap.md` for the recorded decision). AGPL-compatible inbound code is
-welcome; copy code under stricter licenses only after an explicit decision
-update.
+MIT (`Cargo.toml` declares `MIT` and the tracked `LICENSE` is the MIT text).
+This supersedes the 2026-11 AGPL-3.0 decision recorded for EVE-81: the
+licence moved to MIT on 2026-12-18 so the harness can be read, run and
+adopted without a copyleft conversation — the same permissive terms as the
+neighbouring harnesses (`dsh`, `omp`, Pi). Inbound code under permissive
+licences is welcome; anything else needs an explicit decision update.
