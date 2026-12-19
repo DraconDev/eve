@@ -590,6 +590,17 @@ async function runCodingSmoke(browser) {
     await page.click('#close');
     assert.equal(read('operator.txt'),'concurrent change\n');
     assert.deepEqual(fs.readFileSync(file('.git/index')),index);
+    // About names the folder the session runs in and the build.
+    await page.click('#settings');
+    await page.click('#about');
+    await page.waitForSelector('#panel .about-rows');
+    if(process.env.EVE_SCREENSHOTS) await page.screenshot({path:path.join(process.env.EVE_SCREENSHOTS,'about.png')});
+    const aboutText=await page.locator('#panel').innerText();
+    assert(aboutText.includes(fs.realpathSync(repo)) || aboutText.includes(repo),'about names the folder: '+aboutText);
+    assert(/AGPL-3\.0/.test(aboutText),'about names the license');
+    assert.equal(await page.locator('#panel .about-link').count(),3);
+    assert.equal(await page.getAttribute('#about','aria-current'),'page');
+    await page.click('#close');
     await setup('deny');
     assert.equal(await page.getAttribute('#settings','data-policy'),'allow-explicit');
     await page.click('#new-session');

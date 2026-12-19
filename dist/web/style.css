@@ -2750,3 +2750,17 @@ dialog.settings-page[open] {
   .settings-page #panel .profile-row { grid-template-columns: minmax(0,1fr); }
   .settings-page .policy-card { padding: 12px; }
 }
+
+/* About: the one screen that says what this thing is and where it runs. */
+.about-lede { margin: 0 0 14px; color: var(--ink); font-size: 14px; line-height: 1.5; }
+.about-rows {
+  display: grid; grid-template-columns: minmax(88px,auto) 1fr; gap: 6px 16px;
+  margin: 0 0 14px; padding: 14px 0; border-block: 1px solid var(--line);
+}
+.about-rows dt { color: var(--muted); font: 600 11px var(--font-mono); letter-spacing: .08em; text-transform: uppercase; }
+.about-rows dd { margin: 0; color: var(--ink-2); font-size: 13px; overflow-wrap: anywhere; }
+#panel .about-link {
+  display: inline-block; padding: 8px 10px; border: 1px solid var(--line); border-radius: 0;
+  color: var(--teal-soft); font-size: 12.5px; text-decoration: none;
+}
+#panel .about-link:hover { border-color: var(--teal); background: var(--teal-dim); }

@@ -2171,6 +2171,53 @@ function boardTask(task, writable, request) {
   return card;
 }
 
+$('about').onclick = () => openAbout();
+
+/**
+ * About: what this is, which build, and where the rest lives.
+ *
+ * The row that matters is the folder: a session runs with the operator's
+ * own authority in one directory, so naming it here is the honest answer
+ * to "what am I actually talking to?". Everything else is a link, because
+ * a stale copy of the docs inline would be worse than none.
+ */
+function openAbout() {
+  toggleMoreMenu(false);
+  openSettings('about', 'About');
+  const v = view;
+  const rows = [
+    ['Version', workspace.version || 'development build'],
+    ['Folder', v.p.root],
+    ['Journal', v.s.key === 'new' ? 'not created until the first message' : v.s.key],
+    ['Model', resolvedActiveModel(v).label],
+    ['Runs', workspace.demo ? 'demo mode (local echo, no provider called)' : 'local · your provider, your key'],
+    ['Storage', 'every journal, artifact and profile stays on this machine'],
+    ['License', 'AGPL-3.0-only']
+  ];
+  const list = element('dl', null, 'about-rows');
+  for (const [term, value] of rows) {
+    list.append(element('dt', term), element('dd', value));
+  }
+  panel.append(
+    element('p', 'Eve is a local coding harness: one durable journal per chat, tools that ask before they act, and a browser companion that ships with the binary.', 'about-lede'),
+    list,
+    element('p', 'Tools run with your own authority in the folder above. There is no sandbox and no telemetry: nothing leaves this machine except the model calls you configure.', 'meta')
+  );
+  const links = element('div', null, 'actions');
+  for (const [label, href] of [
+    ['Source, issues & release notes', 'https://github.com/DraconDev/eve'],
+    ['Design docs', 'https://github.com/DraconDev/eve/tree/main/docs/design'],
+    ['Recall & the contest write-up', 'https://github.com/DraconDev/eve/blob/main/docs/contest/entry-readme.md']
+  ]) {
+    const a = element('a', label, 'about-link');
+    a.href = href;
+    a.rel = 'noreferrer noopener';
+    a.target = '_blank';
+    links.append(a);
+  }
+  panel.append(links);
+}
+
 $('board').onclick = () => openBoard();
 function openBoard(selectedTurn) {
   toggleMoreMenu(false);

@@ -1095,9 +1095,10 @@ fn workspace(host: &Host) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        r#"{{"root":{},"demo":{},"profiles":{},"projects":[{}]}}"#,
+        r#"{{"root":{},"demo":{},"version":{},"profiles":{},"projects":[{}]}}"#,
         json_string(&host.root.to_string_lossy()),
         host.demo,
+        json_string(env!("CARGO_PKG_VERSION")),
         profiles_json(),
         projects
     )
