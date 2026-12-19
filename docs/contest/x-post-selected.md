@@ -6,10 +6,10 @@ WIP, which is also the usefulness argument.
 
 **Status: NOT POSTED.** Posting is the account action; this file is the copy.
 
-## Main post (268 chars)
+## Main post (266 chars)
 
 ```
-EVE is a WIP Rust harness in the Pi/dsh tradition: loadouts, subprocess plugins, skills, MCP, 22 providers, approval policy, keybindings, themes — all yours to configure.
+EVE is a WIP Rust harness in the Pi/dsh tradition: loadouts, subprocess plugins, skills, MCP, as many providers as we can wire up, approval policy, keybindings, themes.
 
 The knob I spent the most time on is the context window. @subquadratic #BuiltWithSavant #contest
 ```
