@@ -550,6 +550,37 @@ async function runCodingSmoke(browser) {
       }
       await page.click('#close');
     }
+
+    // DSH-003: the trace lens narrows one turn, keeps sequence numbers, and
+    // counts what it hides instead of dropping it silently.
+    await page.click('#timeline button:nth-child(2)');
+    const trace=page.locator('.turn-trace-header .trace-facts');
+    await trace.locator('summary').click();
+    await page.waitForSelector('.turn-trace-header .trace-count:has-text("facts in You #2")');
+    assert.equal(await trace.locator('.trace-count').textContent().then(t=>/facts in You #2$/.test(t.trim())),true,'unfiltered count names the turn and its scope');
+    const allFacts=await trace.locator('.trace-fact').count();
+    assert(allFacts>0,'turn 2 records facts');
+    assert.equal(await trace.locator('.trace-fact').first().textContent().then(t=>/^#\d+ · [a-z]+ · /.test(t.trim())),true,'every frame keeps its sequence number');
+    await capture(page,'trace-filter-all');
+    await trace.locator('.trace-kind').selectOption('edit');
+    await page.waitForSelector('.turn-trace-header .trace-count:has-text("hidden by the filter")');
+    const editKinds=await trace.locator('.trace-fact').allTextContents();
+    assert(editKinds.every(t=>t.includes(' · edit · ')),'kind filter shows only edits: '+editKinds.join('|'));
+    assert((await trace.locator('.trace-count').textContent()).includes(`${allFacts-editKinds.length} hidden`),'hidden frames are counted');
+    await capture(page,'trace-filter-kind');
+    await trace.locator('.trace-text').fill('no-such-fact-anywhere');
+    await page.waitForSelector('.turn-trace-header .trace-count:has-text("No facts in You #2 match")');
+    assert((await trace.locator('.trace-count').textContent()).includes('hidden by it'),'an empty result still reports what it hid');
+    assert.equal(await trace.locator('.trace-fact').count(),0);
+    await capture(page,'trace-filter-empty');
+    await trace.getByRole('button',{name:'Clear filter'}).click();
+    // The empty message also mentions "facts in You #2", so wait for the
+    // unfiltered shape rather than a substring of the filtered one.
+    await page.waitForFunction(()=>/^\d+ facts in You #2$/.test(document.querySelector('.turn-trace-header .trace-count')?.textContent?.trim()||''));
+    assert.equal(await trace.locator('.trace-fact').count(),allFacts,'clearing restores every frame');
+    assert.equal(await trace.locator('.trace-kind').inputValue(),'');
+    assert.equal(await trace.locator('.trace-text').inputValue(),'');
+    await page.click('#close');
     const openTask=async()=>{
       await page.click('#timeline button:nth-child(2)');
       await page.getByRole('button',{name:'Workers & tasks',exact:true}).filter({visible:true}).last().click();

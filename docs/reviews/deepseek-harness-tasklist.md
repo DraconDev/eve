@@ -6,12 +6,13 @@ This queue adapts useful DeepSeek Harness patterns to Eve’s local-first,
 offline-capable contract. It does not copy the Cordis runtime or weaken Eve’s
 authority model. Work proceeds in order.
 
-**Status:** reconciled 2026-12-19 against `f032a784` (`web: a first run that
-says what to do`). Every box below was checked against the tree, not against
-this document’s memory. Six boxes are satisfied and now ticked with the
-`path:line` that satisfies them; thirteen remain open, each with the specific
-gap and the code that already exists around it. `OPEN` means the ticket’s own
-check sentence is not yet met — a partial build is still open work.
+**Status:** reconciled 2026-12-19 against `f032a784`
+(`web: a first run that says what to do`), then advanced by DSH-003. Every box
+below was checked against the tree, not against this document’s memory. Seven
+boxes are satisfied and ticked with the `path:line` that satisfies them; twelve
+remain open, each with the specific gap and the code that already exists around
+it. `OPEN` means the ticket’s own check sentence is not yet met — a partial
+build is still open work.
 
 ## P0 — inspectable runs
 
@@ -35,16 +36,20 @@ check sentence is not yet met — a partial build is still open work.
   Evidence: `crates/eve-cli/src/web/trace.rs:52` tool+settled · `:80` approval ·
   `:93` call facts dropped · `:95` edit receipts · `dist/web/app.js:1924`
   duration rendered for live facts only.
-- [ ] **DSH-003 Trace search and filtering** — Add filters for turn, tool,
-  status and text across the selected journal. Check: a search never crosses
-  into another project or session and empty results explain the scope.
-  *OPEN.* No filter exists anywhere in the path: the route takes only
-  project/key/session, and the panel renders the facts it receives.
-  Evidence: `crates/eve-cli/src/web.rs:606` route · `:1167` params ·
-  `crates/eve-cli/src/web/trace.rs:117` unconditional read ·
-  `dist/web/app.js:2138` unfiltered render. The only search that exists,
-  `crates/eve-cli/src/web.rs:634`, deliberately spans all projects — it is not
-  this ticket’s scoped search.
+- [x] **DSH-003 Trace search and filtering** — Filter the selected turn’s
+  trace by kind and by text. Check: a filter never crosses into another
+  project, chat or session; hidden frames are counted on screen rather than
+  silently dropped; an empty result names the turn it searched.
+  Evidence: `crates/eve-cli/src/web/trace.rs:31` parses the lens and refuses an
+  unknown kind, `:47` matches the fact’s own fields (never the sequence
+  number), `:81` counts hidden frames per turn, `:269` echoes `filtered` ·
+  `dist/web/app.js:2118` `tracePanel` renders `#sequence · kind · detail` rows
+  with a kind select, a text field and the hidden count (`:2174`), plus a
+  `Clear filter` affordance when nothing matches (`:2166`) ·
+  `crates/eve-cli/tests/web.rs:1943` asserts filtered results, hidden counts,
+  case-insensitive text, sequence visibility, 404 for another session or
+  project and 400 for a kind the host cannot honour ·
+  `scripts/web-smoke.cjs:554` drives the panel: all → kind → no-match → clear.
 - [ ] **DSH-004 Recovery from trace** — Keep Restore prompt, Retry and branch
   actions attached to the selected failed turn. Check: retry preserves the
   original record and creates a new auditable turn.

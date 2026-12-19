@@ -2087,6 +2087,117 @@ function renderEdits(card, items) {
   card.append(element('div', (paths.size ? `Verified files: ${paths.size}` : 'No verified edits recorded') + ' · Other effects unknown', 'meta'));
 }
 
+/**
+ * The trace lens: one kind, one substring, applied inside the selected turn.
+ *
+ * Kept across turns on purpose — clicking through markers to compare two runs
+ * should not make you retype the filter. The host applies it, so the panel can
+ * never show a fact from another project, chat or session even if the client
+ * asks with strange parameters.
+ */
+const traceLens = {kind: '', text: ''};
+const TRACE_KINDS = [
+  ['', 'All kinds'],
+  ['tool', 'Tools'],
+  ['settled', 'Results'],
+  ['approval', 'Approvals'],
+  ['edit', 'Edits'],
+  ['provider', 'Providers']
+];
+
+function traceDetail(fact) {
+  if (fact.kind === 'edit') return `${fact.path} · ${fact.call}`;
+  if (fact.kind === 'tool') return `${fact.tool} · ${fact.arguments || '{}'}`;
+  if (fact.kind === 'provider') return `${fact.provider} · ${fact.model}`;
+  if (fact.kind === 'approval') return `${fact.decision} · ${fact.tool}`;
+  return fact.outcome || '';
+}
+
+// A filtered trace is still a trace: every visible frame keeps its sequence
+// number, and the ones the lens hides are counted rather than dropped.
+function tracePanel(card, turn) {
+  const box = element('details', null, 'trace-facts');
+  const summary = element('summary', 'Recorded trace · loading…');
+  const bar = element('div', null, 'trace-filter');
+  const kind = element('select', null, 'trace-kind');
+  kind.setAttribute('aria-label', 'Filter trace by kind');
+  for (const [value, labelText] of TRACE_KINDS) {
+    const option = element('option', labelText);
+    option.value = value;
+    kind.append(option);
+  }
+  kind.value = traceLens.kind;
+  const text = element('input', null, 'trace-text');
+  text.type = 'search';
+  text.placeholder = 'Filter this turn’s facts…';
+  text.setAttribute('aria-label', 'Filter trace by text');
+  text.value = traceLens.text;
+  bar.append(kind, text);
+  const count = element('div', null, 'trace-count');
+  const rows = element('div', null, 'trace-rows');
+  box.append(summary, bar, count, rows);
+  // A lens you cannot see is a lens that looks broken: once one is set, the
+  // frames it kept are already on screen when you move to another turn.
+  box.open = Boolean(traceLens.kind || traceLens.text);
+  card.insertBefore(box, card.children[card.children.length - 1]);
+
+  const load = async () => {
+    const query = {project: view.p.id, key: view.s.key, session: view.s.id};
+    if (traceLens.kind) query.kind = traceLens.kind;
+    const needle = traceLens.text.trim();
+    if (needle) query.text = needle;
+    try {
+      const trace = await api('trace', query);
+      const row = trace.turns?.find(item => item.sequence === turn.sequence);
+      if (!box.isConnected) return;
+      if (!row) {
+        summary.textContent = 'Recorded trace · no records for this turn';
+        count.textContent = '';
+        rows.replaceChildren();
+        return;
+      }
+      const total = row.matched + row.hidden;
+      const filtered = Boolean(trace.filtered);
+      summary.textContent = 'Recorded trace · ' + (filtered ? `${row.facts.length} of ${total} facts` : `${total} facts`)
+        + (row.truncated ? ' · truncated' : '');
+      const scope = `You #${turn.number}`;
+      if (filtered && !row.facts.length) {
+        count.textContent = `No facts in ${scope} match this filter · ${row.hidden} hidden by it`;
+        count.append(button('Clear filter', () => {
+          traceLens.kind = '';
+          traceLens.text = '';
+          kind.value = '';
+          text.value = '';
+          load();
+        }));
+      } else if (filtered) {
+        count.textContent = `${row.facts.length} of ${total} facts in ${scope} · ${row.hidden} hidden by the filter`;
+      } else {
+        count.textContent = row.facts.length === total
+          ? `${total} facts in ${scope}`
+          : `${row.facts.length} of ${total} facts in ${scope} · ${total - row.facts.length} over the display bound`;
+      }
+      rows.replaceChildren();
+      for (const fact of row.facts) {
+        rows.append(element('div', `#${fact.sequence} · ${fact.kind || 'fact'} · ${traceDetail(fact)}`, 'meta trace-fact'));
+      }
+    } catch (err) {
+      if (!box.isConnected) return;
+      summary.textContent = 'Recorded trace · unavailable';
+      count.textContent = '';
+      rows.replaceChildren(element('div', err.message, 'meta'));
+    }
+  };
+
+  kind.onchange = () => { traceLens.kind = kind.value; load(); };
+  let pending = 0;
+  text.oninput = () => {
+    clearTimeout(pending);
+    pending = setTimeout(() => { traceLens.text = text.value; load(); }, 220);
+  };
+  load();
+}
+
 function inspect(tools, selectedTurn = null) {
   openSettings(tools ? 'tools' : 'journal', selectedTurn ? 'Activity · You #' + selectedTurn.number : tools ? 'Tools & approvals' : 'Activity');
   if (tools) {
@@ -2134,23 +2245,7 @@ function inspect(tools, selectedTurn = null) {
     renderEdits(turnCard, scopedItems);
     // Prefer the journal-backed trace projection for historical attribution;
     // the live Activity stream remains a bounded display fallback.
-    api('trace', {project: view.p.id, key: view.s.key, session: view.s.id}).then(trace => {
-      const row = trace.turns?.find(item => item.sequence === selectedTurn.sequence);
-      if (!row || !turnCard.isConnected) return;
-      const facts = element('details', null, 'trace-facts');
-      facts.append(element('summary', `Recorded trace · ${row.facts.length} facts${row.truncated ? ' · truncated' : ''}`));
-      for (const fact of row.facts) {
-        const kind = fact.kind || 'fact';
-        const detail = fact.kind === 'edit'
-          ? `${fact.path} · ${fact.call}`
-          : fact.kind === 'tool' ? `${fact.tool} · ${fact.arguments || '{}'}`
-            : fact.kind === 'provider' ? `${fact.provider} · ${fact.model}`
-              : fact.kind === 'approval' ? `${fact.decision} · ${fact.tool}`
-                : fact.outcome || '';
-        facts.append(element('div', `${kind} · ${detail}`, 'meta'));
-      }
-      turnCard.insertBefore(facts, turnCard.children[turnCard.children.length - 1]);
-    }).catch(() => {});
+    tracePanel(turnCard, selectedTurn);
     const owner = view;
     turnCard.append(button('Current unstaged diff · all authors', async () => {
       try {

@@ -1939,6 +1939,141 @@ struct BoardWeb {
     addr: String,
     token: String,
 }
+#[test]
+fn web_trace_filter_narrows_kind_and_text_within_the_turn() {
+    let scratch = Scratch::new("trace-filter");
+    let dir = scratch.path();
+    let creds = dir.join("credentials.env");
+    let state = dir.join("state");
+    let root = dir.join("alpha");
+    let session = root.join(".eve-chat");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("note.txt"), "before\n").unwrap();
+    let args = r#"{"path":"note.txt","old":"before","new":"after"}"#;
+    let (url, mock) = start_mock_openai(vec![
+        sse_tool_call("c1", "tool/edit", args),
+        sse_reply("edited"),
+        sse_reply("no edits"),
+    ]);
+    write_creds(&creds, &url);
+    for text in ["/policy allow", "edit my note"] {
+        let output = isolated_cmd(&root, &creds, &state)
+            .args([
+                "exec",
+                "--session-root",
+                session.to_str().unwrap(),
+                "--",
+                text,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    mock.join().unwrap();
+
+    let mut child = isolated_cmd(dir, &creds, &state)
+        .args(["web", dir.to_str().unwrap(), "--port", "0"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let _guard = ChildGuard(Some(child));
+    let mut line = String::new();
+    BufReader::new(stdout).read_line(&mut line).unwrap();
+    let (addr, token) = line
+        .trim()
+        .strip_prefix("Eve web companion listening at http://")
+        .unwrap()
+        .split_once("/#")
+        .unwrap();
+    let base = "/api/v0/trace?project=alpha&key=.eve-chat&session=chat";
+    let call = |query: &str| {
+        let route = format!("{base}{query}");
+        http_call(addr, "GET", &route, token, None)
+    };
+    let turn = |body: &str, index: usize| -> JVal {
+        let doc = parse_json(body.as_bytes()).unwrap();
+        match doc.get("turns") {
+            Some(JVal::Arr(turns)) => turns[index].clone(),
+            other => panic!("expected turns: {other:?} {body}"),
+        }
+    };
+    let facts = |body: &str, index: usize| -> Vec<JVal> {
+        match turn(body, index).get("facts") {
+            Some(JVal::Arr(facts)) => facts.to_vec(),
+            other => panic!("expected facts: {other:?} {body}"),
+        }
+    };
+
+    // Unfiltered: every fact is shown and none is counted as hidden.
+    let (status, all) = call("");
+    assert_eq!(status, 200, "{all}");
+    let everything = facts(&all, 0);
+    assert!(everything.len() >= 3, "{all}");
+    assert_eq!(num(&turn(&all, 0), "matched"), everything.len() as u64);
+    assert_eq!(num(&turn(&all, 0), "hidden"), 0);
+    assert_eq!(
+        parse_json(all.as_bytes()).unwrap().get("filtered"),
+        Some(&JVal::Bool(false))
+    );
+
+    // One kind: what survives is that kind, the rest is counted, and the
+    // surviving frames keep their sequence numbers.
+    let (status, tools) = call("&kind=tool");
+    assert_eq!(status, 200, "{tools}");
+    let shown = facts(&tools, 0);
+    assert!(!shown.is_empty(), "{tools}");
+    assert!(shown.iter().all(|f| field(f, "kind") == "tool"), "{tools}");
+    assert_eq!(
+        num(&turn(&tools, 0), "hidden"),
+        (everything.len() - shown.len()) as u64
+    );
+    assert!(shown.iter().all(|f| num(f, "sequence") > 0));
+    assert_eq!(
+        parse_json(tools.as_bytes()).unwrap().get("filtered"),
+        Some(&JVal::Bool(true))
+    );
+
+    // Text matches the fact's own fields, case-insensitively, and never the
+    // sequence numbers the envelope carries.
+    let (status, path) = call("&kind=edit&text=NOTE.TXT");
+    assert_eq!(status, 200, "{path}");
+    let edits = facts(&path, 0);
+    assert_eq!(edits.len(), 1, "{path}");
+    assert_eq!(field(&edits[0], "path"), "note.txt");
+    let (status, envelope) = call("&text=sequence");
+    assert_eq!(status, 200, "{envelope}");
+    assert!(facts(&envelope, 0).is_empty(), "{envelope}");
+    assert_eq!(num(&turn(&envelope, 0), "hidden"), everything.len() as u64);
+
+    // Empty results still describe what they hid, in this turn only.
+    let (status, none) = call("&text=nothing-matches-this");
+    assert_eq!(status, 200, "{none}");
+    assert!(facts(&none, 0).is_empty(), "{none}");
+    assert!(num(&turn(&none, 0), "hidden") > 0);
+    let turns = |body: &str| match parse_json(body.as_bytes()).unwrap().get("turns") {
+        Some(JVal::Arr(turns)) => turns.len(),
+        other => panic!("expected turns: {other:?} {body}"),
+    };
+    assert_eq!(turns(&none), 1, "{none}");
+
+    // Filtering never widens the scope, whatever the query asks for: another
+    // session or project is simply not there, and a repeated key is refused
+    // outright by the router before it can quietly win.
+    let raw = |route: &str| http_call(addr, "GET", route, token, None);
+    assert_eq!(
+        raw("/api/v0/trace?project=alpha&key=.eve-chat&session=other&kind=tool").0,
+        404
+    );
+    assert_eq!(
+        raw("/api/v0/trace?project=beta&key=.eve-chat&session=chat&kind=tool").0,
+        404
+    );
+    assert_eq!(call("&kind=tool&session=other").0, 400);
+    assert_eq!(call("&kind=everything").0, 400);
+    assert_eq!(call(&format!("&text={}", "x".repeat(121))).0, 400);
+}
+
 fn board_seed(dir: &Path, policy: &str) {
     let project = dir.join("alpha");
     std::fs::create_dir_all(&project).unwrap();

@@ -2803,3 +2803,109 @@ dialog.settings-page[open] {
 #first-run .actions button:first-child { border-color: var(--teal); color: #061318; background: var(--teal-soft); font-weight: 600; }
 #first-run .actions button:hover { border-color: var(--teal); }
 #panel .provider-error .actions { display: flex; gap: 8px; margin-top: 8px; }
+
+/* The trace lens. A filter is a lens on one turn, not a search box over
+   everything: the row of controls sits between the summary and the facts so
+   the count of what it hides is read before the frames themselves. */
+.trace-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 4px;
+  flex-wrap: wrap;
+}
+
+.trace-kind,
+.trace-text {
+  font: inherit;
+  font-size: 12px;
+  width: auto;
+  margin: 0;
+  color: var(--ink);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 8px;
+  min-height: 28px;
+}
+
+/* The panel's own 100% select/input rules are right for forms and wrong
+   here: a lens is a small control next to the thing it narrows. */
+#panel .trace-kind,
+#panel .trace-text {
+  width: auto;
+  margin: 0;
+}
+
+#panel .trace-kind {
+  flex: none;
+  font-family: var(--font-mono);
+  letter-spacing: 0.02em;
+  padding: 4px 26px 4px 8px;
+}
+
+.trace-text {
+  flex: 1 1 180px;
+  min-width: 120px;
+}
+
+.trace-text::placeholder {
+  color: var(--muted);
+}
+
+.trace-kind:focus-visible,
+.trace-text:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 1px;
+}
+
+.trace-count {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.trace-count button {
+  font-size: 11px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+}
+
+.trace-count button:hover {
+  border-color: var(--teal);
+  color: var(--teal);
+}
+
+.trace-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 320px;
+  overflow: auto;
+}
+
+.trace-fact {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.trace-fact::before {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 10px;
+  margin-right: 6px;
+  border-radius: 1px;
+  background: var(--line-strong);
+  vertical-align: -1px;
+}
