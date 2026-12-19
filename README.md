@@ -54,6 +54,25 @@ compares what Eve can do against pi, Claude Code, Codex CLI, Aider,
 OpenCode and Goose, from their own documentation, and says where the
 gap is.
 
+## What it looks like
+
+A bare `eve` opens this in your browser — a local companion, not a hosted
+service. The left rail is projects and chats; the pane is one chat's
+journal.
+
+![The browser companion: new chat](docs/art/web-welcome.png)
+
+Every prompt is a turn with its own controls, and the reply carries the
+runs that produced it — tool calls, approvals, edits — instead of a wall
+of text:
+
+![A chat turn with its actions](docs/art/web-chat.png)
+
+The optional board links a task to the turn that asked for it, and a
+worker's lifecycle is visible rather than inferred:
+
+![Workers & tasks](docs/art/web-board.png)
+
 ## Recall: ask the whole session in one request
 
 `/recall <question>` inside a session (or `eve recall --session-root <dir>

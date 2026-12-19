@@ -2422,13 +2422,16 @@ function appendEvent(v, event) {
       const who = element('span', null, 'turn-who user');
       who.append(element('span', null, 'turn-sq'), element('span', 'You'), element('span', '#' + v.turns.length, 'prompt-number'));
       const metaBtns = element('span', null, 'turn-meta-actions');
+      // The prompt's own actions match the reply's: an icon and a word,
+      // so the two rows read as the same control strip instead of one
+      // toolbar and one line of links.
       metaBtns.append(
-        copy(body),
-        button('Edit in draft', () => {
+        actionButton('Copy', 'M3 5.5h10v11H3zM7 3.5h10v11', () => copy(body).click(), 'Copy prompt'),
+        actionButton('Edit in draft', 'M3 16.5 4 13l8.5-8.5 3 3L7 16l-4 .5z', () => {
           input.value = body;
           input.dispatchEvent(new Event('input'));
           input.focus();
-        })
+        }, 'Edit this prompt in the composer')
       );
       meta.append(who, metaBtns);
       $('events').append(meta);

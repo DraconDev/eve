@@ -1174,6 +1174,26 @@ article {
   gap: 4px;
 }
 
+/* The prompt row's controls sit on the same line as its label, so they
+   borrow the reply strip's look at a smaller size. */
+.turn-meta-actions .icon-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #9daec3;
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 0;
+}
+.turn-meta-actions .icon-action svg { flex: none; }
+.turn-meta-actions .icon-action:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+}
+
 .turn-who {
   display: inline-flex;
   align-items: center;
