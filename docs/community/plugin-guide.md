@@ -143,9 +143,12 @@ Notes that keep the table honest:
   `enabled` file; the next session is the first thing that can act on it.
   Nothing reloads a running session, and `list`/`status` between the two
   shows the file's state, not a live child.
-- **There is no `eve plugin rollback`.** Only an upgrade parks the previous
-  copy (`.backup/<name>`, which survives a reopen); `add --replace` is still an
-  install and clears any parked backup at commit. When the library is driven
+- **There is no `eve plugin rollback`.** Only an upgrade leaves the previous
+  copy parked (`.backup/<name>`, which survives a reopen); `add --replace` is still an
+  install and clears any parked backup at commit — best-effort, so a failed
+  unlink leaves the tree behind for the next store open to keep as rollback
+  material (if it still parses) or sweep as junk (`recovered: dropped
+  committed backup …`). When the library is driven
   directly, `rollback` swaps that copy back in — one generation only, a second
   call toggles forward again. From the CLI the way back is `add --replace` with
   the older source. A crashed store is repaired on the next `Installer::open`,

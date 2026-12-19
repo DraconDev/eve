@@ -106,7 +106,7 @@ describing a roadmap item as if it shipped.
 | Discover | `eve plugin list [plugins-dir]`, `eve plugin status <name> [plugins-dir]` | Inert read of the store: `version`, `enabled`/`disabled`, `inert`, `abi=v0`/`missing`, `tools=N`, `entry=…`, `validation=ok` or the reason. No child is started. | `plugin status failed: install: unknown plugin "echo-tool"` |
 | Enable | `eve plugin enable <name> [plugins-dir]` | Adds the name to the store's `enabled` file (atomic temp+rename). Takes effect on the next session; nothing reloads live. | `plugin enable failed: plugin "echo-tool" is not allowlisted in the user layer` — the user-layer `plugins.allow` gate runs first, then `plugin enable failed: plugin "echo-tool" has no valid static ABI-v0 descriptor or still needs build approval`, and the installer adds `BuildPending`/`BuildDenied` for declared-but-unapproved or edited build scripts |
 | Disable | `eve plugin disable <name> [plugins-dir]` | Removes the name from `enabled`; the files stay installed. Idempotent. | `plugin disable failed: install: unknown plugin "echo-tool"` (a typo must not pass silently) |
-| Replace | `eve plugin add … --replace` | Swaps an installed copy in place. A replace is still an install, so it **drops** any retained backup at commit — only `update` parks the previous copy. This is also the only CLI route to an older version. | without the flag: `install conflict for "echo-tool": installed version "0.2.0" differs; pass replace:true to swap` |
+| Replace | `eve plugin add … --replace` | Swaps an installed copy in place. A replace is still an install, so it **clears** any retained backup at commit rather than parking the old one — only `update` does that. The clear is best-effort: if the unlink fails (or the process dies first) the survivor stays, and the next store open keeps it as rollback material when it still parses, or drops it as junk with `recovered: dropped committed backup …` when cleanup already gutted it. This is also the only CLI route to an older version. | without the flag: `install conflict for "echo-tool": installed version "0.2.0" differs; pass replace:true to swap` |
 | Upgrade | `eve plugin update <name> <source> [plugins-dir]` | Compares versions and swaps; reports `already at` instead of reinstalling the same version. Keeps the newest backup. | older source: `upgrade "echo-tool": "0.1.0" is older than installed "0.2.0"; pass allow_downgrade:true to force` — and the CLI exposes no `allow_downgrade` flag, so the honest instruction is to use `add --replace` |
 | Rollback | **no CLI verb** | `Installer::rollback` swaps the retained `.backup/<name>` back in when the library is driven directly — one generation only, a second call toggles forward again. `Installer::open` repairs a crashed store and returns what it did as a `RecoveryReport` (`discarded_staging`, `restored_from_backup`, `dropped_backup`); the library prints nothing, the CLI renders each entry as `recovered: …`. A failed loadout activation unwinds what it staged (`activation rollback completed`). | `rollback "echo-tool": no retained backup (upgrade keeps one, install drops it)` |
 | Refuse | every step above | The installer's reason on stderr, exit 1, bytes never partially committed — staging is extracted beside the target and renamed into place. The CLI prefix names the verb: `plugin store failed: …` for `add`/`update`, `plugin <verb> failed: …` for the rest. | `install "echo-tool": checksum mismatch for "<path>"`, `install "echo-tool": build script changed after install; approval voided, re-install then approve`, `install locked by another installer: <holder>`, `install "echo-tool": pinned to version "0.1.0", got "0.2.0"` |
@@ -122,10 +122,17 @@ running keeps the set it started with.
 
 Store layout, for the operator who has to repair one by hand:
 `<plugins-dir>/<name>/` per plugin, `enabled` (one name per line),
-`.backup/<name>/` (the one copy an *upgrade* parks — it survives `open`
-so a rollback works across processes, and a later `add --replace` or
-`remove` clears it; an install never leaves one), `.staging/`, `.pins/` once a version pin is set,
-and `.install.lock` held by the installer for the duration of a mutation. The
+`.backup/<name>/` (the copy an *upgrade* parks — it survives `open` so a
+rollback works across processes, and a later `add --replace` or `remove`
+clears it), `.staging/`, `.pins/` once a version pin is set,
+and `.install.lock` held by the installer for the duration of a mutation. A
+replace normally leaves no `.backup/<name>`, but the clear is best-effort: an
+unlink that fails (or a crash before it runs) leaves the parked tree in place.
+The next `Installer::open` — reached by a mutating verb, since `list` and
+`status` never open the store — keeps a survivor it can still parse as
+rollback material beside the valid current, and drops one it cannot parse,
+reporting `recovered: dropped committed backup <name>`. The next supersede or
+`remove` clears it either way. The
 default store is `.eve-plugins` in the working directory; `plugins.dir`
 (user layer only, absolute path) moves it, and a trailing positional
 overrides it for one command.
