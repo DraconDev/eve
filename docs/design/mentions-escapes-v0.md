@@ -104,6 +104,39 @@ refusal reports that literal name rather than a rewritten path, so the
 half-expanded state (expand, fail, report the expanded path) is caught
 too.
 
+### The quoted spelling
+
+A bare token stops at the first space, and project trees are full of
+names that contain one — `docs dir/guide.md`, a screenshot's default
+name, `My Notes.md`. Such a file used to be visible and unreferenceable:
+whatever a picker appended, the tokenizer read `@docs` and the submit
+refused it. So the grammar gained one additive spelling:
+
+```
+@"docs dir/guide.md"     the whole name, literally
+```
+
+Everything to the closing quote is the path, which puts the terminator
+set and the trailing-strip rule outside it — `@"we:ird.txt"` and
+`@"pre.cies.txt."` resolve exactly as written. The quote is the only
+boundary, so `@"a b.txt" and @notes.txt` is two mentions, not one; an
+unterminated `@"half typed` still reads to the end of the line rather
+than dropping the reference silently; and a quoted token never spans
+lines. The bare rule is untouched — `user@"x"` is not a mention, and
+`@docs dir/guide.md` still yields `docs` and `dir/guide.md`, because
+loosening the bare form would swallow prose.
+
+The spelling is chosen by the grammar, not by a list of forbidden
+characters: `session::mention_form` round-trips each candidate through
+`mention_tokens` and returns the first that reads back as the path —
+bare when it survives, quoted when it does not, `None` when no form can
+express the name (a `"` inside it). Every surface that inserts a mention
+asks it, so the terminal completer and the web picker cannot suggest a
+name the submit then refuses
+(`mention_tokens_reads_a_quoted_token_literally`,
+`mention_form_answers_with_a_spelling_the_grammar_round_trips`,
+`mention_inlines_a_quoted_path_with_spaces`).
+
 ## The web composer's picker (DSH-015)
 
 Typing `@` in the browser composer opens a picker with two sources:
@@ -113,7 +146,11 @@ was in it a moment ago, and alphabetical order puts the interesting one
 wherever its name happens to fall. Picking one inserts an explicit
 reference into the text — `@notes.txt` for a file, `@.eve-chat-2` for a
 chat, the session directory's own name — so the line the operator sends
-says what it referred to.
+says what it referred to. The inserted text is the resolver's own
+spelling (`mention_form`), not the display path: a spaced name is
+inserted quoted, so picking `docs dir/guide.md` sends
+`@"docs dir/guide.md"` and resolves. Typing `@"` in the composer reads
+the token to its closing quote for the same reason.
 
 The picker is a promise, not a suggestion. Everything it offers is
 resolved by the same rules the submit applies: candidacy is

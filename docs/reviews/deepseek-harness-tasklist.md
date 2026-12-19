@@ -173,23 +173,33 @@ a partial build is still open work.
   on pick, and refuses a reference it cannot resolve. Check: references
   resolve within the selected project, a picked file reaches the turn, and an
   unknown one is a message rather than a guess.
-  Evidence: `crates/eve-cli/src/web/mentions.rs:103` offers only names
+  Evidence: `crates/eve-cli/src/web/mentions.rs:114` offers only names
   `complete::mention_survives_submit` accepts (in root, not secret-shaped, a
-  regular file, not gitignored), `:160` offers the project's other chats by
-  the resolver's own shape, most recently written first (`:82`) · `crates/eve-cli/src/session.rs:19080`
+  regular file, not gitignored), `:181` offers the project's other chats by
+  the resolver's own shape, most recently written first (`:219`) · every
+  candidate carries the spelling the grammar accepts
+  (`crates/eve-cli/src/session.rs:19433` `mention_form` round-trips each form
+  through `mention_tokens`, so a spaced path is quoted and a name no form can
+  express is dropped rather than offered) · `crates/eve-cli/src/session.rs:19379`
+  the tokenizer gained the quoted spelling `@"docs dir/guide.md"`, so the
+  spaced names a real tree holds are referenceable at all · `:19080`
   `chat_reference` turns a session directory into a `<chat>` pointer rather
   than a transcript, so `@dir` still refuses an ordinary directory · the
-  composer opens the picker on `@`, narrows as you type, and inserts
-  `@notes.txt` / `@.eve-chat-2` (`dist/web/app.js:3106`, `:3207`), and a
-  refused reference shows the host's message alone instead of the generic
-  resend hint (`:3327`) · `crates/eve-cli/src/web.rs:1487` pre-flights the
-  same resolver, so an unknown token is a 422 naming it with no run started ·
+  composer opens the picker on `@`, narrows as you type, reads a quoted token
+  to its closing quote, and inserts the server's spelling
+  (`dist/web/app.js:3118`, `:3192`), and a refused reference shows the
+  host's message alone instead of the generic resend hint (`:3338`) ·
+  `crates/eve-cli/src/web.rs:1487` pre-flights the same resolver, so an
+  unknown token is a 422 naming it with no run started ·
   `crates/eve-cli/tests/web.rs:2111` asserts both sources, query narrowing,
   the current chat not offered to itself, 422 for `@missing.txt` and
-  `@.eve-chat-nope`, the file block in the journaled reply, and the chat
-  pointer · `scripts/web-smoke.cjs:654` drives the picker end to end: `@` →
-  both groups → narrow → pick → send → resolved block, then a refused
-  reference that keeps the prompt.
+  `@.eve-chat-nope`, the file block in the journaled reply, the chat pointer,
+  and the spaced case end to end (offered → its `mention` is the quoted form →
+  that exact text is a 202 with `<file path="docs dir/guide.md">`) ·
+  `scripts/web-smoke.cjs:729` drives the same path in the browser: `@` → both
+  groups → narrow → pick → send → resolved block, a spaced pick that inserts
+  `@"docs dir/guide.md"` and resolves, then a refused reference that keeps the
+  prompt.
   Still terminal-only: images (`@shot.png`) ride the terminal's part path;
   the web composer has no attachment route for them.
 
