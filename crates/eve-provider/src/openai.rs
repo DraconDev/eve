@@ -1771,7 +1771,11 @@ mod redaction_tests {
     #[test]
     fn a_credential_shaped_run_is_redacted() {
         for secret in [
-            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSB0V05TcnJobGxPYjd3Yy9TekFWTzVsUTBCakFiRTNpWGprM3ZQZDlhRlNJClJudC9UU2ZMZDdFZTBPaWFYSkxxVXE4NEtnWURUQlFQRGRjMHU4d2wzS1kKLT4gWDI1NTE5IDBvTy9HQkw5UEwzd1B3dDdpaytsd0NkTmhRSVFvSmlsSytRd0J0QjRIRlEKTVZWWXI1Y25RYUZxYUNCeXo1dkEveWRoaVBtbWxua2c0Mm1uc0d1ME51NAotPiBYMjU1MTkgMFZXYzlDUGpDL0dYWUVkVGxidW9hR1BPRkhxMmpiYkZJWkJRbHVFNTlRVQp2NkRndWpQMmNiMXFWaUJIbW9wQ1FYK05HdmdzWGNpM2hiV0wybzBvN3ZjCi0+IFgyNTUxOSBFcS9HQWVraWF1akF4NXE1enBtZ0NnUmJLRk1rMFdTUDdvOG1kVzlrYmtVCmg4UUNFT21aaHdpZFg5MVJjZUs0YjB5dkFIVzFuNks5cjFoMURRdVhmckkKLT4gWDI1NTE5IGpvMnNwR1FLekI5aVhiZWszVjBneHAzK0pDQ2VXK2pJRXo5RlZWYVZPMkkKNW1yT0lPa0lIVzJneEFuV2h1Nm0rTVJIUU1sVXJjdm15Rmpjc0pTU284YwotPiBrOzpGLWdyZWFzZSBKM1lgU0NjIEwgSGdsUW4/KiByYAovY1JhdmxoaHlJalhZMU9SK1ppV1B1SlBhcm5ua2I0a3lEYW9lVnE0UXAyYUY0c0cyM0tyMmYvY1IzLzlWZG1ECmMyNnJjbGhEOENFeWpzNVZDbEtQYmN2V3ZrSjkzU1k1YVZ6ZWtUU1dqOUVCejVHbkpEaFlXWmo5L2x2ci9RCi0tLSBoT1VvNkJ1ODlzdlpPSVFSN1dqRkdYNjdKZnhZcDRhKzFwY3dxRW9DU0h3Ct1IBJmo7u/UZESE5gRyVkX9H5nQNeLUFflwDzlwK699toax1QxiQpResr216mOdrTplgUTxd2Fm/YOIAhrnpyo5KQ==]",
+            // 16 characters after the prefix: long enough for the redactor
+            // to call it a credential run, short enough that the repository
+            // secret scanner never mistakes the fixture for a real key and
+            // encrypts it.
+            "sk-proj-abcdefghijklmnop",
             "sk_abcdefghijklmnopqrstuvwxyz0123",
             "gsk_abcdefghijklmnopqrstuvwxyz",
             "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ123",
