@@ -2118,7 +2118,9 @@ fn web_mentions_list_both_sources_and_refuse_unknown_references() {
     std::fs::write(root.join("notes.txt"), "hello notes\n").unwrap();
     std::fs::write(root.join("src").join("lib.rs"), "fn main() {}\n").unwrap();
     std::fs::write(root.join("noise.bin"), [0u8, 1, 2, 3]).unwrap();
-    for key in [".eve-chat", ".eve-chat-2"] {
+    // Seeded oldest first, so the picker's "recent" has an order to
+    // get right: `.eve-chat-3` is the newest and must come first.
+    for key in [".eve-chat", ".eve-chat-2", ".eve-chat-3"] {
         let seeded = isolated_cmd(&root, &creds, &state)
             .args([
                 "exec",
@@ -2131,6 +2133,10 @@ fn web_mentions_list_both_sources_and_refuse_unknown_references() {
             .output()
             .unwrap();
         assert!(seeded.status.success(), "{seeded:?}");
+        // A moment apart, so "recent" has something to order: the
+        // picker's clock is milliseconds, and three chats written in
+        // the same millisecond would tie and fall back to the name.
+        std::thread::sleep(Duration::from_millis(30));
     }
     let web = BoardWeb::open(dir, true);
     let base = "/api/v0/mentions?project=alpha&key=.eve-chat&session=chat";
@@ -2156,11 +2162,14 @@ fn web_mentions_list_both_sources_and_refuse_unknown_references() {
     );
     assert_eq!(
         names(&all, "chats"),
-        vec![".eve-chat-2".to_string()],
-        "the chat being written in is not offered as a mention of itself"
+        vec![".eve-chat-3".to_string(), ".eve-chat-2".to_string()],
+        "the current chat is not offered to itself, and the list is most-recent first"
     );
-    // The chat candidate names its size, so picking it is informed.
-    assert!(num(all.get("chats").unwrap().nth(0).unwrap(), "bytes") > 0);
+    // The chat candidate names its size and its age, so picking it is
+    // informed and the list is ordered by "recent" rather than by name.
+    let chat = all.get("chats").unwrap().nth(0).unwrap();
+    assert!(num(&chat, "bytes") > 0);
+    assert!(num(&chat, "modified") > 0);
 
     // One query narrows both sources.
     let narrowed = web.request(&format!("{base}&q=notes"), None, 200);

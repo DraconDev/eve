@@ -63,19 +63,41 @@ pub(super) fn candidates(host: &Host, params: &Params) -> Result<String, Failure
         chats
             .iter()
             .map(|chat| format!(
-                r#"{{"key":{},"bytes":{}}}"#,
+                r#"{{"key":{},"bytes":{},"modified":{}}}"#,
                 json_string(&chat.key),
-                chat.bytes
+                chat.bytes,
+                chat.modified
             ))
             .collect::<Vec<_>>()
             .join(",")
     ))
 }
 
+/// Newest segment write, in milliseconds since the epoch.
+///
+/// The workspace's own `modified` is in whole seconds, which is right
+/// for a list a person reads ("today", "yesterday") and wrong for this
+/// one: three chats written a moment apart tie at second precision, and
+/// a picker whose "recent" collapses to alphabetical is not recent.
+fn modified_millis(chat: &Path) -> u64 {
+    std::fs::read_dir(chat.join("segments"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok()?.modified().ok())
+        .filter_map(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|age| age.as_millis() as u64)
+        .max()
+        .unwrap_or(0)
+}
+
 /// One chat candidate on the wire.
 struct ChatCandidate {
     key: String,
     bytes: u64,
+    /// Seconds since the epoch of the newest segment write: the
+    /// picker's "recent" is measured, not guessed from the name.
+    modified: u64,
 }
 
 fn project_files(root: &Path, query: &str) -> Vec<String> {
@@ -163,9 +185,13 @@ fn project_chats(
         chats.push(ChatCandidate {
             key: chat.key,
             bytes: chat.bytes,
+            modified: modified_millis(&target),
         });
     }
-    chats.sort_by(|a, b| a.key.cmp(&b.key));
+    // Most recently written first: a chat is offered because the
+    // operator was in it recently, so an alphabetical list would put
+    // the interesting one wherever its name happens to fall.
+    chats.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.key.cmp(&b.key)));
     chats.truncate(MAX_CHATS);
     chats
 }
