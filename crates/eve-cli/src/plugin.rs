@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const TEMPLATE_SDK: &str = include_str!("../../../templates/plugin-rust/src/sdk.rs");
 const TEMPLATE_MAIN: &str = include_str!("../../../templates/plugin-rust/src/main.rs");
 const TEMPLATE_CARGO: &str = include_str!("../../../templates/plugin-rust/Cargo.toml");
+const TEMPLATE_LOCK: &str = include_str!("../../../templates/plugin-rust/Cargo.lock");
 const TEMPLATE_TOOLCHAIN: &str = include_str!("../../../templates/plugin-rust/rust-toolchain.toml");
 const TEMPLATE_README: &str = include_str!("../../../templates/plugin-rust/README.md");
 const TEMPLATE_TEST_SH: &str = include_str!("../../../templates/plugin-rust/test.sh");
@@ -126,6 +127,7 @@ pub fn scaffold_lang(dest: &Path, name: &str, lang: PluginLang) -> Result<Vec<Pa
             let cargo = TEMPLATE_CARGO.replace(TEMPLATE_PACKAGE, name);
             vec![
                 ("Cargo.toml", cargo),
+                ("Cargo.lock", TEMPLATE_LOCK.replace(TEMPLATE_PACKAGE, name)),
                 ("rust-toolchain.toml", TEMPLATE_TOOLCHAIN.to_string()),
                 ("README.md", TEMPLATE_README.to_string()),
                 ("test.sh", TEMPLATE_TEST_SH.to_string()),
@@ -1154,7 +1156,10 @@ mod tests {
     fn scaffold_writes_renamed_standalone_crate() {
         let dest = scratch("scaffold");
         let written = scaffold_lang(&dest, "my-tool", PluginLang::Rust).expect("scaffolds");
-        assert_eq!(written.len(), 6);
+        assert_eq!(written.len(), 7);
+        let lock = std::fs::read_to_string(dest.join("Cargo.lock")).expect("lockfile");
+        assert!(lock.contains("name = \"my-tool\""), "{lock}");
+        assert!(!lock.contains(TEMPLATE_PACKAGE));
         let cargo = std::fs::read_to_string(dest.join("Cargo.toml")).expect("manifest");
         assert!(cargo.contains("name = \"my-tool\""), "{cargo}");
         assert!(!cargo.contains(TEMPLATE_PACKAGE));
@@ -1241,8 +1246,9 @@ mod tests {
     }
 
     #[test]
-    fn dev_once_runs_typescript_and_python_scaffolds_green() {
+    fn dev_once_runs_fresh_scaffolds_green() {
         for (tag, lang) in [
+            ("dev-rs", PluginLang::Rust),
             ("dev-ts", PluginLang::TypeScript),
             ("dev-py", PluginLang::Python),
         ] {

@@ -131,6 +131,7 @@ fn every_command_help_line_matches_the_full_usage() {
         (&["chat", "--help"], "eve [chat [session-root]]"),
         (&["usage", "--help"], "eve usage [session-root]"),
         (&["state", "--help"], "eve state [session-root]"),
+        (&["doctor", "--help"], "eve doctor [--session-root <path>]"),
         (
             &["report", "--help"],
             "eve report [session-root] [--out <file>]",
@@ -198,8 +199,7 @@ fn every_command_help_line_matches_the_full_usage() {
     );
 }
 
-/// Every command a shell can resolve appears as an `eve <word>` item
-/// in the full usage list a refusal prints.
+/// Supported shell commands appear in the usage shown after a refusal.
 ///
 /// `usage()` is a hand-written literal, while the registry, `eve help`
 /// and the completion spec are generated from one table. Nothing
@@ -209,7 +209,7 @@ fn every_command_help_line_matches_the_full_usage() {
 /// The literal is what an operator sees when they mistype a flag, so
 /// the missing rows are the surface lying about what ships.
 #[test]
-fn the_full_usage_list_names_every_command_a_shell_can_resolve() {
+fn the_full_usage_list_names_supported_shell_commands() {
     let dir = scratch("usage-complete");
     std::fs::create_dir_all(&dir).unwrap();
     let out = Command::new(eve())
@@ -242,7 +242,9 @@ fn the_full_usage_list_names_every_command_a_shell_can_resolve() {
     // `web` is retired and says so in prose rather than in a usage item;
     // `help` and `version` are the `--help`/`--version` flags, answered
     // before any command word is read.
-    const NOT_A_WORD: &[&str] = &["web", "help", "version"];
+    // The legacy terminal alias is omitted in favor of bare eve.
+    const NOT_A_WORD: &[&str] = &["web", "help", "version", "tui"];
+    assert!(!advertised.iter().any(|word| word == "tui"), "{usage}");
     let mut missing = Vec::new();
     for spec in registry.specs() {
         if !matches!(spec.surface.as_str(), "argv" | "argv+session") {

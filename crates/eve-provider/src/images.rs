@@ -11,7 +11,7 @@
 //! image mentions on plugin sources (post-v0 work, with the other
 //! neutral-request extensions).
 
-use crate::shapes::ApiShape;
+use crate::{builtin_model, shapes::ApiShape};
 
 /// Media types the wire builders accept, and the only ones the CLI
 /// attaches. Every shape takes all four; a fifth would need
@@ -22,6 +22,9 @@ pub const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif",
 /// and family prefixes only: `gpt-4o-mini` rides the `gpt-4o`
 /// family, while bare `gpt-4` — a text-only id — refuses.
 pub fn image_supported(shape: ApiShape, model: &str) -> bool {
+    if let Some(builtin) = builtin_model(model) {
+        return builtin.image_input && matches!(shape, ApiShape::OpenAi | ApiShape::Anthropic);
+    }
     const OPENAI_FAMILIES: &[&str] = &[
         "o1",
         "o3",

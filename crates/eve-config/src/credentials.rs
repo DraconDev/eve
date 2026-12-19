@@ -191,6 +191,10 @@ pub enum AuthSource {
     /// calls with no auth header. The CLI composes this from a
     /// base-URL-only entry; [`resolve`] never returns it.
     Keyless,
+    /// Bearer material read from another harness's local auth file at
+    /// call time. Never copied into Eve's credential store by the
+    /// read-only bridge.
+    External,
 }
 
 /// Offline OAuth grant record: everything a refresh needs, built

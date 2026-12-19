@@ -48,7 +48,13 @@ fn report_on_a_finished_run_writes_transcript_and_spend_to_out() {
     let out = eve(
         &dir,
         &creds,
-        &["exec", root.to_str().unwrap(), "--", "hello report"],
+        &[
+            "exec",
+            "--demo",
+            root.to_str().unwrap(),
+            "--",
+            "hello report",
+        ],
     );
     assert!(out.status.success(), "the scripted turn ran: {out:?}");
 
@@ -95,7 +101,7 @@ fn report_to_a_pipe_without_out_is_refused() {
     let out = eve(
         &dir,
         &creds,
-        &["exec", root.to_str().unwrap(), "--", "hello"],
+        &["exec", "--demo", root.to_str().unwrap(), "--", "hello"],
     );
     assert!(out.status.success(), "the scripted turn ran: {out:?}");
 
@@ -118,7 +124,7 @@ fn report_out_never_overwrites() {
     let out = eve(
         &dir,
         &creds,
-        &["exec", root.to_str().unwrap(), "--", "hello"],
+        &["exec", "--demo", root.to_str().unwrap(), "--", "hello"],
     );
     assert!(out.status.success(), "the scripted turn ran: {out:?}");
 

@@ -450,10 +450,14 @@ pub struct ApprovalRequest<'a> {
     pub args: &'a [u8],
 }
 
-/// Human (or delegated) decider for `Ask`-ruled tools. `Ok(true)`
-/// approves for the session; `Ok(false)` refuses; `Err` fails closed.
+/// Human (or delegated) decider for `Ask`-ruled tools.
 pub trait Approver: std::fmt::Debug {
     fn decide(&mut self, request: &ApprovalRequest<'_>) -> Result<bool, String>;
+
+    /// Whether an affirmative decision grants later calls of the same tool.
+    fn remember_approval(&self) -> bool {
+        true
+    }
 }
 
 /// How one `check` settled. Denials name their cause; grants name
@@ -565,6 +569,7 @@ pub struct ApprovalGate {
     /// default/per-tool rules and session grants; those controls can
     /// never widen it.
     hard_denied: BTreeSet<String>,
+    tool_allowlist: Option<BTreeSet<String>>,
     session_approved: BTreeSet<String>,
     log: Vec<ApprovalRecord>,
     approver: Option<Box<dyn Approver>>,
@@ -577,6 +582,7 @@ impl ApprovalGate {
             catalog,
             policy,
             hard_denied: BTreeSet::new(),
+            tool_allowlist: None,
             session_approved: BTreeSet::new(),
             log: Vec::new(),
             approver: None,
@@ -595,6 +601,10 @@ impl ApprovalGate {
     /// not borrowed).
     pub fn set_approver(&mut self, approver: Box<dyn Approver>) {
         self.approver = Some(approver);
+    }
+
+    pub fn clear_approver(&mut self) {
+        self.approver = None;
     }
 
     /// Resolves one call: unknown tool → schema → policy → (session |
@@ -644,6 +654,21 @@ impl ApprovalGate {
             return Err(ApprovalError::SchemaRejected {
                 tool: tool.to_string(),
                 reason,
+            });
+        }
+        if self.outside_tool_allowlist(tool) {
+            let reason = "tool is outside the selected agent's allowlist";
+            self.record(
+                tool,
+                Some(&plugin),
+                ApprovalDecision::DeniedByPolicy,
+                reason,
+                &scope,
+            );
+            return Err(ApprovalError::Denied {
+                tool: tool.to_string(),
+                decision: ApprovalDecision::DeniedByPolicy,
+                reason: reason.to_string(),
             });
         }
         match self.policy.rule_for(tool) {
@@ -715,12 +740,17 @@ impl ApprovalGate {
         let request = ApprovalRequest { tool, plugin, args };
         match approver.decide(&request) {
             Ok(true) => {
-                self.session_approved.insert(tool.to_string());
+                let detail = if approver.remember_approval() {
+                    self.session_approved.insert(tool.to_string());
+                    "approver allowed"
+                } else {
+                    "approver allowed this call"
+                };
                 self.record(
                     tool,
                     Some(plugin),
                     ApprovalDecision::AllowedByAsk,
-                    "approver allowed",
+                    detail,
                     scope,
                 );
                 Ok(ApprovalGrant {
@@ -794,11 +824,27 @@ impl ApprovalGate {
     /// Hosts peek here to decide whether to prompt before dispatch;
     /// the dispatched `check` still records exactly one audit row.
     pub fn rule_for(&self, tool: &str) -> PolicyRule {
-        if self.hard_denied.contains(tool) {
+        if self.hard_denied.contains(tool) || self.outside_tool_allowlist(tool) {
             PolicyRule::Deny
         } else {
             self.policy.rule_for(tool)
         }
+    }
+
+    /// Installs a host-selected allowlist that can only narrow the effective policy.
+    pub fn set_tool_allowlist(&mut self, tools: Option<BTreeSet<String>>) {
+        self.tool_allowlist = tools;
+    }
+
+    /// The current host-selected allowlist, as supplied by the session.
+    pub fn tool_allowlist(&self) -> Option<&BTreeSet<String>> {
+        self.tool_allowlist.as_ref()
+    }
+
+    fn outside_tool_allowlist(&self, tool: &str) -> bool {
+        self.tool_allowlist
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(tool))
     }
 
     /// Adds exact hard-denied names. Existing names are retained, so
@@ -840,6 +886,10 @@ impl ApprovalGate {
     /// [`ApprovalPolicy::has_tool_rule`].
     pub fn has_tool_rule(&self, tool: &str) -> bool {
         self.policy.has_tool_rule(tool)
+    }
+
+    pub fn clear_session_approvals(&mut self) {
+        self.session_approved.clear();
     }
 
     /// Restores session-approved tools from durable UI state (resume

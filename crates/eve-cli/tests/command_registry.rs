@@ -358,34 +358,17 @@ fn state_resolves_on_both_surfaces_as_its_own_command() {
     );
 }
 
-/// The fullscreen surface is an argv command again, and it is not a
-/// slash command: the argv usage names `eve tui`, the help listing
-/// shows the row marked `surface=argv`, session completion omits
-/// `/tui`, and the resolver names both openers.
+/// Help teaches the browser opener. The terminal surface remains explicit.
 #[test]
-fn help_lists_tui_as_an_argv_command_but_not_a_session_command() {
+fn help_teaches_bare_eve_and_hides_the_legacy_tui_alias() {
     let registry = CommandRegistry::builtins().expect("built-in registry");
     let help = registry.help();
-    assert!(help.contains("chat"), "help lists the prompt loop: {help}");
+    assert!(help.contains("local browser companion"), "{help}");
+    assert!(help.contains("/chat"), "{help}");
+    assert!(!help.contains("/tui"), "{help}");
     assert!(
-        help.contains("web"),
-        "the separate web retirement remains: {help}"
-    );
-    assert!(
-        help.contains("/tui [session-root]"),
-        "help lists the fullscreen surface: {help}"
-    );
-    assert!(
-        registry
-            .spec(CommandId::Tui)
-            .expect("the fullscreen surface has a spec")
-            .usage
-            .contains("eve tui"),
-        "the argv usage names the command by name: {}",
-        registry
-            .spec(CommandId::Tui)
-            .expect("the fullscreen surface has a spec")
-            .usage
+        help.contains("eve tui"),
+        "the explicit terminal opener is documented: {help}"
     );
     assert!(
         registry
@@ -400,7 +383,58 @@ fn help_lists_tui_as_an_argv_command_but_not_a_session_command() {
     assert_eq!(tui.id, CommandId::Tui);
     assert!(!tui.implicit, "a named command is never implicit");
     let bare = registry.resolve_argv(&[]).expect("bare eve resolves");
-    assert_eq!(bare.id, CommandId::Chat, "bare eve runs the prompt loop");
+    assert_eq!(
+        bare.id,
+        CommandId::Chat,
+        "bare eve resolves through the shared opener"
+    );
     assert!(bare.implicit, "and is the one implicit invocation");
     assert!(bare.args.is_empty(), "and takes no arguments");
+}
+
+#[test]
+fn every_registered_spelling_resolves_only_on_its_declared_surfaces() {
+    use eve_cli::command_registry::CommandSurface;
+    let registry = CommandRegistry::builtins().expect("built-in registry");
+    for spec in registry.specs() {
+        for name in std::iter::once(spec.canonical).chain(spec.aliases.iter().copied()) {
+            let argv = [name.to_owned(), "/other".into(), "two words".into()];
+            let on_argv = registry.resolve_argv(&argv);
+            let on_session = registry.resolve_session(&format!("/{name} /other  two"));
+            for (source, surface, invocation) in [
+                (InvocationSource::Argv, CommandSurface::Argv, on_argv),
+                (
+                    InvocationSource::Session,
+                    CommandSurface::Session,
+                    on_session,
+                ),
+            ] {
+                if spec.surface.allows(surface) {
+                    let invocation = invocation.unwrap_or_else(|error| panic!("{name}: {error}"));
+                    assert_eq!(invocation.id, spec.id, "{name} {source:?}");
+                    assert_eq!(invocation.source, source, "{name}");
+                    assert_eq!(
+                        invocation.args.first().map(String::as_str),
+                        Some("/other"),
+                        "{name}"
+                    );
+                    if source == InvocationSource::Argv {
+                        assert_eq!(invocation.args, argv[1..], "{name}");
+                    } else {
+                        assert_eq!(
+                            invocation.raw_tail.as_deref(),
+                            Some("/other  two"),
+                            "{name}"
+                        );
+                    }
+                } else {
+                    assert!(
+                        matches!(invocation, Err(CommandError::Unavailable { id, source: actual, .. })
+                            if id == spec.id && actual == source),
+                        "{name} {source:?}: {invocation:?}"
+                    );
+                }
+            }
+        }
+    }
 }

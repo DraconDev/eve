@@ -31,7 +31,8 @@ over an mpsc channel:
   execution-shaped tool asks first, and nobody answers in a headless
   fleet, so the call is denied and the worker is left **waiting for a
   human** — the state the fleet table exists to show.
-- Bounds: `MAX_SESSIONS = 64` per fleet, per-session `max_turns` from
+- Bounds: `MAX_SESSIONS = 100` per fleet, `MAX_CONCURRENCY = 64` active
+  workers, per-session `max_turns` from
   the spec, one provider script per session.
   **A session that cannot start is reported, but through
   `SessionReport.error` beside `opened: false` — not as an outcome
@@ -151,7 +152,7 @@ fixture tool), watches it while it runs, persists each `SessionReport`
 as a row in `<dir>/fleet-status.tsv`, and prints the same rows plus a
 summary line. `eve fleet status --dir <dir>` re-reads the persisted
 rows without touching a journal — an inspection never materialises a
-fleet. Exit 0 is every session opened clean, 1 is a run with a failure
+fleet. Exit 0 is every session opened clean, 1 is an interruption or failure
 (or a read that failed), 2 is a refusal that wrote nothing. Covered end
 to end with no frontend code
 (`fleet_run_renders_one_row_per_session_and_status_replays_them`
@@ -182,12 +183,21 @@ operator's patience.
 The width is a cap, not a demand: a fleet of four with a pool of eight
 runs four, and a pool wider than the fleet is the fleet's own width.
 A pool of zero is refused — a fleet with no workers is a fleet that
-never runs — and so is a pool wider than `MAX_SESSIONS`.
+never runs — and so is a pool wider than `MAX_CONCURRENCY`.
 
-What is still missing is the other half of the same problem: each
-brief wants **its own worktree**, so a hundred agents do not fight
-over one `.git` and its `index.lock`. That is the next slice, and the
-pool is what makes it affordable to add.
+`--project` gives each brief a worktree and serializes merges into the
+project. The cap governs active workers while the fleet can hold up
+to 100 queued and active sessions in total.
+
+Ctrl+C (`SIGINT`) requests a cooperative stop. Briefs still queued
+receive a cancelled status row and never open a journal. Active loops
+stop at a cancellation checkpoint. If a tool was admitted and still
+in flight, the loop records a durable Unknown settlement. Worktree setup
+and landing operations already underway can run through their existing
+deadlines. An interrupted turn leaves its worktree available for inspection.
+The CLI joins the pool, publishes the final rows and completion marker,
+then exits with status 1. A status follower can read that final snapshot
+and exit normally.
 
 ### The state machine
 
@@ -199,6 +209,7 @@ next. `SessionReport::state()` derives it:
 | `failed` | the session never opened, or the run broke |
 | `waiting-for-human` | a call the policy asked about went unanswered — in a headless fleet, nobody answers, so the worker is left waiting for a person |
 | `queued` | the brief has not had its turn yet — the pool is full. This is not a failure and not a run |
+| `cancelled` | the brief was cancelled before it started |
 | `running` | the run has not finished yet |
 | `done` | the run completed |
 | `verifying` | the run stopped without delivering — out of turns, out of budget, or cancelled. The work is unfinished and unproven, which is not the same as broken |

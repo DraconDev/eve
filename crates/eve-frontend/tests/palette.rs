@@ -6,6 +6,7 @@ use eve_frontend::view::{CommandPalette, InputKey, PaletteCommand};
 fn command(name: &str, summary: &str, category: &str) -> PaletteCommand {
     PaletteCommand {
         name: name.to_string(),
+        aliases: &[],
         argument_hint: String::new(),
         summary: summary.to_string(),
         category: category.to_string(),
@@ -40,8 +41,7 @@ fn typed(palette: &mut CommandPalette, query: &str) -> Vec<String> {
 /// the same `trust/policy` category as the real command, so the
 /// category match cannot be what separates them.
 ///
-/// Only the *first* token is matched, which is the other half: a second
-/// word narrows nothing, so `trust never` filters by `trust` alone.
+/// The tail of an exact command is reserved for arguments.
 #[test]
 fn palette_filter_is_case_insensitive_and_an_exact_name_outranks_a_mention() {
     let mut palette = CommandPalette::new(vec![
@@ -72,7 +72,7 @@ fn palette_filter_is_case_insensitive_and_an_exact_name_outranks_a_mention() {
         "the lowercase spelling filters identically"
     );
 
-    // Only the first token is matched, so a second word narrows nothing.
+    // An exact command keeps its argument tail.
     assert_eq!(
         typed(&mut palette, "trust never"),
         vec!["trust".to_string()],
@@ -191,8 +191,9 @@ fn enter_preserves_or_canonicalizes_by_whats_typed_and_selection_wraps() {
         other => panic!("expected a dispatch, got {other:?}"),
     }
 
-    // An empty palette is the degenerate case and lists help.
-    let mut palette = opened("");
+    // With no rows, the command palette can still open help.
+    let mut palette = CommandPalette::default();
+    palette.open();
     match palette.handle_key(InputKey::Enter) {
         PaletteAction::Dispatch(line) => assert_eq!(line, "/help", "an empty query is help"),
         other => panic!("expected a dispatch, got {other:?}"),
@@ -1210,13 +1211,17 @@ fn every_contract_key_maps_to_a_view_action_and_a_redraw_answer() {
             // typed after the break. A newline that always appended
             // would split a draft the operator did not choose to
             // split — here the break is between the `u` and the `n`,
-            // which is where the caret was left.
+            // which is where the caret was left. And the `X` lands
+            // where the caret is, right after the break (F1): typing
+            // that always appended would put it after the `n`
+            // instead, resurrecting the end-of-draft lie for the
+            // very keystroke the case is about.
             what: "a newline lands at the caret, not the end",
             draft: "run",
             from: 0,
             keys: vec![InputKey::Left, InputKey::ShiftEnter, InputKey::Char('X')],
             scroll: 0,
-            draft_after: "ru\nnX",
+            draft_after: "ru\nXn",
             redraw: true,
         },
         NavigationCase {
@@ -1561,31 +1566,6 @@ fn model_picker_dispatches_a_selected_row_even_with_a_query() {
     }
 }
 
-/// A multi-word typed query whose first token matches a selected row
-/// does NOT silently rewrite the dispatch. The picker only treats
-/// the typed query as the bare model id when the full first token
-/// matches the row's name case-insensitively.
-#[test]
-fn model_picker_dispatches_typed_query_when_first_token_does_not_match() {
-    use eve_frontend::view::{InputKey, PaletteAction, PaletteCommand};
-    let mut palette = eve_frontend::view::CommandPalette::new(vec![
-        PaletteCommand::new("m1", "current", "mock", "mock", "model", "cached", false),
-        PaletteCommand::new("m2", "", "mock", "mock", "model", "cached", false),
-    ]);
-    palette.open_models(palette.commands().to_vec());
-    for c in "m1 extra".chars() {
-        palette.handle_key(InputKey::Char(c));
-    }
-    match palette.handle_key(InputKey::Enter) {
-        PaletteAction::Dispatch(line) => assert_eq!(
-            line, "/model m1 extra",
-            "extra tokens after a matching first word reach the session, \
-             which refuses the trailing token: {line:?}"
-        ),
-        other => panic!("expected a dispatch, got {other:?}"),
-    }
-}
-
 /// The picker dispatch is case-insensitive against the row name, so
 /// the typed `M1` matches the `m1` catalog row under the caret — not
 /// the live-provider bare-id form, which would silently switch
@@ -1680,6 +1660,7 @@ fn an_unmatched_theme_query_does_not_dispatch_a_model_switch() {
     fn theme(name: &str) -> PaletteCommand {
         PaletteCommand {
             name: name.to_string(),
+            aliases: &[],
             argument_hint: String::new(),
             summary: "a theme".to_string(),
             category: "theme".to_string(),
@@ -1833,8 +1814,244 @@ fn every_picker_arm_dispatches_on_its_own_row_kind() {
     palette.open();
     assert_eq!(
         palette.handle_key(InputKey::Enter),
-        PaletteAction::Dispatch("/help".to_string()),
-        "an empty query in the command palette is /help"
+        PaletteAction::Dispatch("/diff".to_string()),
+        "Enter runs the highlighted row even with an empty filter"
     );
     let _ = RowKind::Command;
+}
+
+#[test]
+fn every_picker_filters_each_word_and_restores_its_selection_after_backspace() {
+    use eve_frontend::view::{PaletteAction, RowKind};
+
+    for (surface, kind, expected) in [
+        (
+            "model",
+            RowKind::Model,
+            PaletteAction::Dispatch("/model beta m1".into()),
+        ),
+        (
+            "provider",
+            RowKind::Provider,
+            PaletteAction::SelectProvider("m1".into()),
+        ),
+        (
+            "theme",
+            RowKind::Theme,
+            PaletteAction::Dispatch("/styles m1".into()),
+        ),
+        (
+            "resume",
+            RowKind::Session,
+            PaletteAction::Dispatch("/resume m1".into()),
+        ),
+    ] {
+        let rows = vec![
+            PaletteCommand::new(
+                "m1",
+                "current",
+                "fast inference",
+                "alpha",
+                surface,
+                "cached",
+                false,
+            ),
+            PaletteCommand::new(
+                "m1",
+                "",
+                "steady inference",
+                "beta",
+                surface,
+                "cached",
+                false,
+            ),
+            PaletteCommand::new(
+                "m10",
+                "",
+                "fast inference",
+                "beta",
+                surface,
+                "cached",
+                false,
+            ),
+        ];
+        let mut palette = CommandPalette::new(vec![command("help", "", "")]);
+        palette.open_models(rows);
+        assert_eq!(palette.row_kind(), Some(kind));
+        let type_query = |palette: &mut CommandPalette, text: &str| {
+            for key in text.chars().map(InputKey::Char) {
+                assert_eq!(palette.handle_key(key), PaletteAction::Updated);
+            }
+        };
+        type_query(&mut palette, "M1");
+        assert_eq!(palette.filtered().len(), 2, "{kind:?} exact name");
+        palette.handle_key(InputKey::Up);
+        assert_eq!(palette.selected_index(), 1, "{kind:?} wraps upward");
+        type_query(&mut palette, "  BETA\u{2003}steady");
+        assert_eq!(
+            palette.selected_index(),
+            0,
+            "{kind:?} editing resets the selection"
+        );
+        assert_eq!(palette.filtered().len(), 1, "{kind:?} words span fields");
+        assert_eq!(palette.selected().expect("one match").category, "beta");
+        type_query(&mut palette, " garbage");
+        assert!(
+            palette.filtered().is_empty(),
+            "{kind:?} rejects an unmatched word"
+        );
+        for key in [InputKey::Down, InputKey::Up, InputKey::Enter] {
+            assert_eq!(
+                palette.handle_key(key),
+                PaletteAction::Updated,
+                "{kind:?} {key:?}"
+            );
+            assert!(
+                palette.is_open() && palette.selected().is_none(),
+                "{kind:?}"
+            );
+        }
+        for _ in " garbage".chars() {
+            palette.handle_key(InputKey::Backspace);
+        }
+        assert_eq!(palette.handle_key(InputKey::Enter), expected, "{kind:?}");
+        assert!(!palette.is_open());
+        assert!(palette.query().is_empty());
+        assert_eq!(palette.commands()[0].name, "help");
+    }
+}
+
+#[test]
+fn command_search_matches_all_words_until_a_name_or_alias_owns_the_tail() {
+    use eve_frontend::view::PaletteAction;
+    let mut palette = CommandPalette::new(vec![
+        command("clear", "remove temporary files", "workspace"),
+        command("inspect", "read temporary files", "workspace").with_aliases(&["peek"]),
+        command("edit", "edit project files", "workspace"),
+    ]);
+    for (query, expected) in [
+        ("temporary read", vec!["inspect"]),
+        ("files workspace temporary", vec!["clear", "inspect"]),
+        ("temporary absent", vec![]),
+        ("pe temporary", vec!["inspect", "clear"]),
+        ("isnpect temporary", vec!["inspect"]),
+        ("PEEK text with spaces", vec!["inspect"]),
+    ] {
+        assert_eq!(typed(&mut palette, query), expected, "{query}");
+    }
+    assert_eq!(
+        palette.handle_key(InputKey::Enter),
+        PaletteAction::Dispatch("/inspect text with spaces".into())
+    );
+    palette.open();
+    palette.handle_key(InputKey::Down);
+    assert_eq!(
+        palette.handle_key(InputKey::Enter),
+        PaletteAction::Dispatch("/inspect".into())
+    );
+}
+
+#[test]
+fn model_search_dispatches_the_visible_provider_and_never_saves_a_default() {
+    use eve_frontend::view::PaletteAction;
+    let models = vec![
+        PaletteCommand::new(
+            "MiniMax-M3",
+            "current",
+            "minimax",
+            "minimax",
+            "model",
+            "cached",
+            false,
+        ),
+        PaletteCommand::new(
+            "minimax/minimax-m3.1-flash",
+            "",
+            "kilocode",
+            "kilocode",
+            "model",
+            "cached",
+            false,
+        ),
+    ];
+    let mut palette = CommandPalette::default();
+    for (query, action) in [
+        ("minimax asdfasdf", PaletteAction::Updated),
+        ("minimax3 asdfasdf", PaletteAction::Updated),
+        (
+            "minimax3",
+            PaletteAction::Dispatch("/model minimax MiniMax-M3".into()),
+        ),
+        (
+            "KILO minimax3",
+            PaletteAction::Dispatch("/model kilocode minimax/minimax-m3.1-flash".into()),
+        ),
+        ("save", PaletteAction::Updated),
+        (
+            "minimax kilo",
+            PaletteAction::Dispatch("/model kilocode minimax/minimax-m3.1-flash".into()),
+        ),
+        (
+            "m3.1",
+            PaletteAction::Dispatch("/model kilocode minimax/minimax-m3.1-flash".into()),
+        ),
+    ] {
+        palette.open_models(models.clone());
+        for key in query.chars().map(InputKey::Char) {
+            palette.handle_key(key);
+        }
+        assert_eq!(
+            palette.selected().is_none(),
+            action == PaletteAction::Updated
+        );
+        assert_eq!(palette.handle_key(InputKey::Enter), action, "{query}");
+        assert_eq!(palette.is_open(), action == PaletteAction::Updated);
+    }
+}
+
+#[test]
+fn model_search_prefers_both_base_models_and_recovers_adjacent_letter_typos() {
+    let models = [
+        ("MiniMax-M3-Lightning", "first"),
+        ("MiniMax-M3", "first"),
+        ("MiniMax-M3-preview", "second"),
+        ("MiniMax-M3", "second"),
+    ]
+    .into_iter()
+    .map(|(model, provider)| {
+        PaletteCommand::new(model, "", provider, provider, "model", "cached", false)
+    })
+    .collect::<Vec<_>>();
+    let mut palette = CommandPalette::default();
+    for query in ["minimax3", "minmiax3"] {
+        palette.open_models(models.clone());
+        for key in query.chars().map(InputKey::Char) {
+            palette.handle_key(key);
+        }
+        let rows = palette.filtered();
+        assert_eq!(rows.len(), 4, "{query}");
+        assert_eq!(rows[0].name, "MiniMax-M3", "{query}");
+        assert_eq!(rows[1].name, "MiniMax-M3", "{query}");
+        palette.handle_key(InputKey::Down);
+        assert_eq!(
+            palette.handle_key(InputKey::Enter),
+            eve_frontend::view::PaletteAction::Dispatch("/model second MiniMax-M3".into())
+        );
+    }
+}
+
+#[test]
+fn picker_ranks_literal_hits_ahead_of_shorthand() {
+    let mut palette = CommandPalette::new(vec![
+        command("model", "switch the model", "providers"),
+        command("mdl-diagnostics", "show debug information", "session"),
+        command("inspect", "show mdl details", "session"),
+        command("report", "mentions metal dust levels", "session"),
+    ]);
+    assert_eq!(
+        typed(&mut palette, "mdl"),
+        ["mdl-diagnostics", "inspect", "model"]
+    );
+    assert_eq!(typed(&mut palette, "mdl swi"), ["model"]);
+    assert!(typed(&mut palette, "mdl nonexistent").is_empty());
 }

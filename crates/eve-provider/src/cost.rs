@@ -8,7 +8,7 @@
 //! than a fabricated number. Every record carries
 //! [`PRICING_VERSION`] so a future table bump stays auditable.
 
-use crate::Usage;
+use crate::{builtin_model, Usage};
 
 /// Version of the estimate table below. Journaled with every cost
 /// so readers can tell which prices produced a number.
@@ -84,6 +84,12 @@ const RATES: &[Rate] = &[
 /// is not in the v1 table. Arithmetic runs in `u128` and saturates
 /// at `u64::MAX` — absurd counters must not wrap into a refund.
 pub fn cost_estimate_usd_micro(model: &str, usage: &Usage) -> Option<u64> {
+    // A free built-in is zero before any substring rate can match it:
+    // the estimate table is deliberately fuzzy, and a family row must
+    // never put a price on a model published at zero.
+    if builtin_model(model).is_some_and(|builtin| builtin.free) {
+        return Some(0);
+    }
     let lower = model.to_lowercase();
     let rate = RATES.iter().find(|rate| lower.contains(rate.pattern))?;
     Some(apply_rate(
@@ -298,6 +304,15 @@ mod tests {
         let full = usage(1_000_000, 0);
         assert_eq!(cost_estimate_usd_micro("gpt-4o-mini", &full), Some(150_000));
         assert_eq!(cost_estimate_usd_micro("gpt-4o", &full), Some(2_500_000));
+    }
+
+    #[test]
+    fn free_builtin_models_estimate_zero() {
+        let full = usage(1_000_000, 1_000_000);
+        assert_eq!(
+            cost_estimate_usd_micro("MiniMax-M3.1-Flash", &full),
+            Some(0)
+        );
     }
 
     #[test]

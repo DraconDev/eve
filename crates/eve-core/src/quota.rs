@@ -152,6 +152,9 @@ pub fn classify_name(name: &str, in_assets: bool) -> Result<Category, WriterErro
         Ok(Category::Snapshots)
     } else if name.ends_with(".cache") {
         Ok(Category::Caches)
+    } else if name == "board-v1.jsonl" {
+        // Durable supervisor transitions belong to the session, not sweepable caches.
+        Ok(Category::Inbox)
     } else if name == crate::inbox::INBOX_FILE
         || name == crate::inbox::COMMAND_FILE
         || name == crate::inbox::REPLY_FILE

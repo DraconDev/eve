@@ -1,12 +1,13 @@
 # Declarative UI contributions v0 (`eve-frontend::contrib`)
 
-> **Current surface note:** the human frontend has two surfaces — a
-> **fullscreen terminal surface** opened by a bare `eve` on a terminal or
-> by `eve tui`, and a **line CLI** for `eve chat`, pipes, redirects,
-> scripts and `eve exec` — plus headless consumers for automation. The web
-> workbench stays retired. This v0 contribution contract is the contract
-> the restored fullscreen renderer draws from: a contribution that needs a
-> surface now has one. See [`tui-return-v0.md`](tui-return-v0.md).
+> **Current surface note:** the human frontend has a local browser companion
+> opened by bare `eve`, an explicit **fullscreen terminal surface** opened by
+> `eve tui`, and a **line CLI** for `eve chat`, pipes, redirects, scripts and
+> `eve exec` — plus headless consumers for automation. This v0 contribution
+> contract remains the contract the restored fullscreen renderer draws from,
+> while the browser projects the same declarative rows when granted. See
+> [`tui-return-v0.md`](tui-return-v0.md) and
+> [`web-companion-v0.md`](web-companion-v0.md).
 
 Panels, status items, and prompt widgets contributed by plugins under
 host-owned rendering. A contribution is declarative content plus

@@ -35,31 +35,49 @@ LOCK_HASH="$("$SHA256SUM" "$ROOT/Cargo.lock" | cut -d' ' -f1)"
 # Deterministic tarballs: Cargo.lock mtime unless overridden.
 EPOCH="${SOURCE_DATE_EPOCH:-$("$STAT" -c %Y "$ROOT/Cargo.lock")}"
 
-echo "package.sh: building eve-cli ($PROFILE) for $TARGET"
-cargo build --locked --offline -p eve-cli ${PROFILE:+--profile "$PROFILE"} --manifest-path "$ROOT/Cargo.toml"
+echo "package.sh: building the coding loadout ($PROFILE) for $TARGET"
+cargo build --locked --offline --profile "$PROFILE" \
+  -p eve-cli -p eve-fs -p eve-bash -p eve-git --manifest-path "$ROOT/Cargo.toml"
 BINDIR="debug"; [[ "$PROFILE" == "release" ]] && BINDIR="release"
-BIN="$ROOT/target/$BINDIR/eve"
-[[ -x "$BIN" ]] || BIN="$ROOT/target/$BINDIR/eve-cli"
-[[ -x "$BIN" ]] || { echo "package.sh: no eve binary at target/$BINDIR" >&2; exit 1; }
+bins=(eve eve-fs eve-bash eve-git)
+for bin in "${bins[@]}"; do
+  [[ -x "$ROOT/target/$BINDIR/$bin" ]] || {
+    echo "package.sh: no executable at target/$BINDIR/$bin" >&2
+    exit 1
+  }
+done
 
 echo "package.sh: building eve-plugin-wasm (for the guest component)"
-# Provenance: drop this package's prior build-script outputs first
-# (fingerprints plus stale artifacts, forcing a fresh rebuild),
-# then require exactly one guest artifact. A stale or ambiguous
-# match fails closed instead of shipping the first sorted path.
-# Surgical `rm` on the build dirs only: `cargo clean -p` would
-# also delete this package's already-built test binaries, which
-# breaks `cargo test --workspace` when packaging runs mid-suite.
-rm -rf -- "$ROOT/target/$BINDIR/build"/eve-plugin-wasm-*
-cargo build --locked --offline -p eve-plugin-wasm ${PROFILE:+--profile "$PROFILE"} --manifest-path "$ROOT/Cargo.toml"
-WASM_LIST="$(find "$ROOT/target/$BINDIR/build" -name eve-guest-fixture.wasm | LC_ALL=C sort)"
-# `grep -c` exits 1 when it counts nothing, which under `set -e` would kill
-# the script on the assignment before the diagnostic below could run: a
-# missing guest artifact was indistinguishable from the intended ambiguity
-# refusal. The `|| true` keeps the count; the equality check below refuses.
-WASM_COUNT="$(printf '%s\n' "$WASM_LIST" | grep -c . || true)"
-[[ "$WASM_COUNT" -eq 1 ]] || { echo "package.sh: expected exactly one current eve-guest-fixture.wasm, found $WASM_COUNT" >&2; exit 1; }
-WASM="$WASM_LIST"
+# Cargo reports the selected build script's output directory, including
+# on a fresh cache hit. Other profiles and concurrent builds may leave
+# components in the same target tree.
+WASM="$(
+  cargo build --locked --offline --profile "$PROFILE" -p eve-plugin-wasm \
+    --message-format=json --manifest-path "$ROOT/Cargo.toml" |
+  python3 -c '
+import json
+import pathlib
+import sys
+
+manifest = pathlib.Path(sys.argv[1]).resolve()
+package_ids = set()
+build_outputs = []
+for line in sys.stdin:
+    event = json.loads(line)
+    if event["reason"] == "compiler-artifact":
+        if pathlib.Path(event["manifest_path"]).resolve() == manifest:
+            package_ids.add(event["package_id"])
+    elif event["reason"] == "build-script-executed":
+        build_outputs.append((event["package_id"], pathlib.Path(event["out_dir"])))
+outputs = {path for package_id, path in build_outputs if package_id in package_ids}
+if len(package_ids) != 1 or len(outputs) != 1:
+    sys.exit("package.sh: Cargo did not identify a unique eve-plugin-wasm output directory")
+guest = outputs.pop() / "eve-guest-fixture.wasm"
+if not guest.is_file():
+    sys.exit(f"package.sh: guest component missing at {guest}")
+print(guest)
+' "$ROOT/crates/eve-plugin-wasm/Cargo.toml"
+)"
 
 "$ROOT/dist/notices.sh" "$OUT/THIRD-PARTY-NOTICES"
 
@@ -68,7 +86,9 @@ trap 'rm -rf "$stage"' EXIT
 
 # --- native tarball ---
 mkdir -p "$stage/native/bin"
-cp "$BIN" "$stage/native/bin/eve"
+for bin in "${bins[@]}"; do
+  cp "$ROOT/target/$BINDIR/$bin" "$stage/native/bin/$bin"
+done
 cp "$OUT/THIRD-PARTY-NOTICES" "$stage/native/"
 cp "$ROOT/dist/README.md" "$stage/native/README"
 cat > "$stage/native/manifest.json" <<EOF

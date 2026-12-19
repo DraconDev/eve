@@ -1,12 +1,11 @@
 //! `eve exec` headless runs: exit codes and sandbox levels
-//! against the echo fallback (an isolated credentials file means
-//! no live provider is ever discovered).
+//! with an isolated profile, explicit demo turns, and loopback providers.
 
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The eve binary under test plus an isolated credentials path so
-/// `discover_live` finds nothing and every turn is echo.
+/// provider discovery finds nothing unless a test supplies credentials.
 ///
 /// Each call gets a private root, created O_EXCL and retried on
 /// collision. A clock-only name is not unique enough: two harness
@@ -41,9 +40,32 @@ fn run(dir: &std::path::Path, creds: &std::path::Path, args: &[&str]) -> std::pr
         .arg("exec")
         .args(args)
         .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").expect("Git is on PATH"))
+        .env("HOME", dir)
+        .env("EVE_CONFIG_FILE", dir.join("config"))
+        .env("EVE_PROJECT_CONFIG_FILE", dir.join("project-config"))
         .env("EVE_CREDENTIALS_FILE", creds)
         .output()
         .expect("eve runs")
+}
+
+fn authorize_tools(dir: &std::path::Path, creds: &std::path::Path, root: &std::path::Path) {
+    let output = run(
+        dir,
+        creds,
+        &[
+            "--session-root",
+            root.to_str().unwrap(),
+            "--",
+            "/policy allow",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// The same child, with a project config that denies a tool by name.
@@ -110,13 +132,16 @@ fn exec_roots_are_unique_per_test() {
 /// change which word is the root. The parser tested `index == 0`
 /// instead, so any flag ahead of the root disqualified it and the
 /// root was silently swallowed into the prompt: `--sandbox off myroot
-/// -- hi` created `.eve-chat/` and prompted with "myroot hi", which
-/// is a wrong directory AND a wrong prompt, with no diagnostic.
+/// -- hi` journalled under `.eve-chat/` and prompted with "myroot
+/// hi", which is a wrong directory AND a wrong prompt, with no
+/// diagnostic. F9 may still create `.eve-chat/memory/` for the
+/// project's cross-session facts; that directory is not a session
+/// root, so the pin checks for journal segments, not bare existence.
 #[test]
 fn the_session_root_is_the_first_positional_wherever_the_flags_sit() {
     for args in [
-        vec!["myroot", "--sandbox", "off", "--", "hi"],
-        vec!["--sandbox", "off", "myroot", "--", "hi"],
+        vec!["--demo", "myroot", "--sandbox", "off", "--", "hi"],
+        vec!["--demo", "--sandbox", "off", "myroot", "--", "hi"],
     ] {
         let (dir, creds) = eve();
         let output = run(&dir, &creds, &args);
@@ -130,8 +155,8 @@ fn the_session_root_is_the_first_positional_wherever_the_flags_sit() {
                 .collect::<Vec<_>>()
         );
         assert!(
-            !dir.join(".eve-chat").exists(),
-            "the default root is not used when one was named: {args:?}"
+            !dir.join(".eve-chat/segments").exists(),
+            "the default root has no journal when one was named: {args:?}"
         );
         assert!(
             stdout.contains("hi") && !stdout.contains("myroot hi"),
@@ -151,7 +176,7 @@ fn the_session_root_is_the_first_positional_wherever_the_flags_sit() {
 #[test]
 fn a_prompt_after_the_separator_is_never_the_session_root() {
     let (dir, creds) = eve();
-    let out = run(&dir, &creds, &["--", "fix", "the", "bug"]);
+    let out = run(&dir, &creds, &["--demo", "--", "fix", "the", "bug"]);
     assert!(
         out.status.success(),
         "the turn ran: {} ",
@@ -180,7 +205,11 @@ fn a_prompt_after_the_separator_is_never_the_session_root() {
 fn exec_turn_prints_reply_and_exits_zero() {
     let (dir, creds) = eve();
     let root = dir.join("sess");
-    let out = run(&dir, &creds, &[root.to_str().unwrap(), "--", "hello"]);
+    let out = run(
+        &dir,
+        &creds,
+        &["--demo", root.to_str().unwrap(), "--", "hello"],
+    );
     assert!(
         out.status.success(),
         "exit 0: {}",
@@ -191,6 +220,217 @@ fn exec_turn_prints_reply_and_exits_zero() {
         "reply on stdout: {:?}",
         String::from_utf8_lossy(&out.stdout)
     );
+}
+
+#[test]
+fn exec_final_json_is_one_typed_result_with_a_stable_outcome() {
+    let (dir, creds) = eve();
+    let root = dir.join("final");
+    let out = run(
+        &dir,
+        &creds,
+        &[
+            "--demo",
+            "--format",
+            "final-json",
+            "--session-root",
+            root.to_str().unwrap(),
+            "--",
+            "hello",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let value: eve_provider::JVal =
+        eve_provider::parse_json(&out.stdout).expect("one JSON final result");
+    let eve_provider::JVal::Obj(fields) = value else {
+        panic!("final result is an object");
+    };
+    let field = |name: &str| fields.iter().find(|(key, _)| key == name);
+    assert_eq!(
+        field("schema").and_then(|(_, value)| value.as_str()),
+        Some("eve/final-result-v0")
+    );
+    assert_eq!(
+        field("outcome").and_then(|(_, value)| value.as_str()),
+        Some("completed")
+    );
+    assert!(field("session_id").is_some());
+    assert!(field("event_end").is_some());
+    assert_eq!(
+        field("demo").map(|(_, value)| value),
+        Some(&eve_provider::JVal::Bool(true))
+    );
+    assert!(field("reply")
+        .and_then(|(_, value)| value.as_str())
+        .is_some_and(|reply| reply.contains("echo: hello")));
+}
+
+#[test]
+fn exec_final_json_reports_a_session_root_creation_failure() {
+    let (dir, creds) = eve();
+    let root = dir.join("occupied");
+    std::fs::write(&root, b"file blocks session directory").unwrap();
+    let out = run(
+        &dir,
+        &creds,
+        &[
+            "--format",
+            "final-json",
+            "--session-root",
+            root.to_str().unwrap(),
+            "--",
+            "hello",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let value = eve_provider::parse_json(&out.stdout).expect("one failure result");
+    assert_eq!(value.get("session_id"), Some(&eve_provider::JVal::Null));
+    assert_eq!(value.get("reply"), Some(&eve_provider::JVal::Null));
+    assert_eq!(
+        value.get("outcome").and_then(eve_provider::JVal::as_str),
+        Some("failed")
+    );
+    assert!(value
+        .get("error")
+        .and_then(eve_provider::JVal::as_str)
+        .unwrap()
+        .contains("cannot create session root"));
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_sigint_stops_a_running_shell_and_releases_the_session() {
+    use std::time::{Duration, Instant};
+
+    let (dir, creds) = eve();
+    let root = dir.join("interrupted");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eve"))
+        .current_dir(&dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", &dir)
+        .env("EVE_CONFIG_FILE", dir.join("config"))
+        .env("EVE_PROJECT_CONFIG_FILE", dir.join("project-config"))
+        .env("EVE_CREDENTIALS_FILE", &creds)
+        .args([
+            "exec",
+            "--format",
+            "final-json",
+            "--session-root",
+            root.to_str().unwrap(),
+            "--",
+            r#"!trap '' INT TERM; echo "$$" > shell-pid; while :; do sleep 1; done"#,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let shell_pid = loop {
+        if let Ok(pid) = std::fs::read_to_string(dir.join("shell-pid")) {
+            if let Ok(pid) = pid.trim().parse::<i32>() {
+                break rustix::process::Pid::from_raw(pid).unwrap();
+            }
+        }
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            panic!(
+                "shell did not start: {:?}",
+                child.wait_with_output().unwrap()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&child),
+        rustix::process::Signal::INT,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = rustix::process::kill_process(shell_pid, rustix::process::Signal::KILL);
+            panic!(
+                "shell interruption timed out: {:?}",
+                child.wait_with_output().unwrap()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let value = eve_provider::parse_json(&output.stdout).unwrap();
+    assert_eq!(
+        value.get("outcome").and_then(eve_provider::JVal::as_str),
+        Some("cancelled")
+    );
+    assert_eq!(
+        rustix::process::test_kill_process(shell_pid),
+        Err(rustix::io::Errno::SRCH)
+    );
+    assert!(run(
+        &dir,
+        &creds,
+        &[
+            "--demo",
+            "--session-root",
+            root.to_str().unwrap(),
+            "--",
+            "resumed"
+        ]
+    )
+    .status
+    .success());
+}
+#[test]
+fn a_prompt_without_a_selected_provider_fails_in_text_and_ndjson() {
+    let (dir, creds) = eve();
+    let plain = run(&dir, &creds, &["hello"]);
+    assert_eq!(plain.status.code(), Some(1));
+    assert!(plain.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("no model selected"));
+
+    let json = run(&dir, &creds, &["--format", "json", "hello"]);
+    assert_eq!(json.status.code(), Some(1));
+    let receipt = String::from_utf8(json.stdout).expect("NDJSON is UTF-8");
+    let failed_payload = [
+        eve_loop::SESSION_PHASE_SCHEMA.as_bytes(),
+        b"\n",
+        &eve_loop::SessionPhase::Failed.encode_payload(),
+    ]
+    .concat();
+    assert!(
+        receipt.contains(&eve_core::copy_seam::encode_base64(&failed_payload)),
+        "{receipt}"
+    );
+    assert!(!receipt.contains("\"kind\":\"message\""), "{receipt}");
+    assert!(String::from_utf8_lossy(&json.stderr).contains("no model selected"));
+}
+
+#[test]
+fn explicit_demo_labels_the_prompt_and_receipt_under_the_named_root() {
+    let (dir, creds) = eve();
+    let plain = run(
+        &dir,
+        &creds,
+        &["--demo", "--session-root", "named root", "two", "words"],
+    );
+    assert_eq!(plain.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&plain.stdout).trim(),
+        "demo: echo: two words (no model called)"
+    );
+    assert!(dir.join("named root/segments").is_dir());
+    assert!(!dir.join("two").exists());
+    let json = run(
+        &dir,
+        &creds,
+        &["--demo", "--format", "json", "--", "--literal"],
+    );
+    assert_eq!(json.status.code(), Some(0));
+    let label = eve_core::copy_seam::encode_base64(b"demo: echo: --literal (no model called)");
+    assert!(String::from_utf8_lossy(&json.stdout).contains(&label));
 }
 
 #[test]
@@ -277,7 +517,14 @@ fn a_bad_sandbox_name_or_unknown_flag_is_usage_not_a_guess() {
         let out = run(
             &dir,
             &creds,
-            &[root.to_str().unwrap(), "--sandbox", level, "--", "hi"],
+            &[
+                "--demo",
+                root.to_str().unwrap(),
+                "--sandbox",
+                level,
+                "--",
+                "hi",
+            ],
         );
         assert_eq!(
             out.status.code(),
@@ -314,7 +561,11 @@ fn a_bad_sandbox_name_or_unknown_flag_is_usage_not_a_guess() {
 fn an_exec_turn_is_visible_to_usage_and_resume() {
     let (dir, creds) = eve();
     let root = dir.join("sess");
-    let out = run(&dir, &creds, &[root.to_str().unwrap(), "--", "hello"]);
+    let out = run(
+        &dir,
+        &creds,
+        &["--demo", root.to_str().unwrap(), "--", "hello"],
+    );
     assert!(out.status.success(), "the exec turn ran");
 
     // `eve usage` takes the session root, which is what exec wrote, and
@@ -439,6 +690,7 @@ fn exec_workspace_cannot_relax_the_exact_shell_denial() {
 fn exec_workspace_runs_the_shell_when_nothing_denies_it() {
     let (dir, creds) = eve();
     let root = dir.join("sess");
+    authorize_tools(&dir, &creds, &root);
     let out = run(
         &dir,
         &creds,
@@ -467,7 +719,7 @@ fn exec_workspace_runs_the_shell_when_nothing_denies_it() {
 /// This is the boundary the built-in deny used to mask: while
 /// `tool/shell` was refused outright, no shell ever reached the
 /// executor, so the namespace's containment was never exercised by a
-/// test. Now that the shell runs by default, the claim is testable —
+/// test. The fixture explicitly enables tools before testing
 /// a symlink out of the project, a parent-directory escape, and a
 /// hardlink alias all stay inside.
 #[cfg(unix)]
@@ -476,6 +728,7 @@ fn exec_workspace_contains_a_running_shell() {
     use std::os::unix::fs::symlink;
     let (dir, creds) = eve();
     let root = dir.join("sess");
+    authorize_tools(&dir, &creds, &root);
     let outside = dir.join("outside.txt");
     let link = dir.join("escape-link");
     symlink(&outside, &link).expect("escape symlink creates");
@@ -660,6 +913,7 @@ fn exec_default_sandbox_blocks_invoked_shell_by_exact_name() {
 fn exec_default_sandbox_runs_the_shell_when_nothing_denies_it() {
     let (dir, creds) = eve();
     let root = dir.join("sess");
+    authorize_tools(&dir, &creds, &root);
     let out = run(&dir, &creds, &[root.to_str().unwrap(), "--", "!echo hi"]);
     assert_eq!(
         out.status.code(),
@@ -671,4 +925,756 @@ fn exec_default_sandbox_runs_the_shell_when_nothing_denies_it() {
         String::from_utf8_lossy(&out.stdout).contains("hi"),
         "the shell command ran"
     );
+}
+
+/// Bad `--max-budget-usd` and `--format` values are usage errors,
+/// not silent defaults: a misspelled cap must never run uncapped,
+/// and a misspelled format must never print the wrong shape.
+#[test]
+fn exec_help_distinguishes_strict_and_estimated_spend() {
+    let (dir, creds) = eve();
+    let output = run(&dir, &creds, &["--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8(output.stdout).expect("UTF-8 help");
+    assert!(help.contains("Strict ceiling. Provider requests currently refuse."));
+    assert!(
+        help.contains("Estimated threshold checked between requests. One request can exceed it.")
+    );
+    assert!(!dir.join(".eve-chat").exists());
+}
+
+#[test]
+fn exec_budget_and_format_flags_refuse_garbage() {
+    for args in [
+        vec!["--max-budget-usd", "abc", "--", "hi"],
+        vec!["--max-budget-usd", ".", "--", "hi"],
+        vec!["--max-budget-usd", "1.", "--", "hi"],
+        vec!["--stop-after-budget-usd", "1e2", "--", "hi"],
+        vec![
+            "--max-budget-usd",
+            "1",
+            "--stop-after-budget-usd",
+            "2",
+            "--",
+            "hi",
+        ],
+        vec!["--max-budget-usd", "-1", "--", "hi"],
+        vec!["--max-budget-usd", "0.0000001", "--", "hi"],
+        vec!["--max-budget-usd"],
+        vec!["--format", "yaml", "--", "hi"],
+        vec!["--max-budget-usd", "--", "hi"],
+    ] {
+        let (dir, creds) = eve();
+        let out = run(&dir, &creds, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "a bad flag is a usage error for {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn capped_exec_checks_the_physical_virtual_route_before_sending() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let root = eve_test_support::scratch::scratch("eve-capped-virtual");
+    let dir = root.as_path();
+    let priced = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let unpriced = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    priced.set_nonblocking(true).unwrap();
+    unpriced.set_nonblocking(true).unwrap();
+    let priced_url = format!("http://{}/v1", priced.local_addr().unwrap());
+    let unpriced_url = format!("http://{}/v1", unpriced.local_addr().unwrap());
+    let config = dir.join("config");
+    std::fs::write(
+        &config,
+        "virtual.capped.routes = bprice/gpt-4o-mini, bunpriced/no-price-fixture\n\
+         virtual.capped.policy = round-robin\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::write(
+        dir.join("catalog-bprice.json"),
+        r#"{"ids":["gpt-4o-mini"]}"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("catalog-bunpriced.json"),
+        r#"{"ids":["no-price-fixture"]}"#,
+    )
+    .unwrap();
+
+    let command = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_eve"))
+            .args(args)
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("EVE_CONFIG_FILE", &config)
+            .env("EVE_CREDENTIALS_FILE", dir.join("credentials.env"))
+            .env("EVE_PROVIDER_BPRICE_API_KEY", "fixture")
+            .env("EVE_PROVIDER_BPRICE_BASE_URL", &priced_url)
+            .env("EVE_PROVIDER_BUNPRICED_API_KEY", "fixture")
+            .env("EVE_PROVIDER_BUNPRICED_BASE_URL", &unpriced_url)
+            .output()
+            .unwrap()
+    };
+    let session = ".eve-chat";
+    std::fs::create_dir(dir.join(session)).unwrap();
+    let default = |provider, model| {
+        let output = command(&["default", provider, model]);
+        assert!(output.status.success(), "{output:?}");
+    };
+    default("bprice", "gpt-4o-mini");
+    let select_virtual = || {
+        let queued = command(&[
+            "cmd",
+            "--dir",
+            session,
+            "--session",
+            "chat",
+            "/model",
+            "virtual",
+            "capped",
+        ]);
+        assert!(queued.status.success(), "{:?}", queued);
+    };
+
+    select_virtual();
+    let output = command(&[
+        "exec",
+        session,
+        "--max-budget-usd",
+        "1",
+        "--",
+        "strict probe",
+    ]);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("bprice/gpt-4o-mini has no verified per-request cost ceiling"),
+        "{err}"
+    );
+    assert_eq!(
+        priced.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    select_virtual();
+    let server = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut stream = loop {
+            match priced.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("priced fixture did not receive its request: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut content_length = None;
+        loop {
+            let mut line = String::new();
+            assert_ne!(
+                reader.read_line(&mut line).unwrap(),
+                0,
+                "incomplete headers"
+            );
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((header, value)) = line.split_once(':') {
+                if header.eq_ignore_ascii_case("Content-Length") {
+                    content_length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+        }
+        let mut request = vec![0; content_length.unwrap()];
+        reader.read_exact(&mut request).unwrap();
+        assert!(String::from_utf8_lossy(&request).contains("\"model\":\"gpt-4o-mini\""));
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"priced route\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":0,\"total_tokens\":100}}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        ).unwrap();
+    });
+    let output = command(&[
+        "exec",
+        session,
+        "--stop-after-budget-usd",
+        "1",
+        "--",
+        "estimated probe",
+    ]);
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "priced route"
+    );
+    server.join().unwrap();
+    let usage = command(&["usage", session]);
+    assert!(usage.status.success(), "{:?}", usage);
+    assert!(String::from_utf8_lossy(&usage.stdout).contains("gpt-4o-mini (via capped)"));
+    std::fs::write(
+        &config,
+        "virtual.capped.routes = bunpriced/no-price-fixture, bprice/gpt-4o-mini\n",
+    )
+    .unwrap();
+    default("bunpriced", "no-price-fixture");
+    select_virtual();
+    let output = command(&[
+        "exec",
+        session,
+        "--stop-after-budget-usd",
+        "1",
+        "--",
+        "unpriced probe",
+    ]);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("bunpriced/no-price-fixture has no price estimate"),
+        "{err}"
+    );
+    assert_eq!(
+        unpriced.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn exec_budget_limits_refuse_unbounded_or_unpriced_routes_before_connecting() {
+    for (flag, model, cap, reason) in [
+        (
+            "--max-budget-usd",
+            "gpt-4o-mini",
+            "1",
+            "no verified per-request cost ceiling",
+        ),
+        (
+            "--stop-after-budget-usd",
+            "fixture-unpriced",
+            "1",
+            "no price estimate",
+        ),
+        (
+            "--stop-after-budget-usd",
+            "gpt-4o-mini",
+            "0",
+            "spend threshold",
+        ),
+    ] {
+        let scratch = eve_test_support::scratch::scratch("eve-exec-budget-admission");
+        let dir = scratch.as_path();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::fs::write(
+            dir.join("catalog-budget_fixture.json"),
+            format!(r#"{{"ids":["{model}"]}}"#),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_eve"))
+            .args([
+                "exec",
+                "session",
+                flag,
+                cap,
+                "--format",
+                "json",
+                "--",
+                "synthetic",
+            ])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("EVE_CREDENTIALS_FILE", dir.join("credentials.env"))
+            .env("EVE_PROVIDER_BUDGET_FIXTURE_API_KEY", "fixture-key")
+            .env(
+                "EVE_PROVIDER_BUDGET_FIXTURE_BASE_URL",
+                format!("http://{}/v1", listener.local_addr().unwrap()),
+            )
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let events = String::from_utf8(output.stdout).unwrap();
+        let payloads: Vec<_> = events
+            .lines()
+            .filter_map(|line| {
+                let frame = eve_provider::parse_json(line.as_bytes()).ok()?;
+                frame.get("payload")?.as_str().map(str::to_owned)
+            })
+            .collect();
+        for phase in [
+            eve_loop::SessionPhase::Running,
+            eve_loop::SessionPhase::Failed,
+        ] {
+            let mut bytes = format!("{}\n", eve_loop::SESSION_PHASE_SCHEMA).into_bytes();
+            bytes.extend(phase.encode_payload());
+            assert!(payloads.contains(&eve_core::b64_encode(&bytes)), "{events}");
+        }
+    }
+}
+
+/// `--format json` prints the run's own events through the event
+/// grammar: one JSON object per line, each naming its schema —
+/// the same facts `eve events` would show, not a second truth.
+/// The echo fallback bills nothing, so the receipt here is notes
+/// and markers, never usage.
+#[test]
+fn a_failed_shell_command_retains_output_and_exits_one_in_both_formats() {
+    use eve_core::SessionId;
+    use eve_frontend::headless::HeadlessRunner;
+    use eve_loop::SessionPhase;
+
+    let (dir, creds) = eve();
+    for format in ["text", "json"] {
+        let root = dir.join(format);
+        authorize_tools(&dir, &creds, &root);
+        let output = run(
+            &dir,
+            &creds,
+            &[
+                "--session-root",
+                root.to_str().unwrap(),
+                "--format",
+                format,
+                "--",
+                r"!echo failed-check; printf '\033[0m\n' >&2; exit 7",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("failed-check\n[stderr]"), "{stderr:?}");
+        assert!(
+            stderr.contains("[exit 7]") && !stderr.contains('\x1b'),
+            "{stderr:?}"
+        );
+        if format == "text" {
+            assert!(output.stdout.is_empty(), "{output:?}");
+        } else {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("\"kind\":\"call-settled\""), "{stdout}");
+        }
+        let journal = HeadlessRunner::open(
+            &root.join("segments"),
+            SessionId::new("chat").unwrap(),
+            "shell-check-fixture",
+        )
+        .unwrap()
+        .replay(None)
+        .unwrap();
+        let mut events = journal.events.iter();
+        let report = events
+            .find(|event| event.kind == "message" && event.payload.ends_with(b"[exit 7]"))
+            .unwrap();
+        assert!(report.call.is_some());
+        let settle = events
+            .find(|event| event.kind == "call-settled" && event.call == report.call)
+            .unwrap();
+        assert_eq!(settle.payload[1], 1, "the terminal outcome is Failed");
+        assert!(settle.payload.ends_with(b"exit 7"));
+        assert_eq!(
+            events
+                .filter_map(|event| SessionPhase::parse_payload(&event.payload))
+                .last(),
+            Some(SessionPhase::Failed)
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn exec_format_json_prints_the_runs_own_events() {
+    let (dir, creds) = eve();
+    let root = dir.join("sess");
+    let out = run(
+        &dir,
+        &creds,
+        &[
+            "--demo",
+            root.to_str().unwrap(),
+            "--format",
+            "json",
+            "--",
+            "xylophone",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the json run exits 0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(!lines.is_empty(), "the run journalled something: {stdout}");
+    for line in &lines {
+        assert!(
+            line.starts_with('{') && line.ends_with('}'),
+            "every line is one JSON object: {line}"
+        );
+        assert!(
+            line.contains("\"schema\":\"eve/session-events-v0\""),
+            "every line names its schema: {line}"
+        );
+    }
+    assert!(
+        stdout.contains("\"kind\":\"message\""),
+        "the receipt carries the turn: {stdout}"
+    );
+    fn max_sequence(stdout: &str) -> u64 {
+        stdout
+            .lines()
+            .filter_map(|line| {
+                line.split_once("\"sequence\":")?
+                    .1
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+    let first_high = max_sequence(&stdout);
+    assert!(first_high > 0, "the receipt carries sequences: {stdout}");
+    // A second run on the same root receipts only its own events:
+    // the resume point is the journal's high-water before the run,
+    // so every sequence in the second receipt is past the first
+    // receipt's high-water. (Payloads are base64 in this grammar,
+    // so scoping asserts on sequences, not substrings.)
+    let out = run(
+        &dir,
+        &creds,
+        &[
+            "--demo",
+            root.to_str().unwrap(),
+            "--format",
+            "json",
+            "--",
+            "again",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let second: Vec<&str> = stdout.lines().collect();
+    assert!(!second.is_empty(), "the second run receipts itself");
+    for line in &second {
+        let sequence = line
+            .split_once("\"sequence\":")
+            .and_then(|(_, rest)| {
+                rest.split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .expect("every receipt line carries a sequence");
+        assert!(
+            sequence > first_high,
+            "no first-run event leaks into the second receipt: {line}"
+        );
+    }
+}
+
+/// A zero cap does not brick a free turn: nothing billed is
+/// nothing past the cap, so the echo run — which bills nothing
+/// at all — still exits 0.
+#[test]
+fn exec_zero_cap_runs_a_free_turn() {
+    let (dir, creds) = eve();
+    let root = dir.join("sess");
+    let out = run(
+        &dir,
+        &creds,
+        &[
+            "--demo",
+            root.to_str().unwrap(),
+            "--max-budget-usd",
+            "0",
+            "--",
+            "hi",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "a free turn passes a zero cap: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn exec_explicit_provider_and_model_resolves_multi_provider_routing() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let (dir, _no_creds) = eve();
+    let creds = dir.join("credentials.env");
+
+    let openai_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind openai mock");
+    let gemini_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind gemini mock");
+    openai_listener.set_nonblocking(true).expect("nonblocking");
+    gemini_listener.set_nonblocking(true).expect("nonblocking");
+    let openai_addr = openai_listener.local_addr().expect("openai addr");
+    let gemini_addr = gemini_listener.local_addr().expect("gemini addr");
+
+    let openai_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let gemini_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let openai_log = Arc::clone(&openai_reqs);
+    let gemini_log = Arc::clone(&gemini_reqs);
+
+    let read_req = |stream: &mut std::net::TcpStream| -> String {
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut head = String::new();
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = rest.trim().parse().unwrap_or(0);
+            }
+            head.push_str(&line);
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        let mut body = vec![0u8; len];
+        if len > 0 {
+            let _ = reader.read_exact(&mut body);
+        }
+        format!("{head}{}", String::from_utf8_lossy(&body))
+    };
+
+    let oa_handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            match openai_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let req = read_req(&mut stream);
+                    let first = req.lines().next().unwrap_or_default().to_string();
+                    if first.starts_with("GET /v1/models") {
+                        let body = r#"{"object":"list","data":[{"id":"gpt-4o","object":"model"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if first.starts_with("POST /v1/chat/completions") {
+                        openai_log.lock().expect("lock").push(req);
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"OpenAI routed OK\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":3,\"total_tokens\":7}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let gm_handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            match gemini_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let req = read_req(&mut stream);
+                    let first = req.lines().next().unwrap_or_default().to_string();
+                    if first.starts_with("GET /v1beta/models") {
+                        let body = r#"{"models":[{"name":"models/gemini-2.5-flash"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if first.contains(":streamGenerateContent") {
+                        gemini_log.lock().expect("lock").push(req);
+                        let sse = concat!(
+                            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini routed OK\"}],\"role\":\"model\"}}]}\n\n",
+                            "data: {\"candidates\":[{\"content\":{\"parts\":[],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":3,\"totalTokenCount\":7}}\n\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    std::fs::write(
+        &creds,
+        format!(
+            "EVE_PROVIDER_OPENAI_API_KEY=sk-exec-openai\n\
+             EVE_PROVIDER_OPENAI_BASE_URL=http://{openai_addr}/v1\n\
+             EVE_PROVIDER_GEMINI_API_KEY=AIza-exec-gemini\n\
+             EVE_PROVIDER_GEMINI_BASE_URL=http://{gemini_addr}\n"
+        ),
+    )
+    .expect("write multi creds");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o600)).expect("0600");
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_800_000_000);
+    std::fs::write(
+        dir.join("catalog-openai.json"),
+        format!(r#"{{"ids":["gpt-4o"],"fetched_at":{now},"source":"loopback"}}"#),
+    )
+    .expect("openai catalog");
+    std::fs::write(
+        dir.join("catalog-gemini.json"),
+        format!(r#"{{"ids":["gemini-2.5-flash"],"fetched_at":{now},"source":"loopback"}}"#),
+    )
+    .expect("gemini catalog");
+
+    let gm_root = dir.join("sess-gemini");
+    let gm_out = run(
+        &dir,
+        &creds,
+        &[
+            "--session-root",
+            gm_root.to_str().unwrap(),
+            "--provider",
+            "gemini",
+            "--model",
+            "gemini-2.5-flash",
+            "--",
+            "ping gemini",
+        ],
+    );
+    assert_eq!(
+        gm_out.status.code(),
+        Some(0),
+        "gemini explicit routing exited cleanly: stderr={}",
+        String::from_utf8_lossy(&gm_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&gm_out.stdout).contains("Gemini routed OK"),
+        "stdout={}",
+        String::from_utf8_lossy(&gm_out.stdout)
+    );
+    let gm_captured = gemini_reqs.lock().expect("lock");
+    assert_eq!(gm_captured.len(), 1);
+    assert!(
+        gm_captured[0]
+            .starts_with("POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse "),
+        "got {}",
+        gm_captured[0]
+    );
+    drop(gm_captured);
+
+    let oa_root = dir.join("sess-openai");
+    let oa_out = run(
+        &dir,
+        &creds,
+        &[
+            "--session-root",
+            oa_root.to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o",
+            "--",
+            "ping openai",
+        ],
+    );
+    assert_eq!(
+        oa_out.status.code(),
+        Some(0),
+        "openai explicit routing exited cleanly: stderr={}",
+        String::from_utf8_lossy(&oa_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&oa_out.stdout).contains("OpenAI routed OK"),
+        "stdout={}",
+        String::from_utf8_lossy(&oa_out.stdout)
+    );
+    let oa_captured = openai_reqs.lock().expect("lock");
+    assert_eq!(oa_captured.len(), 1);
+    assert!(
+        oa_captured[0].contains("\"model\":\"gpt-4o\""),
+        "got {}",
+        oa_captured[0]
+    );
+    drop(oa_captured);
+
+    let _ = oa_handle.join();
+    let _ = gm_handle.join();
+}
+
+#[test]
+fn exec_explicit_provider_or_model_rejects_demo_and_dash_values() {
+    let (dir, creds) = eve();
+    for bad_args in [
+        vec!["--demo", "--provider", "openai", "--", "hi"],
+        vec!["--demo", "--model", "gpt-4o", "--", "hi"],
+        vec!["--provider", "--model", "--", "hi"],
+    ] {
+        let out = run(&dir, &creds, &bad_args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}, got {:?}, stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

@@ -12,20 +12,17 @@ use crate::layout::{
     wrap_row_text, wrap_row_text_ranges, wrap_row_text_with_caret, wrapped_rows, Regions,
 };
 use crate::styles::Roles;
-use eve_frontend::view::{ChatLine, CommandPalette, DiffLine, Role, SessionView};
+use eve_frontend::view::{
+    ChatLine, CommandPalette, DiffLine, DiffView, Role, SessionView, SettingsPage,
+};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 use ratatui::Frame;
-
-/// The theme's teal accent (`#2dd4bf`, the default role table's accent),
-/// used for the composer's border so the input reads as the session's
-/// one accented, modern frame against the dark transcript.
-const ACCENT: Color = Color::Rgb(0x2d, 0xd4, 0xbf);
 
 /// Draws one frame from the regions for this view state.
 ///
@@ -37,8 +34,8 @@ pub(crate) fn draw(
     view: &SessionView,
     areas: Regions,
     roles: &Roles,
-) -> Vec<PromptZone> {
-    let zones = draw_transcript(frame, view, areas.transcript, roles);
+) -> (Vec<PromptZone>, Vec<ImagePlacement>) {
+    let (zones, mut placements) = draw_transcript(frame, view, areas.transcript, roles);
     draw_tools(frame, view, areas.tools, roles);
     draw_permission(frame, view, areas.permission, roles);
     draw_banner(frame, view, areas.banner, roles);
@@ -57,16 +54,41 @@ pub(crate) fn draw(
     // are open the diff is the one that answers "what would change".
     draw_help(frame, view, areas.transcript);
     draw_diff(frame, view, areas.transcript);
-    draw_palette(frame, view, areas.transcript, roles);
+    if let Some(palette) = draw_palette(frame, view, areas.transcript, roles) {
+        // Terminal graphics are painted after the cell buffer.
+        placements.retain(|image| {
+            !palette.intersects(Rect::new(image.col, image.row, image.cols, image.rows))
+        });
+    }
     // The search bar rides the transcript's bottom row: a query, a
     // counter, and the current excerpt, over the conversation it
     // searches. Last, so it is readable over whatever is beneath.
     draw_search(frame, view, areas.transcript);
-    zones
+    (zones, placements)
 }
 
 /// One transcript entry's prompt zone: the frame-absolute rows its
 /// visible text covers, so the fullscreen driver can wrap the entry in
+/// One inline picture sited on the frame: what the driver
+/// transmits and places. The renderer only computes the rows —
+/// writing escapes is the driver's job, like the prompt zones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImagePlacement {
+    /// Placement id: the view image's id, stable for the session.
+    pub id: u32,
+    /// First frame-absolute column the picture covers.
+    pub col: u16,
+    /// First frame-absolute row the picture covers (below its text
+    /// row, over the block's spacer rows).
+    pub row: u16,
+    /// Cell columns the picture spans.
+    pub cols: u16,
+    /// Cell rows the picture covers.
+    pub rows: u16,
+    /// The stored asset the driver reads to transmit.
+    pub stored: std::path::PathBuf,
+}
+
 /// the terminal's prompt zones (OSC 133). The renderer only computes
 /// the rows — writing escapes is the driver's job, beside the line
 /// surface's byte contract, which no escape may reach.
@@ -111,7 +133,7 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
     if body == 0 {
         return;
     }
-    if view.completion_is_no_match() {
+    if let Some(label) = view.completion_no_match_label() {
         // The one answer with no candidates in it: the surface heard
         // the operator and had nothing to offer. Saying so is the
         // difference between a list that is empty and a surface that
@@ -119,7 +141,7 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
         frame.render_widget(Clear, area);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                " no matching commands ",
+                format!(" no matching {label} "),
                 roles
                     .system
                     .resolve(Style::default())
@@ -225,11 +247,14 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
     // thirty-six with eight rows on screen does not otherwise say how
     // much of it is left, and the pick's position is the one number
     // the operator cannot see.
-    let title = format!(
-        " completions · {}/{} — ↑/↓ pick · Enter or Tab accept ",
-        selected + 1,
-        candidates.len()
-    );
+    let position = format!("{}/{}", selected + 1, candidates.len());
+    let title = format!(" completions · {position} — ↑/↓ pick · Enter or Tab accept ");
+    let title =
+        if crate::layout::display_width(&title) <= usize::from(box_area.width.saturating_sub(2)) {
+            title
+        } else {
+            format!(" completions {position} · ↑↓ · Enter/Tab ")
+        };
     frame.render_widget(
         Paragraph::new(rows).block(Block::default().borders(Borders::ALL).title(title)),
         box_area,
@@ -266,10 +291,8 @@ fn draw_diff(frame: &mut Frame, view: &SessionView, area: Rect) {
     }
     let diff = view.diff();
     let rows = diff.rows();
-    let scroll = usize::from(diff.scroll());
-    // The two border rows belong to the frame, not the body, so the body
-    // knows its own height and the window is a page rather than a guess.
-    let body_height = usize::from(crate::layout::overlay_body_height(area.height));
+    let body_height = usize::from(DiffView::page_height(area.height));
+    let scroll = usize::from(diff.scroll()).min(rows.len().saturating_sub(body_height));
 
     let mut block: Vec<Line<'static>> = vec![Line::from(vec![
         Span::styled(
@@ -296,17 +319,11 @@ fn draw_diff(frame: &mut Frame, view: &SessionView, area: Rect) {
             Span::styled(text.to_string(), style),
         ]));
     }
-    // A short diff leaves the body short, and a box with a hole in it
-    // reads as a truncated diff rather than a complete one.
-    while block.len() < body_height {
-        block.push(Line::default());
-    }
-
     // Same frame the palette and the composer use, so the surface has one
     // idea of what a panel looks like.
     frame.render_widget(Clear, area);
     let titled = Block::default().borders(Borders::ALL).title(Span::styled(
-        " diff ",
+        format!(" {} ", diff.title()),
         Style::default()
             .fg(Color::Black)
             .bg(Color::Cyan)
@@ -336,9 +353,6 @@ fn position_label(scroll: usize, height: usize, total: usize) -> String {
         return "no changes".to_string();
     }
     let last = scroll.saturating_add(height).min(total);
-    if height == 0 {
-        return format!("{}-{}/{}", scroll + 1, last, total);
-    }
     format!("{}-{}/{}", scroll + 1, last, total)
 }
 
@@ -584,61 +598,69 @@ const MIN_HELP_WIDTH: u16 = 40;
 ///
 /// Short terminals clip the *list*, never the box: an operator gets a
 /// framed palette with fewer matches in it, not an unframed fragment.
-/// The box's title for whichever surface is actually open.
-///
-/// The theme and resume pickers reuse the model modal, so a title read
-/// off `is_model_picker()` alone called them "models" and the operators
-/// got a list of bare names under the wrong heading. The surface is read
-/// from the rows, the same way `is_provider_picker` does, and the model
-/// title stays the last resort.
-fn palette_title(palette: &CommandPalette, providers: bool, models: bool) -> String {
-    let kind = if providers {
-        "providers"
+fn palette_kind(palette: &CommandPalette) -> (&'static str, &'static str, &'static str) {
+    if let Some(page) = palette.settings() {
+        return match page {
+            SettingsPage::Overview => ("Settings", "Search settings", "Enter open"),
+            SettingsPage::Welcome => (
+                "Settings / Welcome",
+                "Search artwork",
+                "Enter save & preview",
+            ),
+            SettingsPage::Theme => ("Settings / Theme", "Search themes", "Enter apply"),
+            SettingsPage::Policy => ("Settings / Policy", "Tool approvals", "Enter review"),
+            SettingsPage::Trust => ("Settings / Trust", "Project trust", "Enter review"),
+        };
+    }
+    if palette.is_provider_picker() {
+        ("providers", "search providers", "Enter connect")
     } else if palette.is_theme_picker() {
-        "themes"
+        ("themes", "search themes", "Enter apply")
     } else if palette.is_session_picker() {
-        "sessions"
-    } else if models {
-        "models"
+        ("sessions", "search sessions", "Enter resume")
+    } else if palette.is_model_picker() {
+        ("models", "search models", "Enter switch")
     } else {
-        "commands"
-    };
-    let enter = if providers {
-        "Enter connect"
-    } else if kind == "commands" {
-        "Enter run"
-    } else {
-        "Enter apply"
-    };
-    format!(" {kind} — ↑/↓ select · {enter} · Esc cancel ")
+        ("commands", "filter commands", "Enter run")
+    }
 }
 
-fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
+fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) -> Option<Rect> {
     if !view.palette_is_open() || area.height == 0 || area.width == 0 {
-        return;
+        return None;
     }
     let palette = view.palette();
     let filtered = palette.filtered();
     let selected = palette.selected_index();
-    let models = palette.is_model_picker();
-    // A provider picker shares the model modal but is neither: its
-    // rows name providers (not models), so the models chrome would
-    // lie about what Enter connects to.
-    let providers = palette.is_provider_picker();
+    let picker = palette.is_model_picker();
+    let (kind, placeholder, enter) = palette_kind(palette);
+    let settings = palette.settings();
+    let commands = !picker && palette.commands().len() > 10;
+    let compact = area.width < 60;
+    let selected_detail = (compact && area.height >= 5)
+        .then(|| filtered.get(selected))
+        .flatten()
+        .map(|row| {
+            if kind == "models" {
+                row.category.as_str()
+            } else {
+                row.summary.as_str()
+            }
+        })
+        .filter(|detail| !detail.is_empty());
 
-    // Query row + one row per match + the two border rows.
-    let wanted = 3 + u16::try_from(filtered.len().max(1)).unwrap_or(u16::MAX);
-    let height = wanted.min(area.height);
-    // Two thirds, with a floor for the marks column and a ceiling at the
-    // region's own width. `saturating_mul` because a pathological
-    // terminal width must not wrap the geometry around.
-    let width = area
-        .width
-        .saturating_mul(3)
-        .checked_div(4)
-        .unwrap_or(area.width)
-        .max(24.min(area.width))
-        .min(area.width);
+    let chrome = 3 + u16::from(selected_detail.is_some());
+    let wanted = chrome.saturating_add(u16::try_from(filtered.len().max(1)).unwrap_or(u16::MAX));
+    let height = wanted
+        .min(area.height)
+        .min(if commands { 15 } else { u16::MAX });
+    let width = if settings.is_some() {
+        area.width.min(72)
+    } else if compact {
+        area.width.saturating_sub(2).max(24.min(area.width))
+    } else {
+        ((u32::from(area.width) * 3 / 4) as u16).min(100)
+    };
     let box_area = Rect {
         x: area.x + (area.width - width) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -647,125 +669,165 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles
     };
 
     let inner_rows = usize::from(height.saturating_sub(2));
-    let mut rows: Vec<Line<'static>> = Vec::new();
+    let inner_width = usize::from(width.saturating_sub(2));
+    let muted = roles.palette_foreign.resolve(Style::default());
+    let mut rows = Vec::new();
+    if inner_rows >= 2 && inner_width > 0 {
+        let query = palette.query();
+        let (prompt, style) = if query.is_empty() {
+            (format!("  › {placeholder}"), muted)
+        } else {
+            let prefix = if picker { "› " } else { "/" };
+            (
+                format!("  {prefix}{query}"),
+                roles
+                    .assistant
+                    .resolve(Style::default())
+                    .add_modifier(Modifier::BOLD),
+            )
+        };
+        rows.push(Line::styled(
+            truncate_to_columns(&prompt, inner_width),
+            style,
+        ));
+    }
 
-    // The draft is the *palette's* query, not the composer's: while the
-    // palette is open the keystrokes are its own, and showing the
-    // composer's text here would claim otherwise.
-    let query = palette.query();
-    rows.push(if query.is_empty() {
-        Line::from(Span::styled(
-            if providers {
-                "› search providers"
-            } else if models {
-                "› search models"
-            } else {
-                "› filter commands"
-            },
-            Style::default().add_modifier(Modifier::DIM),
-        ))
-    } else {
-        Line::from(Span::styled(
-            if models {
-                format!("› {query}")
-            } else {
-                format!("/{query}")
-            },
-            Style::default().add_modifier(Modifier::BOLD),
-        ))
-    });
-
-    // Keep the selected row visible even in a small terminal.
-    let capacity = inner_rows.saturating_sub(1);
+    let capacity = inner_rows.saturating_sub(rows.len() + usize::from(selected_detail.is_some()));
     let offset = selected.saturating_sub(capacity.saturating_sub(1));
-    for (index, command) in filtered.iter().enumerate().skip(offset) {
-        if rows.len() >= inner_rows {
+    for (index, command) in filtered.iter().enumerate().skip(offset).take(capacity) {
+        if inner_width == 0 {
             break;
         }
-        let mut text = if models {
+        let active = index == selected;
+        let marker = match (active, command.destructive) {
+            (true, true) => "›! ",
+            (false, true) => " ! ",
+            (true, false) => " › ",
+            (false, false) => "   ",
+        };
+        let mut name = if picker {
             command.name.clone()
         } else {
             format!("/{}", command.name)
         };
-        if !command.argument_hint.is_empty() {
-            text.push(' ');
-            text.push_str(&command.argument_hint);
-        }
-        // The same marks the shared command list shows, so the two
-        // surfaces describe one command the same way.
-        let mut marks = vec![
-            command.category.clone(),
-            command.surface.clone(),
-            format!("trust={}", command.trust),
-        ];
         if command.destructive {
-            marks.push("destructive".to_string());
+            name.push_str(" · destructive");
         }
-        if providers {
-            // `name hint — endpoint`: the category would repeat the
-            // name, and the endpoint is the fact the operator needs
-            // (custom-endpoint providers say so instead).
-            if !command.summary.is_empty() {
-                text.push_str(&format!(" — {}", command.summary));
+        if settings.is_some() {
+            if command.category == "current" || command.argument_hint == "current" {
+                name.push_str("  ✓ current");
+            } else if settings == Some(SettingsPage::Overview) {
+                name = format!("{name:<10} {:<14} ›", command.argument_hint);
             }
-        } else if models {
-            text.push_str(&format!("  [{}]", command.category));
+        } else if !command.argument_hint.is_empty() {
+            name.push(' ');
+            name.push_str(&command.argument_hint);
+        }
+        if kind == "commands" && command.category == "contrib" {
+            name.push_str(" · ");
+            name.push_str(&command.trust);
+        }
+
+        let heading = truncate_to_columns(&format!("{marker}{name}"), inner_width);
+        let room = inner_width.saturating_sub(display_width(&heading));
+        let detail = if active && selected_detail.is_some() {
+            None
+        } else if kind == "models" {
+            let label = format!("  [{}]", command.category);
+            (display_width(&label) <= room).then_some(label)
         } else {
-            text.push_str(&format!("  [{}]", marks.join(" ")));
+            fitted_summary(&command.summary, room)
         }
-        // The summary rides after the marks, cut to the box: the row's
-        // head (name, hint, marks) is never sacrificed for the
-        // description, and a summary with no room to say anything is
-        // dropped rather than leaving a dangling dash. Pi's menu pairs
-        // every command with its description; Eve rows carried the
-        // summary in the record but never drew it.
-        if !models {
-            let inner =
-                usize::from(box_area.width.saturating_sub(2)).saturating_sub(display_width(&text));
-            if let Some(summary) = fitted_summary(&command.summary, inner) {
-                text.push_str(&summary);
-            }
-        }
-        // The palette's current row uses the `palette_current` role,
-        // a destructive row (commands or future model flags) uses
-        // `palette_destructive`, and every other row falls through
-        // to `palette_foreign` so an off-provider model is visibly
-        // distinct. (The previous check read `argument_hint ==
-        // "destructive"`, which nothing ever produced — the right
-        // signal is the `destructive` field on the entry, set by
-        // the dispatcher when the command is destructive.)
-        let style = if index == selected {
-            if command.destructive {
-                roles.palette_destructive.resolve(Style::default())
+        .unwrap_or_default();
+
+        let style = if active {
+            let role = if command.destructive {
+                &roles.palette_destructive
             } else {
-                roles.palette_current.resolve(Style::default())
-            }
+                &roles.palette_current
+            };
+            role.resolve(Style::default())
         } else {
-            roles.palette_foreign.resolve(Style::default())
+            muted
         };
-        rows.push(Line::from(Span::styled(text, style)));
+        let name_style = if active {
+            style
+        } else {
+            style.add_modifier(Modifier::BOLD)
+        };
+        let padding = if active {
+            " ".repeat(room.saturating_sub(display_width(&detail)))
+        } else {
+            String::new()
+        };
+        rows.push(Line::from(vec![
+            Span::styled(heading, name_style),
+            Span::styled(detail, style),
+            Span::styled(padding, style),
+        ]));
     }
 
-    if filtered.is_empty() && rows.len() < inner_rows {
-        rows.push(Line::from(Span::styled(
-            if models {
-                "no matching model"
-            } else {
-                "no matching command"
-            },
-            Style::default().add_modifier(Modifier::DIM),
-        )));
+    if let Some(detail) = selected_detail {
+        rows.push(Line::styled(
+            truncate_to_columns(&format!("   {detail}"), inner_width),
+            muted,
+        ));
+    }
+
+    if filtered.is_empty() && rows.len() < inner_rows && inner_width > 0 {
+        let message = format!("   no matching {}", kind.trim_end_matches('s'));
+        rows.push(Line::styled(
+            truncate_to_columns(&message, inner_width),
+            muted,
+        ));
+    }
+
+    let title = if filtered.is_empty() {
+        format!(" {kind} ")
+    } else {
+        format!(" {kind} · {} of {} ", selected + 1, filtered.len())
+    };
+    let title = if display_width(&title) <= inner_width {
+        title
+    } else {
+        format!(" {kind} ")
+    };
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(muted)
+        .title(Span::styled(
+            title,
+            roles
+                .assistant
+                .resolve(Style::default())
+                .add_modifier(Modifier::BOLD),
+        ));
+    let escape = match settings {
+        None | Some(SettingsPage::Overview) => "close",
+        _ => "back",
+    };
+    let shortcuts = if commands {
+        " ↑/↓ select · Enter choose · Tab edit · Esc close ".to_string()
+    } else {
+        format!(" ↑/↓ select · {enter} · Esc {escape} ")
+    };
+    let compact_shortcuts = format!(" {enter} · Esc ");
+    for hint in [
+        shortcuts.as_str(),
+        &compact_shortcuts,
+        " Enter · Esc ",
+        " Esc ",
+    ] {
+        if display_width(hint) <= inner_width {
+            block = block.title_bottom(Line::styled(hint, muted).right_aligned());
+            break;
+        }
     }
 
     frame.render_widget(Clear, box_area);
-    frame.render_widget(
-        Paragraph::new(rows).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(palette_title(palette, providers, models)),
-        ),
-        box_area,
-    );
+    frame.render_widget(Paragraph::new(rows).block(block), box_area);
+    Some(box_area)
 }
 
 /// The regions for `view` in `area`, for callers that have not computed
@@ -775,8 +837,93 @@ pub fn draw_in(
     view: &SessionView,
     area: Rect,
     roles: &Roles,
-) -> Vec<PromptZone> {
+) -> (Vec<PromptZone>, Vec<ImagePlacement>) {
     draw(frame, view, regions(area, view), roles)
+}
+
+/// One window block: transcript rows from an entry, or an image's
+/// rows anchored after one. An image block carries its placement
+/// half; the final walk sites the picture only when the block drew
+/// whole — a trimmed block draws text alone, never a half-sited
+/// picture.
+struct WindowBlock {
+    rows: Vec<Line<'static>>,
+    entry: Option<usize>,
+    image: Option<ImageSpan>,
+}
+
+/// An image block's placement half: what the driver needs beside
+/// the rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImageSpan {
+    id: u32,
+    cols: u16,
+    rows: u16,
+    stored: std::path::PathBuf,
+}
+
+/// Approximate byte size for the image row: exact below a
+/// kibibyte, tilde above. The row is a glance, not an audit —
+/// the journal fact carries the exact count.
+fn format_image_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 1024 * 1024 {
+        format!("~{}KB", bytes / 1024)
+    } else {
+        format!("~{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Truncates to display columns with an ellipsis: the image text
+/// row must paint exactly one row, and a wrapped one would paint
+/// two — breaking the count the scroll math agreed with the
+/// block builder on.
+fn truncate_to_columns(text: &str, width: usize) -> String {
+    if display_width(text) <= width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut columns = 0;
+    for character in text.chars() {
+        let wide = display_width(&character.to_string());
+        if columns + wide + 1 > width {
+            break;
+        }
+        columns += wide;
+        out.push(character);
+    }
+    out.push('…');
+    out
+}
+
+/// One attached image's rows: the text row always, plus the spacer
+/// rows the picture covers when inline is on. Emits exactly
+/// [`crate::layout::image_block_rows`] rows — the counter and the
+/// builder share the shape, so scroll and paint agree.
+fn image_block_rows(
+    image: &eve_frontend::view::ViewImage,
+    inline: bool,
+    width: u16,
+    roles: &Roles,
+) -> Vec<Line<'static>> {
+    let mut text = format!("[image {} ", image.name);
+    if let (Some(w), Some(h)) = (image.width, image.height) {
+        text.push_str(&format!("{w}×{h} "));
+    }
+    text.push_str(&format_image_bytes(image.byte_len));
+    text.push(']');
+    let text = truncate_to_columns(&text, usize::from(width).max(1));
+    let mut rows = vec![Line::from(Span::styled(
+        text,
+        style_for(Role::System, roles),
+    ))];
+    if inline {
+        let total =
+            crate::layout::image_block_rows(image.width, image.height, true, width) as usize;
+        rows.extend(std::iter::repeat_with(Line::default).take(total.saturating_sub(1)));
+    }
+    rows
 }
 
 /// The transcript: one tagged row per line, wrapped continuation rows
@@ -791,9 +938,9 @@ fn draw_transcript(
     view: &SessionView,
     area: Rect,
     roles: &Roles,
-) -> Vec<PromptZone> {
+) -> (Vec<PromptZone>, Vec<ImagePlacement>) {
     if area.height == 0 || area.width == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     // At rest the session opens on the centered hero, not the replayed
     // tail: a clean, accented welcome in the shape the field's CLIs use.
@@ -801,28 +948,22 @@ fn draw_transcript(
     // mutators) and the conversation draws in its place.
     if view.hero() && view.scroll_offset() == 0 {
         if let Some(block) = view.start() {
-            let rows = crate::start::hero_rows(block, area.width, area.height);
-            frame.render_widget(Paragraph::new(rows), area);
-            return Vec::new();
+            if !view.palette_is_open() {
+                let rows = crate::start::hero_rows(block, area.width, area.height, view.welcome);
+                frame.render_widget(Paragraph::new(rows), area);
+            }
+            return (Vec::new(), Vec::new());
         }
     }
     let lines = view.lines();
     let budget = usize::from(area.height);
-    // A finalized resume fold: `lines[..boundary]` stay in scrollback
-    // but leave the bottom-anchored window, and the frame row marks
-    // where they folded. Stuck to the newest output the window is the
-    // frame plus the tail; reading back, the frame sits at its natural
-    // position above the boundary line.
-    let fold_boundary = view.resume_fold_boundary();
-    let fold_frame = view.resume_frame_entry();
-    let stuck_to_bottom = view.scroll_offset() == 0;
     // Newest first, whole entries at a time, and only then restored to
     // oldest-first order. Reversing one flat row list instead would flip
     // the rows *inside* a wrapped line as well — a line's tail would
     // appear above its own head — and would pin the transcript to the
     // oldest rows when it overflowed, hiding the answer the operator is
     // waiting for.
-    let mut blocks: Vec<(Option<usize>, Vec<Line>)> = Vec::new();
+    let mut blocks: Vec<WindowBlock> = Vec::new();
     let mut budget_left = budget;
     // The window is anchored to the newest rows and moves up from there:
     // the transcript's last `budget` rows, less the rows the operator has
@@ -843,14 +984,7 @@ fn draw_transcript(
     // `transcript_rows_readonly`, which reads the width-keyed cache
     // `fit_scroll` filled and counts on the spot only when that cache is
     // stale.
-    // The frame row scrolls with the transcript, so the clamp counts
-    // it: without this the topmost folded rows sit just past `Home`.
-    let fold_extra = fold_frame
-        .as_ref()
-        .map(|entry| entry_row_count(entry, usize::from(area.width)))
-        .unwrap_or(0);
-    let history = usize::from(transcript_rows_readonly(view, area.width))
-        .saturating_add(usize::from(fold_extra));
+    let history = usize::from(transcript_rows_readonly(view, area.width));
     let reachable = u16::try_from(history.saturating_sub(budget)).unwrap_or(u16::MAX);
     let mut skipped = view.scroll_offset().min(reachable);
     // The per-line counts, when this width's entry has absorbed every
@@ -866,12 +1000,54 @@ fn draw_transcript(
         if budget_left == 0 {
             break;
         }
-        // Folded head rows leave the bottom-anchored window: the first
-        // paint is the frame plus the tail, and the folded rows wait
-        // in scrollback. Reading back (`scroll_offset() > 0`) they
-        // render verbatim like any other row.
-        if stuck_to_bottom && fold_boundary.is_some_and(|boundary| index < boundary) {
-            continue;
+        // Images anchored after this entry ride newest-first right
+        // ahead of it: they are newer than the anchor line and older
+        // than everything above, so the window meets them in order.
+        // Whole or not at all, like the start card: a half-drawn
+        // picture plus a placement sited on rows that moved is worse
+        // than a picture one scroll away. Skipped rows still count
+        // through a hidden block, so the window never jumps past
+        // where the scroll position says it is.
+        for image in view.images().iter().rev().filter(|img| img.line == index) {
+            let block_len = crate::layout::image_block_rows(
+                image.width,
+                image.height,
+                view.inline_images(),
+                area.width,
+            );
+            if block_len <= skipped {
+                skipped -= block_len;
+                continue;
+            }
+            skipped = 0;
+            if usize::from(block_len) > budget_left {
+                continue;
+            }
+            let rows = image_block_rows(image, view.inline_images(), area.width, roles);
+            debug_assert_eq!(
+                rows.len(),
+                usize::from(block_len),
+                "the block builder emits what the counter promised"
+            );
+            // Only PNG transmits: the wire speaks PNG bytes
+            // untouched (`f=100`) and this tree ships no decoder
+            // for the rest, so JPEG, GIF and WebP draw their text
+            // rows with no placement behind them.
+            let span =
+                (view.inline_images() && rows.len() > 1 && image.media == "image/png").then(|| {
+                    ImageSpan {
+                        id: image.id,
+                        cols: crate::layout::image_block_cols(area.width),
+                        rows: u16::try_from(rows.len().saturating_sub(1)).unwrap_or(u16::MAX),
+                        stored: image.stored.clone(),
+                    }
+                });
+            blocks.push(WindowBlock {
+                rows,
+                entry: None,
+                image: span,
+            });
+            budget_left -= usize::from(block_len);
         }
         // An entry that ends above the window is skipped on its **count**,
         // never on its rows. Scrolled into a long session that is almost
@@ -890,22 +1066,12 @@ fn draw_transcript(
         skipped -= dropped;
         let end = rows.len() - usize::from(dropped);
         let start = end.saturating_sub(budget_left);
-        blocks.push((Some(index), rows[start..end].to_vec()));
+        blocks.push(WindowBlock {
+            rows: rows[start..end].to_vec(),
+            entry: Some(index),
+            image: None,
+        });
         budget_left -= end - start;
-        // The window reached the fold while reading back: mark it.
-        // Blocks accumulate newest-first, so pushing the frame after
-        // the boundary line's block lands it directly above that line
-        // once reversed. A window that never reaches the boundary
-        // shows no frame — it sits above the window, reachable by
-        // scrolling further, exactly like any older row.
-        if !stuck_to_bottom && fold_boundary == Some(index) {
-            if let Some(frame) = fold_frame.as_ref() {
-                let frame_rows = entry_rows(frame, area.width, roles);
-                let take = frame_rows.len().min(budget_left);
-                blocks.push((None, frame_rows[..take].to_vec()));
-                budget_left -= take;
-            }
-        }
     }
     // The start card is the oldest content of the frame: the greeting
     // a fresh session opened with. It is drawn whole or not at all —
@@ -915,70 +1081,36 @@ fn draw_transcript(
         let card = crate::start::card_rows(block, area.width);
         let card_rows = u16::try_from(card.len()).unwrap_or(u16::MAX);
         // Scrolled past, the card is above the window and is not
-        // drawn; too tall for the room left, it is not drawn either —
-        // a card cut in half by the window is a broken box. When a
-        // resume fold is stuck to the bottom the card is drawn in the
-        // head instead (the clean opening), so it is not doubled here.
-        if !(stuck_to_bottom && fold_boundary.is_some())
-            && card_rows > skipped
-            && usize::from(card_rows) <= budget_left
-        {
-            blocks.push((None, card));
+        // drawn. A card needs all its rows.
+        if card_rows > skipped && usize::from(card_rows) <= budget_left {
+            blocks.push(WindowBlock {
+                rows: card,
+                entry: None,
+                image: None,
+            });
         }
     }
     blocks.reverse();
-    // Oldest first now, each block knowing the entry it came from —
-    // or nothing, for the fold frame and the start card, which are
-    // markers rather than conversation.
-    let ordered: Vec<(Option<usize>, Vec<Line>)> = blocks;
-    // Bottom-anchored with a fold: the window is the frame plus the
-    // newest tail rows that fit beside it. Older tail rows trimmed
-    // here are not lost — they sit one scroll-up away in scrollback.
-    let mut skipped = 0usize;
-    let mut head: Vec<(Option<usize>, Vec<Line>)> = Vec::new();
-    if stuck_to_bottom && fold_boundary.is_some() {
-        // The clean opening: the start card above the fold boundary,
-        // then the boundary row, then the restore notices. The card is
-        // drawn whole or not at all — a card cut in half is a broken
-        // box — so it joins the head only when it fits beside the frame.
-        let frame_rows = fold_frame
-            .as_ref()
-            .map(|frame| entry_rows(frame, area.width, roles))
-            .unwrap_or_default();
-        let mut opening: Vec<Line> = Vec::new();
-        if let Some(block) = view.start() {
-            let card = crate::start::card_rows(block, area.width);
-            if card.len() + frame_rows.len() <= budget {
-                opening.extend(card);
-            }
-        }
-        opening.extend(frame_rows);
-        let room = budget.saturating_sub(opening.len());
-        let total: usize = ordered.iter().map(|(_, block)| block.len()).sum();
-        skipped = total.saturating_sub(room);
-        if !opening.is_empty() {
-            head.push((None, opening));
-        }
-    }
-    // Walk the final order, dropping the trimmed head rows, and note
-    // where each operator or assistant entry's visible rows land: the
-    // frame-absolute rows the driver wraps in prompt zones.
     let mut zones = Vec::new();
+    let mut placements = Vec::new();
     let mut flat: Vec<Line> = Vec::new();
     let mut row = area.y;
-    let mut to_skip = skipped;
-    for (entry, block) in head.into_iter().chain(ordered) {
-        let visible: Vec<Line> = if to_skip == 0 {
-            block
-        } else {
-            let drop = to_skip.min(block.len());
-            to_skip -= drop;
-            block.into_iter().skip(drop).collect()
-        };
+    for block in blocks {
+        let visible = block.rows;
         if visible.is_empty() {
             continue;
         }
-        if let Some(index) = entry {
+        if let Some(span) = block.image.as_ref() {
+            placements.push(ImagePlacement {
+                id: span.id,
+                col: area.x,
+                row: row.saturating_add(1),
+                cols: span.cols,
+                rows: span.rows,
+                stored: span.stored.clone(),
+            });
+        }
+        if let Some(index) = block.entry {
             let line = &lines[index];
             if matches!(line.role, Role::User | Role::Assistant) && !line.text.is_empty() {
                 let len = u16::try_from(visible.len()).unwrap_or(u16::MAX);
@@ -992,23 +1124,7 @@ fn draw_transcript(
         row = row.saturating_add(u16::try_from(visible.len()).unwrap_or(u16::MAX));
         flat.extend(visible);
     }
-    // The conversation is anchored to the input, the way the field's
-    // other harnesses open: a short transcript sits just above the
-    // composer with the empty room at the TOP, not a void between the
-    // greeting and the prompt. A full window has no lead and is
-    // unchanged. The prompt zones were measured from the top, so they
-    // shift down by the same lead the text does.
-    let lead = usize::from(area.height).saturating_sub(flat.len());
-    if lead > 0 {
-        let lead = u16::try_from(lead).unwrap_or(0);
-        for zone in &mut zones {
-            zone.top = zone.top.saturating_add(lead);
-            zone.bottom = zone.bottom.saturating_add(lead);
-        }
-    }
-    let mut padded = vec![Line::default(); lead];
-    padded.extend(flat);
-    frame.render_widget(Paragraph::new(padded), area);
+    frame.render_widget(Paragraph::new(flat), area);
     // The scrollbar: visible while history reaches past the window,
     // so the transcript's extent is not invisible. It is the
     // vendored scrollbar in the transcript's right column, drawn
@@ -1019,20 +1135,23 @@ fn draw_transcript(
             .saturating_sub(budget)
             .saturating_sub(usize::from(view.scroll_offset().min(reachable)));
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(Some("\u{2191}"))
-            .end_symbol(Some("\u{2193}"));
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(None)
+            .thumb_symbol("▏")
+            .thumb_style(roles.status_strip.resolve(Style::default()));
         let mut state = ScrollbarState::new(history)
             .position(first_visible)
             .viewport_content_length(budget);
         let track = Rect {
-            x: area.x.saturating_add(area.width.saturating_sub(1)),
+            x: area.right().min(frame.area().right().saturating_sub(1)),
             y: area.y,
             width: 1,
             height: area.height,
         };
         frame.render_stateful_widget(scrollbar, track, &mut state);
     }
-    zones
+    (zones, placements)
 }
 
 /// One transcript line as rendered rows: the first row carries the role
@@ -1040,6 +1159,9 @@ fn draw_transcript(
 fn entry_rows(entry: &ChatLine, width: u16, roles: &Roles) -> Vec<Line<'static>> {
     #[cfg(test)]
     crate::test_counting::note_count();
+    if crate::layout::empty_assistant_entry(entry) {
+        return Vec::new();
+    }
     let style = style_for(entry.role, roles);
     let width = usize::from(width);
     let tag = tag_for(entry);
@@ -1063,6 +1185,12 @@ fn entry_rows(entry: &ChatLine, width: u16, roles: &Roles) -> Vec<Line<'static>>
         }
         _ => wrap_rows(&entry.text, first_width, width),
     };
+    let call_header_rows = if entry.role == Role::Call {
+        let header = entry.text.split('\n').next().unwrap_or_default();
+        wrap_row_text(header, first_width, width).len()
+    } else {
+        rows.len()
+    };
     if let Some(tag) = tag {
         if let Some(first) = rows.first_mut() {
             let mut spans = vec![Span::styled(
@@ -1082,9 +1210,15 @@ fn entry_rows(entry: &ChatLine, width: u16, roles: &Roles) -> Vec<Line<'static>>
     // the terminal's own colours is a pad.
     let block = paints_a_block(style);
     rows.into_iter()
-        .map(|spans| {
+        .enumerate()
+        .map(|(index, spans)| {
+            let style = if index < call_header_rows {
+                style
+            } else {
+                roles.status_strip.resolve(Style::default())
+            };
             let mut line = Line::from(spans).style(style);
-            if block {
+            if block && index < call_header_rows {
                 let used: usize = line.spans.iter().map(|span| span.width()).sum();
                 let pad = width.saturating_sub(used);
                 if pad > 0 {
@@ -1296,23 +1430,28 @@ fn draw_tools(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) 
     }
     let all = view.tools();
     let start = all.len().saturating_sub(usize::from(area.height));
+    let width = usize::from(area.width);
     let rows: Vec<Line> = all[start..]
         .iter()
         .map(|row| {
-            let mut spans = vec![Span::raw(row.name.clone())];
-            if !row.subject.is_empty() {
-                spans.push(Span::raw(format!("  {}", row.subject)));
-            }
-            let status = if row.reason.is_empty() {
-                row.status.token().to_string()
+            let token = row.status.token();
+            let name = truncate_to_columns(&row.name, width.saturating_sub(token.len() + 2));
+            let room = width.saturating_sub(display_width(&name) + 2);
+            let status = if row.reason.is_empty() || room < token.len() + 3 {
+                token.to_string()
             } else {
-                format!("{}: {}", row.status.token(), row.reason)
+                truncate_to_columns(&format!("{token}: {}", row.reason), room)
             };
+            let mut spans = vec![Span::raw(name)];
+            let subject_room = room.saturating_sub(display_width(&status) + 2);
+            if !row.subject.is_empty() && subject_room > 0 {
+                spans.push(Span::raw(format!(
+                    "  {}",
+                    truncate_to_columns(&row.subject, subject_room)
+                )));
+            }
             spans.push(Span::raw("  "));
-            spans.push(Span::styled(
-                status,
-                style_for_tool(row.status.token(), roles),
-            ));
+            spans.push(Span::styled(status, style_for_tool(token, roles)));
             // The settled call says how long it took: a row that says
             // what it did and whether it worked, but not how long,
             // leaves the operator guessing whether it was quick or
@@ -1551,7 +1690,7 @@ fn fitted_activity(text: &str, width: usize) -> String {
 /// The approval hint, in its own region above the banner.
 ///
 /// The exact wording comes from the view model rather than from here:
-/// `y allow / n deny: …` is the contract's text, and duplicating it
+/// `y allow once / n deny: …` is the contract's text, and duplicating it
 /// would be a chance for the two to disagree.
 ///
 /// The question is drawn through the crate's own wrap engine, over as
@@ -1634,14 +1773,30 @@ fn draw_status(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles)
     );
     // The state line is the row above it.
     if area.height >= 2 {
-        let text = status.state.line_fit(width);
+        let (text, context) = status.state.line_fit_with_context(width);
         if !text.is_empty() {
             let state = Rect {
                 y: area.y,
                 height: 1,
                 ..area
             };
-            frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), state);
+            use eve_frontend::view::ContextLevel;
+
+            let line = match context {
+                Some((start, level)) => {
+                    let gauge_style = match level {
+                        ContextLevel::Normal => style,
+                        ContextLevel::Warning => roles.cancelled.resolve(style),
+                        ContextLevel::Critical => roles.error.resolve(style),
+                    };
+                    Line::from(vec![
+                        Span::styled(&text[..start], style),
+                        Span::styled(&text[start..], gauge_style),
+                    ])
+                }
+                None => Line::from(Span::styled(text, style)),
+            };
+            frame.render_widget(Paragraph::new(line), state);
         }
     }
 }
@@ -1652,46 +1807,78 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) 
     if area.height == 0 {
         return;
     }
-    // The border wears the theme's accent (the call role's colour), so
-    // a monochrome theme keeps a colourless box while the default reads
-    // as the session's one teal frame.
-    let accent = roles.call.fg.map(Color::from).unwrap_or(ACCENT);
+    let border_style = if view.activity().is_some() {
+        roles.call.resolve(Style::default())
+    } else {
+        roles.status_strip.resolve(Style::default())
+    };
     let mut block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(accent));
+        .border_type(BorderType::Rounded)
+        .border_style(border_style);
     let inner_width = usize::from(area.width.saturating_sub(2)).max(1);
     // The block is already sized for the draft; drawing more rows than
     // fit would be clipped by the widget, so the draft is truncated to
     // the rows we have.
     let rows = area.height.saturating_sub(2);
-    // Masked while a secret (`/login`) is being typed: bullets only.
-    let draft = view.input();
-    // An empty draft shows the composer's hint, never a blank box:
-    // the hint is chrome (see `composer_hint`), so it takes the
-    // draft's place in the wrap engine and the caret stays at its
-    // start, exactly where the first typed character will land.
-    //
-    let shown = match view.composer_hint() {
-        // The hint is bounded to the rows the box actually has, the same
-        // way the draft is. A narrow composer has one body row, and an
-        // unbounded hint wrapped past it, so `Paragraph` silently dropped
-        // everything after the first row -- the operator lost "Enter to
-        // send" with nothing on screen saying so. Bounded, the hint is
-        // visibly cut rather than silently truncated.
-        Some(hint) if wrapped_rows(hint, inner_width) <= rows => hint.to_string(),
-        Some(hint) => clipped_draft(hint, inner_width, rows),
-        None if wrapped_rows(draft, inner_width) <= rows => draft.to_string(),
-        None => clipped_draft(draft, inner_width, rows),
+    // Connection input owns the composer while preserving the draft.
+    if let Some(masked) = view.masked_prompt() {
+        let shown = if masked.endpoint {
+            format!("Server URL: {}", masked.buffer)
+        } else {
+            format!(
+                "{} key: {}",
+                masked.provider,
+                "•".repeat(masked.buffer.chars().count())
+            )
+        };
+        let caret = shown.chars().count();
+        let (rows, caret_at) =
+            wrap_row_text_with_caret(&shown, inner_width, inner_width, Some(caret));
+        let top = rows
+            .len()
+            .saturating_sub(usize::from(area.height.saturating_sub(2)));
+        let lines: Vec<Line<'static>> = rows.into_iter().skip(top).map(Line::from).collect();
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+        let inner = Rect {
+            x: area.x.saturating_add(1),
+            y: area.y.saturating_add(1),
+            width: area.width.saturating_sub(2),
+            height: area.height.saturating_sub(2),
+        };
+        let Some((row, column)) = caret_at else {
+            return;
+        };
+        let row = row.saturating_sub(top);
+        if let Some(cell) = buffer_cell(frame, inner, row, column) {
+            let style = cell.style().add_modifier(Modifier::REVERSED);
+            cell.set_style(style);
+        }
+        if let Some((x, y)) = cell_position(inner, row, column) {
+            frame.set_cursor_position(ratatui::layout::Position::new(x, y));
+        }
+        return;
+    }
+    if view.clipboard_image_staged() {
+        block = block.title_bottom(" clipboard.png attached ");
+    }
+    let hint = view.composer_hint();
+    let full_text = match hint {
+        Some(hint) if wrapped_rows(hint, inner_width) <= rows => hint,
+        Some(_) if inner_width >= 27 => "/ commands · Enter to send",
+        Some(_) => "Enter to send",
+        None => view.input(),
     };
-    let caret = view.cursor().min(shown.chars().count());
     // How many draft rows the box hides: the wrap of the full text
     // against the rows the box actually has. A scrolled draft says so
     // in the border, so a cut draft never reads as a short one.
-    let full_text = match view.composer_hint() {
-        Some(hint) => hint.to_string(),
-        None => draft.to_string(),
+    let hidden = wrapped_rows(full_text, inner_width).saturating_sub(rows);
+    let shown = if hidden == 0 {
+        std::borrow::Cow::Borrowed(full_text)
+    } else {
+        std::borrow::Cow::Owned(clipped_draft(full_text, inner_width, rows))
     };
-    let hidden = wrapped_rows(&full_text, inner_width).saturating_sub(rows);
+    let caret = view.cursor().min(shown.chars().count());
     // These rows are this crate's wrap engine's, not a widget's own
     // wrapper. The box's height has always come from that engine — a
     // draft that wraps to three rows gets three rows of box — so letting
@@ -1703,7 +1890,7 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) 
     // the operator is about to replace. The draft and the hint go
     // through the same wrap pass, so a wide terminal and a narrow one
     // wrap the same text the same way; only the colour moves.
-    let is_hint = view.composer_hint().is_some();
+    let is_hint = hint.is_some();
     let lines: Vec<Line<'static>> = if is_hint {
         rows.iter()
             .map(|row| {
@@ -2022,6 +2209,35 @@ mod tests {
             .join("\n")
     }
 
+    /// The masked prompt draws bullets, never the key.
+    ///
+    /// The composer shows the provider label and one bullet per
+    /// keystroke; the secret bytes appear nowhere on the frame.
+    /// What the keystroke test pins at the seam, this pins at the
+    /// pixels: a renderer that printed the buffer would fail here.
+    #[test]
+    fn the_masked_prompt_draws_bullets_never_the_key() {
+        let mut view = SessionView::new();
+        view.open_masked("openai");
+        for character in "sk-secret".chars() {
+            view.masked_push(character);
+        }
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            text.contains("openai key: "),
+            "the prompt names its provider: {text}"
+        );
+        assert!(
+            text.contains(&"•".repeat("sk-secret".len())),
+            "one bullet per keystroke: {text}"
+        );
+        assert!(
+            !text.contains("sk-secret"),
+            "the secret appears nowhere: {text}"
+        );
+    }
+
     fn view_with_a_turn() -> SessionView {
         let mut view = SessionView::new();
         view.push_user("hello");
@@ -2167,7 +2383,7 @@ mod tests {
         let mut zones = Vec::new();
         terminal
             .draw(|frame| {
-                zones = draw_in(frame, &view, frame.area(), &Roles::defaults());
+                (zones, _) = draw_in(frame, &view, frame.area(), &Roles::defaults());
             })
             .expect("frame draws");
         let roles: Vec<Role> = zones.iter().map(|zone| zone.role).collect();
@@ -2247,8 +2463,8 @@ mod tests {
         }
         let text = text_of(&draw_view(&view, 80, 24));
         assert!(
-            text.contains('\u{2191}') && text.contains('\u{2193}'),
-            "the scrollbar marks the track's ends: {text}"
+            text.contains('▏'),
+            "the scrollbar marks the current position: {text}"
         );
     }
 
@@ -2261,7 +2477,7 @@ mod tests {
         let view = view_with_a_turn();
         let text = text_of(&draw_view(&view, 80, 24));
         assert!(
-            !text.contains('\u{2191}') && !text.contains('\u{2193}'),
+            !text.contains('▏'),
             "a short session draws no scrollbar: {text}"
         );
     }
@@ -2355,6 +2571,15 @@ mod tests {
             text.contains("path escapes the plugin root"),
             "and the reason the call failed: {text}"
         );
+
+        view.set_tool_detail(
+            "tool/shell",
+            ToolStatus::Failed,
+            "cargo test --release --workspace --locked --offline",
+            "exit 7",
+        );
+        let narrow = text_of(&draw_view(&view, 44, 16));
+        assert!(narrow.contains("failed: exit 7"), "{narrow}");
     }
 
     /// The settled call says how long it took.
@@ -2456,7 +2681,7 @@ mod tests {
         let buffer = draw_view(&view, 80, 24);
         let text = text_of(&buffer);
         assert!(
-            text.contains("commands —"),
+            text.contains("commands · 1 of 3"),
             "the palette is titled commands: {text}"
         );
         assert!(
@@ -2524,6 +2749,77 @@ mod tests {
         );
     }
 
+    /// An attached image draws its row, and a placement when inline
+    /// is on.
+    ///
+    /// The text row always paints — name, dimensions, byte size —
+    /// and with inline images the block reserves spacer rows and
+    /// sites the picture over them. With inline off the spacers
+    /// and the placement go away but the row stays: the fallback
+    /// reading of the same attachment.
+    #[test]
+    fn an_attached_image_draws_its_row_and_sites_its_picture() {
+        let mut view = view_with_a_turn();
+        view.push_system("included @pic.png as image (108 byte(s) → /tmp/x/assets/pic.png)");
+        view.push_image(
+            "pic.png",
+            std::path::PathBuf::from("/tmp/x/assets/pic.png"),
+            "image/png",
+            108,
+            Some(800),
+            Some(600),
+        );
+        view.set_inline_images(true);
+        let draw = |view: &SessionView| -> (String, Vec<ImagePlacement>) {
+            let backend = TestBackend::new(80, 24);
+            let mut terminal = Terminal::new(backend).expect("test terminal opens");
+            let mut placements = Vec::new();
+            terminal
+                .draw(|frame| {
+                    (_, placements) = draw_in(frame, view, frame.area(), &Roles::defaults());
+                })
+                .expect("frame draws");
+            let text = text_of(terminal.backend().buffer());
+            (text, placements)
+        };
+        let (text, placements) = draw(&view);
+        assert!(
+            text.contains("[image pic.png 800×600"),
+            "the text row names the picture: {text}"
+        );
+        assert_eq!(placements.len(), 1, "one picture is sited");
+        let placement = &placements[0];
+        assert_eq!(placement.id, 1, "the placement carries the image id");
+        assert_eq!(placement.cols, 72, "the picture spans the capped width");
+        assert!(
+            (2..=10).contains(&placement.rows),
+            "aspect rows, clamped: {}",
+            placement.rows
+        );
+        assert!(
+            placement.row > 0 && placement.row < 24,
+            "the picture sits on a frame row: {}",
+            placement.row
+        );
+        view.set_palette_commands(palette_commands());
+        view.open_palette();
+        let (text, placements) = draw(&view);
+        assert!(text.contains("commands · 1 of 3"), "{text}");
+        assert!(placements.is_empty(), "an image may not cover the palette");
+        view.palette_mut().close();
+        assert_eq!(draw(&view).1.len(), 1, "closing restores the image");
+        view.set_inline_images(false);
+        let (text, placements) = draw(&view);
+        assert!(
+            text.contains("[image pic.png 800×600"),
+            "the text row survives without inline: {text}"
+        );
+        assert!(
+            placements.is_empty(),
+            "but no picture is sited: {placements:?}"
+        );
+    }
+
     /// The expand chord reveals the whole result: expanded, the row
     /// carries every line and no marker, because nothing is hidden.
     #[test]
@@ -2547,6 +2843,33 @@ mod tests {
             !text.contains("more lines, Ctrl+T to expand"),
             "expanded, nothing is hidden: {text}"
         );
+    }
+
+    #[test]
+    fn tool_only_rounds_leave_room_for_the_conversation() {
+        let mut view = SessionView::new();
+        view.push_user("Can you inspect these files?");
+        for index in 0..4 {
+            view.begin_assistant();
+            let name = format!("fs/read-{index}");
+            let row = view.push_call(&name, "path=notes.md");
+            view.attach_result(
+                row,
+                &format!("{}\nhidden tail {index}", "raw output\n".repeat(15)),
+            );
+            view.set_tool(&name, ToolStatus::Done);
+        }
+        let area = Rect::new(0, 0, 100, 32);
+        let regions = regions(area, &view);
+        assert_eq!(regions.tools.height, 3);
+        let buffer = draw_view(&view, area.width, area.height);
+        let text = text_of(&buffer);
+        assert!(text.contains("Can you inspect these files?"), "{text}");
+        assert!(!text.contains("eve:"), "{text}");
+        assert!(!text.contains("hidden tail"), "{text}");
+        let tool_row = row_with(&buffer, "fs/read-0");
+        let output_row = row_with(&buffer, "raw output");
+        assert_ne!(buffer[(0, tool_row)].fg, buffer[(0, output_row)].fg);
     }
 
     /// The approval question keeps its risk marker.
@@ -2620,7 +2943,7 @@ mod tests {
         fitted(&mut view, 80, 24);
         let text = text_of(&draw_view(&view, 80, 24));
         assert!(
-            text.contains("providers —"),
+            text.contains("providers · 1 of 2"),
             "the title names providers: {text}"
         );
         assert!(
@@ -2637,127 +2960,49 @@ mod tests {
         );
     }
 
-    /// Thirty replayed lines against a 24-row terminal: the pending
-    /// fold the open path recorded settles in `fit_scroll`, so the
-    /// first paint is the frame plus the viewport-fit tail — the old
-    /// head never reaches the window while stuck to the bottom.
     #[test]
-    fn a_tall_resume_first_paint_shows_the_frame_and_the_tail() {
+    fn typing_after_a_resume_fills_the_viewport_with_recent_history() {
         let mut view = SessionView::new();
-        for turn in 0..15 {
+        for turn in 0..70 {
             view.push_user(&format!("question {turn}"));
             view.begin_assistant();
             view.append_chunk(&format!("answer {turn}"));
         }
-        view.set_pending_resume_fold(0);
-        fitted(&mut view, 80, 24);
-        assert!(
-            view.resume_fold_boundary().is_some(),
-            "a replay taller than the viewport folds"
-        );
-        let text = text_of(&draw_view(&view, 80, 24));
-        assert!(
-            text.contains("resumed history folded above"),
-            "the frame marks the fold: {text}"
-        );
-        assert!(
-            text.contains("/compact folds older turns into a summary"),
-            "the frame carries the escape pointer: {text}"
-        );
-        assert!(
-            text.contains("question 14") && text.contains("answer 14"),
-            "the newest tail stays visible: {text}"
-        );
-        assert!(
-            !text.contains("question 0"),
-            "the folded head leaves the bottom-anchored window: {text}"
-        );
+        view.push_system("Resumed session");
+        view.push_user("A new question");
+
+        for (width, height) in [(80, 24), (200, 48)] {
+            fitted(&mut view, width, height);
+            let buffer = draw_view(&view, width, height);
+            let text = text_of(&buffer);
+            assert!(text.contains("answer 69"), "{text}");
+            assert!(text.contains("A new question"), "{text}");
+            assert!(!text.contains("question 0"), "{text}");
+            let regions = crate::layout::regions(buffer.area, &view);
+            assert!(text
+                .lines()
+                .next()
+                .is_some_and(|row| !row.trim().is_empty()));
+            assert_eq!(regions.input.x, 0);
+            assert_eq!(regions.input.width, width);
+        }
+        view.scroll_to_top();
+        assert!(text_of(&draw_view(&view, 200, 48)).contains("question 0"));
     }
 
-    /// Reading back from a fold reaches the folded rows verbatim, with
-    /// the frame sitting at its natural position above the boundary.
     #[test]
-    fn scrolling_up_from_a_fold_reads_the_folded_rows() {
+    fn a_short_conversation_starts_at_the_top() {
         let mut view = SessionView::new();
-        for turn in 0..15 {
-            view.push_user(&format!("question {turn}"));
-            view.begin_assistant();
-            view.append_chunk(&format!("answer {turn}"));
-        }
-        view.set_pending_resume_fold(0);
-        fitted(&mut view, 80, 24);
-        view.scroll_to_top();
-        let text = text_of(&draw_view(&view, 80, 24));
-        assert!(
-            text.contains("question 0"),
-            "scrollback still holds the folded head verbatim: {text}"
-        );
-        assert!(
-            text.contains("resumed history folded above"),
-            "the frame sits at the boundary when the window reaches it: {text}"
-        );
-    }
-
-    /// A restored session opens on the start card plus one boundary
-    /// row and the restore notices — not the raw wall of replayed tool
-    /// rows. The verbatim replay stays in scrollback (replay parity).
-    #[test]
-    fn a_restored_session_opens_on_the_start_card_not_the_raw_replay() {
-        let mut view = SessionView::new();
-        view.set_start(eve_frontend::view::start_block(
-            "eve 0.1.0",
-            "openai/mock-model is live".to_string(),
-            "type to prompt".to_string(),
-            "note",
-        ));
-        for turn in 0..15 {
-            view.push_user(&format!("question {turn}"));
-            view.begin_assistant();
-            view.push_call("fs/read", &format!("path=file{turn}.md"));
-        }
-        view.push_system(
-            "restored 15 user line(s), 15 assistant turn(s), 0 summar(ies) from journal",
-        );
-        // The fold is recorded after the restore notices, as the open
-        // path does, so the whole restored head folds behind one row.
-        let replay_end = view.lines().len();
-        view.set_pending_resume_fold(replay_end);
-        fitted(&mut view, 80, 24);
-        assert!(
-            view.resume_fold_boundary().is_some(),
-            "a replay taller than the viewport folds"
-        );
-        let text = text_of(&draw_view(&view, 80, 24));
-        assert!(
-            text.contains("eve 0.1.0"),
-            "the opening is the start header: {text}"
-        );
-        assert!(
-            text.contains("resumed history folded above"),
-            "one boundary row marks the fold: {text}"
-        );
-        assert!(
-            !text.contains("restored 15 user line(s)"),
-            "the restore notices fold with the replay: {text}"
-        );
-        assert!(
-            !text.contains("sys:"),
-            "the opening carries no system-message tag: {text}"
-        );
-        assert!(
-            !text.contains("fs/read"),
-            "the raw tool wall leaves the first paint: {text}"
-        );
-        assert!(
-            !text.contains("question 0"),
-            "the folded head leaves the bottom-anchored window: {text}"
-        );
-        view.scroll_to_top();
-        let back = text_of(&draw_view(&view, 80, 24));
-        assert!(
-            back.contains("question 0") && back.contains("fs/read"),
-            "scrollback still holds the replay verbatim: {back}"
-        );
+        view.push_user("hello");
+        view.begin_assistant();
+        view.append_chunk("How can I help?");
+        let buffer = draw_view(&view, 200, 48);
+        let text = text_of(&buffer);
+        assert_eq!(text.lines().next().map(str::trim), Some("you: hello"));
+        assert!(text
+            .lines()
+            .nth(1)
+            .is_some_and(|row| row.contains("How can I help?")));
     }
 
     /// At rest the session opens on the centered hero — the accent logo
@@ -2778,7 +3023,6 @@ mod tests {
             view.begin_assistant();
             view.push_call("fs/read", &format!("path=file{turn}.md"));
         }
-        view.set_pending_resume_fold(view.lines().len());
         view.set_hero(true);
         fitted(&mut view, 80, 24);
         let text = text_of(&draw_view(&view, 80, 24));
@@ -2809,12 +3053,111 @@ mod tests {
         );
         // A fresh input also dismisses it.
         view.set_hero(true);
-        view.push_user("hello");
+        view.insert_char('h');
         let after = text_of(&draw_view(&view, 80, 24));
         assert!(
             !after.contains("███████╗"),
             "the hero is gone once the operator types: {after}"
         );
+    }
+
+    #[test]
+    fn working_tree_review_pages_independently_of_the_edit_preview() {
+        let mut view = SessionView::new();
+        view.show_diff("edit-preview.txt", "before", "after");
+        let mut patch = String::from("diff --git a/file b/file\n@@ -0,0 +1,70 @@\n");
+        for index in 0..70 {
+            patch.push_str(&format!("+line-{index:02}\n"));
+        }
+        view.show_changes("unstaged changes against the index", &patch);
+        for (width, height) in [(44, 16), (80, 24)] {
+            view.diff_mut().scroll_to(0, 2);
+            let first = text_of(&draw_view(&view, width, height));
+            assert!(
+                first.contains("unstaged changes against the index"),
+                "{first}"
+            );
+            assert!(first.contains("+ line-00"), "{first}");
+            assert!(!first.contains("line-69"), "{first}");
+            view.diff_mut().scroll_to(u16::MAX, 3);
+            let last = text_of(&draw_view(&view, width, height));
+            assert!(last.contains("+ line-69"), "{last}");
+        }
+        view.close_diff();
+        view.diff_mut().open();
+        let edit = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            edit.contains("edit-preview.txt") && !edit.contains("line-69"),
+            "{edit}"
+        );
+    }
+
+    #[test]
+    fn provider_picker_covers_the_welcome_without_leaving_clipped_text() {
+        let mut view = SessionView::new();
+        view.set_start(eve_frontend::view::start_block(
+            "eve 0.1.0",
+            "choose a model · /model or /login".into(),
+            String::new(),
+            "Eve is not a sandbox — run untrusted repos in a container",
+        ));
+        view.set_hero(true);
+        view.palette_mut().open_providers(
+            (0..20)
+                .map(|i| {
+                    PaletteCommand::new(
+                        format!("provider-{i}"),
+                        "needs login",
+                        "",
+                        "",
+                        "provider",
+                        "known",
+                        false,
+                    )
+                })
+                .collect(),
+        );
+        for (width, height) in [(44, 16), (80, 24), (120, 36)] {
+            let text = text_of(&draw_view(&view, width, height));
+            assert!(
+                text.contains("search providers") && text.contains("Enter to send"),
+                "{text}"
+            );
+            for row in text.lines().filter(|line| line.contains("provider-")) {
+                let row = row.trim();
+                assert!(row.starts_with('│') && row.ends_with('│'), "{text}");
+            }
+        }
+        view.palette_mut().close();
+        let text = text_of(&draw_view(&view, 44, 16));
+        assert!(text.contains("choose a model"), "{text}");
+    }
+
+    #[test]
+    fn narrow_start_and_completion_keep_the_connection_action_visible() {
+        let mut view = SessionView::new();
+        view.set_start(eve_frontend::view::start_block(
+            "eve 0.1.0",
+            "no provider · /login to connect".into(),
+            "type to prompt".into(),
+            "Eve is not a sandbox",
+        ));
+        view.set_hero(true);
+        let start = text_of(&draw_view(&view, 44, 16));
+        assert!(start.contains("/login to connect"), "{start}");
+        assert!(start.contains("Enter to send"), "{start}");
+        assert!(!start.contains("███████╗"), "{start}");
+        view.insert_char('/');
+        view.set_hero(true);
+        view.set_completion_candidates(
+            (0..53)
+                .map(|i| CompletionCandidate::new(format!("/command{i}"), "detail"))
+                .collect(),
+        );
+        let menu = text_of(&draw_view(&view, 44, 16));
+        assert!(menu.contains("1/53"), "{menu}");
+        assert!(menu.contains("Enter/Tab"), "{menu}");
+        assert!(menu.contains("no provider"), "{menu}");
     }
 
     /// The restored last turn's settled calls are history, not live
@@ -2861,13 +3204,7 @@ mod tests {
             view.begin_assistant();
             view.append_chunk(&format!("answer {turn}"));
         }
-        view.set_pending_resume_fold(0);
         fitted(&mut view, 80, 24);
-        assert_eq!(
-            view.resume_fold_boundary(),
-            None,
-            "a replay that fits leaves no fold"
-        );
         let text = text_of(&draw_view(&view, 80, 24));
         assert!(
             !text.contains("folded above"),
@@ -2888,7 +3225,7 @@ mod tests {
         // The input block's top border sits three rows above the bottom.
         let rows: Vec<&str> = text.lines().collect();
         assert!(
-            rows[21].starts_with('\u{250c}'),
+            rows[21].starts_with('╭'),
             "the composer is bordered at the bottom: {:?}",
             rows[21]
         );
@@ -2958,6 +3295,35 @@ mod tests {
             "the live pair stays rightmost on the strip's bottom row: {:?}",
             rows[23]
         );
+    }
+
+    #[test]
+    fn context_gauge_uses_warning_and_error_roles_at_usage_thresholds() {
+        let roles = Roles::defaults();
+        let style = roles.status_strip.resolve(Style::default());
+        for (used, expected) in [
+            (700, style),
+            (701, roles.cancelled.resolve(style)),
+            (900, roles.cancelled.resolve(style)),
+            (901, roles.error.resolve(style)),
+        ] {
+            let mut view = SessionView::new();
+            let state = StripState {
+                folder: "project".into(),
+                context_used: used,
+                context_window: Some(1000),
+                ..StripState::default()
+            };
+            assert_eq!(state.line_fit_with_context(7), ("project".into(), None));
+            view.set_status(StatusSnapshot {
+                model: "test".into(),
+                state,
+                ..StatusSnapshot::default()
+            });
+            let buffer = draw_with(&view, &roles);
+            assert_eq!(buffer[(0, 22)].style().fg, style.fg);
+            assert_eq!(buffer[(10, 22)].style().fg, expected.fg, "{used} tokens");
+        }
     }
 
     /// Draw with an explicit role table: `draw_view` bakes in the
@@ -4374,12 +4740,12 @@ mod tests {
                 let top = found.input.y;
                 let bottom = found.input.y + found.input.height - 1;
                 assert!(
-                    buffer[(0, top)].symbol().starts_with('\u{250c}'),
+                    buffer[(found.input.x, top)].symbol() == "╭",
                     "the composer's top border is drawn at the row the layout gave it, \
                      at {width}x{height}"
                 );
                 assert!(
-                    buffer[(0, bottom)].symbol().starts_with('\u{2514}'),
+                    buffer[(found.input.x, bottom)].symbol() == "╰",
                     "and its bottom border too, at {width}x{height}"
                 );
             }
@@ -5094,7 +5460,7 @@ mod tests {
     }
 
     /// Palette rows pair the command with its description (pi's menu
-    /// habit): the head keeps name, hint, and marks intact, and the
+    /// habit): the head keeps the name and hint first, and the
     /// summary rides after them, cut to the box with an ellipsis. A
     /// narrow box keeps the head and clips the description, never the
     /// other way around.
@@ -5136,6 +5502,55 @@ mod tests {
             !narrow.contains("narrow box"),
             "the tail is cut, not wrapped: {narrow}"
         );
+    }
+
+    #[test]
+    fn a_short_palette_keeps_the_selected_action_and_warning_visible() {
+        let mut view = SessionView::new();
+        view.set_palette_commands(vec![PaletteCommand::new(
+            "destructive-action-with-a-long-name",
+            "",
+            "delete stored state",
+            "session",
+            "session",
+            "builtin",
+            true,
+        )]);
+        view.open_palette();
+        let roles = Roles::defaults();
+        let mut terminal = Terminal::new(TestBackend::new(24, 3)).expect("test terminal opens");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                assert!(draw_palette(frame, &view, area, &roles).is_some());
+            })
+            .expect("frame draws");
+        let buffer = terminal.backend().buffer();
+        let text = text_of(buffer);
+        assert!(
+            text.contains("›! /destructive") && text.contains('…'),
+            "{text}"
+        );
+        assert!(text.contains("Enter run · Esc"), "{text}");
+        assert_eq!(buffer[(22, 1)].bg, Color::LightRed);
+    }
+
+    #[test]
+    fn a_narrow_model_picker_shows_the_provider_when_the_id_fills_the_row() {
+        let mut view = SessionView::new();
+        let model = "fixture-model-with-a-long-shared-identifier";
+        view.palette_mut().open_models(
+            ["local-provider", "other-provider"]
+                .map(|name| PaletteCommand::new(model, "", name, name, "model", "cached", false))
+                .into(),
+        );
+        for provider in ["local-provider", "other-provider"] {
+            let text = text_of(&draw_view(&view, 44, 16));
+            assert!(text.contains("› fixture-model-with-a-long-"), "{text}");
+            assert!(text.contains(provider), "{text}");
+            assert!(text.contains("Enter switch"), "{text}");
+            view.palette_mut().handle_key(InputKey::Down);
+        }
     }
 
     /// The column a needle starts at in a row, so a style can be asserted
@@ -5482,9 +5897,7 @@ mod tests {
         assert_eq!(drawn, 56, "every bolded character is drawn once:\n{text}");
         // No `**` survives, and the total width is respected.
         assert!(!text.contains("**"), "the marker is stripped:\n{text}");
-        // The transcript is anchored to the input, so a short run sits
-        // low in the window; find where it actually starts rather than
-        // assuming the top row.
+        // Locate the first styled row in the window.
         let first = (0..24u16)
             .find(|y| row_has(&buffer, *y, Modifier::BOLD))
             .expect("the run is drawn");
@@ -5919,31 +6332,29 @@ mod tests {
     #[test]
     fn the_diff_view_scrolls_over_its_rows_and_stops_at_the_end() {
         let mut view = SessionView::new();
-        // Long enough to be taller than any of these windows.
-        let before = (0..60)
-            .map(|n| format!("line {n}"))
+        let patch = (1..=60)
+            .map(|n| format!("patch line {n:02}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let after = (0..60)
-            .map(|n| format!("changed {n}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        view.show_diff("big.txt", before.as_str(), after.as_str());
+        view.show_changes("changes", &patch);
         assert!(view.diff_is_open(), "recording an edit opens the view");
 
         let rows = view.diff().rows().len();
-        assert!(rows > 21, "the fixture needs more rows than the window");
+        let height = DiffView::page_height(transcript_height(&view));
+        assert!(rows > usize::from(height));
         assert_eq!(view.diff().scroll(), 0, "a new view starts at the top");
 
-        view.diff_mut().scroll_by(5, 21);
+        view.diff_mut().scroll_by(5, height);
         assert_eq!(view.diff().scroll(), 5, "up and down move the window");
 
         // Pushed past the end by *scrolling*, not by `End`. Both paths
         // have to clamp, and a fixture that only drove `scroll_to` would
         // leave `scroll_by` free to run the window off its own rows and
         // show blank space where there are none left to show.
-        view.diff_mut().scroll_by(i16::MAX, 21);
-        let reach = u16::try_from(rows).unwrap_or(u16::MAX).saturating_sub(21);
+        view.diff_mut().scroll_by(i16::MAX, height);
+        let reach = u16::try_from(rows)
+            .unwrap_or(u16::MAX)
+            .saturating_sub(height);
         assert_eq!(
             view.diff().scroll(),
             reach,
@@ -5952,17 +6363,12 @@ mod tests {
 
         // Past the end: clamped, and the drawn frame is still a full box
         // with rows in it rather than blank space.
-        view.diff_mut().scroll_to(u16::MAX, 21);
-        let at_end = view.diff().scroll();
-        assert_eq!(
-            at_end,
-            u16::try_from(rows).unwrap_or(u16::MAX).saturating_sub(21),
-            "the window stops with the last row at the bottom"
-        );
+        view.diff_mut().scroll_to(u16::MAX, height);
+        assert_eq!(view.diff().scroll(), reach);
         let buffer = draw_view(&view, 80, 24);
         let text = text_of(&buffer);
         assert!(
-            !text.contains("changed 59"),
+            text.contains("patch line 60") && text.contains("60/60"),
             "the last added line is on screen at the end:\\n{text}"
         );
 
@@ -5971,7 +6377,7 @@ mod tests {
         assert!(!view.diff_is_open());
         let closed = text_of(&draw_view(&view, 80, 24));
         assert!(
-            !closed.contains("--- big.txt"),
+            !closed.contains("patch line"),
             "a closed diff view draws nothing:\\n{closed}"
         );
     }

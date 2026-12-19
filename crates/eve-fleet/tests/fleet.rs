@@ -1,6 +1,7 @@
 //! Fleet fixtures: many sessions, one observer, isolated state.
 
-use eve_fleet::{spawn, FleetSpec, RunOutcome, ScriptEvent};
+use eve_fleet::{spawn, spawn_with_cancellation, FleetSpec, RunOutcome, ScriptEvent, WorkerState};
+use std::sync::{atomic::AtomicBool, Arc};
 
 fn work_script(tool: &str) -> Vec<ScriptEvent> {
     vec![
@@ -64,6 +65,27 @@ fn fleet_runs_many_sessions_under_one_observer() {
 }
 
 #[test]
+fn cancelled_queued_briefs_have_terminal_rows_without_opening_journals() {
+    let dir = scratch("cancelled");
+    let mut spec = spec(3, &["echo"], "echo");
+    spec.concurrency = 1;
+    let cancel = Arc::new(AtomicBool::new(true));
+    let (handle, mut observer) = spawn_with_cancellation(&dir, &spec, cancel).expect("spawn");
+    handle.join();
+    let reports = observer.poll();
+    assert_eq!(reports.len(), 3);
+    for report in reports {
+        assert_eq!(report.state(), WorkerState::Cancelled);
+        assert_eq!(report.outcome, Some(RunOutcome::Cancelled));
+        assert!(!report.opened);
+        assert_eq!(report.error, None);
+        assert_eq!(report.calls_settled, 0);
+        assert!(!dir.join(&report.session).join("segments").exists());
+    }
+    std::fs::remove_dir_all(&dir).expect("remove scratch fleet");
+}
+
+#[test]
 fn fleet_counts_denied_calls_without_losing_the_session() {
     let dir = scratch("denied");
     // Script calls a tool the session never committed: the approval
@@ -96,14 +118,18 @@ fn fleet_refuses_out_of_bound_session_counts() {
     };
     assert!(spawn(&dir, &zero).is_err(), "zero sessions refused");
     let huge = FleetSpec {
-        sessions: 65,
+        sessions: 101,
         concurrency: 1,
         turns_each: 8,
         tools: tools.clone(),
         scripts: vec![script.clone()],
         project: None,
     };
-    assert!(spawn(&dir, &huge).is_err(), "65 sessions refused");
+    let error = spawn(&dir, &huge).expect_err("101 sessions must exceed the fleet cap");
+    assert!(
+        error.contains("fleet sessions 101 outside 1..=100"),
+        "{error}"
+    );
     // The pool has its own bounds: a fleet with no workers never runs,
     // and a pool wider than the cap is a fleet that opens more than it
     // should.

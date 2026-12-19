@@ -4,6 +4,7 @@ mod cost;
 mod image_gen;
 mod images;
 mod json;
+mod models;
 mod openai;
 mod provider;
 mod redact;
@@ -21,6 +22,7 @@ pub use image_gen::{
 };
 pub use images::{image_supported, IMAGE_MEDIA_TYPES};
 pub use json::{esc, parse as parse_json, parse_floats as parse_json_floats, JVal, JsonError};
+pub use models::{builtin_model, BuiltinModel, BUILTIN_MODELS};
 pub use openai::{
     http_get, http_post_form, parse_models, HttpResponse, ModelInfo, OpenAiAdapter, SseParser,
     MAX_HEADER_BYTES, MAX_HTTP_BODY_BYTES, MAX_LINE_BYTES, MAX_MODELS_BODY_BYTES,

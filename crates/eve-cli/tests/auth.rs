@@ -859,3 +859,146 @@ fn login_matrix_covers_tabled_vendors_without_base_url() {
     assert!(ok, "login azure with URL: {out}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Explicit bridge selection authorizes a saved model without copying
+/// a bearer into Eve's store or exposing it in command output.
+#[test]
+fn minimax_plan_bridge_reads_without_importing_the_key() {
+    let _guard = serial();
+    const AUTH_ENV: &str = "EVE_OPENCODE_AUTH_FILE";
+    const KEY: &str = "plan-bridge-test-key";
+
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let creds = dir.join("credentials.env");
+    std::fs::write(&creds, "").expect("empty credential store");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o600))
+            .expect("credential store is private");
+    }
+    let auth = dir.join("opencode-auth.json");
+    let auth_bytes = format!(
+        "{{\"minimax-coding-plan\":{{\"type\":\"api\",\"key\":\"{KEY}\"}},\"openai\":{{\"type\":\"api\",\"key\":\"other\"}}}}"
+    );
+    std::fs::write(&auth, &auth_bytes).expect("auth fixture");
+
+    let mut command = Command::new(eve());
+    command
+        .args(["default", "minimax-coding-plan", "MiniMax-M3.1-Flash"])
+        .current_dir(&dir)
+        .env(AUTH_ENV, &auth);
+    let (ok, out, err) = run(&mut command, None, &creds);
+
+    assert!(ok, "default with the bridged key: {out} {err}");
+    assert!(
+        out.contains("minimax_coding_plan/MiniMax-M3.1-Flash"),
+        "the plan model is accepted: {out}"
+    );
+    assert_eq!(
+        std::fs::read(&auth).expect("auth file still readable"),
+        auth_bytes.as_bytes(),
+        "the source auth file was not rewritten"
+    );
+    let stored = std::fs::read_to_string(&creds).expect("credentials still readable");
+    assert!(
+        !stored.contains(KEY),
+        "the key was not copied into Eve's store"
+    );
+    assert!(!out.contains(KEY) && !err.contains(KEY));
+
+    let mut logout = Command::new(eve());
+    logout
+        .args(["logout", "minimax-coding-plan"])
+        .env(AUTH_ENV, &auth);
+    let (ok, out, err) = run(&mut logout, None, &creds);
+    assert!(ok && out.contains("unset it to disconnect"), "{out} {err}");
+    assert!(!out.contains(KEY) && !err.contains(KEY));
+    assert_eq!(std::fs::read(&auth).unwrap(), auth_bytes.as_bytes());
+
+    let mut disconnected = Command::new(eve());
+    disconnected
+        .args(["default", "minimax-coding-plan", "MiniMax-M3.1-Flash"])
+        .current_dir(&dir)
+        .env_remove(AUTH_ENV)
+        .env_remove("EVE_PROVIDER_MINIMAX_CODING_PLAN_API_KEY")
+        .env_remove("EVE_PROVIDER_MINIMAX_CODING_PLAN_ACCESS_TOKEN");
+    let (ok, _, err) = run(&mut disconnected, None, &creds);
+    assert!(!ok && err.contains("not logged in"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn subq_and_pi_bridges_resolve_without_copying_secrets() {
+    let _guard = serial();
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let creds = dir.join("credentials.env");
+    std::fs::write(&creds, "").expect("empty creds");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o600)).expect("0600");
+    }
+
+    let subq_key_path = dir.join("subq-key");
+    let subq_secret = "sk-subq-bridge-fixture-only\n";
+    std::fs::write(&subq_key_path, subq_secret).expect("subq key");
+
+    let pi_auth_path = dir.join("pi-auth.json");
+    let or_secret = "sk-or-pi-bridge-fixture";
+    let kilo_secret = "kilo-oauth-pi-bridge";
+    std::fs::write(
+        &pi_auth_path,
+        format!(
+            r#"{{
+                "openrouter":{{"type":"api_key","key":"{or_secret}"}},
+                "vercel-ai-gateway":{{"type":"api_key","key":"vck-pi-bridge"}},
+                "kilocode":{{"type":"oauth","access":"{kilo_secret}","expires":4102444800000}}
+            }}"#
+        ),
+    )
+    .expect("pi auth");
+
+    let pi_models_path = dir.join("pi-models.json");
+    std::fs::write(
+        &pi_models_path,
+        r#"{"providers":{
+            "subq":{
+                "baseUrl":"https://api.subq.ai/v1",
+                "api":"openai-completions",
+                "models":[{"id":"subq-savant-latest","name":"SubQ Savant Latest","reasoning":true,"contextWindow":128000}]
+            },
+            "openrouter":{
+                "models":[{"id":"meta/muse-ember-1.1:free","api":"openai-completions"}]
+            }
+        }}"#,
+    )
+    .expect("pi models");
+
+    for (prov, model) in [
+        ("subq", "subq-savant-latest"),
+        ("openrouter", "meta/muse-ember-1.1:free"),
+        ("vercel-ai-gateway", "alibaba/qwen-3-14b"),
+        ("kilocode", "kilo-auto/free"),
+    ] {
+        let mut cmd = Command::new(eve());
+        cmd.args(["default", prov, model])
+            .current_dir(&dir)
+            .env("EVE_SUBQ_KEY_FILE", &subq_key_path)
+            .env("EVE_PI_AUTH_FILE", &pi_auth_path)
+            .env("EVE_PI_MODELS_FILE", &pi_models_path);
+        let (ok, out, err) = run(&mut cmd, None, &creds);
+        assert!(ok, "default {prov}/{model} failed: out={out} err={err}");
+        assert!(!out.contains("sk-subq-bridge") && !err.contains("sk-subq-bridge"));
+        assert!(!out.contains(or_secret) && !err.contains(or_secret));
+        assert!(!out.contains(kilo_secret) && !err.contains(kilo_secret));
+    }
+
+    let stored = std::fs::read_to_string(&creds).expect("creds untouched");
+    assert!(!stored.contains("sk-subq-bridge"));
+    assert!(!stored.contains(or_secret));
+    assert!(!stored.contains(kilo_secret));
+    std::fs::remove_dir_all(&dir).ok();
+}

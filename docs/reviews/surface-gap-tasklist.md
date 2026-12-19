@@ -465,9 +465,10 @@ reads "yes" and names `eve completion`.
   redirects, scripts, `eve chat`, `eve exec` keep exactly their bytes.
 - No protocol v0 changes, no network or registry additions, no new
   engines: every fix wires machinery already in this tree.
-- Images, the `@`-path picker, and the queue-row increment remain the
-  documented planned absence in `tui-return-v0.md` unless a later item
-  takes them; S5, S6 and S7 amend that list only for what they ship.
+- Images and the queue-row increment remain the documented planned
+  absence in `tui-return-v0.md` unless a later item takes them; S5, S6,
+  S7 and the mention-picker increment amend that list only for what
+  they ship.
 - Existing pins are repaired by making the claim true, never by
   deleting the check; the return-contract gate
   (`crates/eve-community/tests/claim_loop.rs`) stays green throughout.

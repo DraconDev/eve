@@ -223,6 +223,7 @@ pub struct Usage {
 #[derive(Debug, Clone)]
 pub struct CancelFlag {
     flag: Arc<AtomicBool>,
+    external: Option<Arc<AtomicBool>>,
 }
 
 impl CancelFlag {
@@ -230,6 +231,16 @@ impl CancelFlag {
     pub fn new() -> Self {
         CancelFlag {
             flag: Arc::new(AtomicBool::new(false)),
+            external: None,
+        }
+    }
+
+    /// Observe a process stop latch alongside ordinary per-turn cancellation.
+    /// Resetting the turn does not clear the process latch.
+    pub fn with_external_stop(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            external: Some(stop),
+            ..Self::new()
         }
     }
 
@@ -251,6 +262,10 @@ impl CancelFlag {
     /// True once [`CancelFlag::cancel`] ran.
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
+            || self
+                .external
+                .as_ref()
+                .is_some_and(|stop| stop.load(Ordering::SeqCst))
     }
 }
 

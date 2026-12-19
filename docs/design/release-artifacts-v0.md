@@ -1,6 +1,6 @@
 # Local release artifact pipelines (EVE-43)
 
-Local-only packaging: native executable plus WASM component bundle,
+Local-only packaging supplies a native coding loadout and a WASM component bundle,
 with checksums, dependency/license notices, and reproducible
 instructions. **No publishing, no uploads** — artifacts stay on the
 build machine. `cargo install` remains a supported channel.
@@ -8,8 +8,9 @@ build machine. `cargo install` remains a supported channel.
 ## Channels
 
 1. **Native tarball** (`dist/package.sh`): `cargo build --locked
-   --offline` of `eve-cli`, packed as
-   `eve-<version>-<target>.tar.gz` with `bin/eve`,
+   --offline` of the four first-party executables, packed as
+   `eve-<version>-<target>.tar.gz` with `eve`, `eve-fs`, `eve-bash`,
+   and `eve-git` under `bin/`,
    `THIRD-PARTY-NOTICES`, `README`, and a `manifest.json`
    recording version, target triple, toolchain, and source state.
 2. **WASM bundle** (same script): the componentized guest fixture
@@ -17,10 +18,9 @@ build machine. `cargo install` remains a supported channel.
    script) plus `plugin.wit`, packed as
    `eve-wasm-<version>.tar.gz`. The component is
    platform-independent; one bundle serves all targets.
-3. **`cargo install` channel** (retained): documented and
-   smoke-tested —
-   `cargo install --locked --offline --path crates/eve-cli`.
-   Same binary, no tarball.
+3. **Source install** uses `bash dist/install-local.sh <install-root>`
+   to run locked, offline Cargo installs of the four packages into one
+   `bin` directory. The coding loadout uses host Git and `/bin/sh`.
 
 ## Integrity
 
@@ -94,20 +94,15 @@ makes.
    (`\0asm` + component version bytes).
 4. `THIRD-PARTY-NOTICES` is non-empty and covers the vendored
    closure count.
-5. `cargo install --locked --offline --debug --path
-   crates/eve-cli --root <tmp>` succeeds and the installed `eve --version`
-   matches (cargo channel retained).
-6. No network access: scripts never fetch, upload, or publish.
-7. **Provenance, not just shape.** A guest `.wasm` found in more than
-   one candidate build directory is a refusal, not a first-sorted pick:
-   the packager must not silently ship an artifact whose provenance it
-   cannot prove. The fixture plants a stale component outside the
-   package's own build dirs (so the pre-build sweep misses it) and
-   requires the uniqueness check to fail closed
-   (`stale_wasm_artifact_fails_closed`). This was enforced before it
-   was written down; it is in the contract because a release gate that
-   ships an unproven artifact is the failure this whole milestone
-   exists to prevent.
+5. `bash dist/install-local.sh --debug <tmp>` succeeds and the
+   installed `eve --version` matches.
+   The same loopback coding test runs from each installed layout,
+   verifies an edit through the shell and Git, and checks journal resume.
+6. The fixture uses only loopback. Scripts never fetch, upload, or publish.
+7. The package reads the selected output directory from Cargo's
+   build-script event. A fixture plants a stale component elsewhere and
+   verifies that the archive contains the selected component and leaves
+   the stale file in place.
 
 The two fixtures in `crates/eve-cli/tests/package.rs` serialize against
 each other on one lock because both drive `dist/package.sh` against the

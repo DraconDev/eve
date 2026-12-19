@@ -865,20 +865,21 @@ fn spawn_reporting(
         // application-level unsafe block.
         cmd.process_group(0);
     }
-    let child = cmd.spawn().map_err(io)?;
-    let pid = child.id();
-    // Install the `Child` behind the shared mutex before any signal
-    // site can run, so every kill goes through a pre-reap `try_wait`
-    // under one lock. The stdio pipes are taken through the same
-    // guard: the pumps own the readers, the waiter owns the `Child`.
+    // Cancel and fatal exit use this same lock. A child can start
+    // running before spawn returns, so keep the lock through spawn
+    // and publication. An earlier cancel prevents the spawn.
     let child_arc = cancel.child();
-    let (stdout, stderr) = {
+    let (pid, stdout, stderr) = {
         let mut guard = lock_child(&child_arc);
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let mut child = cmd.spawn().map_err(io)?;
+        let pid = child.id();
+        let stdout = child.stdout.take().expect("stdout piped");
+        let stderr = child.stderr.take().expect("stderr piped");
         *guard = Some(child);
-        let installed = guard.as_mut().expect("child just installed");
-        let stdout = installed.stdout.take().expect("stdout piped");
-        let stderr = installed.stderr.take().expect("stderr piped");
-        (stdout, stderr)
+        (pid, stdout, stderr)
     };
     cancel.set_pid(pid);
     let shared = Arc::new(Mutex::new(Shared {

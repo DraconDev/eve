@@ -1,0 +1,122 @@
+# Entry README — EVE × The Contextmaxxing Competition
+
+Paste-ready README for the public entry repo. Every number below was
+measured on this checkout; nothing here is a projection.
+
+## EVE: the harness that stops forgetting
+
+EVE is a coding harness — a durable journal, a tool loop, an approval
+gate, a task board. It has one feature the whole entry rests on:
+
+```
+/recall which file is implicated in the most distinct failures, and what
+single change prevents the most of them?
+```
+
+Inside a session it is `/recall <question>` — the call happens from the
+harness, on the provider the session is already on, not from a shell
+script wrapping it. The same question is available at a shell as
+`eve recall --session-root <dir> "<question>"` for a finished journal.
+
+That command sends **the entire session** — every operator message,
+every assistant reply, every tool output, in journal order, each
+prefixed with the sequence number `/find` and `eve replay` print — to
+SubQ Savant in **one request**, and answers one cross-cutting question
+about all of it.
+
+Measured on this machine, offline:
+
+```
+$ scripts/recall-demo.sh
+would send 240 frame(s), 3599 KB, in one request to subq/subq-savant-latest
+recall · 1 request · 240 frame(s) #2-#598 · 3599 KB · no chunking, no retrieval, no summary
+```
+
+3.6 MB of session, one request, no retrieval, no summary, no chunking.
+
+## Why this is not a small-context idea wearing a big-context hat
+
+Every other reading of a long session trades history for room:
+
+| reading | what it gives up |
+|---|---|
+| compaction (EVE has it, and it is on by default) | the older turns become a summary the model wrote; the frames are gone |
+| `/find` | returns matched lines, not an answer; the model never sees them |
+| RAG over a session | answers from the chunks that scored well, with no way to know what did not |
+
+`eve recall` trades nothing. That is also its constraint, and the
+constraint is in the product, not in the prose: the transcript is
+measured **before** anything is sent, and over-budget it is refused.
+
+```
+$ eve recall --session-root .eve-chat --budget-kb 1 "what changed?"
+eve recall: refused: the whole transcript is 79 KB and the budget is 1 KB —
+recall reads everything or sends nothing (raise --budget-kb, or use /compact
+and ask the summary instead)
+```
+
+A harness that silently degraded to chunking here would answer with
+exactly the same confidence while having read a fraction of the
+session, and the operator could not tell which they got. So the refusal
+is the feature: on Savant the budget is not the binding constraint, and
+on a small model the command tells you so instead of pretending.
+
+## What Savant does in this project
+
+- `/recall` (and `eve recall` at a shell) — the whole-session question. One request, the entire
+  journal, in sequence order. This is the long-context work: nothing
+  else in the command touches the transcript.
+- The rest of EVE is ordinary harness engineering and runs on any
+  provider (Savant is one of the providers in the matrix): a durable
+  append-only journal with a writer lock, an approval gate with
+  `allow-explicit` / `ask` / `deny` policy, a tool loop, a task board
+  with review gates, and a web companion.
+
+The honest claim is narrow and sharp: **Savant is what makes "read the
+whole session, then answer" a thing you can do in a bug report thread
+instead of a summarise-and-hope.** 3.6 MB is not a demo number chosen
+to fit; it is what a real long session looks like after a day on a
+repository.
+
+## Try it
+
+```sh
+cargo build --locked --offline -p eve-cli       # Rust 1.95+, vendors everything
+./target/debug/eve login subq                    # store a SubQ key (0600, local)
+scripts/recall-demo.sh                           # measures a 3.6 MB session, calls nothing
+scripts/recall-demo.sh --live                    # same session, one Savant request
+```
+
+`scripts/recall-demo.sh` builds its session the honest way — by running
+the product 120 times over this repository's own git history — so the
+journal it recalls is an ordinary Eve journal with ordinary sequence
+numbers, not a fixture shaped for the camera. It costs zero tokens and
+needs no network until `--live`.
+
+## Tests that hold the claim down
+
+```sh
+cargo test --locked --offline -p eve-cli --test recall
+```
+
+- `the_whole_journal_goes_in_one_request` — a mock provider counts the
+  requests and reads the body: **exactly one**, containing every seeded
+  prompt, with the answer printed and the `1 request · no chunking`
+  receipt on stderr.
+- `a_transcript_over_budget_is_refused_not_trimmed` — over budget exits
+  3, prints no answer, and says why.
+- `a_dry_run_measures_without_calling_anything` — measurement is free.
+
+The refusal is tested because it is the claim. A test suite that only
+checked "an answer came back" would pass for a harness that cheats.
+
+## Limits, stated plainly
+
+- Savant is reached through EVE's provider matrix; the entry does not
+  fork the model, and `eve recall` works against any provider — the
+  budget is the only thing that changes.
+- The 3.6 MB demo session is synthetic in content (this repository's git
+  log, replayed through the product) but real in mechanism: real journal
+  frames, real sequence numbers, real request construction.
+- No sandbox claim. Tools run with the operator's own authority, as the
+  project's safety document says.

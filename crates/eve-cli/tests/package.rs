@@ -37,6 +37,16 @@ fn run(script: &str, arg: &str) {
     assert!(status.success(), "{script} exited {status}");
 }
 
+fn run_fast_smoke(script: &str, arg: &str) {
+    let status = Command::new(script)
+        .arg(arg)
+        .env("EVE_SMOKE_FAST", "1")
+        .current_dir(repo_root())
+        .status()
+        .unwrap_or_else(|e| panic!("failed to run {script}: {e}"));
+    assert!(status.success(), "{script} exited {status}");
+}
+
 #[test]
 fn packaged_artifacts_smoke() {
     let _guard = lock_dist();
@@ -55,7 +65,9 @@ fn packaged_artifacts_smoke() {
     let package = root.join("dist/package.sh");
     let smoke = root.join("dist/smoke.sh");
     run(package.to_str().unwrap(), &out_str);
-    run(smoke.to_str().unwrap(), &out_str);
+    // The full PTY journey runs in the platform beta smoke. Keep the
+    // workspace test bounded by using the artifact probes here.
+    run_fast_smoke(smoke.to_str().unwrap(), &out_str);
 
     // Manifest honesty: the stamped target is this host, validated.
     let target = String::from_utf8(
@@ -209,15 +221,10 @@ impl Manifest {
 }
 
 #[test]
-fn stale_wasm_artifact_fails_closed() {
+fn package_uses_cargos_guest_output_with_a_stale_artifact_present() {
     let _guard = lock_dist();
     let root = repo_root();
-    // Provenance: an ambiguous guest artifact must never ship
-    // silently. The plant sits outside the package's own build
-    // dirs, so it survives the pre-build sweep: first-sorted
-    // selection ships something unproven (red) while the
-    // uniqueness check refuses (green). Cleanup runs before
-    // asserting so a red run cannot poison later runs.
+    // A component outside Cargo's reported build cannot be selected.
     let stale_dir = root.join("target/debug/build/zz-staleprobe/out");
     std::fs::create_dir_all(&stale_dir).expect("plant stale dir");
     std::fs::write(
@@ -234,15 +241,35 @@ fn stale_wasm_artifact_fails_closed() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&out).expect("temp out dir");
-    let status = Command::new(root.join("dist/package.sh"))
+    let result = Command::new(root.join("dist/package.sh"))
         .arg(out.to_str().expect("utf8 temp dir"))
         .current_dir(&root)
-        .status()
+        .output()
         .expect("run package.sh");
+    let guest_name = format!("eve-wasm-{}.tar.gz", env!("CARGO_PKG_VERSION"));
+    let extract = Command::new("tar")
+        .args(["-xOzf"])
+        .arg(out.join(guest_name))
+        .arg("./eve-guest-fixture.wasm")
+        .output()
+        .expect("extract bundle member");
+    let stale_preserved = stale_dir.join("eve-guest-fixture.wasm").is_file();
     std::fs::remove_dir_all(stale_dir.parent().expect("plant parent")).ok();
     std::fs::remove_dir_all(&out).ok();
     assert!(
-        !status.success(),
-        "packaging with an ambiguous guest artifact must fail, exited {status}"
+        result.status.success(),
+        "packaging failed: {}\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr)
     );
+    assert!(
+        stale_preserved,
+        "packaging leaves other build outputs alone"
+    );
+    assert!(
+        extract.status.success(),
+        "{}",
+        String::from_utf8_lossy(&extract.stderr)
+    );
+    assert!(extract.stdout.starts_with(b"\0asm\x0d\0\x01\0"));
 }

@@ -550,13 +550,14 @@ mod tests {
             }],
         };
         let cancel = CancelFlag::new();
-        let mut outcome = crate::turn::stream_turn_with_history(
+        let outcome = crate::turn::stream_turn_with_history(
             &mut provider,
             "fixture-model",
             request.messages,
             1 << 20,
             &request.tools,
             eve_provider::ThinkingLevel::Off,
+            crate::turn::MAX_ATTEMPTS,
             &cancel,
             &mut |_| {},
         )

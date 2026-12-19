@@ -19,6 +19,7 @@ use eve_plugin_api::approval::{
 use eve_plugin_api::registry::{Activator, Contribution, ContributionKind, Disposable, Registry};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn session() -> SessionId {
@@ -548,7 +549,10 @@ fn tool_error_closes_call_failed_and_turn_continues() {
     let mut executor = ScriptedExecutor::succeed(&["tool/write"], b"wrote");
     executor.outputs.insert(
         "tool/read".to_string(),
-        Err(ToolError::Failed(b"disk spat it out".to_vec())),
+        Err(ToolError::FailedWithOutput {
+            reason: b"disk spat it out".to_vec(),
+            output: b"checked the drive".to_vec(),
+        }),
     );
     let mut loopy = open_loop(
         &set_dir,
@@ -567,6 +571,15 @@ fn tool_error_closes_call_failed_and_turn_continues() {
     // discriminant (1) on c-1, Settled (0) on c-2.
     let mut writer = reopen(&set_dir, budget);
     let records = replay_all(&mut writer);
+    let failed_output = records.iter().position(|(_, kind, call, payload)| {
+        kind == "message" && call.as_deref() == Some("c-1") && payload == b"checked the drive"
+    });
+    let failed_settle = records.iter().position(|(_, kind, call, payload)| {
+        kind == "settled"
+            && call.as_deref() == Some("c-1")
+            && payload.ends_with(b"disk spat it out")
+    });
+    assert!(failed_output.unwrap() < failed_settle.unwrap());
     let terminals: Vec<(String, u8)> = records
         .iter()
         .filter(|(_, k, _, _)| k == "settled")
@@ -636,6 +649,7 @@ fn cancel_mid_call_settles_durable_unknown() {
     ]);
     let mut executor = ScriptedExecutor::succeed(&["tool/read"], b"too late");
     executor.cancel_on.push("tool/read".to_string());
+    let cancel = Arc::new(AtomicBool::new(false));
     let mut loopy = open_loop(
         &set_dir,
         budget,
@@ -643,8 +657,13 @@ fn cancel_mid_call_settles_durable_unknown() {
         allow_all(),
         executor,
         provider,
-    );
+    )
+    .with_shared_cancellation(Arc::clone(&cancel));
     let report = loopy.run(0).expect("run stops");
+    assert!(
+        cancel.load(Ordering::SeqCst),
+        "executor shares the host latch"
+    );
     assert_eq!(report.outcome, Some(RunOutcome::Cancelled));
     assert_eq!(report.calls_unknown, 1);
     assert_eq!(report.turns_completed, 1);

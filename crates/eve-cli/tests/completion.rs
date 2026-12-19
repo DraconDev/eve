@@ -330,3 +330,21 @@ fn completion_rejects_an_unknown_shell() {
         assert!(text.contains(shell), "the refusal lists {shell}: {text:?}");
     }
 }
+
+/// The generated shell wordlist follows the built-in provider table,
+/// so the MiniMax plan row is completable without a login.
+#[test]
+fn bash_completion_offers_minimax_plan_provider() {
+    if !have("bash") {
+        eprintln!("bash is absent; skipping the live completion test");
+        return;
+    }
+    let dir = scratch("bash-minimax-plan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = write_script(&dir, "bash");
+    let candidates = bash_complete(&path, &["eve", "auth", "check", ""], 3);
+    assert!(
+        candidates.iter().any(|word| word == "minimax-coding-plan"),
+        "`eve auth check ` offers minimax-coding-plan: {candidates:?}"
+    );
+}

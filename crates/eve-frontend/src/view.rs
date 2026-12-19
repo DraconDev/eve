@@ -39,6 +39,46 @@ pub enum InputKey {
     Backspace,
     Left,
     Right,
+    /// The caret to the start of the previous word: `Alt+Left`,
+    /// `Ctrl+Left`, `Alt+B` — whichever the terminal reports.
+    ///
+    /// A distinct variant rather than a modifier flag on `Left`,
+    /// because the distinction is dispatch-time: the composer moves
+    /// by words, and a `Left` with ALT stripped is one character
+    /// left, which is what the chord used to do by accident.
+    WordLeft,
+    /// The caret to the start of the next word: `Alt+Right`,
+    /// `Ctrl+Right`, `Alt+F` — whichever the terminal reports.
+    ///
+    /// Distinct from `Right` for the same reason `WordLeft` is
+    /// distinct from `Left`: stripping the modifier would move one
+    /// character, silently undershooting the word the chord names.
+    WordRight,
+    /// Kill the word before the caret (`Ctrl+W`, `Alt+Backspace`).
+    KillWordBack,
+    /// Kill the word after the caret (`Alt+D`).
+    KillWordForward,
+    /// Kill to the row end, eating the newline under the caret
+    /// (`Ctrl+K`).
+    KillToEnd,
+    /// Kill the whole draft (`Ctrl+U`): Eve's documented gesture,
+    /// not row-start, kept identical on both surfaces.
+    KillDraft,
+    /// Yank the kill ring's newest entry at the caret (`Ctrl+Y`).
+    Yank,
+    /// Replace the last yank with the ring's previous entry
+    /// (`Alt+Y`).
+    YankPop,
+    /// Restore the last undo snapshot (`Ctrl+-`).
+    Undo,
+    /// Insert `@` to summon the file picker (`Alt+A`): the attach
+    /// gesture. The picker opens when the mark starts a word, exactly
+    /// as if the operator had typed it.
+    AttachImage,
+    /// Ask the fullscreen driver for the clipboard PNG.
+    PasteImage,
+    /// Ask the fullscreen driver to open the draft in an external editor.
+    ExternalEdit,
     PageUp,
     PageDown,
     /// The wheel scrolled up: three rows of history, whatever one row of
@@ -259,12 +299,13 @@ struct CompletionPopup {
     /// list says nothing, and a list that matched nothing has to say
     /// so, or the operator is left wondering whether the surface heard
     /// them at all.
-    no_match: bool,
+    no_match: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteCommand {
     pub name: String,
+    pub aliases: &'static [&'static str],
     pub argument_hint: String,
     pub summary: String,
     pub category: String,
@@ -285,6 +326,7 @@ impl PaletteCommand {
     ) -> Self {
         Self {
             name: name.into(),
+            aliases: &[],
             argument_hint: argument_hint.into(),
             summary: summary.into(),
             category: category.into(),
@@ -292,6 +334,20 @@ impl PaletteCommand {
             trust: trust.into(),
             destructive,
         }
+    }
+
+    /// Makes registry aliases available to the palette's exact-name lookup.
+    pub fn with_aliases(mut self, aliases: &'static [&'static str]) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    fn matches_name(&self, token: &str) -> bool {
+        self.name.eq_ignore_ascii_case(token)
+            || self
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(token))
     }
 }
 
@@ -327,6 +383,66 @@ impl PaletteCommand {
             "model" => RowKind::Model,
             _ => RowKind::Command,
         }
+    }
+
+    fn search_rank(
+        &self,
+        needles: &[String],
+        corrections: &[Vec<String>],
+    ) -> Option<(usize, usize, i64, usize)> {
+        use crate::search::fuzzy_match;
+        let [name, category, summary, hint] = [
+            &self.name,
+            &self.category,
+            &self.summary,
+            &self.argument_hint,
+        ]
+        .map(|text| text.to_lowercase());
+        let mut rank = (0, 0, 0, 0);
+        let mut corrected = false;
+        for (index, needle) in needles.iter().enumerate() {
+            if name.starts_with(needle)
+                || self.aliases.iter().any(|alias| alias.starts_with(needle))
+            {
+                continue;
+            }
+            if [name.as_str(), &category, &summary, &hint]
+                .into_iter()
+                .chain(self.aliases.iter().copied())
+                .any(|field| field.contains(needle))
+            {
+                rank.1 += 1;
+                continue;
+            }
+            // Fuzzy prose can match unrelated commands by accident.
+            let identifier_match = |word: &str| {
+                [name.as_str(), &category]
+                    .into_iter()
+                    .chain(self.aliases.iter().copied())
+                    .filter_map(|field| fuzzy_match(field, word))
+                    .min()
+            };
+            let matched = match identifier_match(needle) {
+                Some(matched) => matched,
+                None if !corrected => {
+                    corrected = true;
+                    corrections
+                        .get(index)?
+                        .iter()
+                        .filter_map(|word| identifier_match(word))
+                        .min()?
+                }
+                None => return None,
+            };
+            rank.0 += 1;
+            rank.2 += matched.score;
+        }
+        if self.kind() == RowKind::Model {
+            // If the query matches the same span, prefer the base model over
+            // its longer variants even when they come from another provider.
+            rank.3 = name.len();
+        }
+        Some(rank)
     }
 }
 
@@ -404,8 +520,18 @@ impl SearchState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsPage {
+    Overview,
+    Welcome,
+    Theme,
+    Policy,
+    Trust,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CommandPalette {
+    settings: Option<SettingsPage>,
     commands: Vec<PaletteCommand>,
     saved_commands: Option<Vec<PaletteCommand>>,
     query: String,
@@ -419,6 +545,15 @@ impl CommandPalette {
             commands,
             ..Self::default()
         }
+    }
+
+    pub fn open_settings(&mut self, page: SettingsPage, rows: Vec<PaletteCommand>) {
+        self.open_models(rows);
+        self.settings = Some(page);
+    }
+
+    pub fn settings(&self) -> Option<SettingsPage> {
+        self.settings
     }
 
     /// Reuses keyboard navigation for models; closing restores commands.
@@ -493,31 +628,59 @@ impl CommandPalette {
     }
 
     pub fn filtered(&self) -> Vec<&PaletteCommand> {
-        let needle = self
-            .query
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if needle.is_empty() {
-            return self.commands.iter().collect();
+        let mut words = self.query.split_whitespace();
+        let Some(first) = words.next() else {
+            let mut rows: Vec<_> = self.commands.iter().collect();
+            // Bare slash opens help. Put it under the highlight so
+            // Enter always runs the row the operator can see.
+            if !self.is_model_picker() {
+                if let Some(help) = rows.iter().position(|row| row.name == "help") {
+                    rows[..=help].rotate_right(1);
+                }
+            }
+            return rows;
+        };
+        // An exact command or alias owns its argument tail. Picker queries
+        // have no argument tail, so exact-name precedence applies only to
+        // a single-word search there.
+        if !self.is_model_picker() || words.clone().next().is_none() {
+            let exact: Vec<_> = self
+                .commands
+                .iter()
+                .filter(|row| row.matches_name(first))
+                .collect();
+            if !exact.is_empty() {
+                return exact;
+            }
         }
-        let exact: Vec<_> = self
-            .commands
-            .iter()
-            .filter(|command| command.name.to_ascii_lowercase() == needle)
+        let needles: Vec<_> = std::iter::once(first)
+            .chain(words)
+            .map(str::to_lowercase)
             .collect();
-        if !exact.is_empty() {
-            return exact;
+        let rank_rows = |corrections: &[Vec<String>]| -> Vec<_> {
+            self.commands
+                .iter()
+                .filter_map(|row| {
+                    row.search_rank(&needles, corrections)
+                        .map(|rank| (rank, row))
+                })
+                .collect()
+        };
+        let mut matches = rank_rows(&[]);
+        if matches.is_empty()
+            && matches!(
+                self.row_kind(),
+                Some(RowKind::Command | RowKind::Model | RowKind::Provider)
+            )
+        {
+            let corrections: Vec<_> = needles
+                .iter()
+                .map(|word| crate::search::transpositions(word))
+                .collect();
+            matches = rank_rows(&corrections);
         }
-        self.commands
-            .iter()
-            .filter(|command| {
-                command.name.to_ascii_lowercase().contains(&needle)
-                    || command.summary.to_ascii_lowercase().contains(&needle)
-                    || command.category.to_ascii_lowercase().contains(&needle)
-            })
-            .collect()
+        matches.sort_by_key(|(rank, _)| *rank);
+        matches.into_iter().map(|(_, row)| row).collect()
     }
 
     pub fn selected(&self) -> Option<&PaletteCommand> {
@@ -531,6 +694,7 @@ impl CommandPalette {
         // silently restored over the new ones when it closes. Callers that
         // open a picker use `open_models`/`open_providers`, which stash on
         // purpose; this is the plain replacement the palette itself uses.
+        self.settings = None;
         self.saved_commands = None;
         self.commands = commands;
         self.query.clear();
@@ -542,6 +706,7 @@ impl CommandPalette {
         self.open = true;
     }
     pub fn close(&mut self) {
+        self.settings = None;
         if let Some(commands) = self.saved_commands.take() {
             self.commands = commands;
         }
@@ -558,6 +723,10 @@ impl CommandPalette {
     /// no arm can fall through into another picker's behaviour, which is
     /// what let a theme picker switch the live model.
     fn enter_action(&mut self) -> PaletteAction {
+        // Settings rows are local choices. Only the host can act on them.
+        if self.settings.is_some() {
+            return PaletteAction::Updated;
+        }
         let kind = self
             .selected()
             .map(|row| row.kind())
@@ -618,10 +787,8 @@ impl CommandPalette {
 
     /// The resume picker reuses the same modal machinery: every row carries
     /// `surface = "resume"`, and Enter jumps straight there
-    /// (`/resume <id>`), so the keyboard path and the typed path converge
-    /// on one switch. A filter matching nothing dispatches the typed query
-    /// as a direct jump — the session refuses unknown ids, so a dispatch
-    /// here is always safe.
+    /// (`/resume <id>`). An unmatched single id can still be entered
+    /// directly.
     fn enter_session(&mut self) -> PaletteAction {
         match self.selected() {
             Some(entry) => {
@@ -631,68 +798,45 @@ impl CommandPalette {
             }
             None => {
                 let typed = self.query.trim().to_string();
-                if typed.is_empty() {
-                    PaletteAction::Updated
-                } else {
+                if typed.split_whitespace().count() == 1 {
                     let line = format!("/resume {typed}");
                     self.close();
                     PaletteAction::Dispatch(line)
+                } else {
+                    PaletteAction::Updated
                 }
             }
         }
     }
 
-    /// The model picker is both a search box and a typed-id box. A selected
-    /// catalog row dispatches with its provider (`/model <provider> <id>`)
-    /// so a row on another provider switches providers too; the row
-    /// category carries the provider name. A free-form id with no matching
-    /// row dispatches the typed query as `/model <id>` on the live provider
-    /// — which the local echo smoke provider and a fresh session with no
-    /// fetched catalog both need. The session rejects ids not in the cached
-    /// list when a catalog exists, and accepts them with an "unverified"
-    /// notice when it is empty, so a dispatch here is always safe.
-    ///
-    /// The typed-token arm checks the selected row's name first, because a
-    /// model id is not a global name: the same id sits on two providers'
-    /// catalogs, and the typed token matches both rows. The row under the
-    /// caret is the one the operator is pointing at, so a typed token that
-    /// names it dispatches that row's provider — dispatching the bare id
-    /// instead would silently mean the *live* provider and switch somewhere
-    /// the operator did not point.
-    ///
-    /// The match is on the bare id only, case-insensitive (the filter above
-    /// is case-insensitive, so a raw `m1` vs `M1` comparison would silently
-    /// disagree with which row the caret landed on), and requires an exact
-    /// match — `m1 extra` does not dispatch `m1`'s row, it dispatches the
-    /// typed query as `/model m1 extra` and the session refuses the
-    /// trailing token.
+    /// Runs the highlighted provider/model pair. A single unmatched id
+    /// still goes to the session's direct model resolver.
     fn enter_model(&mut self) -> PaletteAction {
-        let typed = self.query.trim().to_string();
-        let typed_lower = typed.to_ascii_lowercase();
-        let line = match self.selected() {
-            Some(model) if typed.is_empty() || typed_lower == model.name.to_ascii_lowercase() => {
-                format!("/model {} {}", model.category, model.name)
-            }
-            _ if !typed.is_empty() => format!("/model {typed}"),
-            _ => return PaletteAction::Updated,
+        let typed = self.query.trim();
+        let line = if let Some(model) = self.selected() {
+            format!("/model {} {}", model.category, model.name)
+        } else if typed.split_whitespace().count() == 1 && typed != "save" {
+            format!("/model {typed}")
+        } else {
+            return PaletteAction::Updated;
         };
         self.close();
         PaletteAction::Dispatch(line)
     }
 
-    /// The palette's own Enter: the selected command, or the typed line as a
-    /// slash command. An empty query is `/help`, because an operator who
-    /// opened the palette and pressed Enter asked to be told what is here.
+    /// Runs the highlighted command, preserving arguments on an exact
+    /// command name or alias. Unmatched commands reach the resolver.
     fn enter_command(&mut self) -> PaletteAction {
-        let typed = self.query.trim().to_string();
-        let line = if typed.is_empty() {
-            "/help".to_string()
-        } else if let Some(command) = self.selected() {
-            if typed.split_whitespace().next() == Some(command.name.as_str()) {
-                format!("/{typed}")
+        let typed = self.query.trim();
+        let line = if let Some(command) = self.selected() {
+            let (first, tail) = typed.split_once(char::is_whitespace).unwrap_or((typed, ""));
+            if command.matches_name(first) && !tail.is_empty() {
+                format!("/{} {tail}", command.name)
             } else {
                 format!("/{}", command.name)
             }
+        } else if typed.is_empty() {
+            "/help".to_string()
         } else {
             format!("/{typed}")
         };
@@ -731,6 +875,22 @@ impl CommandPalette {
             InputKey::ControlC | InputKey::ControlD | InputKey::Left | InputKey::Right => {
                 PaletteAction::Ignored
             }
+            // Word motions are composer gestures, and the open palette
+            // is the modal top: its query is a filter string with no
+            // caret to move by words. Escape closes, and the chords
+            // apply again on the composer underneath.
+            InputKey::WordLeft | InputKey::WordRight => PaletteAction::Ignored,
+            // Kills, yanks and undo are composer gestures for the
+            // same reason: the palette's query has no ring and no
+            // undo stack. Escape closes first.
+            InputKey::KillWordBack
+            | InputKey::KillWordForward
+            | InputKey::KillToEnd
+            | InputKey::KillDraft
+            | InputKey::Yank
+            | InputKey::YankPop
+            | InputKey::Undo
+            | InputKey::AttachImage => PaletteAction::Ignored,
             // Ctrl+L is the model picker's chord, and an open palette
             // is the modal top: the picker's own query is what the
             // operator is typing into, and a chord that opened a
@@ -786,7 +946,9 @@ impl CommandPalette {
             // The recall is about the session's queue, and the palette
             // is the modal top: a chord aimed at the queue has nothing
             // to do with the command list the operator is reading.
-            InputKey::RecallQueue => PaletteAction::Ignored,
+            InputKey::RecallQueue | InputKey::ExternalEdit | InputKey::PasteImage => {
+                PaletteAction::Ignored
+            }
         }
     }
 
@@ -840,6 +1002,7 @@ pub const START_TAGLINE: &str = "ask how to use or extend Eve — it explains it
 pub const START_MODEL_LABEL: &str = "model";
 pub const START_KEYS_LABEL: &str = "keys";
 pub const START_NOTICE_LABEL: &str = "note";
+pub const START_RESUME_LABEL: &str = "resume";
 
 /// The labels the line surface's card files its inventory under.
 ///
@@ -1086,12 +1249,51 @@ pub struct ChatLine {
     pub text: String,
 }
 
-/// How many lines of a call's result the collapsed row shows.
+/// Provider connection input kept outside the prompt draft. A key
+/// renders as bullets. Only a server URL renders as text.
+#[derive(Debug, Clone, Default)]
+pub struct MaskedPrompt {
+    /// The provider the key unlocks: the prompt's label.
+    pub provider: String,
+    /// Whether the connection prompt is reading a server URL.
+    pub endpoint: bool,
+    /// Keystrokes accumulated, never journaled or recalled.
+    pub buffer: String,
+}
+
+/// One attached image the transcript draws a row for.
 ///
-/// Ten, and the number the reference implementation shows: enough of
-/// the output to recognise what came back, few enough that one call
-/// does not push the rest of the turn off the screen.
-pub const RESULT_PREVIEW_LINES: usize = 10;
+/// The row anchors after a transcript line (normally the
+/// `included @… as image` line pushed beside it); the renderer
+/// draws the block there, and a replay rebuilds the same anchors
+/// in journal order. Dimensions are `None` when the header
+/// parser knew no shape — the row draws without them.
+#[derive(Debug, Clone)]
+pub struct ViewImage {
+    /// Placement id, unique in this view, never zero.
+    pub id: u32,
+    /// The mention token as typed.
+    pub name: String,
+    /// The stored asset's absolute path: what the driver reads
+    /// to transmit, and what the row names when inline is off.
+    pub stored: std::path::PathBuf,
+    /// The wire media type.
+    pub media: String,
+    /// The file's bytes on attach.
+    pub byte_len: usize,
+    /// Pixel width, when the header named one.
+    pub width: Option<u32>,
+    /// Pixel height, when the header named one.
+    pub height: Option<u32>,
+    /// Transcript line index the block draws after.
+    pub line: usize,
+}
+
+/// Upper bound on source lines shown in a collapsed result.
+pub const RESULT_PREVIEW_LINES: usize = 3;
+
+/// Long single-line output can wrap into a wall of text too.
+const RESULT_PREVIEW_CHARS: usize = 100;
 
 /// The chord that expands a collapsed result, as the marker and the
 /// first paint write it.
@@ -1104,7 +1306,8 @@ pub const RESULT_CHORD: &str = "Ctrl+T";
 /// fact an operator can act on — "twelve lines are hidden, and this is
 /// the key" is.
 fn result_marker(hidden: usize) -> String {
-    format!("... ({hidden} more lines, {RESULT_CHORD} to expand)")
+    let unit = if hidden == 1 { "line" } else { "lines" };
+    format!("... ({hidden} more {unit}, {RESULT_CHORD} to expand)")
 }
 
 /// The text a call's row draws: its header, and its result in the
@@ -1132,13 +1335,27 @@ fn result_row_text(header: &str, result: &str, expanded: bool, hidden: bool) -> 
         // key that shows it.
         return format!("{header}\n{}", result_marker(body.lines().count()));
     }
-    let lines: Vec<&str> = body.lines().collect();
-    if lines.len() <= RESULT_PREVIEW_LINES {
-        return format!("{header}\n{body}");
+    let mut lines = body.lines();
+    let mut preview = header.to_string();
+    let mut shortened = false;
+    for line in lines.by_ref().take(RESULT_PREVIEW_LINES) {
+        preview.push('\n');
+        if let Some((end, _)) = line.char_indices().nth(RESULT_PREVIEW_CHARS) {
+            preview.push_str(&line[..end]);
+            preview.push('…');
+            shortened = true;
+        } else {
+            preview.push_str(line);
+        }
     }
-    let shown = lines[..RESULT_PREVIEW_LINES].join("\n");
-    let hidden = lines.len() - RESULT_PREVIEW_LINES;
-    format!("{header}\n{shown}\n{}", result_marker(hidden))
+    let hidden = lines.count();
+    if hidden > 0 {
+        preview.push('\n');
+        preview.push_str(&result_marker(hidden));
+    } else if shortened {
+        preview.push_str(&format!("\n... ({RESULT_CHORD} to expand)"));
+    }
+    preview
 }
 
 /// One approval the gate decided, kept for the run report.
@@ -1227,6 +1444,24 @@ pub struct ResultFact {
 /// The row draws the result *collapsed* — a preview and a marker — so
 /// the whole result has to be kept somewhere: the chord redraws the
 /// row from it, and the line surface's reply is read from it.
+/// One undone exchange, stashed for `/redo`: the cut tail with
+/// the index it was cut from and the results that went with it.
+/// View memory only — a reopened session has nothing to redo.
+#[derive(Debug, Clone)]
+struct UndoneExchange {
+    /// Transcript index the tail starts at on restore.
+    index: usize,
+    /// The cut lines, oldest first.
+    lines: Vec<ChatLine>,
+    /// The cut rows' results, in row order.
+    results: Vec<CallResult>,
+}
+
+/// Undone exchanges kept for redo. Thirty-two deep, like the
+/// composer's undo and kill ring: deeper than any transcript's
+/// archaeology.
+const REDO_CAP: usize = 32;
+
 #[derive(Debug, Clone)]
 struct CallResult {
     /// The transcript row the result belongs to.
@@ -1241,53 +1476,6 @@ struct CallResult {
     /// transcript; a call's output previews normally (`false`).
     hidden: bool,
 }
-
-/// A journal resume recorded at open, waiting for frame geometry.
-///
-/// The open path replays history before the first frame exists, so it
-/// cannot know the viewport height the tail must fit. It records where
-/// the replay started; the first `fit_scroll` with a real viewport
-/// finalizes the fold (or clears this when the replay fits verbatim).
-/// Only the replay head ever folds — rows appended later belong to the
-/// live session and stay below the boundary.
-#[derive(Debug, Clone)]
-struct PendingResume {
-    /// First transcript line that must remain visible below the fold.
-    /// On a resume this is the replay's end, so the whole replay folds
-    /// and the opening card plus the restore notices stay in view.
-    replay_start: usize,
-}
-
-/// A finalized resume fold: the visible tail starts at `boundary`.
-///
-/// Lines below the boundary render normally. Lines above it stay in
-/// the transcript (scrollback reads them verbatim) but leave the
-/// bottom-anchored window while the operator is stuck to the newest
-/// output, so a wall of replayed history cannot bury the first paint.
-/// The frame row marks the boundary with the folded counts and the
-/// `/compact` pointer. The fold dies with any transcript rewrite
-/// (`clear_transcript`, `undo_last_exchange`): it describes the
-/// opened resume, not edited history.
-#[derive(Debug, Clone)]
-struct ResumeFold {
-    /// First visible line index: `lines[..boundary]` are folded.
-    boundary: usize,
-    /// The marker row drawn at the boundary (`sys:` role).
-    frame: ChatLine,
-    /// User-role lines inside the folded range, for the frame text.
-    folded_users: usize,
-    /// Assistant-role lines inside the folded range, for the frame text.
-    folded_turns: usize,
-}
-
-/// Rows the fold boundary computation reserves for the frame row.
-///
-/// The frame text is built from the folded counts, which need the
-/// boundary first — so the boundary walk assumes two rows and the
-/// renderer trims the tail to the exact remainder. An underestimate
-/// only ever hides one more old row behind the scroll, never overflows
-/// the window: the draw loop enforces its budget regardless.
-const RESUME_FRAME_RESERVE_ROWS: usize = 2;
 
 /// One tool in the strip: the call's name, where it stands, and what
 /// it acted on.
@@ -1423,6 +1611,29 @@ pub struct StripState {
     pub context_window: Option<u64>,
 }
 
+/// Context utilization rounded to the nearest tenth of a percent.
+pub fn context_percent_tenths(used: u64, window: u64) -> Option<u128> {
+    let window = u128::from(std::num::NonZeroU64::new(window)?.get());
+    Some((u128::from(used) * 1000 + window / 2) / window)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextLevel {
+    Normal,
+    Warning,
+    Critical,
+}
+
+impl ContextLevel {
+    pub fn from_percent_tenths(tenths: u128) -> Self {
+        match tenths {
+            901.. => Self::Critical,
+            701..=900 => Self::Warning,
+            _ => Self::Normal,
+        }
+    }
+}
+
 impl StripState {
     /// True when the state line has no fact to say.
     pub fn is_empty(&self) -> bool {
@@ -1472,37 +1683,44 @@ impl StripState {
     /// The state line at `width`: whole fields drop, in rank order,
     /// before anything clips.
     pub fn line_fit(&self, width: usize) -> String {
-        let fields = self.ranked_fields();
-        if fields.is_empty() {
-            return String::new();
-        }
-        let keep = vec![true; fields.len()];
-        let line = fit_fields(&fields, &keep, width);
-        // The folder is the last field to go: when it is alone and
-        // still too wide, it shortens from the head, because a path's
-        // tail is the part that names the project.
-        let folder_is_alone = fields[0].0 == 5 && line == fields[0].1;
-        if folder_is_alone && display_width(&line) > width {
-            return shorten_folder(&fields[0].1, width);
-        }
-        line
+        self.line_fit_with_context(width).0
     }
 
-    /// The context's fill against the model's window, in the
-    /// reference implementation's shape: a percentage of one decimal
-    /// and the window it fills.
-    ///
-    /// The gauge needs both halves: a context with no window to fill
-    /// says nothing, so it drops out rather than print a bare
-    /// percentage.
+    /// Fitted line and the byte offset and level of any retained context gauge.
+    pub fn line_fit_with_context(&self, width: usize) -> (String, Option<(usize, ContextLevel)>) {
+        let fields = self.ranked_fields();
+        if fields.is_empty() {
+            return (String::new(), None);
+        }
+        let keep = vec![true; fields.len()];
+        let (line, keep) = fit_fields(&fields, keep, width);
+        // The folder is the last field to go: when it is alone and
+        // still too wide, shorten from the head so its tail stays visible.
+        if fields[0].0 == 5 && line == fields[0].1 && display_width(&line) > width {
+            return (shorten_folder(&fields[0].1, width), None);
+        }
+        let gauge = fields.last().filter(|(rank, _)| *rank == 0);
+        let context = gauge
+            .zip(self.context_tenths())
+            .and_then(|((_, gauge), tenths)| {
+                keep.last().copied().unwrap_or(false).then(|| {
+                    (
+                        line.len() - gauge.len(),
+                        ContextLevel::from_percent_tenths(tenths),
+                    )
+                })
+            });
+        (line, context)
+    }
+
+    fn context_tenths(&self) -> Option<u128> {
+        context_percent_tenths(self.context_used, self.context_window?)
+    }
+
+    /// The context fill and its model window. Omitted for an unknown window.
     fn gauge(&self) -> Option<String> {
         let window = self.context_window?;
-        if window == 0 {
-            return None;
-        }
-        // Tenths of a percent, rounded half-up, the way a rounding
-        // formatter would.
-        let tenths = (self.context_used.saturating_mul(1000) + window / 2) / window;
+        let tenths = self.context_tenths()?;
         Some(format!(
             "{}.{}%/{}",
             tenths / 10,
@@ -1549,9 +1767,11 @@ fn format_tokens(tokens: u64) -> String {
     format!("{}M", tokens / 1_000_000)
 }
 
-/// The cost so far in dollars, to three decimals: the reference
-/// implementation's precision, and the same unit.
-fn format_dollars(cost_micro: u64) -> String {
+/// Micro-USD in dollars, to three decimals: the reference
+/// implementation's precision, and the same unit. Shared with the
+/// spend-cap refusals so every dollar figure in the product reads
+/// the same.
+pub fn format_dollars(cost_micro: u64) -> String {
     format!("${:.3}", cost_micro as f64 / 1_000_000.0)
 }
 
@@ -1686,7 +1906,7 @@ impl StatusSnapshot {
         // pair remains. The cap's ranks are trust(3) -> policy(4) ->
         // pair(6), so the rank order and the display order are the
         // same order: the pair is the last field standing.
-        fit_fields(&fields, &keep, width)
+        fit_fields(&fields, keep, width).0
     }
 }
 
@@ -1698,8 +1918,7 @@ impl StatusSnapshot {
 /// ranks, never in how a width turns into a line. A field is never
 /// clipped: a line that cannot fit drops a field instead, and the
 /// lone survivor prints whole (identity outranks brevity).
-fn fit_fields(fields: &[(u8, String)], keep: &[bool], width: usize) -> String {
-    let mut keep = keep.to_vec();
+fn fit_fields(fields: &[(u8, String)], mut keep: Vec<bool>, width: usize) -> (String, Vec<bool>) {
     loop {
         let line = fields
             .iter()
@@ -1709,10 +1928,10 @@ fn fit_fields(fields: &[(u8, String)], keep: &[bool], width: usize) -> String {
             .collect::<Vec<_>>()
             .join(" · ");
         if display_width(&line) <= width {
-            return line;
+            return (line, keep);
         }
         if keep.iter().filter(|kept| **kept).count() <= 1 {
-            return line;
+            return (line, keep);
         }
         // The lowest rank is the first to go.
         let Some(index) = keep
@@ -1722,7 +1941,7 @@ fn fit_fields(fields: &[(u8, String)], keep: &[bool], width: usize) -> String {
             .min_by_key(|(index, _)| fields[*index].0)
             .map(|(index, _)| index)
         else {
-            return line;
+            return (line, keep);
         };
         keep[index] = false;
     }
@@ -1827,7 +2046,7 @@ impl PermissionPrompt {
         let scope = if self.session_grant {
             "y allow for this session / n deny"
         } else {
-            "y allow / n deny"
+            "y allow once / n deny"
         };
         let risk = if self.destructive {
             " [destructive]"
@@ -1835,6 +2054,46 @@ impl PermissionPrompt {
             ""
         };
         format!("{scope}: allow {} {}?{risk}", self.tool, self.detail)
+    }
+}
+
+/// What the last composer edit was: consecutive kills
+/// accumulate into one ring entry, and yank-pop only follows a
+/// yank. The line editor's chain, kept identical here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastEdit {
+    Other,
+    Type,
+    Kill,
+    Yank,
+}
+
+/// Undo snapshots and kill-ring entries kept per composer. The
+/// line editor bounds both at thirty-two — deeper than any
+/// draft's archaeology — and this surface keeps the same caps
+/// so the two agree on what survives.
+const UNDO_CAP: usize = 32;
+const KILL_RING_CAP: usize = 32;
+
+/// Artwork for the fullscreen welcome screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Welcome {
+    Classic,
+    Dusk,
+}
+
+impl Welcome {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Dusk => "dusk",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Classic, Self::Dusk]
+            .into_iter()
+            .find(|art| art.name() == name)
     }
 }
 
@@ -1858,6 +2117,10 @@ pub struct SessionView {
     /// the whole result, so the chord can redraw the row either way
     /// without asking the executor again.
     results: Vec<CallResult>,
+    /// Undone exchanges, newest last, for `/redo`. A new user line
+    /// clears the stack: redo never resurrects a turn the
+    /// transcript moved past.
+    redo: Vec<UndoneExchange>,
     /// One record per call, in the order the calls happened.
     ///
     /// The strip holds one row per *tool*; this holds one per *call*,
@@ -1899,22 +2162,53 @@ pub struct SessionView {
     status: Option<StatusSnapshot>,
     input: String,
     cursor: usize,
+    /// A masked secret prompt (`/login` key entry): keystrokes
+    /// accumulate here, never in the draft — so the key is never
+    /// journaled, recalled, completed, or drawn as text. The buffer
+    /// is dropped on every exit path (submit, cancel, quit).
+    masked: Option<MaskedPrompt>,
+    /// Attached images, in attach order: what the transcript's
+    /// image rows draw from. Bytes stay out of here — the driver
+    /// reads them from the stored asset at transmit time, so a
+    /// session with many pictures costs rows, not megabytes, in
+    /// the view.
+    images: Vec<ViewImage>,
+    /// Next image id. Starts at one: zero means "no id" on the
+    /// wire the driver speaks.
+    next_image_id: u32,
+    /// Whether the terminal draws images inline. The driver sets
+    /// this once from what it detected; the renderer draws the
+    /// compact row plus a placement when true, the detail row
+    /// alone when false. Off by default: an escape a terminal
+    /// does not speak is garbage on its screen.
+    inline_images: bool,
+    clipboard_image_staged: bool,
+    /// Emacs-style kill ring: killed text, newest last, capped.
+    /// Consecutive kills accumulate into one entry (backward
+    /// kills prepend, forward kills append); anything else starts
+    /// a new entry. The line editor's ring, kept identical here.
+    kill_ring: Vec<String>,
+    /// What the last composer edit was: consecutive kills
+    /// accumulate, and yank-pop only follows a yank.
+    last_edit: LastEdit,
+    /// Characters inserted by the last yank or yank-pop, so a
+    /// yank-pop knows what to replace.
+    yanked: usize,
+    /// Snapshot undo: draft plus caret before each mutation run,
+    /// capped. Cleared on submit — undo is per-line, while the
+    /// ring survives it.
+    undo: Vec<(String, usize)>,
     palette: CommandPalette,
     /// The transcript search overlay (Ctrl+Shift+F).
     search: SearchState,
     /// Rows the operator has scrolled up from the bottom. Zero is
     /// "stuck to the newest output".
     scroll: u16,
-    /// A journal resume awaiting first-frame geometry (see
-    /// [`PendingResume`]); `None` once finalized or when the open was
-    /// fresh or the replay fit verbatim.
-    pending_resume: Option<PendingResume>,
-    /// The finalized fold, if the resume was taller than the viewport.
-    resume_fold: Option<ResumeFold>,
     /// The centered start hero, shown while the session is at rest
     /// (fresh or just restored). Any transcript addition or scroll
     /// dismisses it, revealing the conversation.
     hero: bool,
+    pub welcome: Welcome,
     /// Rows the transcript region last had, which is what a page is.
     viewport: u16,
     /// Columns the transcript region last had: the width the row
@@ -1938,6 +2232,7 @@ pub struct SessionView {
     row_counts: RowCounts,
     /// The diff of the edits this session has proposed, if it is open.
     diff: DiffView,
+    changes: DiffView,
     /// The command reference, if it is open.
     help: HelpView,
     /// Submitted operator lines, oldest first, newest last.
@@ -2258,6 +2553,7 @@ impl Default for SessionView {
             start: None,
             tools: Vec::new(),
             results: Vec::new(),
+            redo: Vec::new(),
             calls: Vec::new(),
             approvals: Vec::new(),
             results_expanded: false,
@@ -2268,18 +2564,27 @@ impl Default for SessionView {
             status: None,
             input: String::new(),
             cursor: 0,
+            masked: None,
+            images: Vec::new(),
+            next_image_id: 1,
+            inline_images: false,
+            clipboard_image_staged: false,
+            kill_ring: Vec::new(),
+            last_edit: LastEdit::Other,
+            yanked: 0,
+            undo: Vec::new(),
             palette: CommandPalette::default(),
             search: SearchState::default(),
             scroll: 0,
-            pending_resume: None,
-            resume_fold: None,
             hero: false,
+            welcome: Welcome::Classic,
             viewport: 0,
             viewport_width: 0,
             max_scroll: 0,
             pending: None,
             row_counts: RowCounts::default(),
             diff: DiffView::default(),
+            changes: DiffView::default(),
             help: HelpView::default(),
             history: Vec::new(),
             history_cursor: None,
@@ -2344,7 +2649,7 @@ impl SessionView {
 
     /// Whether the completion popup has anything to show.
     pub fn completion_is_open(&self) -> bool {
-        !self.completion.candidates.is_empty() || self.completion.no_match
+        !self.completion.candidates.is_empty() || self.completion.no_match.is_some()
     }
 
     /// Whether the popup is open because nothing matched.
@@ -2353,6 +2658,10 @@ impl SessionView {
     /// to pick from, and a list that matched nothing is a fact about
     /// what the operator typed.
     pub fn completion_is_no_match(&self) -> bool {
+        self.completion.no_match.is_some()
+    }
+
+    pub fn completion_no_match_label(&self) -> Option<&'static str> {
         self.completion.no_match
     }
 
@@ -2375,7 +2684,7 @@ impl SessionView {
     pub fn set_completion_candidates(&mut self, candidates: Vec<CompletionCandidate>) {
         self.completion.candidates = candidates;
         self.completion.selected = 0;
-        self.completion.no_match = false;
+        self.completion.no_match = None;
     }
 
     /// Open the popup with nothing in it, to say that nothing
@@ -2384,10 +2693,10 @@ impl SessionView {
     /// The candidates go, and the fact comes: a popup that is open and
     /// empty is the one state that tells the operator the surface
     /// heard them and had nothing to offer.
-    pub fn set_completion_no_match(&mut self) {
+    pub fn set_completion_no_match(&mut self, label: &'static str) {
         self.completion.candidates.clear();
         self.completion.selected = 0;
-        self.completion.no_match = true;
+        self.completion.no_match = Some(label);
     }
 
     /// Take the popup down.
@@ -2400,6 +2709,15 @@ impl SessionView {
     /// it in the prompt and shows the suggestion rows below.
     pub fn set_palette_on_slash(&mut self, on_slash: bool) {
         self.palette_on_slash = on_slash;
+    }
+
+    /// Whether the current draft includes a clipboard image.
+    pub fn clipboard_image_staged(&self) -> bool {
+        self.clipboard_image_staged
+    }
+
+    pub fn set_clipboard_image_staged(&mut self, staged: bool) {
+        self.clipboard_image_staged = staged;
     }
 
     /// Move the pick through the popup.
@@ -2462,12 +2780,44 @@ impl SessionView {
     pub fn take_input(&mut self) -> String {
         self.pending = None;
         self.cursor = 0;
+        // Submit ends the line's archaeology: undo is per-line, so
+        // the stack goes with the draft. The ring survives —
+        // killed text stays yankable past a submit, like readline.
+        self.undo.clear();
+        self.yanked = 0;
+        self.last_edit = LastEdit::Other;
         self.draft_changed();
         std::mem::take(&mut self.input)
     }
+    /// Inserts a character at the caret.
+    ///
+    /// Not an append: a caret the keys can move but typing ignores
+    /// is decoration, and word motion without this would be a
+    /// gesture the next keystroke exposes as a lie. At the end of
+    /// the draft this is exactly a push — no rebuild — because a
+    /// pasted line arrives here one keystroke at a time and a
+    /// rebuild per character turns a 260 KiB line quadratic.
     pub fn insert_char(&mut self, character: char) {
-        self.input.push(character);
-        self.cursor = self.input.chars().count();
+        // One snapshot per typing run: the first keystroke of the
+        // run records the draft, the rest extend it. Typing breaks
+        // the kill chain, like every non-kill edit.
+        if self.last_edit != LastEdit::Type {
+            self.snapshot();
+        }
+        let len = self.input.chars().count();
+        let at = self.cursor.min(len);
+        if at == len {
+            self.input.push(character);
+        } else {
+            let byte = self
+                .input
+                .char_indices()
+                .nth(at)
+                .map_or(self.input.len(), |(index, _)| index);
+            self.input.insert(byte, character);
+        }
+        self.cursor = at + 1;
+        self.last_edit = LastEdit::Type;
         self.draft_changed();
     }
     /// Inserts a newline at the caret.
@@ -2479,12 +2829,18 @@ impl SessionView {
     /// a multi-row draft (the retired fullscreen renderer wrapped
     /// them — its sources live under `archive/tui/retirement-20261029`).
     pub fn insert_newline(&mut self) {
+        // Typing-shaped: shares the run's snapshot, breaks the kill
+        // chain like any other keystroke.
+        if self.last_edit != LastEdit::Type {
+            self.snapshot();
+        }
         let mut chars: Vec<char> = self.input.chars().collect();
         let at = self.cursor.min(chars.len());
         chars.insert(at, '\n');
         self.input = chars.into_iter().collect();
         self.cursor = at + 1;
         self.pending = None;
+        self.last_edit = LastEdit::Type;
         self.draft_changed();
     }
 
@@ -2507,12 +2863,16 @@ impl SessionView {
         {
             return false;
         }
+        // A structural edit takes its own snapshot, and accepting a
+        // completion is not typing: the chain breaks.
+        self.snapshot();
         let mut next = String::with_capacity(self.input.len() + text.len());
         next.push_str(&self.input[..start]);
         next.push_str(text);
         next.push_str(&self.input[end..]);
         self.input = next;
         self.cursor = self.input[..start + text.len()].chars().count();
+        self.last_edit = LastEdit::Other;
         self.draft_changed();
         true
     }
@@ -2525,6 +2885,9 @@ impl SessionView {
     /// candidate that belongs to a token the operator has already
     /// typed past is a candidate that would rewrite the wrong words.
     fn draft_changed(&mut self) {
+        if !self.input.is_empty() {
+            self.hero = false;
+        }
         self.clear_completion();
     }
     /// Records one submitted line in the composer history.
@@ -2575,6 +2938,9 @@ impl SessionView {
         if self.history.is_empty() {
             return;
         }
+        // Browsing replaces the draft wholesale: no snapshot (the
+        // stash is the way back), and the chain breaks.
+        self.last_edit = LastEdit::Other;
         self.draft_changed();
         match self.history_cursor {
             None => {
@@ -2607,6 +2973,7 @@ impl SessionView {
         let Some(index) = self.history_cursor else {
             return;
         };
+        self.last_edit = LastEdit::Other;
         if index + 1 < self.history.len() {
             let index = index + 1;
             self.history_cursor = Some(index);
@@ -2621,9 +2988,33 @@ impl SessionView {
         }
         self.pending = None;
     }
+    /// Deletes the character before the caret; a no-op at the start.
+    ///
+    /// Not a pop: popping the end of the draft wherever the caret
+    /// stands deletes a letter the operator was not looking at. At
+    /// the end of the draft this is exactly a pop — no rebuild, for
+    /// the same pasted-line reason as [`Self::insert_char`].
     pub fn backspace(&mut self) {
-        self.input.pop();
-        self.cursor = self.input.chars().count();
+        let len = self.input.chars().count();
+        let at = self.cursor.min(len);
+        if at == 0 {
+            return;
+        }
+        // A plain deletion takes an undo snapshot but rings
+        // nothing — it is not a kill — and it breaks the chain.
+        self.snapshot();
+        if at == len {
+            self.input.pop();
+        } else {
+            let byte = self
+                .input
+                .char_indices()
+                .nth(at - 1)
+                .map_or(self.input.len(), |(index, _)| index);
+            self.input.remove(byte);
+        }
+        self.cursor = at - 1;
+        self.last_edit = LastEdit::Other;
         self.draft_changed();
     }
     pub fn move_left(&mut self) {
@@ -2631,9 +3022,234 @@ impl SessionView {
             .cursor
             .saturating_sub(1)
             .min(self.input.chars().count());
+        self.last_edit = LastEdit::Other;
     }
     pub fn move_right(&mut self) {
         self.cursor = (self.cursor + 1).min(self.input.chars().count());
+        self.last_edit = LastEdit::Other;
+    }
+
+    /// The start of the word before `at`.
+    ///
+    /// Whitespace first, then the word: readline's rule, and the
+    /// same rule the line editor reads — the two surfaces agree on
+    /// what a word is, so a motion learned on one lands the same on
+    /// the other. A newline is whitespace, so motion stops at line
+    /// breaks in a multi-line draft.
+    fn word_start(chars: &[char], at: usize) -> usize {
+        let mut index = at.min(chars.len());
+        while index > 0 && chars[index - 1].is_whitespace() {
+            index -= 1;
+        }
+        while index > 0 && !chars[index - 1].is_whitespace() {
+            index -= 1;
+        }
+        index
+    }
+
+    /// The start of the next word after `at`.
+    ///
+    /// The word first, then the whitespace in front of it, so the
+    /// caret lands *on* the next word rather than on the space
+    /// before it. Two presses therefore cross two words, not one
+    /// word and a gap — the line editor's rule, kept.
+    fn word_end(chars: &[char], at: usize) -> usize {
+        let mut index = at.min(chars.len());
+        while index < chars.len() && !chars[index].is_whitespace() {
+            index += 1;
+        }
+        while index < chars.len() && chars[index].is_whitespace() {
+            index += 1;
+        }
+        index
+    }
+
+    /// Move the caret to the start of the previous word.
+    pub fn move_word_back(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        self.cursor = Self::word_start(&chars, self.cursor);
+        self.last_edit = LastEdit::Other;
+    }
+
+    /// Move the caret to the start of the next word.
+    pub fn move_word_forward(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        self.cursor = Self::word_end(&chars, self.cursor);
+        self.last_edit = LastEdit::Other;
+    }
+
+    /// Records the draft for undo, dropping the oldest past the
+    /// cap. Typing calls this once per run; every structural edit
+    /// calls it before acting.
+    fn snapshot(&mut self) {
+        if self.undo.len() >= UNDO_CAP {
+            self.undo.remove(0);
+        }
+        self.undo.push((self.input.clone(), self.cursor));
+    }
+
+    /// Feeds killed text to the ring: consecutive kills accumulate
+    /// into the newest entry (backward kills prepend, forward
+    /// kills append), anything else starts a new one. Empty kills
+    /// feed nothing. Only call after an actual deletion — an empty
+    /// kill must not extend the chain.
+    fn ring_push(&mut self, text: &str, backward: bool) {
+        if text.is_empty() {
+            return;
+        }
+        if self.last_edit == LastEdit::Kill {
+            if let Some(newest) = self.kill_ring.last_mut() {
+                if backward {
+                    newest.insert_str(0, text);
+                } else {
+                    newest.push_str(text);
+                }
+                return;
+            }
+        }
+        if self.kill_ring.len() >= KILL_RING_CAP {
+            self.kill_ring.remove(0);
+        }
+        self.kill_ring.push(text.to_string());
+        self.last_edit = LastEdit::Kill;
+    }
+
+    /// Removes char range `start..end` from the draft.
+    fn remove_char_range(&mut self, start: usize, end: usize) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let start = start.min(chars.len());
+        let end = end.min(chars.len()).max(start);
+        self.input = chars[..start].iter().chain(chars[end..].iter()).collect();
+        self.draft_changed();
+    }
+
+    /// Removes `start..end` as a kill: snapshot, ring, caret to
+    /// `start`, chain continues. Empty ranges do nothing at all —
+    /// no snapshot, no ring, no chain.
+    fn kill_range(&mut self, start: usize, end: usize, backward: bool) {
+        if start >= end {
+            return;
+        }
+        let killed: String = self.input.chars().skip(start).take(end - start).collect();
+        self.snapshot();
+        self.remove_char_range(start, end);
+        self.cursor = start;
+        self.ring_push(&killed, backward);
+    }
+
+    /// Remove the word before the caret.
+    pub fn kill_word_back(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let start = Self::word_start(&chars, self.cursor.min(chars.len()));
+        self.kill_range(start, self.cursor.min(chars.len()), true);
+    }
+
+    /// Remove the word after the caret.
+    pub fn kill_word_forward(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let at = self.cursor.min(chars.len());
+        let end = Self::word_end(&chars, at);
+        self.kill_range(at, end, false);
+    }
+
+    /// The caret row's end index: the next newline, or the draft
+    /// end.
+    fn row_end(chars: &[char], at: usize) -> usize {
+        let at = at.min(chars.len());
+        chars[at..]
+            .iter()
+            .position(|ch| *ch == '\n')
+            .map(|found| at + found)
+            .unwrap_or(chars.len())
+    }
+
+    /// Kill to the row end, eating the newline when the caret sits
+    /// on it — the join-lines half of the gesture. On one row it
+    /// truncates.
+    pub fn kill_to_end(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let at = self.cursor.min(chars.len());
+        let end = Self::row_end(&chars, at);
+        if at < end {
+            self.kill_range(at, end, false);
+        } else if chars.get(at) == Some(&'\n') {
+            self.kill_range(at, at + 1, false);
+        }
+    }
+
+    /// Kill the whole draft: Eve's documented `Ctrl+U`, not
+    /// row-start, kept identical on both surfaces.
+    pub fn kill_draft(&mut self) {
+        let len = self.input.chars().count();
+        if len > 0 {
+            self.kill_range(0, len, true);
+        }
+    }
+
+    /// Inserts a whole string at the caret without run tracking:
+    /// the caller owns the snapshot and the action. Yank and
+    /// yank-pop insert here.
+    fn insert_str_at_caret(&mut self, text: &str) {
+        let len = self.input.chars().count();
+        let at = self.cursor.min(len);
+        let byte = self
+            .input
+            .char_indices()
+            .nth(at)
+            .map_or(self.input.len(), |(index, _)| index);
+        self.input.insert_str(byte, text);
+        self.cursor = at + text.chars().count();
+        self.draft_changed();
+    }
+
+    /// Yank the ring's newest entry at the caret. An empty ring is
+    /// a no-op, never an error.
+    pub fn yank(&mut self) {
+        let Some(entry) = self.kill_ring.last().cloned() else {
+            return;
+        };
+        self.snapshot();
+        // Measured, not assumed: yank-pop must delete exactly what
+        // landed.
+        let from = self.cursor;
+        self.insert_str_at_caret(&entry);
+        self.yanked = self.cursor - from;
+        self.last_edit = LastEdit::Yank;
+    }
+
+    /// Replace the last yank with the ring's previous entry. Only
+    /// follows a yank or yank-pop with more than one entry; Pi's
+    /// rule, which keeps a stray Alt-Y from eating the draft.
+    pub fn yank_pop(&mut self) {
+        if self.last_edit != LastEdit::Yank || self.kill_ring.len() < 2 {
+            return;
+        }
+        self.snapshot();
+        let from = self.cursor.saturating_sub(self.yanked);
+        self.remove_char_range(from, self.cursor);
+        self.cursor = from;
+        if let Some(previous) = self.kill_ring.pop() {
+            self.kill_ring.insert(0, previous);
+        }
+        if let Some(entry) = self.kill_ring.last().cloned() {
+            let from = self.cursor;
+            self.insert_str_at_caret(&entry);
+            self.yanked = self.cursor - from;
+        }
+        self.last_edit = LastEdit::Yank;
+    }
+
+    /// Restore the last undo snapshot. An empty stack is a no-op,
+    /// and undoing breaks every chain.
+    pub fn undo(&mut self) {
+        let Some((buffer, cursor)) = self.undo.pop() else {
+            return;
+        };
+        self.cursor = cursor.min(buffer.chars().count());
+        self.input = buffer;
+        self.yanked = 0;
+        self.last_edit = LastEdit::Other;
+        self.draft_changed();
     }
     /// The contract's key path: one transport-neutral key in, the view
     /// actions it takes and whether the frame has to be redrawn out.
@@ -2747,6 +3363,62 @@ impl SessionView {
             InputKey::Right => {
                 self.pending = None;
                 self.move_right();
+            }
+            InputKey::WordLeft => {
+                self.pending = None;
+                self.move_word_back();
+            }
+            InputKey::WordRight => {
+                self.pending = None;
+                self.move_word_forward();
+            }
+            InputKey::KillWordBack => {
+                self.pending = None;
+                self.history_cursor = None;
+                self.history_draft = None;
+                self.kill_word_back();
+            }
+            InputKey::KillWordForward => {
+                self.pending = None;
+                self.history_cursor = None;
+                self.history_draft = None;
+                self.kill_word_forward();
+            }
+            InputKey::KillToEnd => {
+                self.pending = None;
+                self.history_cursor = None;
+                self.history_draft = None;
+                self.kill_to_end();
+            }
+            InputKey::KillDraft => {
+                self.pending = None;
+                self.history_cursor = None;
+                self.history_draft = None;
+                self.kill_draft();
+            }
+            InputKey::Yank => {
+                self.pending = None;
+                self.history_cursor = None;
+                self.history_draft = None;
+                self.yank();
+            }
+            InputKey::YankPop => {
+                self.pending = None;
+                self.history_cursor = None;
+                self.history_draft = None;
+                self.yank_pop();
+            }
+            InputKey::Undo => {
+                self.pending = None;
+                self.history_cursor = None;
+                self.history_draft = None;
+                self.undo();
+            }
+            InputKey::AttachImage => {
+                self.pending = None;
+                self.history_cursor = None;
+                self.history_draft = None;
+                self.insert_char('@');
             }
             InputKey::Up => {
                 // Up is the history-browse key per the T05 contract;
@@ -2879,6 +3551,7 @@ impl SessionView {
                 self.pending = None;
                 self.toggle_results();
             }
+            InputKey::ExternalEdit | InputKey::PasteImage => {}
             InputKey::RecallQueue => {
                 // The recall is the session's: the queue is not a
                 // fact about this view. The view's share of the key
@@ -3032,113 +3705,6 @@ impl SessionView {
         self.scroll = self.max_scroll.saturating_sub(above);
     }
 
-    /// Record a journal replay for later folding, from the open path.
-    ///
-    /// `replay_start` is the first transcript line that must stay
-    /// visible below the fold (the replay's end on a resume). Nothing
-    /// folds yet: the first `fit_scroll` with a real viewport calls
-    /// [`Self::finalize_resume_fold`], which leaves a short replay
-    /// verbatim and folds a tall one behind the frame.
-    pub fn set_pending_resume_fold(&mut self, replay_start: usize) {
-        self.pending_resume = Some(PendingResume { replay_start });
-    }
-
-    /// True while a recorded resume awaits first-frame geometry.
-    pub fn has_pending_resume_fold(&self) -> bool {
-        self.pending_resume.is_some()
-    }
-
-    /// First visible line index of a finalized fold, if the resume was
-    /// taller than the viewport: `lines[..boundary]` are folded into
-    /// scrollback while the operator is stuck to the newest output.
-    pub fn resume_fold_boundary(&self) -> Option<usize> {
-        self.resume_fold.as_ref().map(|fold| fold.boundary)
-    }
-
-    /// The marker row drawn at the fold boundary, if folded.
-    pub fn resume_frame_entry(&self) -> Option<ChatLine> {
-        self.resume_fold.as_ref().map(|fold| fold.frame.clone())
-    }
-
-    /// Folded `(user lines, assistant turns)` inside the folded range,
-    /// if folded — the counts the frame text reports.
-    pub fn resume_fold_counts(&self) -> Option<(usize, usize)> {
-        self.resume_fold
-            .as_ref()
-            .map(|fold| (fold.folded_users, fold.folded_turns))
-    }
-
-    /// Settle a pending resume against measured geometry.
-    ///
-    /// `counts` holds one wrapped-row count per transcript line, in
-    /// line order, measured at the current width (the caller just
-    /// filled the width-keyed cache, so this is a lookup, not a
-    /// re-wrap). A short replay — everything fits the viewport —
-    /// clears the pending state with no fold: verbatim, no frame. A
-    /// tall one keeps the newest lines that fit the viewport (minus
-    /// the frame reserve) and folds the rest behind the frame row.
-    /// With no viewport yet, or counts that do not describe this
-    /// transcript, the pending state survives for the next frame:
-    /// staying verbatim is always the safe fallback.
-    pub fn finalize_resume_fold(&mut self, counts: &[u16]) {
-        if self.viewport == 0 {
-            return;
-        }
-        let Some(pending) = self.pending_resume.take() else {
-            return;
-        };
-        if counts.len() != self.lines.len() {
-            self.pending_resume = Some(pending);
-            return;
-        }
-        let budget = usize::from(self.viewport);
-        let total: usize = counts.iter().map(|rows| usize::from(*rows)).sum();
-        if total <= budget {
-            return;
-        }
-        let tail_budget = budget.saturating_sub(RESUME_FRAME_RESERVE_ROWS);
-        // Newest first; the newest line always survives, so the tail
-        // is never empty and the boundary never passes the last line.
-        let mut kept = 0usize;
-        let mut index = self.lines.len();
-        while index > 0 {
-            let rows = usize::from(counts[index - 1]);
-            if kept > 0 && kept + rows > tail_budget {
-                break;
-            }
-            kept += rows;
-            index -= 1;
-        }
-        // The fold covers replay head only: clamping to `replay_start`
-        // keeps live-session rows (and the brand block the open path
-        // pushes after the replay) below the frame. The renderer trims
-        // any remainder to its budget, so an over-tall tail only ever
-        // hides more old rows behind the scroll, never overflows.
-        let boundary = index.max(pending.replay_start).min(self.lines.len());
-        let folded_users = self.lines[..boundary]
-            .iter()
-            .filter(|line| line.role == Role::User)
-            .count();
-        let folded_turns = self.lines[..boundary]
-            .iter()
-            .filter(|line| line.role == Role::Assistant)
-            .count();
-        let frame = ChatLine {
-            role: Role::System,
-            text: format!(
-                "resumed history folded above: {folded_users} user line(s), \
-                 {folded_turns} assistant turn(s) \u{2014} scroll up to re-read \
-                 \u{b7} /compact folds older turns into a summary",
-            ),
-        };
-        self.resume_fold = Some(ResumeFold {
-            boundary,
-            frame,
-            folded_users,
-            folded_turns,
-        });
-    }
-
     /// How far up the history reaches, in rows.
     ///
     /// Set by the caller that measured the last frame, from the same
@@ -3239,23 +3805,39 @@ impl SessionView {
 
     /// Records a proposed edit and opens the diff view on it.
     pub fn show_diff(&mut self, path: &str, old: &str, new: &str) {
+        self.changes.close();
         self.diff.show(path, old, new);
     }
 
+    /// Opens the working-tree review without overwriting edit previews.
+    pub fn show_changes(&mut self, title: &str, patch: &str) {
+        self.diff.close();
+        self.changes.replace_patch(title, patch);
+    }
+
     pub fn close_diff(&mut self) {
+        self.changes.close();
         self.diff.close();
     }
 
     pub fn diff_is_open(&self) -> bool {
-        self.diff.is_open()
+        self.changes.is_open() || self.diff.is_open()
     }
 
     pub fn diff(&self) -> &DiffView {
-        &self.diff
+        if self.changes.is_open() {
+            &self.changes
+        } else {
+            &self.diff
+        }
     }
 
     pub fn diff_mut(&mut self) -> &mut DiffView {
-        &mut self.diff
+        if self.changes.is_open() {
+            &mut self.changes
+        } else {
+            &mut self.diff
+        }
     }
 
     /// Opens the help overlay on `entries`, replacing whatever it held.
@@ -3287,6 +3869,11 @@ impl SessionView {
 
     pub fn tools(&self) -> &[ToolRow] {
         &self.tools
+    }
+
+    /// Keeps only failures in the activity strip after replay.
+    pub fn keep_replayed_tool_failures(&mut self) {
+        self.tools.retain(|tool| tool.status == ToolStatus::Failed);
     }
 
     /// The run's live state, if the frame should show it.
@@ -3399,6 +3986,113 @@ impl SessionView {
             role: Role::System,
             text: text.to_string(),
         });
+    }
+
+    /// Records an attached image, anchored after the transcript's
+    /// current last line — call it right after pushing the
+    /// `included …` line it belongs to. Returns the placement id.
+    /// A replay calls this in journal order, so a resumed session
+    /// anchors exactly what the live one anchored.
+    pub fn push_image(
+        &mut self,
+        name: &str,
+        stored: std::path::PathBuf,
+        media: &str,
+        byte_len: usize,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> u32 {
+        let id = self.next_image_id;
+        self.next_image_id = self.next_image_id.saturating_add(1).max(1);
+        self.images.push(ViewImage {
+            id,
+            name: name.to_string(),
+            stored,
+            media: media.to_string(),
+            byte_len,
+            width,
+            height,
+            line: self.lines.len().saturating_sub(1),
+        });
+        self.bump_revision(self.lines.len());
+        id
+    }
+
+    /// Attached images, in attach order.
+    pub fn images(&self) -> &[ViewImage] {
+        &self.images
+    }
+
+    /// Whether the terminal draws images inline (the driver's
+    /// detection, set once).
+    pub fn inline_images(&self) -> bool {
+        self.inline_images
+    }
+
+    /// Records the driver's inline-image detection.
+    pub fn set_inline_images(&mut self, inline: bool) {
+        self.inline_images = inline;
+    }
+
+    /// Opens a masked secret prompt for `provider`, wiping any
+    /// prompt already open: a key half-typed for one provider is
+    /// never submitted for another.
+    pub fn open_masked(&mut self, provider: &str) {
+        self.open_connection_input(provider, false);
+    }
+
+    /// Opens a server URL input without modifying the composer.
+    pub fn open_endpoint(&mut self, provider: &str) {
+        self.open_connection_input(provider, true);
+    }
+
+    fn open_connection_input(&mut self, provider: &str, endpoint: bool) {
+        self.masked = Some(MaskedPrompt {
+            provider: provider.to_string(),
+            endpoint,
+            buffer: String::new(),
+        });
+    }
+
+    /// Restores input for a connection attempt that can be corrected.
+    pub fn restore_connection_input(&mut self, prompt: MaskedPrompt) {
+        self.masked = Some(prompt);
+    }
+
+    /// Whether a masked prompt owns the keyboard.
+    pub fn masked_active(&self) -> bool {
+        self.masked.is_some()
+    }
+
+    /// The masked prompt, for the renderer and the session's submit
+    /// path.
+    pub fn masked_prompt(&self) -> Option<&MaskedPrompt> {
+        self.masked.as_ref()
+    }
+
+    /// One masked keystroke: appended to the secret buffer, never
+    /// to the draft — so no completion, history, undo ring, or
+    /// journal ever sees a byte of it.
+    pub fn masked_push(&mut self, character: char) {
+        if let Some(masked) = self.masked.as_mut() {
+            if masked.buffer.len() + character.len_utf8() <= 4096 && !character.is_control() {
+                masked.buffer.push(character);
+            }
+        }
+    }
+
+    /// Deletes the last masked keystroke; a no-op when empty.
+    pub fn masked_backspace(&mut self) {
+        if let Some(masked) = self.masked.as_mut() {
+            masked.buffer.pop();
+        }
+    }
+
+    /// Takes the masked prompt, wiping the buffer from the view:
+    /// submit and cancel both go through here, so every exit path
+    /// drops the secret.
+    pub fn take_masked(&mut self) -> Option<MaskedPrompt> {
+        self.masked.take()
     }
 
     /// Records an approval the gate decided, and draws it.
@@ -3516,7 +4210,7 @@ impl SessionView {
     /// operator said, and the journal does not carry it.
     /// Show or dismiss the centered start hero. The open path enables
     /// it once the session is at rest; the first input or scroll clears
-    /// it (see `re_stick` and the scroll mutators).
+    /// it.
     pub fn set_hero(&mut self, on: bool) {
         self.hero = on;
     }
@@ -3533,6 +4227,9 @@ impl SessionView {
     pub fn push_user(&mut self, text: &str) {
         self.re_stick();
         self.bump_revision(self.lines.len());
+        // A new turn is a new branch: whatever an undo stashed no
+        // longer describes this transcript, so redo dies here.
+        self.redo.clear();
         self.lines.push(ChatLine {
             role: Role::User,
             text: text.to_string(),
@@ -3759,6 +4456,13 @@ impl SessionView {
             .iter()
             .rev()
             .find(|entry| entry.row >= since && !entry.hidden)
+            .map(|entry| entry.text.as_str())
+    }
+
+    pub fn call_result_text(&self, row: usize) -> Option<&str> {
+        self.results
+            .iter()
+            .find(|entry| entry.row == row)
             .map(|entry| entry.text.as_str())
     }
 
@@ -4001,6 +4705,7 @@ impl SessionView {
     }
 
     pub fn clear_transcript(&mut self) {
+        self.changes = DiffView::default();
         self.re_stick();
         self.lines.clear();
         self.tools.clear();
@@ -4016,8 +4721,6 @@ impl SessionView {
         // a reply the transcript no longer shows.
         self.results.clear();
         self.banner = None;
-        self.pending_resume = None;
-        self.resume_fold = None;
         self.bump_revision(0);
     }
 
@@ -4025,19 +4728,48 @@ impl SessionView {
         let Some(index) = self.lines.iter().rposition(|line| line.role == Role::User) else {
             return false;
         };
-        self.lines.truncate(index);
+        let tail: Vec<ChatLine> = self.lines.split_off(index);
         // The results of the rows that were cut go with them: a
         // result whose row is gone would answer a question the
-        // transcript no longer asks.
-        self.results.retain(|entry| entry.row < index);
-        // The fold described the opened resume, not edited history: an
-        // undo that cuts into the folded range would leave the frame
-        // counts proof-less, so the fold goes with the rewrite. A
-        // still-tall transcript renders verbatim — today's behavior —
-        // rather than a frame that cannot prove its claim.
-        self.pending_resume = None;
-        self.resume_fold = None;
+        // transcript no longer asks. Both ride the redo stack so a
+        // redo restores exactly what the undo took.
+        let mut kept = Vec::with_capacity(self.results.len());
+        let mut dropped = Vec::new();
+        for entry in std::mem::take(&mut self.results) {
+            if entry.row < index {
+                kept.push(entry);
+            } else {
+                dropped.push(entry);
+            }
+        }
+        self.results = kept;
+        if self.redo.len() >= REDO_CAP {
+            self.redo.remove(0);
+        }
+        self.redo.push(UndoneExchange {
+            index,
+            lines: tail,
+            results: dropped,
+        });
         self.bump_revision(index);
+        true
+    }
+
+    /// Restores the most recently undone exchange, or `false` when
+    /// nothing is stashed. The tail splices back at the index it
+    /// was cut from with its results, so annotation lines pushed
+    /// after the undo keep their relative order; a new user line
+    /// clears the stack, so a redo never resurrects a turn the
+    /// transcript moved past. Like undo, view-only: the journal
+    /// never changed.
+    pub fn redo_last_exchange(&mut self) -> bool {
+        let Some(undone) = self.redo.pop() else {
+            return false;
+        };
+        let at = undone.index.min(self.lines.len());
+        self.lines.splice(at..at, undone.lines);
+        self.results.extend(undone.results);
+        self.bump_revision(at);
         true
     }
 
@@ -4169,6 +4901,7 @@ impl DiffLine {
 /// transcript's own row-count cache exists for exactly that reason.
 #[derive(Debug, Default)]
 pub struct DiffView {
+    title: Option<String>,
     rows: Vec<DiffLine>,
     open: bool,
     scroll: u16,
@@ -4185,6 +4918,47 @@ pub struct DiffView {
 pub const MAX_DIFF_ROWS: usize = 800;
 
 impl DiffView {
+    /// Two border rows and a position row frame the patch.
+    pub const fn page_height(viewport_height: u16) -> u16 {
+        viewport_height.saturating_sub(3)
+    }
+
+    pub fn title(&self) -> &str {
+        self.title.as_deref().unwrap_or("diff")
+    }
+
+    fn replace_patch(&mut self, title: &str, patch: &str) {
+        self.title = Some(title.to_string());
+        self.rows.clear();
+        let mut in_hunk = false;
+        for line in patch.lines() {
+            if self.rows.len() == MAX_DIFF_ROWS {
+                self.rows.pop();
+                self.rows.push(DiffLine::Truncated);
+                break;
+            }
+            let row = if line.starts_with("diff ") {
+                in_hunk = false;
+                DiffLine::Header(line.into())
+            } else if line.starts_with("@@") {
+                in_hunk = true;
+                DiffLine::Header(line.into())
+            } else if in_hunk {
+                match line.as_bytes().first() {
+                    Some(b'+') => DiffLine::Added(line[1..].into()),
+                    Some(b'-') => DiffLine::Removed(line[1..].into()),
+                    Some(b' ') => DiffLine::Context(line[1..].into()),
+                    _ => DiffLine::Context(line.into()),
+                }
+            } else {
+                DiffLine::Context(line.into())
+            };
+            self.rows.push(row);
+        }
+        self.open = true;
+        self.scroll = 0;
+    }
+
     /// Appends one file's diff, opening the view.
     pub fn show(&mut self, path: &str, old: &str, new: &str) {
         for line in diff_lines(path, old, new) {
@@ -4697,7 +5471,7 @@ mod export_tests {
         };
         assert_eq!(
             once.ask(),
-            "y allow / n deny: allow import f (3 line(s), 1 byte(s))?"
+            "y allow once / n deny: allow import f (3 line(s), 1 byte(s))?"
         );
     }
 
@@ -4870,7 +5644,7 @@ mod export_tests {
                 "status: loadout ",
                 " done",
                 "error: ",
-                "y allow / n deny: allow ",
+                "y allow once / n deny: allow ",
             ] {
                 assert!(
                     exported.contains(section),

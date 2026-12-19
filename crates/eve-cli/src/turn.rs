@@ -79,7 +79,7 @@ pub const MAX_CHAT_INPUT_BYTES_EXTENDED: usize = 1 << 20;
 
 /// Substrings marking long-window families (lowercase match).
 const EXTENDED_FAMILIES: &[&str] = &[
-    "claude", "gpt-4", "gpt-5", "gemini", "grok", "deepseek", "128k", "200k",
+    "claude", "gpt-4", "gpt-5", "gemini", "grok", "deepseek", "hy4", "minimax", "128k", "200k",
 ];
 
 /// Per-model input budget for one turn: extended ceiling when the
@@ -105,6 +105,8 @@ pub const BACKOFF_MS: [u64; 2] = [100, 200];
 pub struct TurnOutcome {
     /// Concatenated text fragments (what the UI showed).
     pub text: String,
+    /// Whether the provider reached its output limit.
+    pub output_limited: bool,
     /// Complete tool calls assembled from this successful attempt.
     pub tool_calls: Vec<ToolCallPlan>,
     /// `on_text` invocations (streaming proof: fixtures send >1).
@@ -114,6 +116,8 @@ pub struct TurnOutcome {
     /// Billing counters summed across all attempts (failed
     /// attempts still consumed tokens: they journal too).
     pub usage: eve_provider::Usage,
+    /// Whether the successful response included provider usage.
+    pub usage_reported: bool,
     /// Wall time from first attempt start to return, in ms
     /// (includes backoff sleeps between retries).
     pub elapsed_ms: u64,
@@ -335,7 +339,7 @@ pub fn stream_turn_with_tools(
         tools: tools.to_vec(),
         thinking,
     };
-    run_turn(source, &request, cancel, on_event)
+    run_turn(source, &request, MAX_ATTEMPTS, cancel, on_event)
 }
 
 /// Wire bytes the budget counts for one follow-up history: the escaped
@@ -420,10 +424,26 @@ pub fn stream_turn_with_history(
     max_context_bytes: usize,
     tools: &[ToolDef],
     thinking: ThinkingLevel,
+    max_attempts: u32,
     cancel: &CancelFlag,
     on_event: &mut dyn FnMut(TurnEvent<'_>),
 ) -> Result<TurnOutcome, ProviderError> {
-    let bytes = history_bytes(&messages).saturating_add(tools_bytes(tools));
+    check_history_request(&messages, tools, max_context_bytes)?;
+    let request = ChatRequest {
+        model: model.to_string(),
+        messages,
+        tools: tools.to_vec(),
+        thinking,
+    };
+    run_turn(source, &request, max_attempts, cancel, on_event)
+}
+
+pub(crate) fn check_history_request(
+    messages: &[ChatMessage],
+    tools: &[ToolDef],
+    max_context_bytes: usize,
+) -> Result<(), ProviderError> {
+    let bytes = history_bytes(messages).saturating_add(tools_bytes(tools));
     if bytes > max_context_bytes {
         return Err(ProviderError::Protocol(format!(
             "request {bytes} bytes exceeds context budget {max_context_bytes}"
@@ -434,13 +454,7 @@ pub fn stream_turn_with_history(
             "follow-up history must hold at least the user turn".to_string(),
         ));
     }
-    let request = ChatRequest {
-        model: model.to_string(),
-        messages,
-        tools: tools.to_vec(),
-        thinking,
-    };
-    run_turn(source, &request, cancel, on_event)
+    Ok(())
 }
 
 pub(crate) fn accumulate_usage(total: &mut eve_provider::Usage, report: eve_provider::Usage) {
@@ -517,6 +531,7 @@ fn preserve_refused_usage(
 fn run_turn(
     source: &mut dyn TurnSource,
     request: &ChatRequest,
+    max_attempts: u32,
     cancel: &CancelFlag,
     on_event: &mut dyn FnMut(TurnEvent<'_>),
 ) -> Result<TurnOutcome, ProviderError> {
@@ -628,14 +643,16 @@ fn run_turn(
                 let tool_calls = finish_tool_calls(partial_calls, finish_reason, assembly_error)?;
                 return Ok(TurnOutcome {
                     text,
+                    output_limited: finish_reason == FinishReason::Length,
                     tool_calls,
                     chunks,
                     attempts: attempt,
                     usage,
+                    usage_reported: attempt_usage_reported,
                     elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                 });
             }
-            Err(error) if attempt < MAX_ATTEMPTS && retryable(&error) => {
+            Err(error) if attempt < max_attempts.min(MAX_ATTEMPTS) && retryable(&error) => {
                 accumulate_usage(&mut usage, attempt_usage);
                 usage_reported |= attempt_usage_reported;
                 std::thread::sleep(std::time::Duration::from_millis(

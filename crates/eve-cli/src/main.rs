@@ -1,9 +1,8 @@
-//! Eve CLI: binary wiring for the core, terminal/driver, and headless hosts.
+//! Eve CLI: binary wiring for the core, terminal, web and headless hosts.
 //!
-//! The local web workbench was retired on 2026-Q? per
-//! `docs/design/web-retirement.md`: `mod web`, `parse_web_port`, the
-//! `CommandId::Web` arm, the `eve-web` dependency, and the workbench-only
-//! methods on `ChatSession` were all removed with the `eve-web` crate.
+//! The local browser companion is loopback-only and serves the static shell
+//! from `dist/web`; session projection work follows the contract in
+//! `docs/design/web-companion-v0.md`.
 
 //!
 //! The `session/` subdirectory is intentionally absent: a 2026-10-14 audit
@@ -12,6 +11,7 @@
 //! and resolving the missing `SessionView::set_mask_input` API the picker
 //! depends on. See `docs/design/pi-terminal-parity.md`.
 
+mod agents;
 mod answer;
 mod argv_spec;
 mod branch;
@@ -19,9 +19,12 @@ mod callargs;
 mod cmd;
 mod command_contrib;
 mod complete;
+mod doctor;
 mod events;
 mod export_html;
 mod export_md;
+mod external_auth;
+mod external_editor;
 mod fanout;
 mod find;
 mod fleet;
@@ -30,12 +33,15 @@ mod history;
 mod keybindings;
 mod loadout;
 mod mcp;
+mod memory;
 mod oauth;
 mod paint;
 mod plain;
 mod plugin;
 mod plugin_provider;
 mod queue;
+mod recall;
+mod recovery;
 mod repo;
 mod report;
 mod session;
@@ -47,9 +53,13 @@ mod summary;
 mod tui;
 mod turn;
 mod ui;
+mod web;
+mod web_state;
 mod worktree;
 
-use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, InvocationSource};
+use eve_cli::command_registry::{
+    CommandError, CommandId, CommandRegistry, InvocationSource, EXEC_USAGE,
+};
 use std::path::{Path, PathBuf};
 
 /// Resolve one path-position token: a leading dash is a flag, never
@@ -77,12 +87,15 @@ fn argv_flag_check(token: &str, command: &str, usage_line: &str) {
 
 fn usage() -> ! {
     eprintln!("usage: eve [chat [session-root]]");
-    eprintln!(
-        "       eve exec [session-root] [--sandbox off|workspace|read-only] [--] <prompt...>"
-    );
+    eprintln!("       eve web [workspace-root] [--port <port>] [--demo]");
+    eprintln!("       {}", EXEC_USAGE);
+    eprintln!("       {}", doctor::USAGE);
     eprintln!("       eve usage [session-root]");
     eprintln!("       eve state [session-root]");
     eprintln!("       eve report [session-root] [--out <file>]");
+    eprintln!(
+        "       eve recall [--session-root <dir>] [--budget-kb <n>] [--provider <p>] [--model <m>] [--dry-run] <question>"
+    );
     eprintln!("       eve fanout <session-root> <workers> <task words...>");
     eprintln!("       eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b] [--project <repo>]");
     eprintln!(
@@ -137,12 +150,9 @@ fn usage() -> ! {
         "       eve ui --dir <session-root> --session <id> [--follow] [--poll-ms <milliseconds>]"
     );
     eprintln!("       eve completion <bash|zsh|fish>");
-    eprintln!("       eve tui [session-root]");
-    eprintln!("A bare `eve` on a terminal opens the fullscreen surface; `eve tui` is the");
-    eprintln!("same surface by name. `eve chat` is the line-oriented prompt loop, which");
-    eprintln!("pipes, redirects and scripts keep, and `eve exec` runs one pipe-safe turn.");
-    eprintln!("`eve web` is retired; the browser workbench is gone, so the command");
-    eprintln!("prints that notice and exits 2.");
+    eprintln!("       eve changes [status|staged|unstaged] [path] | eve review [path]");
+    eprintln!("Run `eve` in a terminal for the local browser companion.");
+    eprintln!("`eve chat` opens the prompt loop. `eve tui` opens the terminal interface. `eve exec` runs one pipe-safe turn.");
     std::process::exit(2);
 }
 
@@ -183,18 +193,143 @@ fn main() {
                 }
             }
         }
+        CommandId::Recall => {
+            let rest: Vec<String> = args.collect();
+            let mut root = std::path::PathBuf::from(".eve-chat");
+            let mut budget_kb = recall::RECALL_BUDGET_BYTES / 1024;
+            let mut provider = None;
+            let mut model = None;
+            let mut dry_run = false;
+            let mut question: Vec<String> = Vec::new();
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--help" | "-h" => {
+                        println!(
+                            "usage: eve recall [--session-root <dir>] [--budget-kb <n>] \
+                             [--provider <p>] [--model <m>] [--dry-run] <question>"
+                        );
+                        return;
+                    }
+                    "--dry-run" => dry_run = true,
+                    "--session-root" | "--budget-kb" | "--provider" | "--model" => {
+                        let flag = rest[index].clone();
+                        index += 1;
+                        let Some(value) = rest.get(index) else {
+                            eprintln!("eve recall: {flag} needs a value");
+                            std::process::exit(2);
+                        };
+                        match flag.as_str() {
+                            "--session-root" => root = std::path::PathBuf::from(value),
+                            "--budget-kb" => {
+                                budget_kb = value.parse::<u64>().unwrap_or_else(|_| {
+                                    eprintln!("eve recall: --budget-kb must be a number");
+                                    std::process::exit(2);
+                                })
+                            }
+                            "--provider" => provider = Some(value.clone()),
+                            _ => model = Some(value.clone()),
+                        }
+                    }
+                    "--" => {}
+                    value if value.starts_with('-') => {
+                        eprintln!("eve recall: unknown flag {value:?}");
+                        std::process::exit(2);
+                    }
+                    value => question.push(value.to_string()),
+                }
+                index += 1;
+            }
+            let question = question.join(" ");
+            if question.trim().is_empty() {
+                eprintln!("eve recall: name the question to answer from the whole session");
+                std::process::exit(2);
+            }
+            // The model the session itself used, unless the operator names
+            // one: a recall answers questions about *this* journal, so the
+            // model that wrote it is the honest default.
+            let (default_provider, default_model) =
+                session::recall_model(&root).unwrap_or(("openai".to_string(), String::new()));
+            let provider = provider.unwrap_or(default_provider);
+            let model = model.unwrap_or(default_model);
+            let plan = recall::plan(&root, &question, budget_kb.saturating_mul(1024))
+                .unwrap_or_else(|error| {
+                    eprintln!("eve recall: {error}");
+                    std::process::exit(3);
+                });
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            if dry_run {
+                let _ = recall::report(&plan, &provider, &model, true, &mut out, &mut err);
+                return;
+            }
+            if model.trim().is_empty() {
+                eprintln!("eve recall: no model is recorded for this session — pass --model <id>");
+                std::process::exit(2);
+            }
+            let adapter = recall::adapter(&provider).unwrap_or_else(|error| {
+                eprintln!("eve recall: {error}");
+                std::process::exit(2);
+            });
+            let answer = recall::send(&plan, &adapter, &model, |fragment| {
+                use std::io::Write as _;
+                print!("{fragment}");
+                let _ = std::io::stdout().flush();
+            })
+            .unwrap_or_else(|error| {
+                eprintln!("\neve recall: {error}");
+                std::process::exit(1);
+            });
+            if !answer.ends_with('\n') {
+                println!();
+            }
+            eprintln!("{}", plan.receipt(&provider, &model));
+        }
         CommandId::Web => {
-            // `eve web` is retired and the workbench crate is gone
-            // (`docs/design/web-retirement.md` step 7). The registry
-            // still resolves the name so the operator who types it
-            // gets guidance, not an "unknown command" wall — then
-            // exits non-zero without ever starting a listener.
-            eprintln!(
-                "eve web is retired; the browser workbench is gone. \
-                 Use `eve chat` for the prompt loop, or `eve exec` for \
-                 one-shot turns. See docs/design/web-retirement.md."
+            let rest: Vec<String> = args.collect();
+            let mut root = None;
+            let mut port = 4173_u16;
+            let mut demo = false;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--help" | "-h" => {
+                        println!("usage: eve web [workspace-root] [--port <port>] [--demo]");
+                        return;
+                    }
+                    "--demo" => demo = true,
+                    "--port" => {
+                        index += 1;
+                        let Some(value) = rest.get(index) else {
+                            usage()
+                        };
+                        port = value.parse().unwrap_or_else(|_| {
+                            eprintln!("eve web: --port must be a number");
+                            std::process::exit(2);
+                        });
+                    }
+                    value if value.starts_with('-') => {
+                        eprintln!("eve web: unknown flag {value:?}");
+                        usage();
+                    }
+                    value => {
+                        if root.is_some() {
+                            usage();
+                        }
+                        root = Some(argv_path(
+                            value.to_string(),
+                            "web",
+                            "eve web [workspace-root] [--port <port>] [--demo]",
+                        ));
+                    }
+                }
+                index += 1;
+            }
+            web::run(
+                root.as_deref().unwrap_or_else(|| Path::new(".")),
+                port,
+                demo,
             );
-            std::process::exit(2);
         }
         CommandId::Chat => {
             let (dir, extra) = (args.next(), args.next());
@@ -205,12 +340,10 @@ fn main() {
                 .map(|dir| argv_path(dir, "chat", "eve [chat [session-root]]"))
                 .unwrap_or_else(|| PathBuf::from(".eve-chat"));
             let root = root.as_path();
-            // A bare `eve` is the one invocation whose surface is
-            // chosen by where it landed: both stdin and stdout on a
-            // terminal means a person can type and a frame can be
-            // drawn, so the fullscreen surface opens. `eve chat`
-            // names the line loop explicitly and never takes this
-            // branch, whatever the terminal says.
+            // A bare `eve` is the browser opener. It stays loopback-only
+            // and chooses an ephemeral port so repeated local launches do
+            // not collide. `eve chat` names the line loop explicitly,
+            // while `eve tui` remains available for terminal operators.
             //
             // The line loop owns every other arrangement — a pipe, a
             // redirect, a script — and it stays byte-for-byte the
@@ -218,7 +351,7 @@ fn main() {
             // no escape sequence ever.
             use std::io::IsTerminal;
             if implicit && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                run_tui(root);
+                web::run(Path::new("."), 0, false);
             } else {
                 run_plain(root);
             }
@@ -234,62 +367,42 @@ fn main() {
             run_tui(root.as_path());
         }
         CommandId::Exec => {
-            // `eve exec [root] [--sandbox LEVEL] [--] prompt words...`:
-            // crossing `--` keeps prompts starting with `--` intact.
             let rest: Vec<String> = args.collect();
-            let mut root = ".eve-chat".to_string();
-            let mut root_taken = false;
-            let mut level = session::SandboxLevel::Off;
-            let mut words: Vec<String> = Vec::new();
-            let mut index = 0;
-            let mut flags_done = false;
-            while index < rest.len() {
-                let arg = &rest[index];
-                if !flags_done && arg == "--sandbox" {
-                    index += 1;
-                    let Some(name) = rest.get(index) else {
-                        usage();
-                    };
-                    level = session::Sandbox::parse(name).unwrap_or_else(|error| {
-                        eprintln!("{error}");
-                        std::process::exit(2);
-                    });
-                } else if !flags_done && arg == "--" {
-                    flags_done = true;
-                } else if !flags_done && arg.starts_with("--") {
-                    usage();
-                } else if !root_taken && words.is_empty() && !arg.starts_with('-') && !flags_done {
-                    // The root is the first POSITIONAL, wherever the
-                    // flags sit: the documented grammar is
-                    // `eve exec [session-root] [--sandbox LEVEL] [--]
-                    // <prompt...>`, so `--sandbox off myroot -- hi`
-                    // must take `myroot` as the root. Testing
-                    // `index == 0` instead meant any flag before it
-                    // disqualified it, and the root was silently
-                    // swallowed into the prompt.
-                    //
-                    // Crossing `--` ends the root position for good:
-                    // everything after it is the prompt by the
-                    // grammar's own `--` clause. Without the
-                    // `flags_done` guard `eve exec -- fix the bug`
-                    // took `fix` as a session root, so the model was
-                    // asked a truncated question and a stray `<cwd>/fix`
-                    // directory was minted.
-                    if rest.len() > 1 {
-                        root = arg.clone();
-                        root_taken = true;
-                    } else {
-                        words.push(arg.clone());
-                    }
-                } else {
-                    words.push(arg.clone());
+            let parsed = match parse_exec_args(&rest) {
+                Ok(parsed) => parsed,
+                Err(ExecParseError::Help) => {
+                    println!("usage: {EXEC_USAGE}");
+                    println!("  --provider <name>         select a configured provider explicitly");
+                    println!("  --model <id>              select a model id explicitly");
+                    println!(
+                        "  --max-budget-usd          Strict ceiling. Provider requests currently refuse."
+                    );
+                    println!(
+                        "  --stop-after-budget-usd   Estimated threshold checked between requests. One request can exceed it."
+                    );
+                    println!("  --demo                    labeled local echo");
+                    println!(
+                        "  Tools run unattended by default. Use /policy ask to require approval."
+                    );
+                    return;
                 }
-                index += 1;
-            }
-            if words.is_empty() {
-                usage();
-            }
-            run_exec(Path::new(&root), level, &words.join(" "));
+                Err(ExecParseError::FullUsage) => usage(),
+                Err(ExecParseError::DirectExit2(message)) => {
+                    eprintln!("{message}");
+                    std::process::exit(2);
+                }
+                Err(ExecParseError::ExecUsage(reason)) => exec_usage(&reason),
+            };
+            run_exec(
+                Path::new(parsed.root.as_deref().unwrap_or(".eve-chat")),
+                parsed.level,
+                parsed.budget,
+                parsed.format,
+                parsed.demo,
+                parsed.provider.as_deref(),
+                parsed.model.as_deref(),
+                &parsed.prompt,
+            );
         }
         CommandId::Login => {
             let rest: Vec<String> = args.collect();
@@ -375,6 +488,10 @@ fn main() {
             };
             run_report(&dir, out.as_deref());
         }
+        CommandId::Changes => {
+            let rest: Vec<String> = args.collect();
+            run_review(&rest);
+        }
         CommandId::Models => {
             let rest: Vec<String> = args.collect();
             let (provider, force_refresh) = match rest
@@ -453,6 +570,7 @@ fn main() {
         CommandId::Share => share::run(args.collect()),
         CommandId::Goals => goals::run(args.collect()),
         CommandId::Queue => queue::run(args.collect()),
+        CommandId::Doctor => std::process::exit(doctor::run(args.as_slice())),
         CommandId::Events => events::run(args.collect()),
         CommandId::Steer => steer::run(args.collect()),
         CommandId::Cmd => cmd::run(args.collect()),
@@ -482,6 +600,7 @@ fn main() {
         | CommandId::ForkTo
         | CommandId::Compact
         | CommandId::Diff
+        | CommandId::Recover
         | CommandId::Find
         | CommandId::Undo
         | CommandId::Loadout
@@ -501,6 +620,11 @@ fn main() {
         | CommandId::Quit
         | CommandId::Goal
         | CommandId::Settings
+        | CommandId::Agents
+        | CommandId::Init
+        | CommandId::Redo
+        | CommandId::Remember
+        | CommandId::Memory
         | CommandId::Cancel => {
             eprintln!(
                 "{}",
@@ -511,6 +635,60 @@ fn main() {
                 }
             );
             std::process::exit(2);
+        }
+    }
+}
+
+fn run_review(args: &[String]) {
+    const USAGE: &str = "usage: eve review [path] | eve review --model [staged|unstaged] [path]";
+    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        println!("{USAGE}");
+        return;
+    }
+    if let [flag, selection @ ..] = args {
+        if flag == "--model" {
+            if selection
+                .first()
+                .is_some_and(|word| !matches!(word.as_str(), "staged" | "unstaged"))
+                || selection.len() > 2
+            {
+                eprintln!("usage: eve review --model [staged|unstaged] [path]");
+                std::process::exit(2);
+            }
+            run_exec(
+                Path::new(".eve-chat"),
+                session::SandboxLevel::Off,
+                None,
+                ExecFormat::Text,
+                false,
+                None,
+                None,
+                &format!("/review --model {}", selection.join(" ")),
+            );
+            return;
+        }
+    }
+    if args.len() > 1 || args.iter().any(|arg| arg.starts_with('-')) {
+        eprintln!("{USAGE}");
+        std::process::exit(2);
+    }
+    let path = args.first().map(String::as_str).unwrap_or("");
+    let tail = if path.is_empty() {
+        "unstaged".to_string()
+    } else {
+        format!("unstaged {path}")
+    };
+    match crate::repo::changes(
+        &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        &tail,
+    ) {
+        Ok((title, patch)) => {
+            println!("{title}");
+            println!("{patch}");
+        }
+        Err(error) => {
+            eprintln!("eve review: {error}");
+            std::process::exit(1);
         }
     }
 }
@@ -2356,6 +2534,59 @@ fn select_live_provider(
     Ok(None)
 }
 
+fn discover_explicit_live(
+    provider: &str,
+    model: Option<&str>,
+    remember_root: Option<&Path>,
+) -> Result<session::LiveProvider, String> {
+    let path = eve_config::credentials::default_path()
+        .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
+    let entries = eve_config::credentials::load_file(&path)
+        .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
+    let creds = resolve_live(&path, &entries, provider)
+        .map_err(|error| format!("provider {provider} unavailable: {error}"))?;
+    let url = if creds.base_url.trim().is_empty() {
+        eve_provider::default_base_url(provider)
+            .ok_or_else(|| format!("{provider}: no base URL configured"))?
+    } else {
+        creds.base_url.trim()
+    };
+    let adapter = eve_provider::OpenAiAdapter::with_shape(
+        &eve_provider::ProviderConfig::new(url, &creds.api_key, eve_provider::UNSET_MODEL),
+        eve_provider::shape_for_provider(provider),
+    )
+    .map_err(|error| format!("{provider}: {error}"))?;
+    let chosen_model = match model {
+        Some(explicit) => explicit.to_string(),
+        None => session::read_catalog(provider)
+            .into_iter()
+            .next()
+            .or_else(|| {
+                external_auth::pi_catalog_models(provider)
+                    .into_iter()
+                    .next()
+                    .map(|m| m.id)
+            })
+            .or_else(|| (provider == "subq").then(|| "subq-savant-latest".to_string()))
+            .or_else(|| {
+                remember_root
+                    .and_then(session::recall_model)
+                    .filter(|(saved_provider, _)| saved_provider == provider)
+                    .map(|(_, saved_model)| saved_model)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "{provider}: credentials selected but no cached model; pass `--model <id>` or run `eve models {provider}`"
+                )
+            })?,
+    };
+    Ok(session::LiveProvider {
+        name: creds.provider,
+        model: chosen_model,
+        source: session::LiveSource::Http(adapter),
+    })
+}
+
 /// Discover the single configured live provider for one-shot CLI execution
 /// (and, before `docs/design/web-retirement.md`, the web workbench).
 /// The session runtime remains owned by `ChatSession`.
@@ -2369,6 +2600,16 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
         .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
     let mut names = eve_config::credentials::list_providers(&entries);
     names.extend(eve_config::credentials::env_providers());
+    // A bridged provider is only a candidate once its catalog is
+    // cached (either in Eve's catalog file or Pi's models files, or
+    // SubQ Savant's built-in presets). Ambient credential discovery must
+    // not break a session on a machine that merely has another harness
+    // installed without usable models.
+    names.extend(external_auth::providers().into_iter().filter(|name| {
+        !session::read_catalog(name).is_empty()
+            || !external_auth::pi_catalog_models(name).is_empty()
+            || name == "subq"
+    }));
     // Keyless endpoints are discoverable too, but only for the
     // providers that connect without a key: a bare base URL for a
     // keyed provider authenticates nothing and stays invisible.
@@ -2418,7 +2659,17 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
                 continue;
             }
         };
-        let Some(model) = session::read_catalog(&name).into_iter().next() else {
+        let Some(model) = session::read_catalog(&name)
+            .into_iter()
+            .next()
+            .or_else(|| {
+                external_auth::pi_catalog_models(&name)
+                    .into_iter()
+                    .next()
+                    .map(|m| m.id)
+            })
+            .or_else(|| (name == "subq").then(|| "subq-savant-latest".to_string()))
+        else {
             // No cached catalog: a remembered project model still
             // applies (unverified) when this discovery runs for an
             // interactive session root; otherwise today's error stands.
@@ -2477,14 +2728,15 @@ fn run_tui(root: &Path) {
         eprintln!("cannot create session root {}: {error}", root.display());
         std::process::exit(1);
     });
-    let live = discover_live(Some(root)).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        std::process::exit(1);
-    });
+    let (live, discovery_error) = match discover_live(Some(root)) {
+        Ok(live) => (live, None),
+        Err(error) => (None, Some(error)),
+    };
     let mut chat = session::ChatSession::open(root, live).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(1);
     });
+    chat.configure_fullscreen_provider(discovery_error.as_deref());
     match tui::run(&mut chat) {
         Ok(true) => {}
         Ok(false) => std::process::exit(1),
@@ -2562,27 +2814,451 @@ fn run_plain(root: &Path) {
         }
     }
 }
-fn run_exec(root: &Path, level: session::SandboxLevel, prompt: &str) {
+/// What `eve exec` prints: the settled reply as text, or the
+/// run's journaled events as NDJSON through the event grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecFormat {
+    Text,
+    Json,
+    FinalJson,
+}
+
+/// Parses `--max-budget-usd` to micro-USD, without floating point:
+/// dollars and up to six decimals, nothing else. A seventh
+/// decimal refuses rather than truncates — silently narrowing
+/// the operator's number would spend where they said stop.
+/// Negative, empty, and non-numeric amounts refuse the same way.
+fn parse_budget_usd(flag: &str, amount: &str) -> Result<u64, String> {
+    let refusal = || format!("{flag} takes a non-negative decimal dollar amount, got {amount:?}");
+    let (dollars, cents) = match amount.split_once('.') {
+        Some((dollars, cents)) if !cents.is_empty() => (dollars, cents),
+        Some(_) => return Err(refusal()),
+        None => (amount, ""),
+    };
+    if dollars.is_empty()
+        || cents.len() > 6
+        || !dollars
+            .bytes()
+            .chain(cents.bytes())
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return Err(refusal());
+    }
+    let dollars: u64 = dollars.parse().map_err(|_| refusal())?;
+    let fraction = cents
+        .bytes()
+        .fold(0u64, |value, byte| value * 10 + u64::from(byte - b'0'))
+        * 10u64.pow(6 - cents.len() as u32);
+    dollars
+        .checked_mul(1_000_000)
+        .and_then(|whole| whole.checked_add(fraction))
+        .ok_or_else(refusal)
+}
+
+#[derive(Debug, Clone)]
+struct ExecArgs {
+    root: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    demo: bool,
+    level: session::SandboxLevel,
+    budget: Option<session::SpendLimit>,
+    format: ExecFormat,
+    prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExecParseError {
+    Help,
+    FullUsage,
+    DirectExit2(String),
+    ExecUsage(String),
+}
+
+fn validate_exec_provider(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.starts_with('-') {
+        return Err(format!("invalid provider {raw:?}"));
+    }
+    eve_config::credentials::normalize_provider(raw)
+        .ok_or_else(|| format!("unknown provider {raw:?}"))
+}
+
+fn validate_exec_model(raw: &str) -> Result<String, String> {
+    if raw.is_empty()
+        || raw.len() > 256
+        || raw.starts_with('-')
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("invalid model id {raw:?}"));
+    }
+    Ok(raw.to_string())
+}
+
+fn parse_exec_args(rest: &[String]) -> Result<ExecArgs, ExecParseError> {
+    if matches!(rest, [flag] if flag == "--help" || flag == "-h") {
+        return Err(ExecParseError::Help);
+    }
+    let mut root = None;
+    let mut provider: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut demo = false;
+    let mut level = session::SandboxLevel::Off;
+    let mut budget = None;
+    let mut format = ExecFormat::Text;
+    let mut words: Vec<String> = Vec::new();
+    let mut index = 0;
+    let mut flags_done = false;
+    while index < rest.len() {
+        let arg = &rest[index];
+        if !flags_done && arg == "--session-root" {
+            index += 1;
+            let path = rest
+                .get(index)
+                .filter(|path| !path.is_empty() && !path.starts_with("--"));
+            if root.is_some() || path.is_none() {
+                return Err(ExecParseError::ExecUsage(
+                    "specify one path with --session-root".to_string(),
+                ));
+            }
+            root = path.cloned();
+        } else if !flags_done && arg == "--provider" {
+            if provider.is_some() {
+                return Err(ExecParseError::ExecUsage(
+                    "specify at most one --provider".to_string(),
+                ));
+            }
+            index += 1;
+            let Some(raw) = rest.get(index) else {
+                return Err(ExecParseError::ExecUsage(
+                    "--provider requires a value".to_string(),
+                ));
+            };
+            provider = Some(validate_exec_provider(raw).map_err(ExecParseError::ExecUsage)?);
+        } else if !flags_done && arg.starts_with("--provider=") {
+            if provider.is_some() {
+                return Err(ExecParseError::ExecUsage(
+                    "specify at most one --provider".to_string(),
+                ));
+            }
+            let raw = arg.strip_prefix("--provider=").unwrap_or("");
+            provider = Some(validate_exec_provider(raw).map_err(ExecParseError::ExecUsage)?);
+        } else if !flags_done && arg == "--model" {
+            if model.is_some() {
+                return Err(ExecParseError::ExecUsage(
+                    "specify at most one --model".to_string(),
+                ));
+            }
+            index += 1;
+            let Some(raw) = rest.get(index) else {
+                return Err(ExecParseError::ExecUsage(
+                    "--model requires a value".to_string(),
+                ));
+            };
+            model = Some(validate_exec_model(raw).map_err(ExecParseError::ExecUsage)?);
+        } else if !flags_done && arg.starts_with("--model=") {
+            if model.is_some() {
+                return Err(ExecParseError::ExecUsage(
+                    "specify at most one --model".to_string(),
+                ));
+            }
+            let raw = arg.strip_prefix("--model=").unwrap_or("");
+            model = Some(validate_exec_model(raw).map_err(ExecParseError::ExecUsage)?);
+        } else if !flags_done && arg == "--demo" {
+            demo = true;
+        } else if !flags_done && arg == "--sandbox" {
+            index += 1;
+            let Some(name) = rest.get(index) else {
+                return Err(ExecParseError::FullUsage);
+            };
+            level = session::Sandbox::parse(name).map_err(ExecParseError::DirectExit2)?;
+        } else if !flags_done
+            && matches!(arg.as_str(), "--max-budget-usd" | "--stop-after-budget-usd")
+        {
+            if budget.is_some() {
+                return Err(ExecParseError::DirectExit2(
+                    "specify only one spend limit".to_string(),
+                ));
+            }
+            index += 1;
+            let Some(amount) = rest.get(index) else {
+                return Err(ExecParseError::FullUsage);
+            };
+            let micro = parse_budget_usd(arg, amount).map_err(ExecParseError::DirectExit2)?;
+            budget = Some(if arg == "--max-budget-usd" {
+                session::SpendLimit::Maximum(micro)
+            } else {
+                session::SpendLimit::StopAfter(micro)
+            });
+        } else if !flags_done && arg == "--format" {
+            index += 1;
+            let Some(name) = rest.get(index) else {
+                return Err(ExecParseError::FullUsage);
+            };
+            format = match name.as_str() {
+                "text" => ExecFormat::Text,
+                "json" => ExecFormat::Json,
+                "final-json" => ExecFormat::FinalJson,
+                _ => {
+                    return Err(ExecParseError::DirectExit2(format!(
+                        "--format takes text, json, or final-json, not {name:?}"
+                    )));
+                }
+            };
+        } else if !flags_done && arg == "--" {
+            // Preserve the legacy `exec ROOT -- PROMPT` form.
+            if root.is_none() && words.len() == 1 {
+                root = words.pop();
+            }
+            flags_done = true;
+        } else if !flags_done && arg.starts_with("--") {
+            return Err(ExecParseError::ExecUsage(format!("unknown flag {arg:?}")));
+        } else {
+            words.push(arg.clone());
+        }
+        index += 1;
+    }
+    let prompt = words.join(" ");
+    if prompt.trim().is_empty() {
+        return Err(ExecParseError::ExecUsage(
+            "a prompt is required".to_string(),
+        ));
+    }
+    if demo && (provider.is_some() || model.is_some()) {
+        return Err(ExecParseError::ExecUsage(
+            "--demo cannot be combined with --provider or --model".to_string(),
+        ));
+    }
+    if demo && prompt.trim_start().starts_with(['/', '!']) {
+        return Err(ExecParseError::ExecUsage(
+            "--demo accepts a prompt only".to_string(),
+        ));
+    }
+    Ok(ExecArgs {
+        root,
+        provider,
+        model,
+        demo,
+        level,
+        budget,
+        format,
+        prompt,
+    })
+}
+
+fn exec_usage(reason: &str) -> ! {
+    eprintln!("eve exec: {reason}");
+    eprintln!("usage: {}", EXEC_USAGE);
+    std::process::exit(2);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_exec(
+    root: &Path,
+    level: session::SandboxLevel,
+    budget: Option<session::SpendLimit>,
+    format: ExecFormat,
+    demo: bool,
+    provider: Option<&str>,
+    model: Option<&str>,
+    prompt: &str,
+) {
     std::fs::create_dir_all(root).unwrap_or_else(|error| {
-        eprintln!("cannot create session root {}: {error}", root.display());
-        std::process::exit(1);
-    });
-    let live = discover_live(Some(root)).unwrap_or_else(|error| {
+        let error = format!("cannot create session root {}: {error}", root.display());
+        if format == ExecFormat::FinalJson {
+            print_final_result(None, demo, "failed", (None, None), None, Err(&error));
+        }
         eprintln!("{error}");
         std::process::exit(1);
     });
-    let mut chat = session::ChatSession::open(root, live).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        std::process::exit(1);
-    });
-    chat.set_sandbox(level);
-    match chat.exec_turn(prompt) {
-        Ok(reply) => println!("{reply}"),
-        Err(reason) => {
-            eprintln!("eve exec: {reason}");
+    let live = if demo {
+        None
+    } else if let Some(explicit_provider) = provider {
+        match discover_explicit_live(explicit_provider, model, Some(root)) {
+            Ok(live) => Some(live),
+            Err(error) => {
+                if matches!(format, ExecFormat::FinalJson) {
+                    print_final_result(None, demo, "failed", (None, None), None, Err(&error));
+                }
+                eprintln!("eve exec: {error}");
+                std::process::exit(1);
+            }
+        }
+    } else if let Some(explicit_model) = model {
+        match discover_live(Some(root)) {
+            Ok(Some(mut live)) => {
+                live.model = explicit_model.to_string();
+                Some(live)
+            }
+            Ok(None) => {
+                let error = format!(
+                    "live provider required for --model {explicit_model}; run `eve login <provider>` first"
+                );
+                if matches!(format, ExecFormat::FinalJson) {
+                    print_final_result(None, demo, "failed", (None, None), None, Err(&error));
+                }
+                eprintln!("eve exec: {error}");
+                std::process::exit(1);
+            }
+            Err(error) => {
+                let error = format!(
+                    "{error}; pass `--provider <name>` alongside `--model {explicit_model}`"
+                );
+                if matches!(format, ExecFormat::FinalJson) {
+                    print_final_result(None, demo, "failed", (None, None), None, Err(&error));
+                }
+                eprintln!("eve exec: {error}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        match discover_live(Some(root)) {
+            Ok(live) => live,
+            Err(error) => {
+                if matches!(format, ExecFormat::FinalJson) {
+                    print_final_result(None, demo, "failed", (None, None), None, Err(&error));
+                }
+                eprintln!("eve exec: {error}");
+                std::process::exit(1);
+            }
+        }
+    };
+    let mut chat = match session::ChatSession::open(root, live) {
+        Ok(chat) => chat,
+        Err(error) => {
+            if matches!(format, ExecFormat::FinalJson) {
+                print_final_result(None, demo, "failed", (None, None), None, Err(&error));
+            }
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    };
+    if provider.is_some() || model.is_some() {
+        if let Err(error) = chat.apply_explicit_model_override(provider, model) {
+            if matches!(format, ExecFormat::FinalJson) {
+                print_final_result(None, demo, "failed", (None, None), None, Err(&error));
+            }
+            eprintln!("eve exec: {error}");
+            drop(chat);
             std::process::exit(1);
         }
     }
+    chat.configure_exec_provider(demo);
+    let stop = stop::StopFlag::new();
+    stop::install_sigint(&stop);
+    chat.set_exec_stop(&stop);
+    chat.set_sandbox(level);
+    if let Some(cap) = budget {
+        if matches!(cap, session::SpendLimit::StopAfter(_)) {
+            eprintln!("eve exec: estimated spend is checked between requests. One request can exceed the threshold.");
+        }
+        chat.set_spend_limit(cap);
+    }
+    // The receipt's resume point: the journal's high-water before
+    // this run, so `--format json` emits this run's events and not
+    // the session's whole history.
+    let start = chat.high_water_mark();
+    let final_json = format == ExecFormat::FinalJson;
+    let ui_wait_secs = std::env::var_os("EVE_WEB_UI_APPROVAL")
+        .is_some_and(|value| value == "1")
+        .then(|| {
+            std::env::var("EVE_UI_ANSWER_WAIT_SECS")
+                .ok()
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .filter(|secs| *secs > 0)
+                .unwrap_or(300)
+        });
+    let result = chat.exec_turn_with_approvals(prompt, final_json, ui_wait_secs);
+    if !matches!(format, ExecFormat::Json | ExecFormat::FinalJson) {
+        match result {
+            Ok(reply) => println!("{reply}"),
+            Err(reason) => {
+                eprintln!("eve exec: {reason}");
+                drop(chat);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    // The receipt is the run's own events through the event
+    // grammar — the same facts `eve events` would show, not a
+    // second truth. The session drops first so the replay never
+    // contends with the open writer.
+    let session_id = chat.session_id().as_str().to_string();
+    let through = chat.high_water_mark();
+    let partial = final_json && result.is_ok() && chat.exec_output_limited();
+    let failed = result.is_err() || partial;
+    let outcome = if result.is_err() && chat.exec_was_cancelled() {
+        "cancelled"
+    } else if partial {
+        "partial"
+    } else if failed {
+        "failed"
+    } else {
+        "completed"
+    };
+    if let Err(reason) = &result {
+        eprintln!("eve exec: {reason}");
+    }
+    if partial {
+        eprintln!("eve exec: provider reached its output limit");
+    }
+    if final_json {
+        print_final_result(
+            Some(&session_id),
+            demo,
+            outcome,
+            (start, through),
+            chat.exec_provider(),
+            result.as_deref().map_err(String::as_str),
+        );
+    }
+    drop(chat);
+    let plan = events::Plan {
+        dir: root.to_path_buf(),
+        session: session_id.clone(),
+        after: start,
+        follow: false,
+        poll_ms: 0,
+    };
+    if !final_json {
+        if let Err(error) = through.map_or(Ok(()), |end| events::stream_through(&plan, end)) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
+    if failed {
+        std::process::exit(1);
+    }
+}
+
+fn print_final_result(
+    session_id: Option<&str>,
+    demo: bool,
+    outcome: &str,
+    (event_start, event_end): (Option<u64>, Option<u64>),
+    provider_model: Option<(&str, &str)>,
+    result: Result<&str, &str>,
+) {
+    let value =
+        |value: Option<u64>| value.map_or_else(|| "null".to_string(), |value| value.to_string());
+    let json_text = |text: Option<&str>| text.map_or_else(|| "null".to_string(), eve_provider::esc);
+    let run_id = event_end
+        .filter(|end| *end > event_start.unwrap_or(0))
+        .zip(session_id)
+        .map(|(_, session)| format!("{session}:{}", event_start.unwrap_or(0) + 1));
+    println!(
+        "{{\"schema\":\"eve/final-result-v0\",\"session_id\":{},\"run_id\":{},\"provider\":{},\"model\":{},\"demo\":{},\"outcome\":{},\"event_start\":{},\"event_end\":{},\"reply\":{},\"error\":{}}}",
+        json_text(session_id),
+        json_text(run_id.as_deref()),
+        json_text(provider_model.map(|(provider, _)| provider)),
+        json_text(provider_model.map(|(_, model)| model)),
+        demo,
+        eve_provider::esc(outcome),
+        value(event_start),
+        value(event_end),
+        json_text(result.ok()),
+        json_text(result.err())
+    );
 }
 
 /// What `eve login` does with the pasted line: keyless providers
@@ -2804,7 +3480,7 @@ fn run_default(provider: &str, model: &str) {
             eprintln!("credentials: {error}");
             std::process::exit(1);
         });
-        if eve_config::credentials::resolve(&entries, &provider).is_err() {
+        if external_auth::resolve(&entries, &provider).is_err() {
             eprintln!(
                 "eve default: {provider} is not logged in — run `eve login {provider}` first"
             );
@@ -2831,11 +3507,21 @@ fn run_logout(provider: &str) {
         eprintln!("credentials path: {error}");
         std::process::exit(1);
     });
-    eve_config::credentials::remove(&path, provider).unwrap_or_else(|error| {
-        eprintln!("logout failed: {error}");
-        std::process::exit(1);
-    });
-    println!("logged out {provider}");
+    let bridged = external_auth::external_credentials(provider).is_some();
+    match eve_config::credentials::remove(&path, provider) {
+        Ok(()) => println!("logged out {provider}"),
+        Err(eve_config::credentials::CredentialsError::UnknownProvider { .. }) if bridged => {}
+        Err(error) => {
+            eprintln!("logout failed: {error}");
+            std::process::exit(1);
+        }
+    }
+    if bridged {
+        println!(
+            "external credentials remain enabled through {}; unset it to disconnect",
+            external_auth::bridge_source_hint(provider)
+        );
+    }
 }
 
 /// `eve login --oauth <provider> --device-url <url> --token-url
@@ -2954,7 +3640,7 @@ fn resolve_live(
     entries: &eve_config::credentials::CredentialEntries,
     name: &str,
 ) -> Result<eve_config::credentials::ProviderCredentials, String> {
-    match eve_config::credentials::resolve(entries, name) {
+    match external_auth::resolve(entries, name) {
         Err(eve_config::credentials::CredentialsError::TokenExpired { .. }) => {
             let fresh =
                 eve_config::credentials::load_file(path).map_err(|error| error.to_string())?;
@@ -3015,6 +3701,7 @@ fn run_auth_check(only: Option<&str>) {
         None => {
             let mut names = eve_config::credentials::list_providers(&entries);
             names.extend(eve_config::credentials::env_providers());
+            names.extend(external_auth::providers());
             names.sort();
             names.dedup();
             names
@@ -3061,6 +3748,9 @@ fn check_one(
         (eve_config::credentials::AuthSource::OAuth, true) => "oauth token from env",
         (eve_config::credentials::AuthSource::OAuth, false) => "oauth token from file",
         (eve_config::credentials::AuthSource::Keyless, _) => "no key (local endpoint)",
+        (eve_config::credentials::AuthSource::External, _) => {
+            "api key from harness auth (read-only)"
+        }
     };
     let mut config = eve_provider::ProviderConfig::new(&url, &creds.api_key, "auth-check");
     config.connect_timeout = std::time::Duration::from_secs(5);
@@ -3580,10 +4270,7 @@ pub(crate) fn summarize_usage(root: &Path) -> Result<UsageLedger, String> {
                 ledger.cache_write = ledger.cache_write.saturating_add(billed.cache_write_tokens);
                 // The replay runs oldest-first, so the last record
                 // wins: the context is a reading, not a sum.
-                ledger.context_used = billed
-                    .prompt_tokens
-                    .saturating_add(billed.cache_read_tokens)
-                    .saturating_add(billed.cache_write_tokens);
+                ledger.context_used = billed.context_tokens();
                 ledger.latency_ms = ledger.latency_ms.saturating_add(billed.latency_ms);
                 ledger.attempts = ledger.attempts.saturating_add(u64::from(billed.attempts));
                 ledger.pricing_version = ledger.pricing_version.max(billed.pricing_version);

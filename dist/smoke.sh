@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Packaged-artifact smoke test (EVE-43): verifies checksums, runs the
-# native binary probe, checks the WASM preamble, and exercises the
-# retained cargo-install channel. Local only; no network, no upload.
+# Verify artifacts and run the same loopback coding journey from the
+# extracted native archive and the local source install.
 # Usage: smoke.sh <package-out-dir>
 set -euo pipefail
 
@@ -72,12 +71,76 @@ echo "smoke.sh: notices cover $covered vendored crates"
 
 echo "smoke.sh: cargo-install channel (debug profile for speed)"
 install_root="$work/install-root"
-cargo install --locked --offline --debug --path "$ROOT/crates/eve-cli" --root "$install_root" --quiet
+bash "$ROOT/dist/install-local.sh" --debug "$install_root"
 installed_probe="$("$install_root/bin/eve" --version)"
 [[ "$installed_probe" == "eve $VERSION" ]] || {
   echo "smoke.sh: installed version mismatch: '$installed_probe'" >&2
   exit 1
 }
 echo "smoke.sh: cargo-install channel ok: $installed_probe"
+
+if [[ "${EVE_SMOKE_FAST:-}" == 1 ]]; then
+  echo "smoke.sh: fast mode skips duplicated PTY journeys"
+  echo "smoke.sh: ALL SMOKE CHECKS PASSED (target $TARGET)"
+  exit 0
+fi
+
+echo "smoke.sh: coding from both installed layouts"
+EVE_SMOKE_NATIVE_BIN="$work/bin/eve" EVE_SMOKE_SOURCE_BIN="$install_root/bin/eve" \
+  cargo test --locked --offline -p eve-cli --test coding_session \
+  coding_loadout_drives_edit_verification_replay_and_resume -- --exact
+
+echo "smoke.sh: bare eve approval from both installed layouts"
+EVE_SMOKE_NATIVE_BIN="$work/bin/eve" EVE_SMOKE_SOURCE_BIN="$install_root/bin/eve" \
+  cargo test --locked --offline -p eve-cli --test pty_surface \
+  bare_eve_asks_again_for_a_changed_shell_command -- --exact
+
+echo "smoke.sh: terminal coding, recovery, and resume from both installed layouts"
+EVE_SMOKE_NATIVE_BIN="$work/bin/eve" EVE_SMOKE_SOURCE_BIN="$install_root/bin/eve" \
+  cargo test --locked --offline -p eve-cli --test pty_surface \
+  bare_eve_connects_a_fresh_profile_and_approves_a_model_edit -- --exact
+
+echo "smoke.sh: provider recovery from both installed layouts"
+EVE_SMOKE_NATIVE_BIN="$work/bin/eve" EVE_SMOKE_SOURCE_BIN="$install_root/bin/eve" \
+  cargo test --locked --offline -p eve-cli --test pty_surface \
+  bare_eve_recovers_from_provider_failures_without_losing_the_draft -- --exact
+
+mkdir -p "$work/probe/home" "$work/probe/project"
+probe_eve() (
+  cd "$work/probe/project"
+  env -i PATH="$PATH" HOME="$work/probe/home" \
+    EVE_CREDENTIALS_FILE="$work/probe/credentials" \
+    EVE_CONFIG_FILE="$work/probe/config" \
+    EVE_PROJECT_CONFIG_FILE="$work/probe/project-config" \
+    "$@" </dev/null
+)
+echo "smoke.sh: offline doctor in both installed layouts"
+for installed in "$work/bin/eve" "$install_root/bin/eve"; do
+  if ! probe_eve "$installed" doctor --format json >"$work/probe/output" ||
+     ! grep -F '"schema":"eve/doctor-v0","ok":true' "$work/probe/output" >/dev/null; then
+    cat "$work/probe/output" >&2
+    exit 1
+  fi
+done
+[[ ! -e "$work/probe/project/.eve-chat" ]]
+
+echo "smoke.sh: broken companion diagnostics"
+mv "$work/bin/eve-fs" "$work/eve-fs.saved"
+if probe_eve "$work/bin/eve" doctor --format json >"$work/probe/output" ||
+   ! grep -F '"id":"tool-fs","status":"error"' "$work/probe/output" >/dev/null; then
+  cat "$work/probe/output" >&2
+  exit 1
+fi
+if probe_eve "$work/bin/eve" chat >"$work/probe/output" 2>&1 ||
+   ! grep -F 'binary "eve-fs" is missing beside the eve executable' "$work/probe/output"; then
+  cat "$work/probe/output" >&2
+  exit 1
+fi
+cp /bin/sh "$work/bin/eve-fs"
+if probe_eve "$work/bin/eve" chat >"$work/probe/output" 2>&1 ||
+   ! grep -F 'coding loadout activation failed' "$work/probe/output"; then
+  cat "$work/probe/output" >&2
+  exit 1
+fi
 
 echo "smoke.sh: ALL SMOKE CHECKS PASSED (target $TARGET)"

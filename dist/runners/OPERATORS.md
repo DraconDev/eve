@@ -6,17 +6,16 @@ network beyond the toolchain you already have.
 
 ## Linux x86_64 (validated here)
 
-Prerequisites: rust 1.97.1, this checkout.
+Prerequisites are Rust 1.97.1, Git, and this checkout.
 
 ```sh
 bash dist/runners/linux.sh /tmp/eve71-runner
 # expected tail: LINUX RUNNER PASS
 ```
 
-What it does: debug package + `dist/smoke.sh`, release package +
-`dist/smoke.sh`, then `cargo install --locked --offline --path
-crates/eve-cli` into a temp root and a `--version` match against
-`Cargo.toml`. Validated on this host (see matrix).
+The runner builds debug and release packages and runs `dist/smoke.sh`
+on each. The smoke tests a coding session from the extracted archive
+and from a debug source install. See the matrix for recorded results.
 
 ## macOS aarch64 (operator Mac — unvalidated here)
 
@@ -32,8 +31,8 @@ bash dist/runners/macos.sh /tmp/eve71-runner
 # expected tail: MACOS RUNNER PASS
 ```
 
-What it does: host check (`aarch64-apple-darwin`), debug package
-+ smoke, then the same cargo-install channel check as Linux.
+The runner checks the host triple (`aarch64-apple-darwin`), builds the
+debug package, and runs the same coding smoke as Linux.
 Release packaging on the Mac is optional — debug already proves
 the channel; add `--release` via `dist/package.sh --release` if
 you want parity with Linux.

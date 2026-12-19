@@ -11,7 +11,7 @@ use crate::turn::TurnSource;
 use eve_cli::command_registry::{CommandId, CommandRegistry};
 use eve_frontend::view::{
     ActivityPhase, Banner, InputKey, PaletteAction, PaletteCommand, Role, SessionView as ChatView,
-    StartBlock, StatusSnapshot, StripState, ToolStatus,
+    SettingsPage, StartBlock, StatusSnapshot, StripState, ToolStatus, Welcome,
 };
 use eve_loop::{
     AgentLoop, CallUsage, CompactPolicy, LoopConfig, ProviderEvent, RunOutcome, SessionPhase,
@@ -65,10 +65,10 @@ impl eve_loop::Provider for QueueProvider {
 /// The one tool the chat loop catalogs: local shell escapes.
 ///
 /// It is an ordinary catalog entry under the same gate as every other
-/// tool: allowed without a prompt under the default `Allow` posture,
-/// prompted under `Ask`, refused under `Deny`, and denied ahead of the
-/// gate only when the operator names it in `policy.deny_tools`.
+/// tool. It prompts under `Ask`. Exact
+/// names in `policy.deny_tools` take precedence.
 const SHELL_TOOL: &str = "tool/shell";
+const SEARCH_TOOL: &str = "tool/search";
 /// The exact tool names the host never dispatches.
 ///
 /// The shipped list is **empty**. Eve supplies no name of its own:
@@ -78,6 +78,7 @@ const SHELL_TOOL: &str = "tool/shell";
 /// rule, or a restored session grant — but the default content is
 /// nothing. See `docs/design/safety-yolo-v0.md`.
 const BUILTIN_HARD_DENY_TOOLS: [&str; 0] = [];
+const DEFAULT_TOOL_POLICY: PolicyRule = PolicyRule::Allow;
 /// File edits proposed through `/edit`, dispatched through the
 /// same gate: the Ask prompt shows the unified diff, the grant
 /// journals it as the call output.
@@ -159,6 +160,10 @@ const CARD_CONTEXT_NAMES: usize = 6;
 /// the session reads the same values the gate pins.
 const PROJECT_DOCS: [&str; 3] = eve_config::discover::PROJECT_DOC_NAMES;
 const PROJECT_DOC_TOTAL_MAX: usize = eve_config::discover::DOC_TOTAL_MAX;
+/// Total memory bytes per turn context: facts are small, and the
+/// per-fact cap bounds the count's damage — this bounds the
+/// sum, with a truncation marker when it bites.
+const MEMORY_TOTAL_MAX: usize = 8 << 10;
 /// Restore parks are unique per call: concurrent restores must never
 /// share a park dir — sharing its lock file turns the second restore
 /// into "parked nothing" and the first's cleanup deletes the second's
@@ -537,6 +542,7 @@ pub(crate) struct ChatExecutor {
     /// halves of one turn talk, and adding a third channel for this would
     /// be the same pattern with a worse name.
     applied_edits: AppliedEdits,
+    edit_receipt: RefCell<Option<crate::recovery::EditReceipt>>,
     sandbox: Rc<RefCell<Sandbox>>,
     loadout_catalog: ToolCatalog,
     loadout: Option<ActiveLoadout>,
@@ -580,6 +586,7 @@ impl eve_loop::ToolExecutor for ChatExecutor {
         self.last_output.borrow_mut().clear();
         self.last_failure.borrow_mut().take();
         self.applied_edits.borrow_mut().clear();
+        self.edit_receipt.borrow_mut().take();
         let outcome = self.run_call(ctx, name, args, live);
         if let Err(error) = &outcome {
             *self.last_failure.borrow_mut() = Some(failure_reason(error));
@@ -606,7 +613,7 @@ impl ChatExecutor {
         // call — the ones that worked and the ones that were refused
         // — settles through here, so the record is made once.
         let started = std::time::Instant::now();
-        let outcome = self.run_call_inner(name, args, live);
+        let outcome = self.run_call_inner(ctx, name, args, live);
         let reason = match &outcome {
             Ok(_) => String::new(),
             Err(error) => failure_reason(error),
@@ -619,6 +626,9 @@ impl ChatExecutor {
         let row = ctx
             .call()
             .and_then(|call| self.rows.borrow_mut().remove(call.as_str()));
+        if matches!(name, SHELL_TOOL | SEARCH_TOOL) && ctx.cancelled() {
+            return outcome;
+        }
         self.calls.borrow_mut().push(CallSummary {
             name: name.to_string(),
             ok: outcome.is_ok(),
@@ -636,6 +646,7 @@ impl ChatExecutor {
     /// post — and no record of it (the caller journals the settle).
     fn run_call_inner(
         &mut self,
+        ctx: &eve_loop::ExecutorCtx,
         name: &str,
         args: &[u8],
         live: &mut dyn FnMut() -> bool,
@@ -643,7 +654,7 @@ impl ChatExecutor {
         if !self.hooks.is_empty() {
             self.hook_pre_tool(name, args)?;
         }
-        let outcome = self.run_call_effect(name, args, live);
+        let outcome = self.run_call_effect(ctx, name, args, live);
         if !self.hooks.is_empty() {
             self.hook_post_tool(name, &outcome);
         }
@@ -725,6 +736,7 @@ impl ChatExecutor {
     /// The call's own work: every arm, and no record of it.
     fn run_call_effect(
         &mut self,
+        ctx: &eve_loop::ExecutorCtx,
         name: &str,
         args: &[u8],
         live: &mut dyn FnMut() -> bool,
@@ -755,7 +767,9 @@ impl ChatExecutor {
                 }
             }
         }
-        if name != SHELL_TOOL && name != EDIT_TOOL && self.loadout_catalog.get(name).is_none() {
+        if !matches!(name, SHELL_TOOL | EDIT_TOOL | SEARCH_TOOL)
+            && self.loadout_catalog.get(name).is_none()
+        {
             return Err(eve_loop::ToolError::Unavailable(
                 "chat catalogs only the active coding loadout tools",
             ));
@@ -774,8 +788,17 @@ impl ChatExecutor {
                     "coding loadout subprocess is not active",
                 ));
             };
+            let probe = if name == "fs/edit" && plugin.as_str() == "eve-fs" {
+                ctx.call().and_then(|call| {
+                    crate::recovery::EditProbe::capture(&sandbox.root, call.as_str(), args)
+                })
+            } else {
+                None
+            };
             match loadout.call(&plugin, name, args, live) {
                 Ok(Ok(output)) => {
+                    *self.edit_receipt.borrow_mut() =
+                        probe.and_then(crate::recovery::EditProbe::verify);
                     *self.last_output.borrow_mut() = output.clone();
                     return Ok(output);
                 }
@@ -804,15 +827,52 @@ impl ChatExecutor {
                 .into_bytes(),
             ));
         }
-        let output = if name == SHELL_TOOL {
+        let output = if name == SEARCH_TOOL {
+            let value = eve_provider::parse_json(args)
+                .map_err(|_| eve_loop::ToolError::Unavailable("search requires a query string"))?;
+            let query = value
+                .get("query")
+                .and_then(eve_provider::JVal::as_str)
+                .ok_or(eve_loop::ToolError::Unavailable(
+                    "search requires a query string",
+                ))?;
+            let mut stop = || {
+                if live() {
+                    ctx.cancel();
+                }
+                ctx.cancelled()
+            };
+            crate::repo::search_text(&sandbox.root, query, MAX_TOOL_RESULT_BYTES - 256, &mut stop)
+                .map_err(|reason| eve_loop::ToolError::Failed(reason.into_bytes()))?
+        } else if name == SHELL_TOOL {
             match decode_command(args) {
                 Ok(command) => {
                     if let Err(reason) = sandbox.check_shell() {
                         return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
                     }
                     let limits = *self.limits.borrow();
-                    match run_shell(&command, limits.timeout, limits.cap, sandbox.workdir()) {
-                        Ok(output) => output,
+                    let mut stop = || {
+                        if live() {
+                            ctx.cancel();
+                        }
+                        ctx.cancelled()
+                    };
+                    match run_shell(
+                        &command,
+                        limits.timeout,
+                        limits.cap,
+                        sandbox.workdir(),
+                        &mut stop,
+                    ) {
+                        Ok((output, Some(reason))) => {
+                            let output = output.into_bytes();
+                            *self.last_output.borrow_mut() = output.clone();
+                            return Err(eve_loop::ToolError::FailedWithOutput {
+                                reason: reason.into_bytes(),
+                                output,
+                            });
+                        }
+                        Ok((output, None)) => output,
                         Err(reason) => {
                             return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
                         }
@@ -828,22 +888,35 @@ impl ChatExecutor {
                     Err(reason) => {
                         return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
                     }
-                    Ok(checked) => match apply_edit(&checked) {
-                        Ok(applied) => {
-                            // Stashed at the call that actually edited
-                            // the file: a diff of an edit that did not
-                            // land would be worse than no diff.
-                            self.applied_edits.borrow_mut().push((
-                                checked.path.clone(),
-                                applied.before,
-                                applied.after,
-                            ));
-                            applied.diff
+                    Ok(checked) => {
+                        let probe = ctx.call().and_then(|call| {
+                            crate::recovery::EditProbe::capture_edit(
+                                &sandbox.root,
+                                call.as_str(),
+                                absolutize(Path::new(&checked.path)).to_str()?,
+                                &checked.old,
+                                &checked.new,
+                            )
+                        });
+                        match apply_edit(&checked) {
+                            Ok(applied) => {
+                                *self.edit_receipt.borrow_mut() =
+                                    probe.and_then(crate::recovery::EditProbe::verify);
+                                // Stashed at the call that actually edited
+                                // the file: a diff of an edit that did not
+                                // land would be worse than no diff.
+                                self.applied_edits.borrow_mut().push((
+                                    checked.path.clone(),
+                                    applied.before,
+                                    applied.after,
+                                ));
+                                applied.diff
+                            }
+                            Err(reason) => {
+                                return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
+                            }
                         }
-                        Err(reason) => {
-                            return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
-                        }
-                    },
+                    }
                 },
                 Err(reason) => {
                     return Err(eve_loop::ToolError::Unavailable(reason));
@@ -863,7 +936,10 @@ impl ChatExecutor {
 /// instead of pointing at the journal that already says it.
 fn failure_reason(error: &eve_loop::ToolError) -> String {
     match error {
-        eve_loop::ToolError::Failed(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        eve_loop::ToolError::Failed(bytes)
+        | eve_loop::ToolError::FailedWithOutput { reason: bytes, .. } => {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
         eve_loop::ToolError::Unavailable(reason) => (*reason).to_string(),
     }
 }
@@ -884,19 +960,27 @@ fn failure_provider_name(live_name: &str, routed: Option<&(String, String)>) -> 
 /// One-shot Ask answer: the session seeds exactly one decision per
 /// prompted escape. A second `decide` without a fresh seed — or any
 /// prompt the UI never showed — fails closed, never approves.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct OneShot {
+    tool: String,
+    args: Vec<u8>,
     answer: Option<bool>,
 }
 
 impl eve_plugin_api::approval::Approver for OneShot {
     fn decide(
         &mut self,
-        _request: &eve_plugin_api::approval::ApprovalRequest<'_>,
+        request: &eve_plugin_api::approval::ApprovalRequest<'_>,
     ) -> Result<bool, String> {
-        self.answer
-            .take()
-            .ok_or_else(|| "no pending approval answer".to_string())
+        let answer = self.answer.take();
+        if request.tool != self.tool || request.args != self.args {
+            return Err("approval does not match this call".to_string());
+        }
+        answer.ok_or_else(|| "no pending approval answer".to_string())
+    }
+
+    fn remember_approval(&self) -> bool {
+        false
     }
 }
 
@@ -1035,11 +1119,7 @@ fn share_catalog_for(
         .map_err(|error| format!("share catalog build: {error}"))
 }
 
-/// Builds the chat tool catalog: one committed `tool/shell` owned
-/// by a host pseudo-plugin, described with a single required
-/// `command` string. The registry dance is load-bearing — the gate
-/// refuses undescribed tools, and it must refuse loudly rather
-/// than treat the shell as an uncataloged backdoor.
+/// Builds the host tool catalog used alongside the coding loadout.
 fn chat_catalog() -> eve_plugin_api::approval::ToolCatalog {
     use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};
     use eve_plugin_api::registry::{Activator, Contribution, ContributionKind, Registry};
@@ -1047,40 +1127,33 @@ fn chat_catalog() -> eve_plugin_api::approval::ToolCatalog {
     struct HostTool;
     impl eve_plugin_api::registry::Disposable for HostTool {
         fn describe(&self) -> String {
-            "host shell tool".to_string()
+            "host tool".to_string()
         }
         fn dispose(self: Box<Self>) -> Result<(), String> {
             Ok(())
         }
     }
-    // Both host tools commit under one plugin manifest: stage once
-    // with both contributions, activate once with both activators
-    // (a second activate would re-register the plugin id).
-    let activator: Activator =
-        Box::new(|| Ok(Box::new(HostTool) as Box<dyn eve_plugin_api::registry::Disposable>));
-    let activator_edit: Activator =
-        Box::new(|| Ok(Box::new(HostTool) as Box<dyn eve_plugin_api::registry::Disposable>));
+    let names = [SHELL_TOOL, EDIT_TOOL, SEARCH_TOOL];
+    let activate = |_| -> Activator {
+        Box::new(|| Ok(Box::new(HostTool) as Box<dyn eve_plugin_api::registry::Disposable>))
+    };
     let mut registry = Registry::new();
     let id = eve_core::PluginId::new("eve-host").expect("static plugin id");
     let staged = registry
         .stage(
             id,
-            vec![
-                Contribution {
+            names
+                .into_iter()
+                .map(|name| Contribution {
                     models: Vec::new(),
                     kind: ContributionKind::Tool,
-                    name: SHELL_TOOL.to_string(),
-                },
-                Contribution {
-                    models: Vec::new(),
-                    kind: ContributionKind::Tool,
-                    name: EDIT_TOOL.to_string(),
-                },
-            ],
+                    name: name.to_string(),
+                })
+                .collect(),
         )
         .expect("host tools stage");
     registry
-        .activate(staged, vec![activator, activator_edit])
+        .activate(staged, names.into_iter().map(activate).collect())
         .expect("host tools activate");
     eve_plugin_api::approval::ToolCatalog::build(
         &registry,
@@ -1091,6 +1164,17 @@ fn chat_catalog() -> eve_plugin_api::approval::ToolCatalog {
                 params: ParamSchema {
                     required: vec![ParamField {
                         name: "command".to_string(),
+                        kind: ParamKind::String,
+                    }],
+                    optional: Vec::new(),
+                },
+            },
+            ToolDescriptor {
+                name: SEARCH_TOOL.to_string(),
+                description: "search project Git files for literal text; returns paths, line numbers and excerpts".to_string(),
+                params: ParamSchema {
+                    required: vec![ParamField {
+                        name: "query".to_string(),
                         kind: ParamKind::String,
                     }],
                     optional: Vec::new(),
@@ -1447,6 +1531,20 @@ pub(crate) struct LiveProvider {
     pub(crate) source: LiveSource,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SpendLimit {
+    Maximum(u64),
+    StopAfter(u64),
+}
+
+impl SpendLimit {
+    fn micro(self) -> u64 {
+        match self {
+            Self::Maximum(micro) | Self::StopAfter(micro) => micro,
+        }
+    }
+}
+
 /// Where a live provider's turns come from.
 ///
 /// An endpoint pushes its events; a contributed provider is pulled, one
@@ -1474,7 +1572,50 @@ impl TurnSource for LiveSource {
         on_event: &mut dyn FnMut(eve_provider::ProviderEvent),
     ) -> Result<eve_provider::FinishReason, eve_provider::ProviderError> {
         match self {
-            LiveSource::Http(adapter) => adapter.stream(request, cancel, on_event),
+            LiveSource::Http(adapter) => {
+                let sanitize_slash = matches!(
+                    adapter.host(),
+                    "openrouter.ai"
+                        | "api.mistral.ai"
+                        | "generativelanguage.googleapis.com"
+                        | "api.anthropic.com"
+                        | "integrate.api.nvidia.com"
+                );
+                if !sanitize_slash {
+                    return adapter.stream(request, cancel, on_event);
+                }
+                let mut wire_to_internal = std::collections::BTreeMap::new();
+                let mut rewritten = request.clone();
+                for tool in &mut rewritten.tools {
+                    if tool.name.contains('/') {
+                        let wire = tool.name.replace('/', "__");
+                        wire_to_internal.insert(wire.clone(), tool.name.clone());
+                        tool.name = wire;
+                    }
+                }
+                for msg in &mut rewritten.messages {
+                    for call in &mut msg.tool_calls {
+                        if call.name.contains('/') {
+                            let wire = call.name.replace('/', "__");
+                            wire_to_internal
+                                .entry(wire.clone())
+                                .or_insert_with(|| call.name.clone());
+                            call.name = wire;
+                        }
+                    }
+                }
+                adapter.stream(&rewritten, cancel, &mut |mut event| {
+                    if let eve_provider::ProviderEvent::Chunk(
+                        eve_provider::Chunk::ToolCallDelta { ref mut name, .. },
+                    ) = event
+                    {
+                        if let Some(orig) = wire_to_internal.get(name.as_str()) {
+                            *name = orig.clone();
+                        }
+                    }
+                    on_event(event);
+                })
+            }
             LiveSource::Plugin(provider) => provider.stream(request, cancel, on_event),
             LiveSource::Virtual => Err(eve_provider::ProviderError::Transport(
                 "a virtual selection reached the stream unresolved (internal error: route first)"
@@ -1721,7 +1862,7 @@ fn copy_flat_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<usize, 
 /// holds. `None` carries the whole journal. On any failure the
 /// partial target is removed, so the caller never keeps a torn
 /// copy. Returns the frame count carried.
-fn fork_session_path(
+pub(crate) fn fork_session_path(
     root: &std::path::Path,
     target: &std::path::Path,
     session: &eve_core::SessionId,
@@ -2860,6 +3001,13 @@ fn model_call_detail(args: &[u8]) -> String {
 pub struct KeyResult {
     pub quit: bool,
     pub redraw: bool,
+    pub surface_action: Option<SurfaceAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceAction {
+    ExternalEdit,
+    PasteImage,
 }
 
 /// The span of the draft a completion replaces.
@@ -2892,23 +3040,27 @@ impl KeyResult {
     pub const NOTHING: Self = Self {
         quit: false,
         redraw: false,
+        surface_action: None,
     };
     /// The key left the surface, so nothing needs drawing.
     pub const QUIT: Self = Self {
         quit: true,
         redraw: false,
+        surface_action: None,
     };
     /// The view changed and the surface stays.
     pub fn redraw() -> Self {
         Self {
             quit: false,
             redraw: true,
+            surface_action: None,
         }
     }
     pub fn from_redraw(redraw: bool) -> Self {
         Self {
             quit: false,
             redraw,
+            surface_action: None,
         }
     }
 }
@@ -2972,6 +3124,12 @@ impl ChatSession {
         self.agent_loop.session_id().clone()
     }
 
+    /// The journal's high-water sequence: `--format json` reads it
+    /// before the turn so the receipt replays this run's events
+    /// and not the session's whole history.
+    pub(crate) fn high_water_mark(&self) -> Option<u64> {
+        self.agent_loop.high_water().map(|sequence| sequence.get())
+    }
     /// Snapshot everything one Tab press in the interactive prompt
     /// loop may offer. Built per press rather than cached at open:
     /// a `/model` switch, a new `/checkpoint`, or a trust change on
@@ -3295,9 +3453,29 @@ impl ChatSession {
     fn submit_line(
         &mut self,
         text: String,
+        from_composer: bool,
         draw: &mut dyn FnMut(&ChatView),
         pump: &mut dyn TurnPump,
     ) -> KeyResult {
+        let command = command_line(&text);
+        let unavailable = self
+            .live_failure
+            .as_ref()
+            .is_some_and(|failure| failure.class == MODEL_UNAVAILABLE);
+        if from_composer
+            && (self.live.is_none() || unavailable)
+            && self.offline_mode == OfflineMode::RequireProvider
+            && !command.starts_with(['/', '!'])
+            && !command.eq_ignore_ascii_case("login")
+        {
+            self.view.replace_draft_range(0, 0, &text);
+            self.view.show_error(if unavailable {
+                "Selected model unavailable. Use /model."
+            } else {
+                "no model selected. Use /model to choose or /login to connect"
+            });
+            return KeyResult::redraw();
+        }
         // A submission can change what the completer would offer
         // next — a `/model` switch, a new checkpoint, a new
         // session — so the cached snapshot goes now and the next
@@ -3313,7 +3491,6 @@ impl ChatSession {
         if !command_line(&text).starts_with('/') {
             self.view.push_history(text.clone());
         }
-        let command = command_line(&text);
         // The turn's own span: the lines and the tool calls it
         // records, and the banner it may raise. The banner is
         // cleared first so the check below sees this turn's
@@ -3342,6 +3519,12 @@ impl ChatSession {
             let result = self.run_slash_with_pump(&format!("/{name}"), draw, pump);
             if result.quit {
                 return result;
+            }
+        } else if from_composer && self.draft_image.is_some() && !command.starts_with('!') {
+            self.run_turn_with_pump(&text, true, draw, pump);
+            if self.draft_image.is_some() && self.view.input().is_empty() {
+                self.view.replace_draft_range(0, 0, &text);
+                self.refresh_completion();
             }
         } else {
             self.submit_with_pump(&text, draw, pump);
@@ -3407,7 +3590,7 @@ impl ChatSession {
         // away with it.
         self.view.set_queued(Vec::new());
         for text in queued {
-            let result = self.submit_line(text, draw, pump);
+            let result = self.submit_line(text, false, draw, pump);
             if result.quit {
                 return true;
             }
@@ -3419,7 +3602,7 @@ impl ChatSession {
         let steered = std::mem::take(&mut self.steer.queued);
         for message in steered {
             self.journal_steer_token = Some(message.token.clone());
-            let result = self.submit_line(message.text.clone(), draw, pump);
+            let result = self.submit_line(message.text.clone(), false, draw, pump);
             // The turn took the token into the journal, or it never
             // started. A turn that never started owes the message: it
             // goes back in the queue rather than being dropped on the
@@ -4078,7 +4261,11 @@ impl ChatSession {
             .live
             .as_ref()
             .map(|live| (live.name.clone(), live.model.clone()))
-            .unwrap_or_else(|| ("echo".to_string(), "local".to_string()));
+            .unwrap_or_else(|| match self.offline_mode {
+                OfflineMode::RequireProvider => ("disconnected".into(), String::new()),
+                OfflineMode::Demo => ("demo".into(), "local".into()),
+                OfflineMode::LegacyEcho => ("echo".into(), "local".into()),
+            });
         // A routed landing reads beside the selection, Pi-footer
         // style (`virtual/auto → ra/ma`); direct turns cleared
         // `routed` at resolve, so only a virtual selection lands
@@ -4149,6 +4336,9 @@ impl ChatSession {
     }
 }
 
+const MODEL_UNAVAILABLE: &str = "model unavailable";
+const CREDENTIALS_REJECTED: &str = "credentials rejected";
+
 /// What the live provider's last turn proved about it.
 ///
 /// A tips line or a picker row that keeps calling a provider "live"
@@ -4198,6 +4388,9 @@ fn provider_failure_detail(error: &eve_provider::ProviderError) -> String {
 /// class, the classification, and the two ways out. Live and replay
 /// share it so a resumed session reads exactly what the live one said.
 fn provider_failure_line(provider: &str, class: &str, detail: &str) -> String {
+    if class == CREDENTIALS_REJECTED {
+        return format!("provider {provider}: {detail} — /login {provider} to reconnect");
+    }
     format!(
         "provider {provider} {class} ({detail}) — /model switches · eve login {provider} to fix"
     )
@@ -4210,6 +4403,9 @@ impl ProviderLiveness {
                 "unreachable"
             }
             eve_provider::ProviderError::Cancelled => "cancelled",
+            eve_provider::ProviderError::Status {
+                code: 401 | 403, ..
+            } => CREDENTIALS_REJECTED,
             _ => "failing",
         };
         Self {
@@ -4482,6 +4678,13 @@ impl CommandChannel {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OfflineMode {
+    LegacyEcho,
+    RequireProvider,
+    Demo,
+}
+
 pub(crate) struct ChatSession {
     pub(crate) view: ChatView,
     /// The session's steer channel: the channel a supervisor steers this
@@ -4550,16 +4753,13 @@ pub(crate) struct ChatSession {
     /// claims a liveness a failure disproved. `None` means untested
     /// this process or freshly working — both honest.
     live_failure: Option<ProviderLiveness>,
+    offline_mode: OfflineMode,
+    fullscreen: bool,
+    pub(crate) theme_changed: bool,
     /// Providers whose stale model catalog was already refreshed
     /// this session. A failed fetch must not be retried on every
     /// picker open — one honest attempt, then the stale list.
     catalog_refreshed: std::collections::HashSet<String>,
-    /// A provider the operator chose in the provider picker but has
-    /// not logged in yet. The next picker open checks whether
-    /// credentials resolve now and, if so, fetches that provider's
-    /// models straight into the model picker — closing the loop the
-    /// guided `eve login` line opened. Cleared on use and on logout.
-    pending_provider: Option<String>,
     /// The first-paint surface, captured at the first `start_block`
     /// call and returned unchanged thereafter. Prevents a reload
     /// from re-painting stale failure wording on a recovered
@@ -4682,6 +4882,21 @@ pub(crate) struct ChatSession {
     /// open from one explicit operator-named directory. Session-only
     /// surface: argv never resolves a contributed command.
     contrib: crate::command_contrib::ContribIndex,
+    /// Named worker agents (F6). Built once at session open from
+    /// `.eve-chat/agents` (or `EVE_CHAT_AGENTS_DIR`); missing
+    /// directories are silently empty.
+    agents: crate::agents::AgentIndex,
+    /// The selected agent turns run under, if one is selected: its
+    /// brief leads the request and its name rides the turn marker.
+    /// Session memory — a reopened session reselects.
+    current_agent: Option<crate::agents::AgentDef>,
+    draft_image: Option<ImageMention>,
+    /// Project-scoped cross-session memory (F9): facts, not
+    /// transcripts, read on open and riding every turn's context.
+    /// A `Result` so a store that cannot open degrades to a
+    /// reported error instead of bricking the session — memory is
+    /// advisory, and a read-only project still works.
+    memory: Result<crate::memory::MemoryStore, String>,
     /// Executable coding profile selected at session startup.
     loadout_status: LoadoutStatus,
     /// Display name for the session, set by `/name` (a follow-up
@@ -4691,6 +4906,8 @@ pub(crate) struct ChatSession {
     name: String,
     /// What the session has spent so far, for the strip's state line.
     usage: SessionUsage,
+    /// Headless spend limit. Interactive surfaces leave it unset.
+    spend_limit: Option<SpendLimit>,
     /// The branch that folder is on, for the strip's state line.
     ///
     /// A reading, not a watch: it is refreshed when the session opens
@@ -4778,6 +4995,8 @@ pub(crate) struct ChatSession {
     /// borrowed by. It is replaced at the start of every turn: a flag
     /// that outlived its turn made the *next* turn start cancelled.
     turn_cancel: std::rc::Rc<eve_provider::CancelFlag>,
+    exec_output_limited: bool,
+    exec_provider: Option<(String, String)>,
     /// Stop signal for a fan-out in flight. The signal is installed
     /// by `cmd_fanout` before the worker thread starts and removed
     /// when the thread settles; `Esc` and the `/cancel` slash command
@@ -4891,7 +5110,6 @@ impl ChatSession {
         } else {
             Self::read_keybindings()
         };
-        let project_docs = load_project_docs(&project_dir);
         let sandbox: Rc<RefCell<Sandbox>> = Rc::new(RefCell::new(Sandbox {
             level: SandboxLevel::Off,
             root: project_dir.clone(),
@@ -4994,6 +5212,7 @@ impl ChatSession {
                     spec.trust.as_str(),
                     spec.destructive,
                 )
+                .with_aliases(spec.aliases)
             })
             .collect();
         // T13: append contributed rows from the explicit
@@ -5029,8 +5248,10 @@ impl ChatSession {
             live_handle: Rc::clone(&live_handle),
             providers,
             live_failure: None,
+            offline_mode: OfflineMode::LegacyEcho,
+            fullscreen: false,
+            theme_changed: false,
             catalog_refreshed: std::collections::HashSet::new(),
-            pending_provider: None,
             start_snapshot: None,
             completion: None,
             completion_context_cache: None,
@@ -5040,7 +5261,7 @@ impl ChatSession {
             call_rows,
             root: root.to_path_buf(),
             project_dir,
-            project_docs,
+            project_docs: Vec::new(),
             sandbox,
             shell_limits,
             shell_output,
@@ -5054,16 +5275,21 @@ impl ChatSession {
             model_call_ids_complete: true,
             checkpoints,
             goals,
-            policy_rule: PolicyRule::Allow,
+            policy_rule: DEFAULT_TOOL_POLICY,
             hard_deny_tools,
             hooks,
             keybindings,
             trust: None,
             commands,
             contrib,
+            agents: crate::agents::AgentIndex::default(),
+            current_agent: None,
+            draft_image: None,
+            memory: Err("project memory has not been opened".to_string()),
             loadout_status,
             name: String::new(),
             usage: SessionUsage::default(),
+            spend_limit: None,
             branch,
             context_window,
             thinking: eve_provider::ThinkingLevel::Off,
@@ -5078,6 +5304,8 @@ impl ChatSession {
             turn_buffer: Vec::new(),
             pending_messages: Vec::new(),
             turn_cancel: std::rc::Rc::new(eve_provider::CancelFlag::new()),
+            exec_output_limited: false,
+            exec_provider: None,
             fanout_stop: eve_fanout::StopFlag::new(),
             pending_fanout: None,
             run_settled_at: None,
@@ -5127,6 +5355,7 @@ impl ChatSession {
         // showed. Replay trouble never blocks open — the journal
         // stays intact and the notice says so.
         let mut restored_history = false;
+        let mut restored_failed_calls = 0;
         if session.root.join("segments").exists() {
             // Resume framing (first-paint parity): the replayed lines
             // below are restored history, not fresh output, so the
@@ -5162,7 +5391,9 @@ impl ChatSession {
             let root = session.root.clone();
             match rebuild_view_from_journal(&mut session.view, &root, &loop_id) {
                 Ok(stats) => {
+                    session.view.keep_replayed_tool_failures();
                     restored_history = stats.users + stats.turns + stats.summaries > 0;
+                    restored_failed_calls = stats.settled_failed + stats.admitted_failed;
                     // The journal's steer notes are the receipts: a
                     // message the journal already carries was
                     // delivered, and a session that restarts must not
@@ -5196,8 +5427,6 @@ impl ChatSession {
                             "restored {} user line(s), {} assistant turn(s), {} summar(ies) from journal",
                             stats.users, stats.turns, stats.summaries
                         ));
-                        // Line sessions keep replayed history verbatim;
-                        // no frame geometry exists to fold it behind.
                     }
                     // Pi-like resume manners: verbatim replay stays
                     // untouched, but a deep history earns a pointer to
@@ -5232,9 +5461,8 @@ impl ChatSession {
             }
         }
         // Durable UI choices (EVE-67): approval default, session
-        // grants, and per-session model survive the kill. Corrupt or
-        // missing state falls back to safe defaults with a notice;
-        // the journal stays authoritative for the transcript.
+        // grants, and per-session model survive the kill. Missing state
+        // uses the fresh default. Unreadable state asks before dispatch.
         match eve_core::session_state::load(&session.root) {
             Ok(None) => {}
             Ok(Some(state)) => {
@@ -5242,9 +5470,12 @@ impl ChatSession {
                     session.view.push_system(&notice);
                 }
             }
-            Err(error) => session.view.push_system(&format!(
-                "session state unreadable ({error}); using defaults (journal intact)"
-            )),
+            Err(error) => {
+                session.apply_policy_rule(PolicyRule::Ask);
+                session.view.push_system(&format!(
+                    "session state unreadable ({error}); tools ask first (journal intact)"
+                ));
+            }
         }
         // Surface a recorded restore failure. `record_restore_failure`
         // writes a durable marker under the root "so a later session
@@ -5271,10 +5502,18 @@ impl ChatSession {
             )),
         }
         session.apply_project_trust();
+        if session.trust != Some(eve_config::trust::Trust::Never) {
+            session.project_docs = load_project_docs(&session.project_dir);
+        }
+        session.refresh_project_resources();
         // EVE-83: the trust standing gates contributed commands, so
         // enforce it before the first paint (the constructor built the
         // index while trust was still undecided).
         let _ = session.enforce_contrib_trust();
+        // Memory offers after trust: an untrusted project stays
+        // unread, and an empty or failed store stays quiet here —
+        // the commands report their own errors when invoked.
+        session.offer_memory();
         session.update_status("startup", "ready");
         // The first paint is the start card: the brand, the facts, and
         // the standing notice, in the words this session's own state
@@ -5287,24 +5526,29 @@ impl ChatSession {
         // /status, /trust), and only exceptional open lines — trust
         // errors, Never-purge, unreadable state, recovery, replay
         // trouble — still speak for themselves.
-        let start = session.start_block();
+        let mut start = session.start_block();
+        if restored_history {
+            let value = if restored_failed_calls > 0 {
+                let suffix = if restored_failed_calls == 1 { "" } else { "s" };
+                format!("Resumed · {restored_failed_calls} failed tool call{suffix} · Page Up for history")
+            } else {
+                "Resumed session · Page Up for history".to_string()
+            };
+            start.facts.push(eve_frontend::view::StartFact {
+                label: eve_frontend::view::START_RESUME_LABEL.to_string(),
+                value,
+            });
+        }
         session.view.set_start(start);
         // Capture the first-paint surface so a later reload-paint
         // cannot re-derive stale failure wording.
         session.capture_start_snapshot();
-        // A clean start: fold the whole restored head — the replay and
-        // the restore notices alike — behind one boundary row, so the
-        // first paint is the header plus a single subtle line, not a
-        // wall of raw tool rows and system messages. The verbatim
-        // history stays in scrollback. Only the fullscreen surface
-        // finalizes this; the line surface keeps its verbatim replay.
-        if restored_history {
-            session
-                .view
-                .set_pending_resume_fold(session.view.lines().len());
-        }
         // Open on the centered hero while the session is at rest; the
         // first input or scroll dismisses it into the conversation.
+        session.view.welcome = eve_cli::themes::styles_path()
+            .and_then(|path| std::fs::read_to_string(path.with_file_name("welcome")).ok())
+            .and_then(|text| Welcome::parse(text.trim()))
+            .unwrap_or(Welcome::Classic);
         session.view.set_hero(true);
         Ok(session)
     }
@@ -5487,7 +5731,10 @@ impl ChatSession {
         }
     }
 
-    /// The resolved chord map the line editor reads with.
+    /// The resolved chord map both surfaces read with: the line
+    /// editor resolves its `line.*` actions through it, and the
+    /// fullscreen driver resolves its `tui.*` actions through the
+    /// same table on every keypress.
     pub(crate) fn keybindings(&self) -> &crate::keybindings::Keybindings {
         &self.keybindings
     }
@@ -5541,14 +5788,62 @@ impl ChatSession {
         crate::command_contrib::ContribIndex::from_directory(&scope)
     }
 
+    fn build_agent_index(project_dir: &std::path::Path) -> crate::agents::AgentIndex {
+        if let Ok(custom) = std::env::var("EVE_CHAT_AGENTS_DIR") {
+            return crate::agents::AgentIndex::from_directory(std::path::Path::new(&custom));
+        }
+        let scope = project_dir.join(".eve-chat").join("agents");
+        crate::agents::AgentIndex::from_directory(&scope)
+    }
+
+    fn build_memory_store(
+        project_dir: &std::path::Path,
+    ) -> Result<crate::memory::MemoryStore, String> {
+        if let Ok(custom) = std::env::var("EVE_CHAT_MEMORY_DIR") {
+            return crate::memory::MemoryStore::open(std::path::Path::new(&custom));
+        }
+        let scope = project_dir.join(".eve-chat").join("memory");
+        crate::memory::MemoryStore::open(&scope)
+    }
+
+    fn refresh_project_resources(&mut self) {
+        if self.trust == Some(eve_config::trust::Trust::Never) {
+            self.agents = crate::agents::AgentIndex::default();
+            self.select_agent(None);
+            self.memory = Err("project memory is disabled by trust".to_string());
+            return;
+        }
+        self.agents = Self::build_agent_index(&self.project_dir);
+        self.memory = Self::build_memory_store(&self.project_dir);
+    }
+
     /// Applies the mutable approval default. The separate hard-deny
     /// set remains in the gate and cannot be widened by this command.
     fn apply_policy_rule(&mut self, rule: PolicyRule) {
         self.agent_loop.set_approval_default(rule);
         self.policy_rule = rule;
-        // The offered schemas follow the rule: a fresh deny must
-        // un-offer tools the model could still name and watch
-        // refused, one round at a time.
+        self.sync_agent_profile();
+    }
+
+    fn select_agent(&mut self, agent: Option<crate::agents::AgentDef>) {
+        self.current_agent = agent;
+        self.sync_agent_profile();
+    }
+
+    /// Loop replacements and policy changes reapply the selected tool scope
+    /// before regenerating the offered schemas.
+    fn sync_agent_profile(&mut self) {
+        let agent = self.current_agent.as_ref();
+        self.agent_loop.set_agent_profile(
+            agent.map(|agent| agent.name.clone()),
+            agent.and_then(|agent| {
+                agent
+                    .tools
+                    .as_ref()
+                    .expect("agent selection validates tools")
+                    .clone()
+            }),
+        );
         self.tool_defs = provider_tools(self.agent_loop.catalog(), &|name: &str| {
             self.agent_loop.approval_rule(name) == PolicyRule::Deny
         });
@@ -5599,7 +5894,7 @@ impl ChatSession {
             Some(eve_config::trust::Trust::Never) => {
                 self.project_docs.retain(|doc| !doc.foreign);
                 self.view.push_system(
-                    "project untrusted: foreign docs skipped (/trust always to load them)",
+                    "project untrusted: foreign docs skipped, memory unread (/trust always to load them)",
                 );
             }
             Some(eve_config::trust::Trust::Always) => {}
@@ -5669,19 +5964,21 @@ impl ChatSession {
         format!("posture: {}; {SANDBOX_DISCLAIMER}", self.posture_facts())
     }
 
+    fn policy_state_word(rule: PolicyRule) -> &'static str {
+        match rule {
+            PolicyRule::Ask => "ask",
+            PolicyRule::Deny => "deny",
+            PolicyRule::Allow => "allow-explicit",
+        }
+    }
+
     /// Durable UI choices for this session root: the approval default
     /// as its `/policy` word, session grants as tool names, provider
     /// and model from the live login (if any). Per-tool rules have no
     /// CLI setter yet, so none persist.
     fn ui_state(&self) -> eve_core::session_state::SessionState {
-        let approval_default = match self.policy_rule {
-            PolicyRule::Ask => "ask",
-            PolicyRule::Deny => "deny",
-            PolicyRule::Allow => "allow",
-        }
-        .to_string();
         eve_core::session_state::SessionState {
-            approval_default,
+            approval_default: Self::policy_state_word(self.policy_rule).to_string(),
             per_tool: Vec::new(),
             session_grants: self.agent_loop.session_approvals(),
             provider: self.live.as_ref().map(|live| live.name.clone()),
@@ -5744,15 +6041,14 @@ impl ChatSession {
         if error.state_is_live() {
             format!("session state saved but directory sync failed ({error}); resume uses the saved state")
         } else {
-            format!("session state not saved ({error}); resume will use defaults")
+            format!("session state not saved ({error}); any previous saved settings still apply")
         }
     }
 
     /// Applies loaded UI state: the validated approval default plus
     /// restored session grants, and the stored model when it belongs
-    /// to the logged-in provider. Anything unrecognized falls back
-    /// to the fresh-session default with a notice — never a refusal,
-    /// never a silent grant.
+    /// to the logged-in provider. An unknown approval rule resolves
+    /// to Deny with a notice.
     /// Apply durable UI choices and return the user-visible lines
     /// those choices produced, without pushing them onto the
     /// transcript. The caller picks the right moment to push —
@@ -5766,7 +6062,11 @@ impl ChatSession {
         let rule = match state.approval_default.as_str() {
             "ask" => PolicyRule::Ask,
             "deny" => PolicyRule::Deny,
-            "allow" => PolicyRule::Allow,
+            "allow-explicit" => PolicyRule::Allow,
+            "allow" => {
+                push(&mut notices, "legacy tool policy now asks first. Use /policy allow to enable unattended tools for this session.".to_string());
+                PolicyRule::Ask
+            }
             other => {
                 let n = format!("stored approval rule {other:?} unknown; using deny");
                 push(&mut notices, n);
@@ -5987,7 +6287,10 @@ impl ChatSession {
     /// here: the composer's Enter, the command palette's selection,
     /// and the line surface's prompt.
     fn note_dispatch_outcome(&mut self, first_line: usize, first_call: usize) {
-        if self.turn_failure(first_line, first_call).is_some() {
+        let waiting_on_tool = self.pending_tool.is_some()
+            && self.calls.borrow().len() == first_call
+            && self.view.banner().is_none();
+        if !waiting_on_tool && self.turn_failure(first_line, first_call).is_some() {
             self.note_run_failure();
         }
     }
@@ -6005,11 +6308,8 @@ impl ChatSession {
     /// it. The line surface takes it after asking, because a reported
     /// error settles the turn and the next prompt starts fresh.
     fn turn_failure(&self, first_line: usize, first_call: usize) -> Option<String> {
-        if self.calls.borrow()[first_call..]
-            .iter()
-            .any(|call| !call.ok)
-        {
-            return Some("tool execution failed or was refused".to_string());
+        if let Some(error) = self.call_failure(first_call) {
+            return Some(error);
         }
         let banner = match self.view.banner() {
             Some(Banner::Error(reason)) | Some(Banner::Cancelled(reason)) => Some(reason.clone()),
@@ -6027,6 +6327,17 @@ impl ChatSession {
         (!recorded).then(|| "no result recorded; use /help for supported commands".to_string())
     }
 
+    fn call_failure(&self, first_call: usize) -> Option<String> {
+        let calls = self.calls.borrow();
+        let failed = calls[first_call..].iter().find(|call| !call.ok)?;
+        if failed.name == SHELL_TOOL {
+            if let Some(output) = failed.row.and_then(|row| self.view.call_result_text(row)) {
+                return Some(crate::plain::printable(output));
+            }
+        }
+        Some("tool execution failed or was refused".to_string())
+    }
+
     /// One headless turn for `eve exec`: submits without drawing
     /// and reports the outcome as a value. `Ok` carries the last
     /// assistant line; `Err` carries the banner text (refusals,
@@ -6034,13 +6345,32 @@ impl ChatSession {
     /// prompt without a keyboard, so pending approval fails the run
     /// instead of hanging CI. Non-slash runs publish durable phases.
     pub(crate) fn exec_turn(&mut self, text: &str) -> Result<String, String> {
+        self.exec_turn_with_outcome(text, false)
+    }
+
+    pub(crate) fn exec_turn_with_outcome(
+        &mut self,
+        text: &str,
+        fail_on_partial: bool,
+    ) -> Result<String, String> {
+        self.exec_turn_with_approvals(text, fail_on_partial, None)
+    }
+
+    pub(crate) fn exec_turn_with_approvals(
+        &mut self,
+        text: &str,
+        fail_on_partial: bool,
+        wait_ui_secs: Option<u64>,
+    ) -> Result<String, String> {
+        self.exec_output_limited = false;
+        self.exec_provider = None;
         let track_phase = !command_line(text).starts_with('/');
         if track_phase {
             self.journal_session_phase(SessionPhase::Running)?;
         }
-        let result = self.exec_turn_inner(text);
+        let result = self.exec_turn_inner(text, wait_ui_secs);
         if track_phase {
-            let terminal = if result.is_ok() {
+            let terminal = if result.is_ok() && !(fail_on_partial && self.exec_output_limited) {
                 SessionPhase::Done
             } else {
                 SessionPhase::Failed
@@ -6055,14 +6385,150 @@ impl ChatSession {
         result
     }
 
-    fn exec_turn_inner(&mut self, text: &str) -> Result<String, String> {
+    pub(crate) fn configure_exec_provider(&mut self, demo: bool) {
+        self.offline_mode = if demo {
+            OfflineMode::Demo
+        } else {
+            OfflineMode::RequireProvider
+        };
+        self.update_status("startup", "ready");
+    }
+
+    pub(crate) fn apply_explicit_model_override(
+        &mut self,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(mut live) = self.live.clone() else {
+            return Err("live provider required for explicit model override".to_string());
+        };
+        if let Some(expected_provider) = provider {
+            let actual = eve_config::credentials::normalize_provider(&live.name)
+                .unwrap_or_else(|| live.name.clone());
+            let expected = eve_config::credentials::normalize_provider(expected_provider)
+                .unwrap_or_else(|| expected_provider.to_string());
+            if actual != expected {
+                return Err(format!(
+                    "explicit provider {expected_provider} does not match active provider {}",
+                    live.name
+                ));
+            }
+        }
+        if let Some(explicit_model) = model {
+            live.model = explicit_model.to_string();
+        }
+        self.live_failure = None;
+        self.routed = None;
+        self.set_live(Some(live));
+        self.refresh_context_window();
+        self.persist_ui_state();
+        Ok(())
+    }
+
+    pub(crate) fn exec_was_cancelled(&self) -> bool {
+        matches!(self.view.banner(), Some(Banner::Cancelled(_)))
+    }
+
+    pub(crate) fn set_exec_stop(&mut self, stop: &crate::stop::StopFlag) {
+        self.turn_cancel =
+            std::rc::Rc::new(eve_provider::CancelFlag::with_external_stop(stop.shared()));
+    }
+
+    pub(crate) fn exec_output_limited(&self) -> bool {
+        self.exec_output_limited
+    }
+
+    pub(crate) fn exec_provider(&self) -> Option<(&str, &str)> {
+        self.exec_provider
+            .as_ref()
+            .map(|(provider, model)| (provider.as_str(), model.as_str()))
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn configure_fullscreen_provider(&mut self, discovery_error: Option<&str>) {
+        self.offline_mode = OfflineMode::RequireProvider;
+        self.fullscreen = true;
+        self.start_snapshot = None;
+        let mut start = self.start_block();
+        if let Some(resume) = self.view.start().and_then(|previous| {
+            previous
+                .facts
+                .iter()
+                .find(|fact| fact.label == eve_frontend::view::START_RESUME_LABEL)
+        }) {
+            start.facts.push(resume.clone());
+        }
+        self.view.set_start(start);
+        self.capture_start_snapshot();
+        if let Some(detail) = discovery_error {
+            self.view.push_system(&format!(
+                "{detail}. Use /model to choose or /login to connect."
+            ));
+            self.update_status("startup", "select model");
+            self.open_model_picker();
+        } else {
+            self.update_status("startup", "ready");
+        }
+    }
+
+    fn release_pending_approval_headless(&mut self, note: &str) {
+        if self.pending_import.is_some() {
+            self.cmd_import_cancel();
+        }
+        if let Some(pending) = self.pending_tool.take() {
+            self.view.clear_permission();
+            self.retract_proposal_diff(pending.diff_base);
+            self.pending_model_calls.clear();
+            self.end_chain();
+            self.view.push_system(note);
+        }
+    }
+
+    fn wait_exec_ui_answer(&self, qid: &str, secs: u64) -> Result<bool, String> {
+        if qid.is_empty() {
+            return Err("approval required: could not publish approval request".to_string());
+        }
+        let path = self.root.join(eve_core::inbox::UI_ANSWER_FILE);
+        let session = self.session_id();
+        let session = session.as_str();
+        let deadline = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(secs))
+            .ok_or_else(|| format!("approval wait deadline overflow ({secs}s)"))?;
+        let mut offset = 0u64;
+        loop {
+            if self.turn_cancel.is_cancelled() {
+                return Err("exec cancelled while waiting for approval".to_string());
+            }
+            let (answers, next) = eve_core::inbox::read_ui_answers_from(&path, offset)
+                .map_err(|error| format!("read ui answers: {error}"))?;
+            offset = next;
+            for answer in answers {
+                if answer.session == session && answer.token == qid {
+                    if let Some(allowed) = crate::plain::answer_words(answer.text.trim()) {
+                        return Ok(allowed);
+                    }
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("no approval answer within {secs}s; not approved"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    fn exec_turn_inner(&mut self, text: &str, wait_ui_secs: Option<u64>) -> Result<String, String> {
         let mut draw = |_: &ChatView| {};
+        self.begin_turn();
+        if self.turn_cancel.is_cancelled() {
+            self.view.show_cancelled("exec cancelled before dispatch");
+            return Err("exec cancelled before dispatch".into());
+        }
         // A supervisor's command that arrived while the session was
         // idle runs before this turn: a command is control, and the turn
         // that starts now may not be the one it meant. The headless
         // surface honours the command channel too — a worker is a
         // session, and a supervisor drives workers.
-        {
+        if self.offline_mode != OfflineMode::Demo {
             let mut pump = NullPump;
             self.poll_commands(&mut draw, &mut pump);
         }
@@ -6078,9 +6544,67 @@ impl ChatSession {
                 return Err("cannot /quit from a headless turn".to_string());
             }
         } else {
+            if self.live.is_none()
+                && self.offline_mode == OfflineMode::RequireProvider
+                && !command.starts_with('!')
+            {
+                return Err("no model selected. Run `eve login <provider>` and select a model, or use --demo for a local echo".to_string());
+            }
             self.submit(text, &mut draw);
         }
-        if self.pending_tool.is_some() {
+        if let Some(secs) = wait_ui_secs {
+            while self.pending_tool.is_some() || self.pending_import.is_some() {
+                if self.turn_cancel.is_cancelled() {
+                    self.release_pending_approval_headless(
+                        "call cancelled: run interrupted while waiting for approval",
+                    );
+                    self.view
+                        .show_cancelled("exec cancelled while waiting for approval");
+                    return Err("exec cancelled while waiting for approval".to_string());
+                }
+                if let Err(error) = self.journal_session_phase(SessionPhase::WaitingForHuman) {
+                    self.release_pending_approval_headless(
+                        "call cancelled: could not record waiting phase",
+                    );
+                    return Err(error);
+                }
+                let question = match self.view.permission().map(|prompt| prompt.ask()) {
+                    Some(question) => question,
+                    None => {
+                        self.release_pending_approval_headless(
+                            "call cancelled: pending question has no permission detail",
+                        );
+                        return Err("pending question has no permission detail".to_string());
+                    }
+                };
+                let qid = self.publish_ui("confirm", &question).unwrap_or_default();
+                let allowed = match self.wait_exec_ui_answer(&qid, secs) {
+                    Ok(allowed) => {
+                        if let Err(error) = self.journal_session_phase(SessionPhase::Running) {
+                            self.release_pending_approval_headless(
+                                "call cancelled: could not resume running phase",
+                            );
+                            return Err(error);
+                        }
+                        allowed
+                    }
+                    Err(error) => {
+                        let cancelled = self.turn_cancel.is_cancelled();
+                        self.release_pending_approval_headless(&format!("call cancelled: {error}"));
+                        if cancelled {
+                            self.view.show_cancelled(&error);
+                        }
+                        return Err(error);
+                    }
+                };
+                let mut pump = NullPump;
+                self.handle_input_with_pump(
+                    InputKey::Char(if allowed { 'y' } else { 'n' }),
+                    &mut draw,
+                    &mut pump,
+                );
+            }
+        } else if self.pending_tool.is_some() {
             // Nothing headless can answer the prompt, so the parked
             // approval is released here. Leaving it parked wedged the
             // whole session: every later turn hit `run_turn_with_pump`'s
@@ -6090,15 +6614,10 @@ impl ChatSession {
             // queued turns that follow. Releasing it records the same
             // cancellation an Esc would, and the plan it guarded is
             // dropped with the chain that queued it.
-            if let Some(pending) = self.pending_tool.take() {
-                self.view.clear_permission();
-                self.retract_proposal_diff(pending.diff_base);
-                self.pending_model_calls.clear();
-                self.end_chain();
-                self.view
-                    .push_system("call cancelled: headless run cannot answer an approval prompt");
-            }
-            return Err("approval required: exec runs headless and cannot answer (run /policy allow in this session, then retry)".to_string());
+            self.release_pending_approval_headless(
+                "call cancelled: headless run cannot answer an approval prompt",
+            );
+            return Err("approval required: exec runs headless and cannot answer (approve in bare eve, or explicitly authorize unattended tools with `eve exec --session-root <path> -- /policy allow`)".to_string());
         }
         // A `/fanout` slash line is async on the TUI surface (the
         // main loop polls the worker thread and posts the report
@@ -6113,6 +6632,9 @@ impl ChatSession {
         if self.fanout_is_running() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
             while self.fanout_is_running() {
+                if self.turn_cancel.is_cancelled() {
+                    self.cancel_running_fanout();
+                }
                 if std::time::Instant::now() >= deadline {
                     // Cancel before reporting, exactly like the
                     // interactive drain: leaving the workers running
@@ -6124,10 +6646,13 @@ impl ChatSession {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             self.poll_fanout();
+            if self.turn_cancel.is_cancelled() {
+                self.view.show_cancelled("fan-out cancelled");
+                return Err("fan-out cancelled".into());
+            }
         }
-        let submitted_calls = &self.calls.borrow()[calls_before..];
-        if submitted_calls.iter().any(|call| !call.ok) {
-            return Err("tool execution failed or was refused".to_string());
+        if let Some(error) = self.call_failure(calls_before) {
+            return Err(error);
         }
         if let Some(banner) = self.view.banner() {
             let detail = match banner {
@@ -6136,6 +6661,7 @@ impl ChatSession {
             };
             return Err(detail);
         }
+        self.check_spend_cap()?;
         // Turns answer via assistant lines; slash reads (`/docs`,
         // bare `/model`) report via system lines. Assistant wins
         // because approval records trail tool output as system. A
@@ -6189,22 +6715,17 @@ impl ChatSession {
     /// reach the journal and cost reporting would under-count it. This
     /// writes usage and nothing else: no provider-failure record, no
     /// liveness change.
-    fn journal_refused_usage(&mut self, usage: &eve_provider::Usage) {
-        let (model, provider_name) = match self.live.as_ref() {
-            Some(live) => (live.model.clone(), live.name.clone()),
-            None => (String::new(), String::new()),
-        };
-        // A refused routed call still charged the landing on the
-        // selection's behalf: the selection is on `live`, so the
-        // via rides with the refused answer's record.
-        let via = match self.live.as_ref() {
-            Some(live) if live.name == "virtual" => Some(format!("{}/{}", live.name, live.model)),
-            _ => None,
-        };
-        let (cost_usd_micro, pricing_version) = round_cost_micro(&provider_name, &model, usage);
+    fn journal_refused_usage(
+        &mut self,
+        provider_name: &str,
+        model: &str,
+        via: Option<String>,
+        usage: &eve_provider::Usage,
+    ) {
+        let (cost_usd_micro, pricing_version) = round_cost_micro(provider_name, model, usage);
         let record = eve_loop::CallUsage {
             via,
-            model,
+            model: model.to_owned(),
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
             total_tokens: usage.total_tokens,
@@ -6224,6 +6745,11 @@ impl ChatSession {
             self.view.push_system(&format!(
                 "could not journal the refused answer's usage: {error}"
             ));
+            return;
+        }
+        self.usage.add(&record);
+        if let Err(error) = self.settle_estimated_attempt(true) {
+            self.view.push_system(&error);
         }
     }
 
@@ -6270,6 +6796,16 @@ impl ChatSession {
         }
     }
 
+    /// Journals one image attachment so a replay reconstructs the
+    /// row the live turn drew. Best-effort like the failure twin —
+    /// a failure to record it is worth one line, not a second
+    /// failure path; the live row draws either way.
+    fn journal_image_attached(&mut self, attached: &eve_loop::ImageAttached) {
+        if let Err(error) = self.agent_loop.append_image_attached(attached) {
+            self.view
+                .push_system(&format!("could not journal the image attachment: {error}"));
+        }
+    }
     /// The start card: what this session says about itself.
     ///
     /// The facts are the ones the design record names — the version,
@@ -6310,7 +6846,10 @@ impl ChatSession {
             (Some(live), None) => {
                 format!("{}/{} is live · /model switches", live.name, live.model)
             }
-            (None, _) => "no provider yet — run `eve login <provider>` for a real AI".to_string(),
+            (None, _) if self.offline_mode == OfflineMode::RequireProvider => {
+                "choose a model · /model or /login".to_string()
+            }
+            (None, _) => "no provider · /login to connect".to_string(),
         };
         // The boundary statement is a standing requirement of this
         // repository's docs policy: a surface describing Eve's own
@@ -6489,6 +7028,68 @@ impl ChatSession {
         ReloadDocsReport { changed, vanished }
     }
 
+    /// Offers the loaded memory on open: one line per fact, so a
+    /// reopened session knows what the project carries without making
+    /// the operator run `/memory`. Quiet when empty, failed, or the
+    /// project is untrusted (the trust line already spoke).
+    fn offer_memory(&mut self) {
+        if self.trust == Some(eve_config::trust::Trust::Never) {
+            return;
+        }
+        let Ok(memory) = self.memory.as_ref() else {
+            return;
+        };
+        let facts = memory.facts();
+        if facts.is_empty() {
+            return;
+        }
+        self.view.push_system(&format!(
+            "memory: {} fact{} (/memory lists, /memory forget <n> drops)",
+            facts.len(),
+            if facts.len() == 1 { "" } else { "s" }
+        ));
+        for fact in &facts {
+            self.view
+                .push_system(&format!("#{}: {}", fact.seq, fact.text));
+        }
+    }
+
+    /// Memory prefix for the provider-bound context: the loaded
+    /// facts as a list, hard-capped with a marker like the docs
+    /// prefix. Empty when unloaded, untrusted, or bare.
+    fn memory_prefix(&mut self) -> String {
+        if self.trust == Some(eve_config::trust::Trust::Never) {
+            return String::new();
+        }
+        let Ok(memory) = self.memory.as_mut() else {
+            return String::new();
+        };
+        if let Err(error) = memory.reload() {
+            self.view.push_system(&error);
+            return String::new();
+        }
+        let facts = memory.facts();
+        if facts.is_empty() {
+            return String::new();
+        }
+        let mut prefix = String::from("<memory>\n");
+        for fact in &facts {
+            prefix.push_str(&format!("- {}\n", fact.text));
+        }
+        prefix.push_str("</memory>\n\n");
+        if prefix.len() > MEMORY_TOTAL_MAX {
+            // Back to a char boundary: truncating mid-character
+            // panics, and a fact may hold any UTF-8.
+            let mut end = MEMORY_TOTAL_MAX;
+            while !prefix.is_char_boundary(end) {
+                end -= 1;
+            }
+            prefix.truncate(end);
+            prefix.push_str("\n[... memory truncated]");
+        }
+        prefix
+    }
+
     /// Docs prefix for the provider-bound context: ordered fenced
     /// blocks, hard-capped at the total budget with a marker.
     fn docs_prefix(&self) -> String {
@@ -6650,12 +7251,6 @@ impl ChatSession {
         match fresh {
             Ok(fresh) => {
                 self.agent_loop = fresh;
-                // The provider offers exactly what the new loop
-                // gates: re-derive the schemas from the live catalog
-                // rather than trusting the pre-reopen list.
-                self.tool_defs = provider_tools(self.agent_loop.catalog(), &|name: &str| {
-                    self.agent_loop.approval_rule(name) == PolicyRule::Deny
-                });
                 // A fresh loop is built Allow, so the operator's rule
                 // is re-applied the way every other reopen does.
                 self.apply_policy_rule(rule);
@@ -6687,6 +7282,7 @@ impl ChatSession {
                         // writing — mirroring /restore's last-resort
                         // rather than leaving the loop journaling
                         // into a deleted temp dir.
+                        self.apply_policy_rule(rule);
                         self.move_root(park.clone());
                         Err(format!(
                             "{error}; the session now journals at {} ({rollback_reason})",
@@ -7020,11 +7616,9 @@ impl ChatSession {
         if !hooks.is_empty() {
             Self::preflight_hooks(&loadout, hooks)?;
         }
-        // YOLO is the mutable default. The exact hard-deny list is
-        // attached below, separately from mutable policy controls.
-        let policy = eve_plugin_api::approval::ApprovalPolicy::new(
-            eve_plugin_api::approval::PolicyRule::Allow,
-        );
+        // A fresh or replacement loop starts with approval required.
+        // Callers restore an explicit session policy before dispatch.
+        let policy = eve_plugin_api::approval::ApprovalPolicy::new(DEFAULT_TOOL_POLICY);
         let mut loop_ = AgentLoop::open(
             &root.join("segments"),
             session_id,
@@ -7053,7 +7647,7 @@ impl ChatSession {
                     // copy of it: the doc's arithmetic is "both capped
                     // streams plus slack", so the two have to be the same
                     // number for that sentence to be true.
-                    max_output_bytes: (2 * SHELL_OUTPUT_MAX + PERMISSION_DETAIL_MAX) as u64,
+                    max_output_bytes: SHELL_REPORT_MAX as u64,
                 },
             },
             ChatExecutor {
@@ -7063,6 +7657,7 @@ impl ChatSession {
                 last_output: Rc::clone(shell_output),
                 last_failure: Rc::clone(last_failure),
                 applied_edits: Rc::clone(applied_edits),
+                edit_receipt: RefCell::new(None),
                 sandbox: Rc::clone(sandbox),
                 loadout_catalog: loadout_catalog.clone(),
                 loadout,
@@ -7115,6 +7710,44 @@ impl ChatSession {
         draw: &mut dyn FnMut(&ChatView),
         pump: &mut dyn TurnPump,
     ) -> KeyResult {
+        // The masked secret prompt owns the keyboard while it is
+        // open: every keystroke lands in the secret buffer, never
+        // the draft — so the key is never journaled, recalled,
+        // completed, or drawn as text. First branch, like the
+        // import prompt's one-shot modal below it: a stacked modal
+        // would confuse the dispatch, and the newest modal wins.
+        // Unlike the import prompt, the always-quit chords abort
+        // the read instead of leaving: quitting the session over
+        // a half-typed key would abandon the transcript for
+        // nothing, and the line surface's login read aborts the
+        // same way.
+        if self.view.masked_active() {
+            match key {
+                InputKey::Char(character) => {
+                    self.view.masked_push(character);
+                }
+                InputKey::Backspace => {
+                    self.view.masked_backspace();
+                }
+                InputKey::Enter => {
+                    self.view.clear_banner();
+                    draw(&self.view);
+                    self.submit_masked_login();
+                }
+                InputKey::Esc | InputKey::ControlC | InputKey::ControlD => {
+                    self.cancel_masked_login();
+                }
+                _ => {
+                    // Chords stay dead on masked lines, like the
+                    // line surface: completion, kills, motions and
+                    // newlines have no meaning against a secret
+                    // buffer, and a stray chord must never leak
+                    // bytes into the draft.
+                }
+            }
+            draw(&self.view);
+            return KeyResult::redraw();
+        }
         // The import prompt owns the keyboard the moment a
         // `/import <path>` resolves to a file inside the
         // session root. `y` commits, `n` cancels, every other
@@ -7174,16 +7807,6 @@ impl ChatSession {
             // swallowed here rather than reaching the composer.
             return KeyResult::redraw();
         }
-        // The recall: the queued messages come back to the composer.
-        // It is answered here rather than in the view, because the
-        // queue is the session's and not the composer's: the view
-        // knows what the operator typed, not what is waiting for the
-        // turn to settle.
-        if key == InputKey::RecallQueue {
-            Self::recall_pending_messages(&mut self.view, &mut self.pending_messages);
-            draw(&self.view);
-            return KeyResult::redraw();
-        }
         // The idle path: Ctrl-D leaves, and Ctrl-C clears the draft
         // before it does anything else.
         //
@@ -7199,16 +7822,17 @@ impl ChatSession {
             // worth more than the session, and a stray end-of-file
             // must not throw away half a sentence - and the reference
             // implementation's rule is the same one.
-            if self.view.input().is_empty() {
+            if self.view.input().is_empty() && self.draft_image.is_none() {
                 return KeyResult::QUIT;
             }
             return KeyResult::NOTHING;
         }
         if key == InputKey::ControlC {
-            if self.view.input().is_empty() {
+            if self.view.input().is_empty() && self.draft_image.is_none() {
                 return KeyResult::QUIT;
             }
             self.view.take_input();
+            self.set_draft_image(None);
             self.completion = None;
             self.completion_shown.clear();
             self.view.clear_completion();
@@ -7258,6 +7882,17 @@ impl ChatSession {
             return KeyResult::redraw();
         }
         if self.view.palette_is_open() {
+            if let Some(page) = self.view.palette().settings() {
+                if self.settings_key(page, key) {
+                    return KeyResult::redraw();
+                }
+            } else if self.fullscreen && !self.view.palette().is_model_picker() {
+                // Tab edits the selected command. Space after an exact name
+                // hands its arguments back to the regular completion menu.
+                if self.command_draft(key) {
+                    return KeyResult::redraw();
+                }
+            }
             let redraw = match self.view.handle_palette_key(key) {
                 PaletteAction::Dispatch(line) => {
                     // A dispatch from the palette is a dispatch, and it
@@ -7300,6 +7935,28 @@ impl ChatSession {
             }
             draw(&self.view);
             return KeyResult::redraw();
+        }
+        // The recall: the queued messages come back to the composer.
+        // It is answered here rather than in the view, because the
+        // queue is the session's and not the composer's: the view
+        // knows what the operator typed, not what is waiting for the
+        // turn to settle.
+        if key == InputKey::RecallQueue {
+            Self::recall_pending_messages(&mut self.view, &mut self.pending_messages);
+            draw(&self.view);
+            return KeyResult::redraw();
+        }
+        if key == InputKey::PasteImage {
+            return KeyResult {
+                surface_action: Some(SurfaceAction::PasteImage),
+                ..KeyResult::NOTHING
+            };
+        }
+        if key == InputKey::ExternalEdit {
+            return KeyResult {
+                surface_action: Some(SurfaceAction::ExternalEdit),
+                ..KeyResult::NOTHING
+            };
         }
         // Ctrl+L is the model picker's chord (T06), and it is placed
         // below every modal branch above on purpose: an approval, an
@@ -7365,15 +8022,20 @@ impl ChatSession {
                 }
                 EnterPick::Answer => {
                     let text = self.view.take_input();
-                    return self.submit_line(text, draw, pump);
+                    return self.submit_line(text, true, draw, pump);
                 }
                 EnterPick::None => {}
             }
             let text = self.view.take_input();
             if text.trim().is_empty() {
+                if self.draft_image.is_some() {
+                    self.view
+                        .show_error("type a prompt to send with the clipboard image");
+                    return KeyResult::redraw();
+                }
                 return KeyResult::NOTHING;
             }
-            return self.submit_line(text, draw, pump);
+            return self.submit_line(text, true, draw, pump);
         }
         if key == InputKey::Esc {
             // Bare `Esc` is the T04 no-op ... unless a fan-out is
@@ -7414,6 +8076,52 @@ impl ChatSession {
         // typed past.
         self.refresh_completion();
         KeyResult::from_redraw(changed)
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn apply_external_edit(
+        &mut self,
+        rewritten: Option<String>,
+        notice: Option<String>,
+    ) {
+        if let Some(text) = rewritten {
+            if text != self.view.input() {
+                self.view
+                    .replace_draft_range(0, self.view.input().len(), &text);
+                self.refresh_completion();
+            }
+        }
+        if let Some(notice) = notice {
+            self.view.push_system(&notice);
+        }
+    }
+
+    fn set_draft_image(&mut self, image: Option<ImageMention>) {
+        self.view.set_clipboard_image_staged(image.is_some());
+        self.draft_image = image;
+    }
+
+    #[cfg(any(feature = "tui", test))]
+    pub(crate) fn stage_clipboard_image(&mut self, bytes: Result<Vec<u8>, String>) {
+        match bytes.and_then(|bytes| {
+            if bytes.len() > MAX_IMAGE_BYTES {
+                return Err("clipboard PNG exceeds the image byte limit".to_string());
+            }
+            if image_dimensions(&bytes, "image/png").is_none() {
+                return Err("clipboard did not supply a PNG image".to_string());
+            }
+            Ok(bytes)
+        }) {
+            Ok(bytes) => {
+                self.set_draft_image(Some(ImageMention {
+                    path: "clipboard.png".to_string(),
+                    media_type: "image/png",
+                    bytes: bytes.into(),
+                }));
+                self.view.clear_banner();
+            }
+            Err(error) => self.view.show_error(&error),
+        }
     }
 
     /// Enter's completion behaviour, in the line surface's shape.
@@ -7588,7 +8296,7 @@ impl ChatSession {
             Some(completion) if completion.no_match => {
                 self.completion = None;
                 self.completion_shown.clear();
-                self.view.set_completion_no_match();
+                self.view.set_completion_no_match(completion.label);
             }
             _ => {
                 self.completion = None;
@@ -7743,7 +8451,7 @@ impl ChatSession {
         draw: &mut dyn FnMut(&ChatView),
         pump: &mut dyn TurnPump,
     ) -> bool {
-        let quit = self.run_turn_with_pump(text, draw, pump);
+        let quit = self.run_turn_with_pump(text, false, draw, pump);
         if self.settle_turn(draw, pump) {
             return true;
         }
@@ -7763,11 +8471,145 @@ impl ChatSession {
         crate::history::Conversation::read(&self.root, self.agent_loop.session_id())
     }
 
-    /// The room left for the conversation after this turn's question and
-    /// the tool schemas have taken their share of the model's window.
-    ///
-    /// They take it first because they are what the turn is about, and
-    /// the schemas are re-sent on every round of a chain.
+    pub(crate) fn set_spend_limit(&mut self, limit: SpendLimit) {
+        self.spend_limit = Some(limit);
+    }
+
+    /// Verifies the accumulated session ledger before new input is admitted.
+    fn check_spend_cap(&self) -> Result<(), String> {
+        let Some(limit) = self.spend_limit else {
+            return Ok(());
+        };
+        let cap = limit.micro();
+        if !self.model_call_ids_complete {
+            return Err(
+                "spend limit cannot be enforced: the journal replay is incomplete".to_string(),
+            );
+        }
+        if self.usage.estimated_attempt_pending {
+            return Err(
+                "spend limit cannot be enforced: an earlier estimated request has unsettled usage"
+                    .to_string(),
+            );
+        }
+        if self.usage.legacy_reservation_pending {
+            return Err(
+                "spend limit cannot be enforced: an earlier strict reservation has unsettled usage"
+                    .to_string(),
+            );
+        }
+        if self.usage.unpriced > 0 {
+            return Err(format!(
+                "spend cap {} unenforceable: {} billed round(s) carry no price estimate",
+                eve_frontend::view::format_dollars(cap),
+                self.usage.unpriced
+            ));
+        }
+        if self.usage.cost_micro > cap {
+            return Err(format!(
+                "spend cap {} passed at {}: refusing further calls",
+                eve_frontend::view::format_dollars(cap),
+                eve_frontend::view::format_dollars(self.usage.cost_micro)
+            ));
+        }
+        Ok(())
+    }
+
+    fn start_estimated_attempt(
+        &mut self,
+        messages: &[eve_provider::ChatMessage],
+        model: &str,
+    ) -> Result<(), String> {
+        if matches!(self.spend_limit, Some(SpendLimit::StopAfter(_))) {
+            self.check_spend_cap()?;
+            super::turn::check_history_request(
+                messages,
+                &self.tool_defs,
+                super::turn::context_budget(model),
+            )
+            .map_err(|error| error.to_string())?;
+            self.agent_loop
+                .append_spend_attempt(eve_loop::SpendAttempt::Started)
+                .map_err(|error| format!("could not journal spend admission: {error}"))?;
+            self.usage.estimated_attempt_pending = true;
+        }
+        Ok(())
+    }
+
+    fn settle_estimated_attempt(&mut self, usage_reported: bool) -> Result<(), String> {
+        if !matches!(self.spend_limit, Some(SpendLimit::StopAfter(_))) {
+            return Ok(());
+        }
+        if !usage_reported {
+            return Err(
+                "provider did not report usage; the estimated request remains unsettled"
+                    .to_string(),
+            );
+        }
+        self.agent_loop
+            .append_spend_attempt(eve_loop::SpendAttempt::Settled)
+            .map_err(|error| format!("could not journal spend settlement: {error}"))?;
+        self.usage.estimated_attempt_pending = false;
+        Ok(())
+    }
+
+    fn check_spend_landing(&self, provider: &LiveProvider) -> Result<(), String> {
+        let Some(limit) = self.spend_limit else {
+            return Ok(());
+        };
+        self.check_spend_cap()?;
+        let model = &provider.model;
+        let pair = format!("{}/{model}", provider.name);
+        if matches!(limit, SpendLimit::Maximum(_)) {
+            return Err(format!(
+                "spend cap unenforceable: {pair} has no verified per-request cost ceiling. Use --stop-after-budget-usd for an estimated between-request threshold"
+            ));
+        }
+        let name = provider.name.replace('_', "-");
+        let overlay = read_pricing_overlay(&provider.name);
+        // A million tokens in each category distinguishes a positive
+        // token rate from one rounded to zero for a small request.
+        let sample = eve_provider::Usage {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 1_000_000,
+            ..eve_provider::Usage::default()
+        };
+        let overlay_cost = eve_provider::overlay_price(model, &sample, &overlay);
+        let zero_bound = eve_provider::builtin_model(model).is_some_and(|row| {
+            row.provider == name
+                && row.free
+                && overlay_cost.unwrap_or(0) == 0
+                && matches!(&provider.source, LiveSource::Http(adapter)
+                    if eve_provider::default_base_url(&name)
+                        .is_some_and(|url| adapter.matches_base_url(url))
+                    && adapter.shape() == eve_provider::shape_for_provider(&name))
+        });
+        if zero_bound {
+            return Ok(());
+        }
+        let standing_price = overlay_cost.or_else(|| {
+            // The generic estimator treats the free model ID as free
+            // even on other providers. A budget must bind that fact to
+            // the endpoint as well as the model.
+            if eve_provider::builtin_model(model).is_some_and(|row| row.free) {
+                return None;
+            }
+            eve_provider::cost_estimate_usd_micro(model, &sample)
+        });
+        if standing_price.is_none() {
+            return Err(format!(
+                "spend cap unenforceable: {pair} has no price estimate"
+            ));
+        }
+        if self.usage.cost_micro == limit.micro() {
+            return Err(format!(
+                "spend threshold {} reached: refusing another request to {pair}",
+                eve_frontend::view::format_dollars(limit.micro())
+            ));
+        }
+        Ok(())
+    }
+
     fn conversation_room(&self, provider: &LiveProvider, context: &str) -> usize {
         let request = eve_provider::ChatMessage {
             role: eve_provider::ChatRole::User,
@@ -7776,9 +8618,23 @@ impl ChatSession {
             tool_calls: Vec::new(),
             images: Vec::new(),
         };
+        // A selected agent's brief rides every request first, so it
+        // takes its share of the window before history does — priced
+        // as a message, like the question, so the accounting is
+        // exact rather than a guess subtracted after.
+        let mut priced = vec![request];
+        if let Some(agent) = self.current_agent.as_ref() {
+            priced.push(eve_provider::ChatMessage {
+                role: eve_provider::ChatRole::System,
+                content: agent.brief.clone(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                images: Vec::new(),
+            });
+        }
         super::turn::history_budget(
             super::turn::context_budget(&provider.model),
-            std::slice::from_ref(&request),
+            &priced,
             &self.tool_defs,
         )
     }
@@ -7808,9 +8664,19 @@ impl ChatSession {
     fn run_turn_with_pump(
         &mut self,
         text: &str,
+        from_composer: bool,
         draw: &mut dyn FnMut(&ChatView),
         pump: &mut dyn TurnPump,
     ) -> bool {
+        // Broke means broke, before anything else happens: a turn
+        // past its spend cap refuses without journaling a prompt,
+        // like refused input must not become durable history. No
+        // cap set, no check — the interactive surfaces never set
+        // one, so they never see this refusal.
+        if let Err(refusal) = self.check_spend_cap() {
+            self.view.show_error(&refusal);
+            return false;
+        }
         // The keyboard path routes every key to a pending approval until it
         // settles (`handle_input`), but a direct `submit` call must refuse
         // too: a prompt submitted while a model plan awaits approval would
@@ -7831,11 +8697,13 @@ impl ChatSession {
         // A supervisor's command that arrived while the session was
         // idle runs now: a command is control, and the turn that is
         // about to start may not be the one it meant.
-        self.poll_commands(draw, pump);
+        if self.offline_mode != OfflineMode::Demo {
+            self.poll_commands(draw, pump);
+        }
         self.begin_turn();
-        // A supervisor's message that arrived while the session was
-        // idle is taken here, so the turn that starts now can carry it.
-        self.poll_steer_inbox();
+        if self.offline_mode != OfflineMode::Demo {
+            self.poll_steer_inbox();
+        }
         if let Some(command) = command_line(text).strip_prefix('!') {
             if command.trim().is_empty() {
                 self.view
@@ -7848,15 +8716,80 @@ impl ChatSession {
             self.submit_shell(text, command, draw, pump);
             return false;
         }
+        if self
+            .live_failure
+            .as_ref()
+            .is_some_and(|failure| failure.class == MODEL_UNAVAILABLE)
+        {
+            self.view
+                .show_error("Selected model unavailable. Use /model.");
+            return false;
+        }
+        if self.live.is_none() && self.offline_mode == OfflineMode::RequireProvider {
+            self.view
+                .show_error("no model selected. Use /model to choose or /login to connect");
+            return false;
+        }
+        let clipboard = from_composer.then(|| self.draft_image.clone()).flatten();
+        if clipboard.is_some() && self.live.is_none() {
+            self.view
+                .show_error("clipboard image requires a model with image input");
+            return false;
+        }
+        // Resolve the physical route early so a refusal leaves no prompt
+        // or image assets in the journal and cannot trigger compaction.
+        let early_provider =
+            if self.live.is_some() && (self.spend_limit.is_some() || clipboard.is_some()) {
+                match self.resolve_turn_provider() {
+                    Ok(resolved) => {
+                        if let Err(error) = self.check_spend_landing(&resolved.0) {
+                            self.view.show_error(&error);
+                            return false;
+                        }
+                        Some(resolved)
+                    }
+                    Err(error) => {
+                        self.view.show_error(&error);
+                        return false;
+                    }
+                }
+            } else {
+                None
+            };
         // Validate mentions before recording the user note. Refused
         // input must not become durable transcript history.
-        let expanded = match expand_mentions(&self.project_dir, text) {
+        let mut expanded = match expand_mentions(&self.project_dir, text) {
             Ok(expanded) => expanded,
             Err(error) => {
                 self.view.show_error(&error);
                 return false;
             }
         };
+        if let Some(image) = clipboard {
+            let (provider, _) = early_provider
+                .as_ref()
+                .expect("clipboard resolved its provider");
+            if let Err(error) =
+                check_images_for_landing(&provider.source, &provider.name, &provider.model)
+            {
+                self.view.show_error(&error);
+                return false;
+            }
+            let total = expanded
+                .images
+                .iter()
+                .map(|image| image.bytes.len())
+                .sum::<usize>();
+            if total + image.bytes.len() > MAX_IMAGE_TOTAL_BYTES {
+                self.view
+                    .show_error("clipboard and file images exceed the per-turn image byte limit");
+                return false;
+            }
+            expanded
+                .text
+                .push_str("\n<image path=\"clipboard.png\" media=\"image/png\">");
+            expanded.images.push(image);
+        }
         // The conversation the model is given: the journal's own turns.
         // It is read here, before this turn's note is journalled, so the
         // model is not told the current request twice. A session with no
@@ -7910,7 +8843,13 @@ impl ChatSession {
         // what the session continues from, and the model is the one
         // that continues.
         let branch = self.branch_note.take().unwrap_or_default();
-        let context = format!("{}{}{}", self.docs_prefix(), branch, request);
+        let context = format!(
+            "{}{}{}{}",
+            self.docs_prefix(),
+            self.memory_prefix(),
+            branch,
+            request
+        );
         // Draw here: the provider's first token can be seconds away,
         // and until it arrives the frame would still show the draft in
         // the composer — as if the line had never been sent.
@@ -7929,7 +8868,7 @@ impl ChatSession {
                     // The model would lose turns: the account that
                     // stands for them is written first, so this turn
                     // carries the account rather than a gap.
-                    Some(range) => {
+                    Some(range) if self.spend_limit.is_none() => {
                         let summarized = self
                             .compact_range(range)
                             .is_some_and(|report| report.done > 0);
@@ -7941,17 +8880,71 @@ impl ChatSession {
                         let conversation = self.model_conversation();
                         conversation.bounded(room).messages
                     }
-                    None => bound.messages,
+                    _ => bound.messages,
                 }
             }
             _ => Vec::new(),
         };
-        // Resolved before the live borrow: a virtual selection
-        // routes to a physical pair per turn, and the turn streams
-        // against the owned provider — sources are turn-stateless,
-        // so a resolved copy streams exactly like the live slot.
-        let mut turn_provider: Option<(LiveProvider, Option<String>)> = match self.live.as_ref() {
-            Some(_) => match self.resolve_turn_provider() {
+        // A selected agent briefs every request first: identity
+        // before context, ahead of even the summary. Follow-up
+        // rounds seed from this same history, so the chain keeps
+        // the brief without further plumbing — and the room above
+        // already priced it, so the bounded history leaves exactly
+        // its share.
+        let mut earlier = earlier;
+        if let Some(agent) = self.current_agent.as_ref() {
+            earlier.insert(
+                0,
+                eve_provider::ChatMessage {
+                    role: eve_provider::ChatRole::System,
+                    content: agent.brief.clone(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    images: Vec::new(),
+                },
+            );
+        }
+        if self.live.is_some()
+            && self.view.start().is_some_and(|start| {
+                start
+                    .facts
+                    .iter()
+                    .any(|fact| fact.label == eve_frontend::view::START_RESUME_LABEL)
+            })
+        {
+            let tools = self
+                .agent_loop
+                .catalog()
+                .names()
+                .into_iter()
+                .filter(|name| !self.hard_deny_tools.contains(name))
+                .chain(
+                    [SHELL_TOOL.to_string(), EDIT_TOOL.to_string()]
+                        .into_iter()
+                        .filter(|name| {
+                            !self.hard_deny_tools.contains(name)
+                                && !self.agent_loop.catalog().names().contains(name)
+                        }),
+                )
+                .collect::<Vec<_>>()
+                .join(", ");
+            earlier.insert(
+                0,
+                eve_provider::ChatMessage {
+                    role: eve_provider::ChatRole::System,
+                    content: format!(
+                        "Current Eve capability state. Tool execution policy is {:?}. Effective tools available in this turn: {tools}. Treat this state as authoritative over earlier assistant claims.",
+                        self.policy_rule
+                    ),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    images: Vec::new(),
+                },
+            );
+        }
+        let mut turn_provider = match early_provider {
+            Some(resolved) => Some(resolved),
+            None if self.live.is_some() => match self.resolve_turn_provider() {
                 Ok(resolved) => Some(resolved),
                 Err(error) => {
                     self.view.show_error(&error);
@@ -7963,6 +8956,15 @@ impl ChatSession {
             },
             None => None,
         };
+        if let Some((provider, _)) = &turn_provider {
+            if let Err(error) = self
+                .agent_loop
+                .append_turn_provider(&provider.name, &provider.model)
+            {
+                self.view
+                    .push_system(&format!("Could not journal turn provider: {error}"));
+            }
+        }
         // The level clamps to the landing (Pi's rule: the level is
         // an input, the routed pair decides). Direct turns
         // validated at selection, so a clamp that bites is a routed
@@ -8006,6 +9008,9 @@ impl ChatSession {
             }
             match store_attached_images(&self.root, &expanded.images) {
                 Ok(stored) => {
+                    if from_composer {
+                        self.set_draft_image(None);
+                    }
                     for (image, path) in expanded.images.iter().zip(stored.iter()) {
                         self.view.push_system(&format!(
                             "included @{} as image ({} byte(s) → {})",
@@ -8013,6 +9018,29 @@ impl ChatSession {
                             image.bytes.len(),
                             path.display()
                         ));
+                        let (width, height) =
+                            image_dimensions(&image.bytes, image.media_type).unzip();
+                        let relative = path
+                            .strip_prefix(&self.root)
+                            .unwrap_or(path)
+                            .to_string_lossy()
+                            .into_owned();
+                        self.journal_image_attached(&eve_loop::ImageAttached {
+                            path: image.path.clone(),
+                            stored: relative,
+                            media: image.media_type.to_string(),
+                            bytes_len: image.bytes.len(),
+                            width,
+                            height,
+                        });
+                        self.view.push_image(
+                            &image.path,
+                            path.clone(),
+                            image.media_type,
+                            image.bytes.len(),
+                            width,
+                            height,
+                        );
                         turn_images.push(eve_provider::ChatImage {
                             media_type: image.media_type.to_string(),
                             data_base64: eve_core::copy_seam::encode_base64(&image.bytes),
@@ -8028,9 +9056,9 @@ impl ChatSession {
                 }
             }
         }
+        let mut usage_reported = false;
         let (reply, billed, tool_calls) = match &mut turn_provider {
             Some((provider, via)) => {
-                self.view.begin_assistant();
                 let mut messages = earlier.clone();
                 messages.push(eve_provider::ChatMessage {
                     role: eve_provider::ChatRole::User,
@@ -8039,6 +9067,12 @@ impl ChatSession {
                     tool_calls: Vec::new(),
                     images: std::mem::take(&mut turn_images),
                 });
+                if let Err(error) = self.start_estimated_attempt(&messages, &provider.model) {
+                    self.view.show_error(&error);
+                    self.clear_activity();
+                    return false;
+                }
+                self.view.begin_assistant();
                 match super::turn::stream_turn_with_history(
                     &mut provider.source,
                     &provider.model,
@@ -8046,6 +9080,11 @@ impl ChatSession {
                     super::turn::context_budget(&provider.model),
                     &self.tool_defs,
                     thinking,
+                    if self.spend_limit.is_some() {
+                        1
+                    } else {
+                        super::turn::MAX_ATTEMPTS
+                    },
                     self.turn_cancel.as_ref(),
                     &mut |event| match event {
                         super::turn::TurnEvent::Fragment(fragment) => {
@@ -8108,6 +9147,8 @@ impl ChatSession {
                     },
                 ) {
                     Ok(outcome) => {
+                        usage_reported = outcome.usage_reported;
+                        self.exec_output_limited = outcome.output_limited;
                         // Registry pricing shadows the static table
                         // (see `round_cost_micro`); unknown models
                         // stay unpriced.
@@ -8168,7 +9209,12 @@ impl ChatSession {
                         // the turn still reports as blocked. Only the
                         // tokens are recorded, because they were spent.
                         if let Some(usage) = usage {
-                            self.journal_refused_usage(&usage);
+                            self.journal_refused_usage(
+                                &provider.name,
+                                &provider.model,
+                                via.clone(),
+                                &usage,
+                            );
                         }
                         self.update_status("provider", "blocked");
                         self.clear_activity();
@@ -8187,7 +9233,11 @@ impl ChatSession {
             None => (
                 // The echo quotes the request, not the provider's
                 // envelope: see the note where the context is built.
-                format!("echo: {request} {ECHO_TAIL}"),
+                if self.offline_mode == OfflineMode::Demo {
+                    format!("demo: echo: {request} (no model called)")
+                } else {
+                    format!("echo: {request} {ECHO_TAIL}")
+                },
                 None,
                 Vec::new(),
             ),
@@ -8249,7 +9299,7 @@ impl ChatSession {
         }
         queued.extend([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]);
         self.queue.borrow_mut().extend(queued);
-        let turn_committed = match self.agent_loop.run(now_ms()) {
+        let mut turn_committed = match self.agent_loop.run(now_ms()) {
             Ok(report) if report.outcome == Some(RunOutcome::Completed) => {
                 if self.live.is_none() {
                     self.view.begin_assistant();
@@ -8287,6 +9337,12 @@ impl ChatSession {
                 false
             }
         };
+        if turn_committed && live_selected {
+            if let Err(error) = self.settle_estimated_attempt(usage_reported) {
+                self.view.show_error(&error);
+                turn_committed = false;
+            }
+        }
         // Grants may have accrued mid-turn (an Ask approval): make
         // the provider response durable before the next keystroke can
         // kill us. A failed journal settlement stays visibly failed
@@ -8369,10 +9425,8 @@ impl ChatSession {
             return false;
         }
         let detail = model_call_detail(&plan.args);
-        // Ask is the only interactive approval seam; the default Allow
-        // executes every catalogued tool except the gate's exact hard
-        // denies. There is no extra shape-based or model-origin-only
-        // Ask rule.
+        // Every catalogued tool follows the same approval policy, including
+        // contributed tools whose side effects the host cannot classify.
         let policy_asks = matches!(self.agent_loop.approval_rule(&plan.name), PolicyRule::Ask);
         let needs_prompt = policy_asks
             && !self
@@ -8405,17 +9459,8 @@ impl ChatSession {
                 diff_base,
             });
             let pending = self.pending_tool.as_ref().expect("pending tool");
-            // The prompt states what `y` buys: a session grant, and
-            // the destructive mark when the tool is in the set. The
-            // gate caches the grant for the session, so the prompt
-            // must not read like a single call.
             let destructive = is_destructive_tool_name(&pending.name);
-            let name = self
-                .pending_tool
-                .as_ref()
-                .expect("pending tool")
-                .name
-                .clone();
+            let name = pending.name.clone();
             // The call is waiting, not running: the strip says
             // "pending", and the prompt beside it says what the call
             // is. The border title stands aside while the prompt
@@ -8429,7 +9474,8 @@ impl ChatSession {
                 ),
                 "",
             );
-            self.view.show_permission(&name, &detail, true, destructive);
+            self.view
+                .show_permission(&name, &detail, false, destructive);
             return false;
         }
         self.update_status("tool", plan.name.as_str());
@@ -8608,6 +9654,7 @@ impl ChatSession {
     fn open_proposal_diff(&mut self, args: &[u8]) -> Option<usize> {
         let edit = decode_edit(args).ok()?;
         let (before, after) = stage_edit(&edit).ok()?;
+        self.view.close_diff();
         let base = self.view.diff().rows().len();
         self.view.show_diff(&edit.path, &before, &after);
         Some(base)
@@ -8633,10 +9680,7 @@ impl ChatSession {
         if !self.view.diff_is_open() {
             return false;
         }
-        // The panel's *body*, not the region it covers: an overlay
-        // draws a border, and a scroll bound computed against the
-        // region cannot reach the last page.
-        let height = self.view.viewport_height().saturating_sub(2);
+        let height = eve_frontend::view::DiffView::page_height(self.view.viewport_height());
         match key {
             InputKey::Up => self.view.diff_mut().scroll_by(-1, height),
             InputKey::Down => self.view.diff_mut().scroll_by(1, height),
@@ -8710,14 +9754,14 @@ impl ChatSession {
                 diff_base,
             });
             let destructive = is_destructive_tool_name(name);
-            self.view.show_permission(name, &detail, true, destructive);
+            self.view.show_permission(name, &detail, false, destructive);
             return;
         }
         self.dispatch_tool(name, &args, draw, pump);
     }
 
-    /// Answers a pending Ask prompt: `y` seeds one approval and
-    /// dispatches (the gate caches it for the session), `n` seeds
+    /// Answers a pending Ask prompt: `y` approves one call and
+    /// dispatches it, `n` seeds
     /// one refusal and dispatches so the denial records, `Esc`
     /// backs out with nothing journaled. Any other key is swallowed
     /// — the modal owns the keyboard until it settles.
@@ -8735,52 +9779,22 @@ impl ChatSession {
         draw: &mut dyn FnMut(&ChatView),
         pump: &mut dyn TurnPump,
     ) -> bool {
+        let mut dispatch_start = None;
         match key {
-            InputKey::Char('y') => {
+            InputKey::Char(answer @ ('y' | 'n')) => {
                 if let Some(pending) = self.pending_tool.take() {
                     self.view.clear_permission();
-                    if pending.model_origin {
-                        // Dispatch re-records the applied diff on its
-                        // own drain: retract the proposal rows first so
-                        // `/diff` shows the change once, and let the
-                        // re-show reopen the overlay. A host approval
-                        // keeps its rows — nothing re-records them, so
-                        // the proposal is the applied record.
+                    let allowed = answer == 'y';
+                    if pending.model_origin || pending.name == "fs/edit" || !allowed {
                         self.retract_proposal_diff(pending.diff_base);
                     }
-                    self.agent_loop
-                        .set_approver(Box::new(OneShot { answer: Some(true) }));
-                    let committed = if let Some(id) = pending.id.as_deref() {
-                        if pending.model_origin {
-                            self.dispatch_model_plan(id, &pending.name, &pending.args, draw, pump)
-                        } else {
-                            self.dispatch_tool_with_id(id, &pending.name, &pending.args, draw, pump)
-                        }
-                    } else {
-                        self.dispatch_tool(&pending.name, &pending.args, draw, pump);
-                        true
-                    };
-                    if pending.model_origin {
-                        if committed {
-                            if self.process_next_model_call(draw, pump) {
-                                self.update_status("journal", "committed");
-                            }
-                        } else {
-                            self.pending_model_calls.clear();
-                            self.update_status("tool", "failed");
-                            self.end_chain();
-                        }
-                    }
-                }
-            }
-            InputKey::Char('n') => {
-                if let Some(pending) = self.pending_tool.take() {
-                    self.view.clear_permission();
-                    // A refused proposal never applied: retract its rows
-                    // so `/diff` cannot show a change that did not land.
-                    self.retract_proposal_diff(pending.diff_base);
+                    let first_line = self.view.lines().len();
+                    let first_call = self.calls.borrow().len();
+                    dispatch_start = Some((first_line, first_call));
                     self.agent_loop.set_approver(Box::new(OneShot {
-                        answer: Some(false),
+                        tool: pending.name.clone(),
+                        args: pending.args.clone(),
+                        answer: Some(allowed),
                     }));
                     let committed = if let Some(id) = pending.id.as_deref() {
                         if pending.model_origin {
@@ -8792,6 +9806,7 @@ impl ChatSession {
                         self.dispatch_tool(&pending.name, &pending.args, draw, pump);
                         true
                     };
+                    self.agent_loop.clear_approver();
                     if pending.model_origin {
                         if committed {
                             if self.process_next_model_call(draw, pump) {
@@ -8837,8 +9852,10 @@ impl ChatSession {
         // pause follow-ups, and the answer that drains the queue
         // queues the next round. No-op without a settled chain.
         self.maybe_follow_up_with_pump(draw, pump);
-        // A `y` answer banks a session grant: persist it now, while
-        // `n`/Esc persist idempotently.
+        if let Some((first_line, first_call)) = dispatch_start {
+            self.note_dispatch_outcome(first_line, first_call);
+        }
+        // Persist session choices after the call or its follow-up settles.
         self.persist_ui_state();
         // The chain settled: the chords typed while it ran still leave
         // the surface, and the messages the operator wrote while it ran
@@ -8861,6 +9878,7 @@ impl ChatSession {
         draw: &mut dyn FnMut(&ChatView),
         pump: &mut dyn TurnPump,
     ) {
+        self.begin_turn();
         // Provider ids live in the same durable call namespace. Keep
         // generated ids clear of a reserved provider id even when it
         // happens to look like the local `call-N` shape.
@@ -8957,8 +9975,24 @@ impl ChatSession {
             );
             self.agent_loop.run_with_live(now_ms(), &mut live)
         };
-        match report {
+        let report = match report {
             Ok(report) if report.outcome == Some(RunOutcome::Completed) => report,
+            Ok(report) if report.outcome == Some(RunOutcome::Cancelled) => {
+                self.queue.borrow_mut().clear();
+                self.view
+                    .set_tool_detail(name, ToolStatus::Failed, &subject, "cancelled");
+                self.view
+                    .settle_call_fact(row, &arguments, ToolStatus::Failed, "cancelled", None);
+                let reason = if name == SEARCH_TOOL {
+                    crate::repo::SEARCH_CANCELLED
+                } else if report.calls_failed + report.calls_settled + report.calls_unknown > 0 {
+                    "tool cancelled; check the working tree for partial effects"
+                } else {
+                    "tool turn did not complete: Some(Cancelled)"
+                };
+                self.view.show_cancelled(reason);
+                return false;
+            }
             Ok(report) => {
                 self.queue.borrow_mut().clear();
                 self.view
@@ -8971,6 +10005,18 @@ impl ChatSession {
                 return false;
             }
         };
+        let receipt = self.agent_loop.executor().edit_receipt.borrow_mut().take();
+        if let Some(receipt) =
+            receipt.filter(|edit| report.calls_settled == 1 && edit.call == call_id)
+        {
+            if let Err(error) = self
+                .agent_loop
+                .append_edit_receipt(receipt.encode().as_bytes())
+            {
+                self.view
+                    .push_system(&format!("Could not record edit recovery: {error}"));
+            }
+        }
         self.sync_tool_strip();
         let record = self.agent_loop.approval_log().get(approval_start).cloned();
         match record {
@@ -9006,6 +10052,9 @@ impl ChatSession {
                     return true;
                 }
                 let output = String::from_utf8_lossy(&output).into_owned();
+                if let Some(reason) = self.last_failure.borrow().as_deref() {
+                    self.view.set_tool_reason(name, reason);
+                }
                 // The result joins the call's row: what came back
                 // belongs with the call that asked for it, in the
                 // order it happened, where the operator reads the
@@ -9164,6 +10213,9 @@ impl ChatSession {
             (Some(verdict), _) if verdict.ok && verdict.name == name => {
                 (true, String::from_utf8_lossy(output).into_owned())
             }
+            (Some(verdict), _) if verdict.name == name && !output.is_empty() => {
+                (false, String::from_utf8_lossy(output).into_owned())
+            }
             (_, Some(record)) if !record.decision.is_grant() => (
                 false,
                 format!("denied {name} ({:?}): {}", record.decision, record.detail),
@@ -9315,6 +10367,15 @@ impl ChatSession {
                 self.end_chain();
                 return;
             }
+            // Spend is checked between calls, where it accrues: a
+            // chain whose earlier rounds passed the cap ends here
+            // with its partial history journaled, like the
+            // round-bound path above.
+            if let Err(refusal) = self.check_spend_cap() {
+                self.view.show_error(&format!("follow-up ended: {refusal}"));
+                self.end_chain();
+                return;
+            }
             // A virtual chain streams its seeded landing, not the
             // live slot: continuations stay where round 0 landed
             // (Pi's sticky rule). The source rebuilds from the chain
@@ -9349,6 +10410,28 @@ impl ChatSession {
                     }
                 }
             }
+            let physical = landed
+                .as_ref()
+                .or(self.live.as_ref())
+                .expect("a live provider was checked");
+            if let Err(error) = self.check_spend_landing(physical) {
+                self.view.show_error(&format!("follow-up ended: {error}"));
+                self.end_chain();
+                return;
+            }
+            if via.is_none() && physical.model != model {
+                self.view.show_error(&format!(
+                    "follow-up ended: model changed from {model} to {} mid-chain",
+                    physical.model
+                ));
+                self.end_chain();
+                return;
+            }
+            if let Err(error) = self.start_estimated_attempt(&history, &model) {
+                self.view.show_error(&error);
+                self.end_chain();
+                return;
+            }
             self.update_status("provider", "streaming");
             self.view.begin_assistant();
             // The chain's model is the live one — the check below proves
@@ -9377,20 +10460,6 @@ impl ChatSession {
                 None => self.thinking,
             };
             let live = self.live.as_mut().expect("provider checked");
-            // The chain is priced and journaled under the model it seeded
-            // with, so it must also be *streamed* by that model: a `/model`
-            // that lands while the chain is paused (reachable through the
-            // web surface) used to send the next round to the new model and
-            // bill the line at the old one's rate. (Virtual chains check
-            // the selection above and stream the landing below.)
-            if via.is_none() && live.model != model {
-                self.view.show_error(&format!(
-                    "follow-up ended: model changed from {model} to {} mid-chain",
-                    live.model
-                ));
-                self.end_chain();
-                return;
-            }
             let (source, wire_model) = match landed.as_mut() {
                 Some(physical) => (&mut physical.source, physical.model.clone()),
                 None => (&mut live.source, live.model.clone()),
@@ -9402,6 +10471,11 @@ impl ChatSession {
                 super::turn::context_budget(&wire_model),
                 &self.tool_defs,
                 thinking,
+                if self.spend_limit.is_some() {
+                    1
+                } else {
+                    super::turn::MAX_ATTEMPTS
+                },
                 self.turn_cancel.as_ref(),
                 &mut |event| match event {
                     super::turn::TurnEvent::Fragment(fragment) => {
@@ -9452,13 +10526,26 @@ impl ChatSession {
             );
             let outcome = match outcome {
                 Ok(outcome) => outcome,
+                Err(eve_provider::ProviderError::Cancelled) => {
+                    self.view.show_cancelled("follow-up cancelled");
+                    self.update_status("provider", "cancelled");
+                    self.end_chain();
+                    return;
+                }
                 Err(error) => {
+                    if let eve_provider::ProviderError::Refused {
+                        usage: Some(usage), ..
+                    } = &error
+                    {
+                        self.journal_refused_usage(&provider, &model, via.clone(), usage);
+                    }
                     self.note_provider_failure(&error);
                     self.update_status("provider", "failed");
                     self.end_chain();
                     return;
                 }
             };
+            self.exec_output_limited = outcome.output_limited;
             self.live_failure = None;
             self.update_status("provider", "received");
             // Count the round before its usage: the bound is checked at the
@@ -9512,6 +10599,11 @@ impl ChatSession {
                     self.end_chain();
                     return;
                 }
+            }
+            if let Err(error) = self.settle_estimated_attempt(outcome.usage_reported) {
+                self.view.show_error(&error);
+                self.end_chain();
+                return;
             }
             self.update_status("journal", "committed");
             match self.register_model_call_ids(&outcome.tool_calls) {
@@ -9782,6 +10874,17 @@ impl ChatSession {
                 return KeyResult::redraw();
             }
         };
+        if self.spend_limit.is_some()
+            && matches!(
+                invocation.id,
+                CommandId::Compact | CommandId::Image | CommandId::Fanout
+            )
+        {
+            self.view.show_error(
+                "spend-limited exec cannot admit compaction, image generation, fan-out or worker review",
+            );
+            return KeyResult::redraw();
+        }
         // `/quit` asks to leave; everything else keeps the frame.
         // The flag rather than an early return because the arms below
         // are `()` — same shape `replay_turn_buffer` already uses.
@@ -9797,6 +10900,7 @@ impl ChatSession {
                 // from a formatted line would be parsing a string to
                 // recover what was known already.
                 self.show_help_overlay();
+                if self.fullscreen { return KeyResult::redraw(); }
                 // The overlay is what the operator reads; this line is what
                 // survives the overlay closing, what `copy_text` exports,
                 // and what a headless turn returns — none of which the
@@ -9838,7 +10942,9 @@ impl ChatSession {
                 self.cmd_thinking(args);
             }
             CommandId::Docs => self.cmd_docs(),
+            CommandId::Policy if self.fullscreen && invocation.args.is_empty() => self.open_settings(SettingsPage::Policy),
             CommandId::Policy => self.cmd_policy(invocation.args.first().map(String::as_str)),
+            CommandId::Trust if self.fullscreen && invocation.args.is_empty() => self.open_settings(SettingsPage::Trust),
             CommandId::Trust => self.cmd_trust(invocation.args.first().map(String::as_str)),
             CommandId::Edit => {
                 let rest = line.strip_prefix("/edit").unwrap_or("").trim_start();
@@ -9853,7 +10959,16 @@ impl ChatSession {
             }
             CommandId::Fanout => {
                 let rest = line.strip_prefix("/fanout").unwrap_or("").trim_start();
-                self.cmd_fanout(rest);
+                if rest.trim_end() == "status" {
+                    self.cmd_fanout_status();
+                } else if let Some(review) = rest.strip_prefix("review").filter(|tail| {
+                    tail.is_empty() || tail.starts_with(char::is_whitespace)
+                }) {
+                    self.cmd_fanout_review(review.trim_start(), draw, pump);
+                    quit = self.settle_turn(draw, pump);
+                } else {
+                    self.cmd_fanout(rest);
+                }
             }
             CommandId::Mcp => {
                 let rest = line.strip_prefix("/mcp").unwrap_or("").trim_start();
@@ -9876,7 +10991,25 @@ impl ChatSession {
             CommandId::Compact => self.cmd_compact(),
             CommandId::Resume => self.cmd_resume(invocation.raw_tail.as_deref()),
             CommandId::Diff => self.cmd_diff(),
-            CommandId::Find => self.cmd_find(invocation.raw_tail.as_deref()),
+            CommandId::Changes => {
+                let tail = invocation.raw_tail.as_deref().unwrap_or("");
+                if let Some(selection) = tail
+                    .strip_prefix("--model")
+                    .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                {
+                    if let Err(error) = self.review_worktree(selection.trim(), draw, pump) {
+                        if error == "review cancelled" {
+                            self.view.show_cancelled(&error);
+                        } else {
+                            self.view.show_error(&error);
+                        }
+                    }
+                } else {
+                    self.cmd_changes(tail);
+                }
+            }
+            CommandId::Recover => self.cmd_recover(&invocation.args, draw, pump),
+            CommandId::Find => self.cmd_find(invocation.raw_tail.as_deref(), draw, pump),
             CommandId::Completion => self.cmd_completion(&invocation.args),
             CommandId::Undo => self.cmd_undo(),
             CommandId::Loadout => self.cmd_loadout(invocation.args.first().map(String::as_str)),
@@ -9884,8 +11017,16 @@ impl ChatSession {
             CommandId::Status => self.cmd_status(),
             CommandId::State => self.cmd_state(),
             CommandId::Report => self.cmd_report(&invocation.args),
+            CommandId::Recall => self.cmd_recall(invocation.raw_tail.as_deref(), draw, pump),
+            CommandId::Styles if self.fullscreen && invocation.args.is_empty() => self.open_settings(SettingsPage::Theme),
             CommandId::Styles => self.cmd_styles(invocation.args.first().map(String::as_str)),
             CommandId::Settings => self.cmd_settings(&invocation.args),
+            CommandId::Agents => self.cmd_agents(&invocation.args),
+            CommandId::Init => self.cmd_init(),
+            CommandId::Redo => self.cmd_redo(),
+            CommandId::Doctor => self.cmd_doctor(),
+            CommandId::Remember => self.cmd_remember(&invocation.args),
+            CommandId::Memory => self.cmd_memory(&invocation.args),
             // Leaving is a session-level answer, not a view answer:
             // the driver owns the terminal guard and restores it on
             // the way out, so all this arm can do is set the flag the
@@ -9911,11 +11052,11 @@ impl ChatSession {
                 // provider, marked logged in or not — so the operator
                 // sees where they can log in, the way `/model` browses
                 // first. A named provider goes straight to its row:
-                // logged in, it fetches; not, it prints the exact
-                // `eve login <name>` command. The key itself is never
-                // asked for in a composer that journals and recalls
-                // everything typed into it — masked stdin entry
-                // belongs to `eve login` in a shell.
+                // logged in, it fetches; not, it opens a masked
+                // prompt that reads the key into a secret buffer —
+                // never the composer, which journals and recalls
+                // everything typed into it. The shell command still
+                // works for operators who prefer it.
                 match invocation.args.first().map(String::as_str) {
                     Some(name) => return self.select_provider(name),
                     None => return self.open_provider_picker(),
@@ -9981,10 +11122,10 @@ impl ChatSession {
                     .show_error("command is not available in an interactive session");
             }
         }
-        // Slash commands mutate UI choices (`/policy`, `/model`)
-        // or the journal; persist regardless — the write is tiny
-        // and idempotent.
-        self.persist_ui_state();
+        // /policy manages its save before acknowledging a change.
+        if invocation.id != CommandId::Policy {
+            self.persist_ui_state();
+        }
         if quit {
             KeyResult::QUIT
         } else {
@@ -10112,9 +11253,14 @@ impl ChatSession {
             return;
         };
         match eve_cli::themes::write_active_theme(&styles, &theme_file, name) {
-            Ok(_) => self.view.push_system(&format!(
-                "/styles: switched to {name} — the next line paints from it"
-            )),
+            Ok(_) => {
+                self.theme_changed = true;
+                if !self.fullscreen {
+                    self.view.push_system(&format!(
+                        "/styles: switched to {name} — the next line paints from it"
+                    ));
+                }
+            }
             Err(error) => self.view.push_system(&format!(
                 "/styles: could not write {}: {error}",
                 styles.display()
@@ -10122,26 +11268,505 @@ impl ChatSession {
         }
     }
 
-    /// `/settings [theme [<name>]|policy|trust]`: the effective
-    /// settings in one place. Bare shows all three; a section name
-    /// shows one. Every show delegates to the owning command, so the
-    /// facts cannot drift from what `/styles`, `/policy`, and
-    /// `/trust` themselves say. The theme is the only setting
-    /// changed here, through `cmd_styles` itself, so the switch
-    /// writes the same file `/styles` writes by construction. Policy
-    /// and trust are read-only: this surface must not launder a
-    /// trust decision, so writes refuse and name the owning command.
+    /// `/agents [list|<name>|off]`: named workers turns run under.
+    ///
+    /// Bare or `list` prints the discovered agents with the
+    /// selection marked; a name selects (validated: unknown,
+    /// misshapen, empty and over-cap briefs refuse with the reason
+    /// named, before anything runs); `off` clears back to
+    /// unselected turns. Selection is session memory — the turn
+    /// marker carries the name, so the journal says who ran even
+    /// though a reopened session reselects.
+    fn cmd_agents(&mut self, args: &[String]) {
+        if self.trust == Some(eve_config::trust::Trust::Never) {
+            self.view
+                .push_system("project untrusted: agents disabled (/trust always to load them)");
+            return;
+        }
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        match words.as_slice() {
+            [] | ["list"] => {
+                let listed = self.agents.list();
+                if listed.is_empty() {
+                    self.view.push_system(
+                        "no agents discovered: add markdown briefs under .eve-chat/agents/",
+                    );
+                    return;
+                }
+                let selected = self.current_agent.as_ref().map(|agent| agent.name.as_str());
+                let mut rows = vec!["agents:".to_string()];
+                for def in listed {
+                    let mark = if Some(def.name.as_str()) == selected {
+                        " (selected)"
+                    } else {
+                        ""
+                    };
+                    let note = match crate::agents::AgentIndex::validate(def) {
+                        Ok(()) => String::new(),
+                        Err(error) => format!(" — invalid: {error}"),
+                    };
+                    rows.push(format!(
+                        "  {}{} — {}{}",
+                        def.name,
+                        mark,
+                        if def.description.is_empty() {
+                            "(no description)"
+                        } else {
+                            def.description.as_str()
+                        },
+                        note
+                    ));
+                }
+                for row in rows {
+                    self.view.push_system(&row);
+                }
+            }
+            ["off"] => {
+                self.select_agent(None);
+                self.view.push_system("agent cleared: turns run unselected");
+            }
+            [name] => {
+                let Some(def) = self.agents.get(name) else {
+                    self.view
+                        .push_system(&format!("unknown agent `{name}` — `/agents` lists them"));
+                    return;
+                };
+                if let Err(error) = crate::agents::AgentIndex::validate(def) {
+                    self.view.push_system(&error);
+                    return;
+                }
+                let tools = def.tools.as_ref().expect("agent definition validated");
+                if let Some(unknown) = tools
+                    .iter()
+                    .flatten()
+                    .find(|name| self.agent_loop.catalog().get(name).is_none())
+                {
+                    self.view.show_error(&format!(
+                        "agent `{}`: unknown tool {unknown:?} in @tools header",
+                        def.name
+                    ));
+                    return;
+                }
+                let message = match tools {
+                    None => format!("agent set to {}: turns run under its brief", def.name),
+                    Some(allowed) if allowed.is_empty() => {
+                        format!("agent set to {}: tools disabled", def.name)
+                    }
+                    Some(allowed) => format!(
+                        "agent set to {}: tools limited to {}",
+                        def.name,
+                        allowed
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                };
+                self.select_agent(Some(def.clone()));
+                self.view.push_system(&message);
+            }
+            _ => {
+                self.view.show_error("usage: /agents [list|<name>|off]");
+            }
+        }
+    }
+
+    /// `/init`: scaffolds the project's agent files — an
+    /// `AGENTS.md` conventions stub and an example reviewer agent.
+    /// Write-missing only: every file opens `create_new`, so an
+    /// existing file is kept byte-identical and reported kept,
+    /// never overwritten. The report names what was written and
+    /// what was already there.
+    fn cmd_init(&mut self) {
+        const AGENTS_MD: &str = "# Project notes\n\nConventions for humans and agents working in this repo. Eve reads\nthis file (and `CLAUDE.md`, if present) at session start; keep it\nshort and true.\n\n## Build, test, verify\n\n- Build: `<how to build>`\n- Test: `<how to test>`\n- Verify: `<the full gate before finishing>`\n\n## Notes\n\n- ...\n";
+        const REVIEWER_MD: &str = "# reviewer\n> Reviews diffs with suspicion.\n---\nYou are a careful code reviewer. Read the diff, check it against\nthe working tree, and report what is wrong — with file paths and\nline numbers — before saying what is right. Never approve what\nyou have not read.\n";
+        let agents_dir = self.project_dir.join(".eve-chat").join("agents");
+        if let Err(error) = std::fs::create_dir_all(&agents_dir) {
+            self.view.show_error(&format!(
+                "init failed: cannot create {}: {error}",
+                agents_dir.display()
+            ));
+            return;
+        }
+        let mut rows = vec!["init:".to_string()];
+        for (path, bytes) in [
+            (self.project_dir.join("AGENTS.md"), AGENTS_MD),
+            (agents_dir.join("reviewer.md"), REVIEWER_MD),
+        ] {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    if let Err(error) = file.write_all(bytes.as_bytes()) {
+                        self.view.show_error(&format!(
+                            "init failed: cannot write {}: {error}",
+                            path.display()
+                        ));
+                        return;
+                    }
+                    rows.push(format!(
+                        "  wrote {} ({} bytes)",
+                        path.display(),
+                        bytes.len()
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    rows.push(format!("  kept {} (already there)", path.display()));
+                }
+                Err(error) => {
+                    self.view.show_error(&format!(
+                        "init failed: cannot write {}: {error}",
+                        path.display()
+                    ));
+                    return;
+                }
+            }
+        }
+        for row in rows {
+            self.view.push_system(&row);
+        }
+    }
+
+    /// `/remember <fact...>`: stores one cross-session fact for
+    /// this project. Refuses empty, over-cap, and full stores with
+    /// the reason named — and refuses entirely on untrusted
+    /// projects, where staged notes would land in a repo an
+    /// attacker reads.
+    fn cmd_remember(&mut self, args: &[String]) {
+        if self.trust == Some(eve_config::trust::Trust::Never) {
+            self.view
+                .push_system("project untrusted: memory stays unwritten (/trust always to use it)");
+            return;
+        }
+        let fact = args.join(" ");
+        let Ok(memory) = self.memory.as_mut() else {
+            self.view
+                .push_system("memory unavailable: the store failed to open; reopen to retry");
+            return;
+        };
+        match memory.remember(&fact) {
+            Ok(seq) => self
+                .view
+                .push_system(&format!("remembered #{seq}: turns from now on carry it")),
+            Err(error) => self.view.show_error(&error),
+        }
+    }
+
+    /// `/memory [forget <seq>]`: lists the project's facts, or
+    /// tombstones one by sequence. Unknown sequences refuse;
+    /// untrusted projects stay unread, like their docs.
+    fn cmd_memory(&mut self, args: &[String]) {
+        if self.trust == Some(eve_config::trust::Trust::Never) {
+            self.view
+                .push_system("project untrusted: memory stays unread (/trust always to load it)");
+            return;
+        }
+        let Ok(memory) = self.memory.as_mut() else {
+            self.view
+                .push_system("memory unavailable: the store failed to open; reopen to retry");
+            return;
+        };
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        match words.as_slice() {
+            [] => {
+                if let Err(error) = memory.reload() {
+                    self.view.show_error(&error);
+                    return;
+                }
+                let facts = memory.facts();
+                if facts.is_empty() {
+                    self.view
+                        .push_system("memory: no facts yet — /remember <fact> stores one");
+                    return;
+                }
+                self.view.push_system(&format!(
+                    "memory: {} fact{}",
+                    facts.len(),
+                    if facts.len() == 1 { "" } else { "s" }
+                ));
+                for fact in &facts {
+                    self.view
+                        .push_system(&format!("#{}: {}", fact.seq, fact.text));
+                }
+            }
+            ["forget", seq] => {
+                let Ok(seq) = seq.parse::<u64>() else {
+                    self.view
+                        .show_error(&format!("forget takes a fact sequence, not {seq:?}"));
+                    return;
+                };
+                match memory.forget(seq) {
+                    Ok(fact) => self.view.push_system(&format!("forgot #{seq}: {fact}")),
+                    Err(error) => self.view.show_error(&error),
+                }
+            }
+            _ => {
+                self.view.show_error("usage: /memory [forget <seq>]");
+            }
+        }
+    }
+
+    /// `/redo`: restores the exchange `/undo` took back, from the
+    /// view's redo stack. View-only like undo — the journal never
+    /// changed — and a new user line clears the stack, so redo
+    /// never resurrects a turn the transcript moved past.
+    fn cmd_redo(&mut self) {
+        if self.view.redo_last_exchange() {
+            self.view.push_system(
+                "view restored one exchange; journal unchanged — /resume restores, /diff shows the gap",
+            );
+        } else {
+            self.view
+                .push_system("nothing to redo (no undone exchange in view)");
+        }
+    }
+
+    /// Shares the offline config checks and adds live session state.
+    fn cmd_doctor(&mut self) {
+        let mut rows = vec![format!("doctor: eve {}", env!("CARGO_PKG_VERSION"))];
+        rows.push(format!("  session root: {}", self.root.display()));
+        rows.extend(crate::doctor::session_config_lines());
+        let trust = match self.trust {
+            Some(eve_config::trust::Trust::Always) => "trusted",
+            Some(eve_config::trust::Trust::Never) => "untrusted",
+            None => "undecided",
+        };
+        let policy = match self.policy_rule {
+            PolicyRule::Allow => "allow",
+            PolicyRule::Ask => "ask",
+            PolicyRule::Deny => "deny",
+        };
+        rows.push(format!("  trust: {trust}; policy: {policy}"));
+        rows.push(format!(
+            "  loadout: {}{}",
+            self.loadout_status.name,
+            if self.loadout_status.active {
+                ""
+            } else {
+                " (inactive)"
+            }
+        ));
+        if let Some(agent) = self.current_agent.as_ref() {
+            rows.push(format!("  agent: {}", agent.name));
+        }
+        for row in rows {
+            self.view.push_system(&row);
+        }
+    }
+
+    fn command_draft(&mut self, key: InputKey) -> bool {
+        if !self.view.input().is_empty()
+            || !matches!(key, InputKey::Tab | InputKey::Char(' ') | InputKey::Enter)
+        {
+            return false;
+        }
+        let Some(row) = self.view.palette_selected() else {
+            return false;
+        };
+        let query = self.view.palette_query();
+        if query.contains(char::is_whitespace) {
+            return false;
+        }
+        let exact = row.name == query || row.aliases.contains(&query);
+        if key == InputKey::Char(' ') && !exact {
+            return false;
+        }
+        if key == InputKey::Enter && (!row.argument_hint.starts_with('<') || row.name == "login") {
+            return false;
+        }
+        let name = if exact { query } else { &row.name };
+        let draft = format!("/{name} ");
+        self.view.close_palette();
+        self.view.replace_draft_range(0, 0, &draft);
+        self.refresh_completion();
+        true
+    }
+
+    fn open_settings(&mut self, page: SettingsPage) {
+        use SettingsPage::*;
+        let theme = || {
+            eve_cli::themes::styles_path()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .map(|text| eve_cli::themes::detect_theme_name(&text))
+                .unwrap_or_else(|| "default".into())
+        };
+        let row = |name: &str, value: &str, summary: &str| {
+            PaletteCommand::new(
+                name, value, summary, "settings", "setting", "builtin", false,
+            )
+        };
+        let policy = format!("{:?}", self.policy_rule).to_lowercase();
+        let art = self.view.welcome.name();
+        let trust = match self.trust {
+            Some(eve_config::trust::Trust::Always) => "always",
+            Some(eve_config::trust::Trust::Never) => "never",
+            None => "undecided",
+        };
+        let rows = match page {
+            Overview => vec![
+                row("Welcome", art, "Startup artwork"),
+                row("Theme", &theme(), "Terminal colors"),
+                row("Policy", &policy, "Tool approvals"),
+                row("Trust", trust, "Project instructions"),
+            ],
+            Theme => {
+                let names = eve_cli::themes::themes_dir()
+                    .and_then(|dir| eve_cli::themes::list_themes(&dir).ok())
+                    .unwrap_or_default();
+                if names.is_empty() {
+                    self.view.show_error("No themes available");
+                    return;
+                }
+                eve_cli::themes::build_theme_palette(&names, &theme())
+            }
+            _ => {
+                let (current, choices): (&str, &[(&str, &str)]) = match page {
+                    Welcome => (
+                        art,
+                        &[
+                            ("classic", "EVE logo"),
+                            ("dusk", "Pixel portrait at sunset"),
+                        ],
+                    ),
+                    Policy => (
+                        policy.as_str(),
+                        &[
+                            ("ask", "Ask before tool use"),
+                            ("deny", "Deny tool use"),
+                            ("allow", "Allow tools without prompting"),
+                        ],
+                    ),
+                    Trust => (
+                        trust,
+                        &[
+                            ("never", "Skip project instructions"),
+                            ("forget", "Clear the saved decision"),
+                            ("always", "Trust this project"),
+                        ],
+                    ),
+                    _ => unreachable!(),
+                };
+                choices
+                    .iter()
+                    .map(|(name, detail)| {
+                        row(name, if *name == current { "current" } else { "" }, detail)
+                    })
+                    .collect()
+            }
+        };
+        self.view.palette_mut().open_settings(page, rows);
+    }
+
+    fn settings_key(&mut self, page: SettingsPage, key: InputKey) -> bool {
+        use SettingsPage::*;
+        if key == InputKey::Esc
+            || (key == InputKey::Backspace && self.view.palette_query().is_empty())
+        {
+            if page == Overview {
+                self.view.close_palette();
+            } else {
+                self.open_settings(Overview);
+            }
+            return true;
+        }
+        if key != InputKey::Enter {
+            return false;
+        }
+        let Some(choice) = self.view.palette_selected().map(|row| row.name.clone()) else {
+            return true;
+        };
+        self.view.close_palette();
+        match page {
+            Overview => self.cmd_settings(&[choice.to_lowercase()]),
+            Welcome => self.switch_welcome(&choice),
+            Theme => {
+                self.cmd_styles(Some(&choice));
+                self.open_settings(Overview);
+            }
+            Policy | Trust => {
+                // Stage the owning command for explicit submission. Browsing
+                // settings never changes permissions or replaces a draft.
+                let command = if page == Policy { "policy" } else { "trust" };
+                if self.view.input().is_empty() {
+                    self.view
+                        .replace_draft_range(0, 0, &format!("/{command} {choice}"));
+                    self.view.set_hero(false);
+                } else {
+                    self.view
+                        .show_error(&format!("Finish your draft before changing {command}"));
+                }
+            }
+        }
+        true
+    }
+
+    fn welcome_summary(&mut self) {
+        self.view.push_system(&format!(
+            "Welcome · {} · /settings welcome dusk (pixel portrait) or /settings welcome classic (EVE logo)",
+            self.view.welcome.name()
+        ));
+    }
+
+    fn switch_welcome(&mut self, name: &str) {
+        let Some(art) = Welcome::parse(name) else {
+            self.view
+                .show_error("Choose /settings welcome classic or /settings welcome dusk");
+            return;
+        };
+        let Some(styles) = eve_cli::themes::styles_path() else {
+            self.view
+                .show_error("Cannot locate the Eve settings directory");
+            return;
+        };
+        if let Err(error) =
+            write_file_atomic(&styles.with_file_name("welcome"), art.name().as_bytes())
+        {
+            self.view
+                .show_error(&format!("Could not save welcome artwork: {error}"));
+            return;
+        }
+        self.view.welcome = art;
+        if !self.fullscreen {
+            self.welcome_summary();
+        }
+        self.view.stick_to_bottom();
+        self.view.set_hero(true);
+    }
+
     fn cmd_settings(&mut self, args: &[String]) {
+        if self.fullscreen {
+            let page = match args {
+                [] => Some(SettingsPage::Overview),
+                [name] => match name.as_str() {
+                    "welcome" => Some(SettingsPage::Welcome),
+                    "theme" => Some(SettingsPage::Theme),
+                    "policy" => Some(SettingsPage::Policy),
+                    "trust" => Some(SettingsPage::Trust),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(page) = page {
+                self.open_settings(page);
+                return;
+            }
+        }
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
         match words.as_slice() {
             [] => {
                 self.cmd_styles(None);
+                self.welcome_summary();
                 self.cmd_policy(None);
                 self.cmd_trust(None);
                 self.view.push_system(
-                    "/settings: `/settings theme <name>` switches the theme; policy and trust are read-only here (use /policy, /trust)",
+                    "/settings: choose theme or welcome artwork; policy and trust are read-only here (use /policy, /trust)",
                 );
             }
+            ["welcome"] => self.welcome_summary(),
+            ["welcome", name] => self.switch_welcome(name),
             ["theme"] => self.cmd_styles(None),
             ["theme", name] => self.cmd_styles(Some(name)),
             ["policy"] => self.cmd_policy(None),
@@ -10154,7 +11779,7 @@ impl ChatSession {
                 .push_system("/settings: trust is read-only here — use /trust always|never|forget"),
             _ => self
                 .view
-                .show_error("/settings takes theme [<name>], policy, or trust"),
+                .show_error("/settings takes theme, welcome, policy, or trust"),
         }
     }
 
@@ -10231,11 +11856,24 @@ impl ChatSession {
                     spec.trust.as_str(),
                     spec.destructive,
                 )
+                .with_aliases(spec.aliases)
             })
             .collect();
         let contrib = self.trusted_contrib_index();
         let contributed = contrib.palette_commands().len();
         rows.extend(contrib.palette_commands());
+        let frequent = if self.live.is_some() {
+            ["settings", "model", "resume", "new", "changes", "login"]
+        } else {
+            ["settings", "login", "model", "resume", "new", "changes"]
+        };
+        rows.sort_by_key(|row| {
+            let priority = frequent
+                .iter()
+                .position(|name| *name == row.name)
+                .unwrap_or(frequent.len());
+            (priority, row.category.clone())
+        });
         let total = rows.len();
         self.view.set_palette_commands(rows);
         Some(format!("commands: {total} ({contributed} contributed)"))
@@ -10307,6 +11945,30 @@ impl ChatSession {
             let keys = self
                 .keybindings
                 .keys_for(action)
+                .iter()
+                .map(|key| key.spell())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let keys = if keys.is_empty() {
+                "unbound".to_string()
+            } else {
+                keys
+            };
+            lines.push(format!(
+                "  {} — {} — {}",
+                action.name(),
+                keys,
+                action.describe()
+            ));
+        }
+        // The fullscreen surface's map, same shape: the resolved
+        // `tui.*` actions beside the line ones, so one listing
+        // answers both surfaces and a rebind shows where it lands.
+        lines.push("input (fullscreen surface):".to_string());
+        for action in crate::keybindings::TuiAction::ALL {
+            let keys = self
+                .keybindings
+                .keys_for_tui(action)
                 .iter()
                 .map(|key| key.spell())
                 .collect::<Vec<_>>()
@@ -10547,6 +12209,58 @@ fn newest_segment_write(root: &Path) -> Option<u64> {
     newest
 }
 
+fn resume_details(entry: &SavedSession, now: u64, replay_budget: &mut u64) -> String {
+    use eve_core::{journal::ReplayItem, segments};
+
+    let dir = entry.root.join("segments");
+    let mut phase = None;
+    let mut age = None;
+    if let Ok(shape) = segments::segment_set_shape(&dir) {
+        age = shape
+            .iter()
+            .filter_map(|segment| segment.modified)
+            .max()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|modified| now.saturating_sub(modified.as_millis() as u64) / 1000);
+        // Reading the picker should not require replaying arbitrarily large histories.
+        let bytes = shape
+            .iter()
+            .try_fold(0u64, |bytes, segment| bytes.checked_add(segment.bytes));
+        if let Some(bytes) = bytes.filter(|bytes| *bytes <= (256 * 1024).min(*replay_budget)) {
+            *replay_budget -= bytes;
+            let replay = segments::replay_session_dir(&dir, &entry.id, |item| {
+                if let ReplayItem::Record(record) = item {
+                    phase = SessionPhase::parse_payload(&record.event().payload).or(phase);
+                }
+                true
+            });
+            if replay.is_err() {
+                phase = None;
+            }
+        }
+    }
+    let mut details = crate::plain::printable(entry.name.as_deref().unwrap_or("(unnamed)"));
+    if let Some(phase) = phase {
+        let label = match phase {
+            SessionPhase::Running => "run open",
+            SessionPhase::WaitingForHuman => "awaiting input",
+            SessionPhase::Done => "run done",
+            SessionPhase::Failed => "run failed",
+        };
+        details.push_str(&format!(" · {label}"));
+    }
+    if let Some(age) = age {
+        let elapsed = match age {
+            0..60 => format!("{age}s"),
+            60..3600 => format!("{}m", age / 60),
+            3600..86400 => format!("{}h", age / 3600),
+            _ => format!("{}d", age / 86400),
+        };
+        details.push_str(&format!(" · {elapsed} ago"));
+    }
+    details
+}
+
 pub(crate) fn live_session_id(root: &Path) -> eve_core::SessionId {
     if let Some(id) = eve_core::segments::live_session_in_dir(&root.join("segments")) {
         return id;
@@ -10641,6 +12355,8 @@ impl ChatSession {
         let old_loop = std::mem::replace(&mut self.agent_loop, fresh_loop);
         drop(old_loop);
         self.root = plan.root.clone();
+        self.set_draft_image(None);
+        self.current_agent = None;
         self.goals = Some(fresh_goals);
         // A new session is a new identity: the display name stays
         // with the old root (its `session.cache` keeps it), and the
@@ -10653,6 +12369,7 @@ impl ChatSession {
         // namespace is per-session, and carrying it into a fresh
         // journal would make the first new call inherit a duplicate
         // id the new session never issued.
+        self.usage = SessionUsage::default();
         self.next_call = 1;
         self.model_call_ids.clear();
         self.model_call_ids_complete = true;
@@ -10666,18 +12383,9 @@ impl ChatSession {
         self.checkpoints.clear();
         self.view.clear_transcript();
         self.view.close_palette();
-        // The rule follows the operator, not the root: a fresh loop is
-        // built Allow, so without this a `/policy deny` session that then
-        // ran `/new` would report "tools denied" on the posture line while
-        // the new session actually allowed everything, and the trailing
-        // `persist_ui_state()` would write the old rule into the new root's
-        // `session.cache`. `switch_to_session`/`cmd_restore` both re-apply.
+        // Carry the current rule into /new, including a stricter policy.
         self.apply_policy_rule(self.policy_rule);
-        // Connected MCP servers follow the session object across
-        // `/new`; the offered schemas follow the live catalog.
-        self.tool_defs = provider_tools(self.agent_loop.catalog(), &|name: &str| {
-            self.agent_loop.approval_rule(name) == PolicyRule::Deny
-        });
+        self.persist_ui_state();
         self.view.push_system(&format!(
             "new session {session} in {root}; {previous} left on disk",
             session = plan.session,
@@ -11429,7 +13137,8 @@ impl ChatSession {
                 // prints rather than a percentage against nothing.
                 if let Some(window) = self.context_window.filter(|window| *window > 0) {
                     let used = ledger.context_used;
-                    let tenths = (used.saturating_mul(1000) + window / 2) / window;
+                    let tenths = eve_frontend::view::context_percent_tenths(used, window)
+                        .expect("context fill is formatted for a positive window");
                     self.view
                         .push_system(&format_context_fill(ledger.context_used, window));
                     if tenths > 900 {
@@ -12090,6 +13799,156 @@ impl ChatSession {
         self.view.show_error(USAGE);
     }
 
+    fn cmd_fanout_status(&mut self) {
+        use eve_fanout::{WorkerReview, WorkerState};
+
+        let workers = match crate::fanout::worker_rows(&self.root) {
+            Ok(workers) => workers,
+            Err(reason) => {
+                self.view.show_error(&format!("fan-out status: {reason}"));
+                return;
+            }
+        };
+        if workers.is_empty() {
+            self.view.push_system("fan-out: no recorded workers");
+            return;
+        }
+        let mut lines = Vec::new();
+        for worker in workers {
+            let detail = match worker.state {
+                WorkerState::Running => "",
+                WorkerState::Completed => &worker.summary,
+                WorkerState::Failed => &worker.reason,
+            };
+            let name = worker.child_session;
+            let state = worker.state.token();
+            lines.push(
+                format!("worker {name} — {state} {detail}")
+                    .trim_end()
+                    .to_string(),
+            );
+            let review = match worker.review {
+                None => continue,
+                Some(WorkerReview::Pending) => "pending settlement".to_string(),
+                Some(WorkerReview::Completed { approved, summary }) => {
+                    let verdict = if approved {
+                        "approved"
+                    } else {
+                        "changes requested"
+                    };
+                    format!("{verdict} — {summary}")
+                }
+                Some(WorkerReview::Failed { reason }) => format!("failed — {reason}"),
+            };
+            lines.push(format!("worker {name} review: {review}"));
+        }
+        self.view
+            .push_system(&crate::plain::printable(&lines.join("\n")));
+    }
+
+    fn cmd_fanout_review(
+        &mut self,
+        rest: &str,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) {
+        const USAGE: &str = "usage: /fanout review <worker> <criteria...>";
+        let Some((worker, criteria)) = rest.split_once(char::is_whitespace) else {
+            self.view.show_error(USAGE);
+            return;
+        };
+        let criteria = criteria.trim();
+        if criteria.is_empty() {
+            self.view.show_error(USAGE);
+            return;
+        }
+        if criteria.len() > eve_subagents::MAX_REVIEW_PROMPT_BYTES {
+            self.view
+                .show_error("fan-out review: criteria exceed the handoff prompt bound");
+            return;
+        }
+        let worker = match eve_core::SessionId::new(worker) {
+            Ok(worker) => worker,
+            Err(error) => {
+                self.view.show_error(&format!(
+                    "fan-out review: invalid worker identity ({error})"
+                ));
+                return;
+            }
+        };
+        self.poll_fanout();
+        if self.fanout_is_running() {
+            self.view
+                .show_error("fan-out review: wait for the active fan-out to settle");
+            return;
+        }
+        let (provider, via) = match self.resolve_turn_provider() {
+            Ok(pair) => pair,
+            Err(reason) => {
+                self.view.show_error(&format!("fan-out review: {reason}"));
+                return;
+            }
+        };
+
+        self.begin_turn();
+        self.publish_activity(
+            ActivityPhase::Streaming,
+            Some(format!("reviewing {worker}")),
+        );
+        draw(&self.view);
+        let mut progress = || {
+            Self::repaint_live(&mut self.view, &self.phase_started, draw);
+            Self::drain_turn_pump(
+                &self.turn_cancel,
+                &mut self.view,
+                &mut TurnState {
+                    pending: &mut self.pending_messages,
+                    steer: &mut self.steer,
+                    buffer: &mut self.turn_buffer,
+                },
+                pump,
+            );
+        };
+        let parent = self.agent_loop.session_id().clone();
+        let mut record_usage = |record: CallUsage| {
+            self.agent_loop.append_usage(&record).map_err(|error| {
+                eve_subagents::ChildError::new(format!(
+                    "provider usage could not be journaled ({error})"
+                ))
+            })?;
+            self.usage.add(&record);
+            Ok(())
+        };
+        let mut reviewer = crate::fanout::ModelReviewer {
+            provider,
+            via,
+            progress: &mut progress,
+            cancel: self.turn_cancel.as_ref(),
+            record_usage: &mut record_usage,
+        };
+        let result =
+            crate::fanout::review_worker(&self.root, &parent, &worker, criteria, &mut reviewer);
+        self.clear_activity();
+        match result {
+            Ok(decision) => {
+                let verdict = if decision.approved {
+                    "approved"
+                } else {
+                    "changes requested"
+                };
+                let summary = crate::plain::printable(&String::from_utf8_lossy(&decision.summary));
+                self.view
+                    .push_system(&format!("worker {worker} review: {verdict} — {summary}"));
+                self.update_status("review", "done");
+            }
+            Err(reason) => {
+                self.view
+                    .show_error(&format!("fan-out review for {worker}: {reason}"));
+                self.update_status("review", "failed");
+            }
+        }
+    }
+
     fn cmd_fanout(&mut self, rest: &str) {
         const USAGE: &str = "usage: /fanout <workers> <task words...>";
         let (count, task) = match rest.find(char::is_whitespace) {
@@ -12311,7 +14170,7 @@ impl ChatSession {
         // told the operator to redo a whole device flow for something one
         // refresh request renews. The refreshed grant is written back, so
         // the live provider's own turns pick it up as well.
-        let resolved = match eve_config::credentials::resolve(&entries, provider) {
+        let resolved = match crate::external_auth::resolve(&entries, provider) {
             Err(eve_config::credentials::CredentialsError::TokenExpired { .. }) => {
                 Self::refreshable_credentials(&path, provider)?
             }
@@ -12319,7 +14178,10 @@ impl ChatSession {
         };
         let (api_key, base_url) = match &resolved {
             Ok(creds) => (creds.api_key.clone(), creds.base_url.clone()),
-            Err(_) if eve_provider::key_optional(provider) => (String::new(), String::new()),
+            Err(_) if eve_provider::key_optional(provider) => (
+                String::new(),
+                eve_config::credentials::keyless_base_url(&entries, provider).unwrap_or_default(),
+            ),
             Err(error) => {
                 return Err(format!(
                     "{provider}: {error} — run `eve login {provider}` first"
@@ -12420,8 +14282,19 @@ impl ChatSession {
             .live
             .as_ref()
             .ok_or_else(|| "no live provider".to_string())?;
+        if self
+            .live_failure
+            .as_ref()
+            .is_some_and(|failure| failure.class == MODEL_UNAVAILABLE)
+        {
+            return Err(format!(
+                "{}/{} is absent from the refreshed catalog. Choose a model with /model.",
+                live.name, live.model
+            ));
+        }
         if live.name != "virtual" {
             self.routed = None;
+            self.exec_provider = Some((live.name.clone(), live.model.clone()));
             return Ok((live.clone(), None));
         }
         let selection = live.model.clone();
@@ -12461,6 +14334,7 @@ impl ChatSession {
                     };
                     self.context_window = model_context_window(&physical.name, &physical.model);
                     self.routed = Some((physical.name.clone(), physical.model.clone()));
+                    self.exec_provider = self.routed.clone();
                     return Ok((physical, Some(selection)));
                 }
                 Err(error) => failures.push(format!("{}/{}: {error}", route.provider, route.model)),
@@ -12494,19 +14368,24 @@ impl ChatSession {
     pub(crate) fn attach_provider(&mut self, provider: &str) -> Result<String, String> {
         let source = Self::source_for(&self.providers, provider)?;
         let model = match &source {
-            LiveSource::Http(_) => read_catalog(provider)
-                .into_iter()
-                .next()
-                .or_else(|| {
-                    recall_model(&self.root)
-                        .filter(|(name, _)| name == provider)
-                        .map(|(_, model)| model)
-                })
-                .ok_or_else(|| {
-                    format!(
-                        "{provider}: logged in, but no cached model — run `eve models {provider}` then `/model <id>`"
-                    )
-                })?,
+            LiveSource::Http(_) => {
+                let ids = read_catalog(provider);
+                self.live
+                    .as_ref()
+                    .filter(|live| live.name == provider && ids.contains(&live.model))
+                    .map(|live| live.model.clone())
+                    .or_else(|| ids.into_iter().next())
+                    .or_else(|| {
+                        recall_model(&self.root)
+                            .filter(|(name, _)| name == provider)
+                            .map(|(_, model)| model)
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "{provider}: logged in, but no cached model — run `eve models {provider}` then `/model <id>`"
+                        )
+                    })?
+            }
             // A contributed provider has no catalog of its own: the
             // model id is the plugin's business. The provider's name
             // is the one id it is certain to understand, and
@@ -12547,7 +14426,8 @@ impl ChatSession {
     /// env), in provider-sorted order, skipping providers with no
     /// cached ids.
     ///
-    /// "Resolves" is [`credentials::resolve`], not `list_providers`:
+    /// "Resolves" is [`crate::external_auth::resolve`], not
+    /// `list_providers`:
     /// a stored key line with an empty value lists a provider no
     /// switch can use, and offering its cached rows walks the operator
     /// into a failed `/model` after they have already chosen. The
@@ -12569,6 +14449,12 @@ impl ChatSession {
             .unwrap_or_default();
         let mut names = eve_config::credentials::list_providers(&entries);
         names.extend(eve_config::credentials::env_providers());
+        names.extend(crate::external_auth::providers());
+        names.extend(
+            eve_config::credentials::keyless_providers(&entries)
+                .into_iter()
+                .filter(|name| eve_provider::key_optional(name)),
+        );
         let live_name = self.live.as_ref().map(|live| live.name.clone());
         if let Some(live) = live_name.as_ref() {
             names.push(live.clone());
@@ -12579,7 +14465,9 @@ impl ChatSession {
             .into_iter()
             .filter(|name| {
                 Some(name.as_str()) == live_name.as_deref()
-                    || eve_config::credentials::resolve(&entries, name).is_ok()
+                    || crate::external_auth::resolve(&entries, name).is_ok()
+                    || (eve_provider::key_optional(name)
+                        && eve_config::credentials::keyless_base_url(&entries, name).is_some())
             })
             .filter_map(|name| {
                 let mut ids = read_catalog(&name);
@@ -12768,6 +14656,7 @@ impl ChatSession {
             return;
         }
         let from = std::mem::replace(&mut live.model, id.to_string());
+        self.live_failure = None;
         // Session-only by contract (T09): the project default moves
         // on `/model save` alone, so a mid-session experiment never
         // rewrites what a new session offers first.
@@ -13105,23 +14994,23 @@ impl ChatSession {
     /// closes here: fetch straight into the model picker instead of
     /// showing the list again.
     fn open_provider_picker(&mut self) -> KeyResult {
-        if let Some(pending) = self.pending_provider.take() {
-            if self.provider_logged_in(&pending) {
-                return self.select_provider(&pending);
-            }
-            self.pending_provider = Some(pending);
-        }
         let mut entries = Vec::new();
         for (name, endpoint) in eve_provider::known_providers() {
-            let logged_in = self.provider_logged_in(name);
+            let access = if eve_provider::key_optional(name) {
+                if self.provider_endpoint_known(name) {
+                    "keyless"
+                } else {
+                    "needs endpoint"
+                }
+            } else if self.provider_logged_in(name) {
+                "logged in"
+            } else {
+                "needs login"
+            };
             entries.push(PaletteCommand::new(
                 name,
-                if logged_in {
-                    "logged in"
-                } else {
-                    "needs login"
-                },
-                endpoint.unwrap_or("custom endpoint — supplied at login"),
+                access,
+                endpoint.unwrap_or("custom server URL"),
                 name,
                 "provider",
                 "known",
@@ -13146,90 +15035,257 @@ impl ChatSession {
             .ok()
             .and_then(|path| eve_config::credentials::load_file(&path).ok())
             .unwrap_or_default();
-        eve_config::credentials::resolve(&entries, name).is_ok()
+        crate::external_auth::resolve(&entries, name).is_ok()
     }
 
-    /// A provider-picker row was chosen. Logged in: fetch its models
-    /// into the cache and land in the model picker (the "fetch then
-    /// One fresh `GET /models` for a provider, returning the
-    /// cached-free ids. `None` when there is no HTTP adapter
-    /// (local/contributed) or the fetch failed: the caller then
-    /// falls back to the cached-catalog refusal without changing
-    /// what it says.
+    /// Fetches a catalog for an already configured HTTP provider.
     fn refetch_catalog(provider: &str) -> Option<Vec<String>> {
-        let adapter = Self::adapter_for(provider).ok()?;
-        let models = adapter.list_models().ok()?;
-        Some(
-            models
-                .into_iter()
-                .map(|model| model.id)
-                .collect::<Vec<String>>(),
-        )
+        Self::fetch_catalog_ids(provider).ok()
     }
 
-    /// pick" half). Not logged in: print the exact login command and
-    /// remember the choice, so the next picker open closes the loop.
-    /// The key itself is never asked for here — stdin secret entry
-    /// belongs to `eve login`, not to a composer that journals and
-    /// recalls everything typed into it.
+    fn fetch_catalog_ids(provider: &str) -> Result<Vec<String>, String> {
+        let adapter = Self::adapter_for(provider).map_err(|_| "connection setup failed")?;
+        let models = adapter
+            .list_models()
+            .map_err(|error| provider_failure_detail(&error))?;
+        if models.is_empty() {
+            return Err("provider returned no models".into());
+        }
+        Ok(models.into_iter().map(|model| model.id).collect())
+    }
+
+    fn refresh_provider_catalog(&mut self, name: &str) -> Result<usize, String> {
+        let ids = Self::fetch_catalog_ids(name)?;
+        write_model_cache(name, &ids).map_err(|_| "could not save the catalog")?;
+        write_catalog_meta(name, now_unix(), "vendor");
+        if let Some(live) = self.live.as_ref().filter(|live| live.name == name) {
+            if !ids.contains(&live.model) {
+                self.view.show_error(&format!(
+                    "{name}/{} is absent from the refreshed catalog. Choose a model.",
+                    live.model
+                ));
+                self.live_failure = Some(ProviderLiveness {
+                    class: MODEL_UNAVAILABLE,
+                    detail: "absent from refreshed catalog".into(),
+                });
+                self.update_status("provider", MODEL_UNAVAILABLE);
+            } else if self
+                .live_failure
+                .as_ref()
+                .is_some_and(|failure| failure.class == MODEL_UNAVAILABLE)
+            {
+                self.live_failure = None;
+                self.update_status("provider", "ready");
+            }
+        }
+        Ok(ids.len())
+    }
+
+    fn show_catalog_refresh_failure(&mut self, name: &str, reason: &str) {
+        let cached = std::fs::metadata(catalog_path(name))
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok());
+        let message = match cached {
+            Some(age) => format!(
+                "{name}: cached models ({}m old). Refresh failed: {reason}",
+                age.as_secs() / 60
+            ),
+            None => format!("{name}: model refresh failed: {reason}"),
+        };
+        self.view.show_error(&message);
+    }
+
+    /// A built-in or configured API base URL allows immediate setup.
+    fn provider_endpoint_known(&self, name: &str) -> bool {
+        if eve_provider::default_base_url(name).is_some() {
+            return true;
+        }
+        eve_config::credentials::default_path()
+            .ok()
+            .and_then(|path| eve_config::credentials::load_file(&path).ok())
+            .is_some_and(|entries| {
+                eve_config::credentials::keyless_base_url(&entries, name).is_some()
+                    || crate::external_auth::resolve(&entries, name)
+                        .is_ok_and(|credentials| !credentials.base_url.trim().is_empty())
+            })
+    }
+
     fn select_provider(&mut self, name: &str) -> KeyResult {
-        if !self.provider_logged_in(name) {
-            self.pending_provider = Some(name.to_string());
-            let endpoint = eve_provider::default_base_url(name)
-                .map(|url| format!(" (default endpoint {url})"))
-                .unwrap_or_else(|| ", then its base URL".to_string());
+        let logged_in = self.provider_logged_in(name);
+        let reauthenticate = self.live.as_ref().is_some_and(|live| live.name == name)
+            && self
+                .live_failure
+                .as_ref()
+                .is_some_and(|failure| failure.class == CREDENTIALS_REJECTED);
+        if eve_provider::key_optional(name) && !self.provider_endpoint_known(name) {
+            self.view.open_endpoint(name);
+            self.view.clear_completion();
+            return KeyResult::redraw();
+        }
+        if !logged_in && !self.provider_endpoint_known(name) {
             self.view.push_system(&format!(
-                "run `eve login {name}` in your shell to connect{endpoint} — then Ctrl+L again and pick its models",
+                "no endpoint known for `{name}` — run `eve login {name} <base-url>` in your shell to connect with a custom URL",
             ));
             return KeyResult::redraw();
         }
-        self.pending_provider = None;
+        if !logged_in || (reauthenticate && !eve_provider::key_optional(name)) {
+            // The key is read here, masked, into a secret buffer —
+            // never the composer. Palette state is left alone: a
+            // pick's Enter closed it first, and a supervisor
+            // dispatch with one open keeps it. The shell command
+            // still works for operators who prefer it.
+            self.view.open_masked(name);
+            self.view.clear_completion();
+            return KeyResult::redraw();
+        }
+        self.fetch_provider_models(name)
+    }
+
+    fn fetch_provider_models(&mut self, name: &str) -> KeyResult {
         self.view
             .push_system(&format!("fetching models for {name}…"));
-        let adapter = match Self::adapter_for(name) {
-            Ok(adapter) => adapter,
-            Err(error) => {
-                self.view.push_system(&format!(
-                    "cannot reach {name}: {error} — check the key with `eve auth check {name}`",
-                ));
-                return KeyResult::redraw();
+        match self.refresh_provider_catalog(name) {
+            Ok(count) => {
+                if let Err(error) = Self::remember_default_keyless_endpoint(name) {
+                    self.view.show_error(&error);
+                    return KeyResult::redraw();
+                }
+                self.view
+                    .push_system(&format!("{count} model(s) cached for {name} — pick one"));
+                self.open_model_picker()
             }
-        };
-        match adapter.list_models() {
-            Ok(models) => {
-                let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
-                match write_model_cache(name, &ids) {
-                    Ok(()) => {
-                        self.view.push_system(&format!(
-                            "{} model(s) cached for {name} — pick one",
-                            ids.len()
-                        ));
-                        self.open_model_picker()
-                    }
-                    Err(error) => {
-                        // The cache write failed (read-only `~/.config/eve`,
-                        // full disk, immutable bit) after the model fetch
-                        // itself succeeded. The neighbouring fetch-failure
-                        // arm degrades to a view line; the cache write must
-                        // do the same — killing the process would abandon
-                        // the session's journal and `ui-state`. The fetched
-                        // ids are still in memory; the operator can pick
-                        // one and the live pair will list it on the next
-                        // round, and `/model` will retry the cache write.
-                        self.view.push_system(&format!(
-                            "models fetch succeeded for {name} but cache write failed: {error} — \
-                             check the key with `eve auth check {name}` and disk space in `~/.config/eve`"
-                        ));
-                        KeyResult::redraw()
-                    }
+            Err(error) => {
+                self.show_catalog_refresh_failure(name, &error);
+                if read_catalog(name).is_empty() {
+                    KeyResult::redraw()
+                } else {
+                    self.open_model_picker()
                 }
             }
-            Err(error) => {
-                self.view.push_system(&format!(
-                    "models fetch failed for {name}: {error} — check the key with `eve auth check {name}`",
-                ));
-                KeyResult::redraw()
+        }
+    }
+
+    fn remember_default_keyless_endpoint(provider: &str) -> Result<(), String> {
+        let Some(endpoint) = eve_provider::default_base_url(provider)
+            .filter(|_| eve_provider::key_optional(provider))
+        else {
+            return Ok(());
+        };
+        let path = eve_config::credentials::default_path().map_err(|error| error.to_string())?;
+        let entries =
+            eve_config::credentials::load_file(&path).map_err(|error| error.to_string())?;
+        if eve_config::credentials::keyless_base_url(&entries, provider).is_none()
+            && crate::external_auth::resolve(&entries, provider).is_err()
+        {
+            eve_config::credentials::store_keyless(&path, provider, endpoint)
+                .map_err(|error| format!("Could not save the server URL: {error}"))?;
+        }
+        Ok(())
+    }
+
+    fn submit_keyless_endpoint(&mut self, provider: &str, endpoint: &str) -> Result<(), String> {
+        if endpoint.contains(['@', '?', '#']) || endpoint.chars().any(char::is_whitespace) {
+            return Err(
+                "Enter a server URL without credentials, query parameters or a fragment".into(),
+            );
+        }
+        let adapter = eve_provider::OpenAiAdapter::with_shape(
+            &eve_provider::ProviderConfig::new(endpoint, "", eve_provider::UNSET_MODEL),
+            eve_provider::shape_for_provider(provider),
+        )
+        .map_err(|_| "Enter a valid HTTP or HTTPS server URL".to_string())?;
+        let models = adapter
+            .list_models()
+            .map_err(|error| format!("Could not load models from {provider}: {error}"))?;
+        if models.is_empty() {
+            return Err(format!("{provider} returned no models"));
+        }
+        let path = eve_config::credentials::default_path().map_err(|error| error.to_string())?;
+        let ids: Vec<String> = models.into_iter().map(|model| model.id).collect();
+        write_model_cache(provider, &ids)
+            .map_err(|error| format!("Could not save the model catalog: {error}"))?;
+        eve_config::credentials::store_keyless(&path, provider, endpoint)
+            .map_err(|error| error.to_string())?;
+        write_catalog_meta(provider, now_unix(), "endpoint");
+        self.view.close_palette();
+        self.open_model_picker();
+        Ok(())
+    }
+
+    /// Completes the connection prompt and retains input on errors that
+    /// can be corrected in the field.
+    fn submit_masked_login(&mut self) {
+        let Some(masked) = self.view.take_masked() else {
+            return;
+        };
+        self.view.clear_banner();
+        if masked.endpoint {
+            if let Err(error) = self.submit_keyless_endpoint(&masked.provider, masked.buffer.trim())
+            {
+                self.view.show_error(&error);
+                self.view.restore_connection_input(masked);
             }
+            return;
+        }
+        let key = masked.buffer.trim().to_string();
+        if key.is_empty() {
+            self.view
+                .show_error("empty key: paste the key, or Esc to cancel");
+            self.view.open_masked(&masked.provider);
+            return;
+        }
+        let path = match eve_config::credentials::default_path() {
+            Ok(path) => path,
+            Err(error) => {
+                self.view
+                    .show_error(&format!("cannot store the key: {error}"));
+                self.reopen_masked_with(&masked.provider, &key);
+                return;
+            }
+        };
+        let endpoint = eve_config::credentials::load_file(&path)
+            .ok()
+            .and_then(|entries| {
+                eve_config::credentials::keyless_base_url(&entries, &masked.provider)
+            })
+            .unwrap_or_default();
+        if let Err(error) = eve_config::credentials::store(&path, &masked.provider, &key, &endpoint)
+        {
+            self.view.show_error(&format!("login failed: {error}"));
+            self.reopen_masked_with(&masked.provider, &key);
+            return;
+        }
+        self.view.close_palette();
+        if self.offline_mode == OfflineMode::RequireProvider
+            && read_catalog(&masked.provider).is_empty()
+        {
+            self.fetch_provider_models(&masked.provider);
+        } else {
+            match self.attach_provider(&masked.provider) {
+                Ok(line) => self.view.push_system(&line),
+                Err(error) => self.view.push_system(&error),
+            }
+        }
+    }
+
+    /// Reopens the masked prompt with a key already in it: a store
+    /// failure keeps what was typed, so the operator retries Enter
+    /// instead of retyping. Same provider, same session, nothing
+    /// journaled in between.
+    fn reopen_masked_with(&mut self, provider: &str, key: &str) {
+        self.view.open_masked(provider);
+        for character in key.chars() {
+            self.view.masked_push(character);
+        }
+    }
+
+    /// Cancels the masked prompt: the buffer is wiped, nothing is
+    /// stored, and the picker underneath — if one was open — is
+    /// exactly as it was, because the prompt never closed it.
+    fn cancel_masked_login(&mut self) {
+        if self.view.take_masked().is_some() {
+            self.view.show_cancelled("login: cancelled");
         }
     }
 
@@ -13261,7 +15317,7 @@ impl ChatSession {
     /// cannot be reached keeps its stale list, and each
     /// provider is attempted at most once per session, so the
     /// picker never pays the same dead fetch twice.
-    fn refresh_stale_catalogs(&mut self) {
+    fn refresh_stale_catalogs(&mut self) -> bool {
         let ttl = catalog_ttl_secs();
         let names: Vec<String> = self
             .authed_catalogs()
@@ -13271,44 +15327,36 @@ impl ChatSession {
                 !self.catalog_refreshed.contains(name) && provider_catalog_is_stale(name, ttl)
             })
             .collect();
+        let mut fallback = false;
         for name in names {
             self.catalog_refreshed.insert(name.clone());
-            if let Some(ids) = Self::refetch_catalog(&name) {
-                if !ids.is_empty() {
-                    // A failed cache write is not worth a view
-                    // line: the picker reads what is on disk, and
-                    // the next open tries again next session.
-                    let _ = write_model_cache(&name, &ids);
-                    write_catalog_meta(&name, now_unix(), "vendor");
-                    self.view.push_system(&format!(
-                        "refreshed model catalog for {name} ({} model(s))",
-                        ids.len()
-                    ));
+            match self.refresh_provider_catalog(&name) {
+                Ok(count) => self.view.push_system(&format!(
+                    "refreshed model catalog for {name} ({count} model(s))"
+                )),
+                Err(error) => {
+                    self.show_catalog_refresh_failure(&name, &error);
+                    fallback = true;
                 }
             }
         }
+        fallback
     }
 
     fn open_model_or_providers(&mut self) -> KeyResult {
-        self.refresh_stale_catalogs();
+        if self.live.is_none() || self.refresh_stale_catalogs() {
+            return self.open_model_picker();
+        }
         let mut catalogs = self.authed_catalogs();
         catalogs.extend(self.contributed_catalogs());
-        let live = match self.live.as_ref() {
-            Some(live) => live,
-            // No live provider: the model picker has nothing to mark
-            // current, so it would open on a dead end ("needs a live
-            // provider") for the one thing the operator came for.
-            // The provider picker is the way out — every row is a
-            // provider they can log into — so that is what opens.
-            None => return self.open_provider_picker(),
-        };
         if catalogs.is_empty() {
             return self.open_provider_picker();
         }
-        // The live pair just proved itself dead: offering a model
-        // list headed by a refused transport is the lie the picker
-        // must not tell. Providers and login live one picker away.
-        if self.live_failure.is_some() {
+        if self
+            .live_failure
+            .as_ref()
+            .is_some_and(|failure| failure.class != MODEL_UNAVAILABLE)
+        {
             return self.open_provider_picker();
         }
         // A single row that *is* the live pair offers no choice —
@@ -13318,7 +15366,11 @@ impl ChatSession {
             .iter()
             .flat_map(|(provider, ids)| ids.iter().map(move |id| (provider.as_str(), id.as_str())));
         if let (Some((provider, id)), None) = (rows.next(), rows.next()) {
-            if provider == live.name && id == live.model {
+            if self
+                .live
+                .as_ref()
+                .is_some_and(|live| provider == live.name && id == live.model)
+            {
                 return self.open_provider_picker();
             }
         }
@@ -13328,11 +15380,6 @@ impl ChatSession {
     fn open_model_picker(&mut self) -> KeyResult {
         let catalogs = self.authed_catalogs();
         let contributed = self.contributed_catalogs();
-        let Some(live) = self.live.as_ref() else {
-            self.view
-                .push_system("/model needs a live provider (`eve login` first)");
-            return KeyResult::redraw();
-        };
         if catalogs.is_empty() && contributed.is_empty() {
             // Nothing cached or declared to pick from: browse
             // providers first, pi-like. The provider picker fetches
@@ -13362,7 +15409,10 @@ impl ChatSession {
             // file is per-provider.
             let destructive_ids = read_catalog_destructive(provider);
             for id in ids {
-                let current = *provider == live.name && *id == live.model;
+                let current = self
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| *provider == live.name && *id == live.model);
                 let is_destructive = destructive_ids.contains(id);
                 if current {
                     entries.insert(
@@ -13395,7 +15445,10 @@ impl ChatSession {
         // the source reads beside the endpoint rows' cached.
         for (provider, ids) in &contributed {
             for id in ids {
-                let current = *provider == live.name && *id == live.model;
+                let current = self
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| *provider == live.name && *id == live.model);
                 if current {
                     entries.insert(
                         0,
@@ -13459,9 +15512,8 @@ impl ChatSession {
     /// pass only summarizes history that fell out of the context
     /// window.
     /// Shows or switches the mutable approval default: bare `/policy`
-    /// reports the default, `/policy ask` asks before each tool until
-    /// one `y` grants that tool for the session, and `/policy allow` or
-    /// `/policy deny` applies to tools the operator has not denied.
+    /// reports the default, `/policy ask` requires approval per call,
+    /// and `/policy allow` or `/policy deny` sets the session default.
     fn cmd_policy(&mut self, arg: Option<&str>) {
         match arg {
             None => {
@@ -13480,12 +15532,39 @@ impl ChatSession {
                     Some("deny") => PolicyRule::Deny,
                     _ => PolicyRule::Allow,
                 };
+                let mut state = self.ui_state();
+                state.approval_default = Self::policy_state_word(rule).to_string();
+                if rule != PolicyRule::Allow {
+                    state.session_grants.clear();
+                }
+                let saved = eve_core::session_state::save(&self.root, &state);
+                if let Err(error) = &saved {
+                    if !error.state_is_live() && rule == PolicyRule::Allow {
+                        self.view.show_error(&format!(
+                            "tool policy unchanged: {}",
+                            Self::state_save_notice(error)
+                        ));
+                        return;
+                    }
+                }
+                if rule != PolicyRule::Allow {
+                    self.agent_loop.clear_session_approvals();
+                }
                 self.apply_policy_rule(rule);
                 self.view.push_system(&format!(
                     "tool approval default: {rule:?} (denied tools remain unavailable)"
                 ));
                 self.update_status("session", "ready");
-                self.persist_ui_state();
+                if let Err(error) = saved {
+                    let notice = Self::state_save_notice(&error);
+                    if error.state_is_live() {
+                        self.view.push_system(&notice);
+                    } else {
+                        self.view.show_error(&format!(
+                            "tool policy changed for this process only: {notice}"
+                        ));
+                    }
+                }
             }
             Some(other) => self
                 .view
@@ -13561,6 +15640,16 @@ impl ChatSession {
                 }
                 self.trust = decision;
                 self.refresh_project_docs();
+                self.refresh_project_resources();
+                if decision == Some(eve_config::trust::Trust::Never) {
+                    self.view.push_system(
+                        "project untrusted: memory unloaded, agents disabled (/trust always to load them)",
+                    );
+                } else if let Err(error) = &self.memory {
+                    self.view.push_system(error);
+                } else {
+                    self.offer_memory();
+                }
                 // EVE-83: a trust transition re-gates contributed
                 // commands alongside the docs (a model picker holds
                 // borrowed palette rows, so refresh waits for it like
@@ -13957,7 +16046,7 @@ impl ChatSession {
                         self.checkpoints
                             .insert(name.to_string(), Checkpoint { files });
                         self.view.push_system(&format!(
-                            "checkpoint {name:?} ({bytes} byte(s) of journal)"
+                            "checkpoint {name:?} ({bytes} byte(s) of journal). File and shell changes are outside this checkpoint."
                         ));
                     }
                     Err(reason) => self.view.show_error(&reason),
@@ -14007,7 +16096,7 @@ impl ChatSession {
                 return;
             }
         };
-        let rule = self.agent_loop.approval_rule(SHELL_TOOL);
+        let rule = self.policy_rule;
 
         // The session lock refuses same-process double-opens by
         // design, so the old loop must drop before the replacement
@@ -14074,9 +16163,6 @@ impl ChatSession {
                 // Re-apply the restored mutable default to the new loop;
                 // the immutable hard-deny names are installed on open.
                 self.apply_policy_rule(rule);
-                self.tool_defs = provider_tools(self.agent_loop.catalog(), &|name: &str| {
-                    self.agent_loop.approval_rule(name) == PolicyRule::Deny
-                });
             }
             Err(reason) => {
                 // The replacement may have failed after partially
@@ -14136,6 +16222,7 @@ impl ChatSession {
                                 // recovery into writes to a missing path. The
                                 // configured root must follow the loop so a
                                 // later restart targets the same journal.
+                                self.apply_policy_rule(rule);
                                 self.move_root(park.clone());
                                 let recorded = format!(
                                     "restore failed ({reason}); rollback reopen failed ({rollback_reason}); recovery fallback failed ({fallback_reason}); live session kept at {}",
@@ -14181,7 +16268,7 @@ impl ChatSession {
             ", goal journal not in this snapshot"
         };
         self.view.push_system(&format!(
-            "restored checkpoint {name:?} ({bytes} byte(s); approvals reset, files untouched{rewound})"
+            "restored checkpoint {name:?} ({bytes} byte(s); approvals reset, files untouched{rewound}). Shell changes remain."
         ));
         // The reopened loop holds no grants by construction; make
         // that reset durable, or the next open would resurrect the
@@ -14276,13 +16363,15 @@ impl ChatSession {
     fn open_resume_picker(&mut self) -> KeyResult {
         let saved = list_saved_sessions(&self.root);
         let here = absolutize(&self.root);
+        let now = now_ms();
+        let mut replay_budget = 1024 * 1024;
         let mut entries = Vec::with_capacity(saved.len());
         for entry in &saved {
             let current = entry.root == here;
             let row = PaletteCommand::new(
                 entry.id.as_str(),
                 if current { "current" } else { "" },
-                entry.name.as_deref().unwrap_or("(unnamed)"),
+                resume_details(entry, now, &mut replay_budget),
                 "session",
                 // `resume`, not `session`: the command palette's own rows
                 // carry the command's *entry* surface in this field, and a
@@ -14361,11 +16450,9 @@ impl ChatSession {
         let old_loop = std::mem::replace(&mut self.agent_loop, fresh_loop);
         drop(old_loop);
         self.root = entry.root.clone();
-        // Connected MCP servers follow the switch; the offered
-        // schemas follow the live catalog.
-        self.tool_defs = provider_tools(self.agent_loop.catalog(), &|name: &str| {
-            self.agent_loop.approval_rule(name) == PolicyRule::Deny
-        });
+        self.set_draft_image(None);
+        self.select_agent(None);
+        self.apply_policy_rule(DEFAULT_TOOL_POLICY);
         self.goals = Some(fresh_goals);
         self.checkpoints = fresh_checkpoints;
         // Per-session accumulators reset onto the new journal, as
@@ -14397,10 +16484,10 @@ impl ChatSession {
             Ok(None) => Vec::new(),
             Ok(Some(state)) => self.apply_ui_state(state),
             Err(error) => {
-                self.view.push_system(&format!(
-                    "session state unreadable ({error}); using defaults (journal intact)"
-                ));
-                Vec::new()
+                self.apply_policy_rule(PolicyRule::Ask);
+                vec![format!(
+                    "session state unreadable ({error}); tools ask first (journal intact)"
+                )]
             }
         };
         self.replay_current_journal();
@@ -14435,9 +16522,11 @@ impl ChatSession {
         let loop_id = self.agent_loop.session_id().clone();
         match rebuild_view_from_journal(&mut self.view, &root, &loop_id) {
             Ok(stats) => {
+                self.view.keep_replayed_tool_failures();
                 self.next_call = self.next_call.max(stats.max_call_seq.saturating_add(1));
                 self.model_call_ids = stats.call_ids;
                 self.model_call_ids_complete = !stats.incomplete;
+                self.usage = stats.usage;
                 self.view.push_system(&format!(
                     "resumed {} user line(s), {} assistant turn(s), {} summar(ies), {} tool call(s) settled, {} never settled from journal",
                     stats.users,
@@ -14516,6 +16605,7 @@ impl ChatSession {
     /// asked for a diff of their edits should not be answered with a
     /// report about the session's internals.
     fn cmd_show_diff(&mut self) {
+        self.view.close_diff();
         if self.view.diff().is_empty() {
             self.view
                 .show_error("no edits in this session yet; `/diff` shows what they changed");
@@ -14606,7 +16696,100 @@ impl ChatSession {
     /// reprints the caret, or the usage when no search ran. No
     /// match reports cleanly and clears the state; nothing about
     /// a search journals.
-    fn cmd_find(&mut self, tail: Option<&str>) {
+    /// `/recall <question>`: ask the whole journal, in one request.
+    ///
+    /// The shell form (`eve recall`) reads a finished journal off disk;
+    /// this is the same plan, measured from *this* session's root and
+    /// sent through the provider the session is already on — so the
+    /// model that answers is the operator's current model (on Savant,
+    /// one giant request).
+    ///
+    /// The transcript is measured before anything is sent and the
+    /// answer is refused when it does not fit: the refusal is the
+    /// contract, here as at the shell, because a silent trim would
+    /// answer with the same confidence having read less.
+    ///
+    /// Nothing is journaled: a recall reads the record, it does not
+    /// become part of it. The last line names what was sent, so the
+    /// question can be asked again.
+    fn cmd_recall(
+        &mut self,
+        tail: Option<&str>,
+        draw: &mut dyn FnMut(&ChatView),
+        _pump: &mut dyn TurnPump,
+    ) {
+        let question = tail.unwrap_or("").trim();
+        if question.is_empty() {
+            self.view.push_system(
+                "recall: /recall <question> — ask the whole journal in one request; \
+                 the answer cites the sequence numbers /find prints",
+            );
+            return;
+        }
+        let plan =
+            match crate::recall::plan(&self.root, question, crate::recall::RECALL_BUDGET_BYTES) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    self.view.show_error(&format!("recall: {error}"));
+                    return;
+                }
+            };
+        let Some(mut provider) = self.live.clone() else {
+            self.view
+                .show_error("recall: this session has no model to ask — choose one first");
+            return;
+        };
+        self.view.push_system(&format!(
+            "recall · {} frame(s) · {} KB · one request to {}/{}",
+            plan.frames.len(),
+            plan.transcript_bytes / 1024,
+            provider.name,
+            provider.model
+        ));
+        let request = crate::recall::request(&plan, &provider.model);
+        let cancel = eve_provider::CancelFlag::new();
+        let mut answer = String::new();
+        let mut failure = None;
+        let result = crate::turn::TurnSource::stream(
+            &mut provider.source,
+            &request,
+            &cancel,
+            &mut |event: eve_provider::ProviderEvent| match event {
+                eve_provider::ProviderEvent::Chunk(eve_provider::Chunk::Text(fragment)) => {
+                    answer.push_str(&fragment)
+                }
+                // The provider is thinking; the clock is the session's
+                // own liveness, so repaint rather than look dead.
+                eve_provider::ProviderEvent::Heartbeat => draw(&self.view),
+                _ => {}
+            },
+        );
+        if let Err(error) = result {
+            failure = Some(error.to_string());
+        }
+        if let Some(error) = failure {
+            self.view
+                .show_error(&format!("recall: the request failed: {error}"));
+            return;
+        }
+        let answer = answer.trim();
+        if answer.is_empty() {
+            self.view.show_error(
+                "recall: the model answered nothing; nothing was summarised in its place",
+            );
+            return;
+        }
+        self.view.push_system(answer);
+        self.view
+            .push_system(&plan.receipt(&provider.name, &provider.model));
+    }
+
+    fn cmd_find(
+        &mut self,
+        tail: Option<&str>,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) {
         let tail = tail.unwrap_or("").trim();
         let words: Vec<&str> = tail.split_whitespace().collect();
         if words == ["--next"] {
@@ -14625,6 +16808,42 @@ impl ChatSession {
                     "find: /find <phrase> [--regex] — search the journal transcript; \
                      /find --next | --prev steps through the hits",
                 );
+            }
+            return;
+        }
+        if words.first() == Some(&"--files") {
+            let query = tail["--files".len()..].trim_start();
+            self.begin_turn();
+            self.publish_activity(
+                ActivityPhase::Running,
+                Some("searching project files".into()),
+            );
+            draw(&self.view);
+            let result = {
+                let mut state = TurnState {
+                    pending: &mut self.pending_messages,
+                    steer: &mut self.steer,
+                    buffer: &mut self.turn_buffer,
+                };
+                let mut stop = Self::live_call_hook(
+                    &mut self.view,
+                    &self.phase_started,
+                    &self.turn_cancel,
+                    &mut state,
+                    draw,
+                    pump,
+                );
+                crate::repo::search_text(&self.project_dir, query, 64 << 10, &mut stop)
+            };
+            self.clear_activity();
+            match result {
+                Ok(report) => self
+                    .view
+                    .push_system(&format!("repository search:\n{report}")),
+                Err(error) if error == crate::repo::SEARCH_CANCELLED => {
+                    self.view.show_cancelled(&error)
+                }
+                Err(error) => self.view.show_error(&error),
             }
             return;
         }
@@ -14758,6 +16977,200 @@ impl ChatSession {
         ));
     }
 
+    fn cmd_recover(
+        &mut self,
+        args: &[String],
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) {
+        let (operation, selection) = match args {
+            [] => ("list", None),
+            [verb, call] if matches!(verb.as_str(), "preview" | "apply") => {
+                (verb.as_str(), Some(call.as_str()))
+            }
+            _ => {
+                self.view
+                    .show_error("Usage: /recover [preview|apply <call-id>]");
+                return;
+            }
+        };
+        let mut edits = match crate::recovery::read(
+            &self.root.join("segments"),
+            self.agent_loop.session_id(),
+            selection,
+        ) {
+            Ok(edits) => edits,
+            Err(error) => {
+                self.view.show_error(&error);
+                return;
+            }
+        };
+        if operation == "list" {
+            let rows: Vec<String> = edits
+                .iter()
+                .rev()
+                .map(|edit| format!("{}  {}", edit.call, edit.path))
+                .collect();
+            let message = if rows.is_empty() {
+                "No recoverable edits recorded in this session.".to_string()
+            } else {
+                format!(
+                    "Recorded edits · /recover preview <call-id>\n{}",
+                    rows.join("\n")
+                )
+            };
+            self.view.push_system(&message);
+            return;
+        }
+        let Some(edit) = edits.pop_back() else {
+            self.view
+                .show_error("No recoverable edit with that call ID");
+            return;
+        };
+        if operation == "apply"
+            && !self
+                .agent_loop
+                .executor()
+                .loadout_catalog
+                .get("fs/edit")
+                .is_some_and(|entry| entry.plugin.as_str() == "eve-fs")
+        {
+            self.view
+                .show_error("Recovery requires the first-party fs/edit tool");
+            return;
+        }
+        let preview = crate::plain::printable(&edit.preview());
+        let inverse = edit.inverse(&self.project_dir);
+        if operation == "preview" {
+            self.view.show_changes("file recovery preview", &preview);
+            let status = match inverse {
+                Ok(_) => format!("Apply with /recover apply {}", edit.call),
+                Err(error) => error,
+            };
+            self.view.push_system(&format!("{status}\n{preview}"));
+        } else {
+            match inverse {
+                Ok(args) => {
+                    self.submit_tool(
+                        "fs/edit",
+                        args,
+                        format!("Reverse {} in {}", edit.call, edit.path),
+                        draw,
+                        pump,
+                    );
+                    if let Some(pending) = &mut self.pending_tool {
+                        // The recovery overlay replaces its separate patch.
+                        pending.diff_base = Some(0);
+                        self.view.show_changes("file recovery preview", &preview);
+                    }
+                }
+                Err(error) => {
+                    self.view.show_changes("file recovery preview", &preview);
+                    self.view.show_error(&error);
+                }
+            }
+        }
+    }
+
+    fn cmd_changes(&mut self, tail: &str) {
+        match crate::repo::changes(&self.project_dir, tail) {
+            Ok((title, patch)) => {
+                if self.fullscreen {
+                    self.view.show_changes(title, &patch);
+                } else {
+                    self.view.push_system(&format!("{title}\n{patch}"));
+                }
+            }
+            Err(error) => self.view.show_error(&error),
+        }
+    }
+
+    fn review_worktree(
+        &mut self,
+        selection: &str,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) -> Result<(), String> {
+        if self.spend_limit.is_some() {
+            return Err("spend-limited exec cannot admit model review".into());
+        }
+        let selection = if selection.is_empty() {
+            "unstaged"
+        } else {
+            selection
+        };
+        if !matches!(
+            selection.split_whitespace().next(),
+            Some("staged" | "unstaged")
+        ) {
+            return Err("usage: /review --model [staged|unstaged] [path]".into());
+        }
+        let (title, patch) = crate::repo::changes(&self.project_dir, selection)?;
+        if patch == "No changes in this view." {
+            self.view.push_system(&patch);
+            return Ok(());
+        }
+        if patch.contains("[eve-git: output truncated at ") {
+            return Err("review: diff exceeds the review limit. Select a smaller path.".into());
+        }
+        let (provider, via) = self.resolve_turn_provider()?;
+        let note = format!("Review {selection}");
+        self.agent_loop
+            .append_note(note.as_bytes())
+            .map_err(|error| format!("could not journal review request: {error}"))?;
+        self.view.push_user(&note);
+        self.begin_turn();
+        self.publish_activity(ActivityPhase::Streaming, Some("reviewing Git diff".into()));
+        draw(&self.view);
+        let mut progress = || {
+            Self::repaint_live(&mut self.view, &self.phase_started, draw);
+            Self::drain_turn_pump(
+                &self.turn_cancel,
+                &mut self.view,
+                &mut TurnState {
+                    pending: &mut self.pending_messages,
+                    steer: &mut self.steer,
+                    buffer: &mut self.turn_buffer,
+                },
+                pump,
+            );
+        };
+        let mut record_usage = |record: CallUsage| {
+            self.agent_loop.append_usage(&record).map_err(|error| {
+                eve_subagents::ChildError::new(format!(
+                    "provider usage could not be journaled ({error})"
+                ))
+            })?;
+            self.usage.add(&record);
+            Ok(())
+        };
+        let result = crate::fanout::ModelReviewer {
+            provider,
+            via,
+            cancel: self.turn_cancel.as_ref(),
+            progress: &mut progress,
+            record_usage: &mut record_usage,
+        }
+        .review_text(crate::repo::review_messages(title, &patch));
+        self.clear_activity();
+        let response = result.map_err(|error| crate::plain::printable(&error.reason))?;
+        let reply = crate::repo::render_review(title, &patch, &response)?;
+        self.queue.borrow_mut().extend([
+            ProviderEvent::TextChunk(reply.as_bytes().to_vec()),
+            ProviderEvent::TurnEnd,
+            ProviderEvent::RunEnd,
+        ]);
+        let settled = self.agent_loop.run(now_ms());
+        self.queue.borrow_mut().clear();
+        let report = settled.map_err(|error| format!("could not journal review: {error}"))?;
+        if report.outcome != Some(RunOutcome::Completed) {
+            return Err(format!("review did not settle: {:?}", report.outcome));
+        }
+        self.view.begin_assistant();
+        self.view.append_chunk(&reply);
+        Ok(())
+    }
+
     fn cmd_diff(&mut self) {
         self.cmd_show_diff();
         let report = match self.diff_report() {
@@ -14807,11 +17220,12 @@ impl ChatSession {
     fn cmd_undo(&mut self) {
         if self.view.undo_last_exchange() {
             self.view.push_system(
-                "view reverted one exchange; journal unchanged — /resume restores, /diff shows the gap",
+                "view reverted one exchange; files and journal unchanged — /recover reverses recorded file edits",
             );
         } else {
-            self.view
-                .push_system("nothing to undo (no user line in view)");
+            self.view.push_system(
+                "nothing to undo in the transcript; /recover lists recorded file edits",
+            );
         }
     }
 }
@@ -14823,6 +17237,10 @@ impl ChatSession {
 /// it as the tokens so far and the cost so far.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SessionUsage {
+    /// A request may have reached the provider without a settled charge.
+    estimated_attempt_pending: bool,
+    /// A legacy strict reservation whose usage could still be unknown.
+    legacy_reservation_pending: bool,
     /// How many provider rounds were billed.
     turns: u64,
     /// Prompt tokens billed so far.
@@ -15308,6 +17726,48 @@ pub(crate) fn rebuild_view_from_journal(
                         );
                         view.push_provider_error(&human, &failure.raw);
                     }
+                } else if let Some(body) = text
+                    .strip_prefix(eve_loop::IMAGE_ATTACHED_SCHEMA)
+                    .and_then(|body| body.strip_prefix('\n'))
+                {
+                    // An attachment replays as the live one drew it:
+                    // the same human line, the same image record. The
+                    // stored path rejoins this root, so a moved
+                    // session still finds its assets beside its
+                    // journal; a missing file keeps its row with no
+                    // bytes behind it, and the row says so.
+                    if let Some(attached) = eve_loop::ImageAttached::parse(body) {
+                        view.push_system(&format!(
+                            "included @{} as image ({} byte(s) → {})",
+                            attached.path,
+                            attached.bytes_len,
+                            root.join(&attached.stored).display()
+                        ));
+                        view.push_image(
+                            &attached.path,
+                            root.join(&attached.stored),
+                            &attached.media,
+                            attached.bytes_len,
+                            attached.width,
+                            attached.height,
+                        );
+                    }
+                } else if let Some(body) = text
+                    .strip_prefix(eve_loop::SPEND_ATTEMPT_SCHEMA)
+                    .and_then(|body| body.strip_prefix('\n'))
+                {
+                    stats.usage.estimated_attempt_pending = !matches!(
+                        eve_loop::SpendAttempt::parse_body(body),
+                        Some(eve_loop::SpendAttempt::Settled)
+                    );
+                } else if let Some(body) = text
+                    .strip_prefix(eve_loop::SPEND_RESERVATION_SCHEMA)
+                    .and_then(|body| body.strip_prefix('\n'))
+                {
+                    stats.usage.legacy_reservation_pending = !matches!(
+                        eve_loop::SpendReservation::parse_body(body),
+                        Some(eve_loop::SpendReservation::Settled)
+                    );
                 } else if text.starts_with("eve/") {
                     // An internal protocol event — session-phase and
                     // kin: machinery talking to itself. The journal
@@ -15371,14 +17831,24 @@ pub(crate) fn rebuild_view_from_journal(
                         .get(&call)
                         .cloned()
                         .unwrap_or_else(|| replay_tool_label(&event.payload, &call));
-                    view.set_tool(
-                        &label,
-                        if done {
-                            ToolStatus::Done
-                        } else {
-                            ToolStatus::Failed
-                        },
-                    );
+                    let status = if done {
+                        ToolStatus::Done
+                    } else {
+                        ToolStatus::Failed
+                    };
+                    view.set_tool(&label, status);
+                    if !done {
+                        view.set_tool_reason(&label, &reason);
+                    }
+                    if let Some(&row) = call_rows.get(&call) {
+                        view.settle_call_fact(
+                            row,
+                            "",
+                            status,
+                            if done { "" } else { &reason },
+                            None,
+                        );
+                    }
                     if done {
                         stats.settled_done += 1;
                     } else if cancelled {
@@ -15606,17 +18076,20 @@ pub(crate) fn read_catalog_destructive(provider: &str) -> std::collections::Hash
 /// The write is exclusive (`create_new`) and the parent directory is
 /// synced after the rename, so a crash leaves the previous file or the
 /// new one, never a torn mix.
-fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
     let pid = std::process::id();
     for _ in 0..100 {
         let seq = ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("{pid}-{seq}.tmp"));
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
+        let mut file = match options.open(&tmp) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -15756,7 +18229,19 @@ pub(crate) fn format_context_fill(used: u64, window: u64) -> String {
 
 pub(crate) fn model_context_window(provider: &str, model: &str) -> Option<u64> {
     let overlay = read_pricing_overlay(provider);
+    let normalized = eve_config::credentials::normalize_provider(provider);
     eve_provider::overlay_window(model, &overlay)
+        .or_else(|| {
+            eve_provider::builtin_model(model)
+                .filter(|builtin| {
+                    builtin.provider == provider
+                        || (normalized.is_some()
+                            && eve_config::credentials::normalize_provider(builtin.provider)
+                                == normalized)
+                })
+                .map(|builtin| builtin.context_tokens)
+        })
+        .or_else(|| crate::external_auth::pi_model_context_window(provider, model))
 }
 
 /// Virtual models from the user config, read fresh on every call:
@@ -15980,40 +18465,11 @@ const SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Output cap for one `!` shell escape: stdout and stderr each
 /// truncate with a marker past this.
 const SHELL_OUTPUT_MAX: usize = 8 << 10;
+/// The command excerpt, both streams, and the fixed report labels.
+const SHELL_REPORT_MAX: usize = 2 * SHELL_OUTPUT_MAX + SHELL_COMMAND_EXCERPT * 4 + 256;
 /// Unique handshake suffixes for detecting an `unshare` failure
 /// before its script starts (which otherwise has no child marker).
 static SANDBOX_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Runs `command` via normal `sh -c` in `off`, or via the Linux
-/// private namespace runner in `workspace`; stdin is closed and
-/// stdout/stderr captured separately. Workspace setup errors fail
-/// before the tool is considered run. Bounded three ways: wall
-/// timeout kills, each stream truncates with a marker, and the
-/// returned text carries the exit verdict.
-/// Reads one child pipe on its own thread up to `cap`+chunk
-/// bytes, then stops (dropping the pipe: the child sees EPIPE).
-/// Concurrent draining is load-bearing: a child filling its pipe
-/// while the waiter only polls `try_wait` would deadlock to the
-/// timeout, and an unbounded reader would let `yes` OOM the web projection.
-fn drain_capped(
-    pipe: Option<impl std::io::Read + Send + 'static>,
-    cap: usize,
-) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let mut chunk = [0u8; 8192];
-            while kept.len() <= cap {
-                match std::io::Read::read(&mut pipe, &mut chunk) {
-                    Ok(0) => break,
-                    Ok(count) => kept.extend_from_slice(&chunk[..count]),
-                    Err(_) => break,
-                }
-            }
-        }
-        kept
-    })
-}
 
 #[cfg(target_os = "linux")]
 const LINUX_SANDBOX_SCRIPT: &str = r##"
@@ -16154,7 +18610,8 @@ fn run_shell(
     timeout: std::time::Duration,
     cap: usize,
     workdir: Option<&std::path::Path>,
-) -> Result<String, String> {
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<(String, Option<String>), String> {
     // The startup marker lives in a private directory this process
     // creates (0700), not in the world-writable temp dir under a
     // predictable name: a file in /tmp could be a symlink another
@@ -16170,70 +18627,148 @@ fn run_shell(
         }
     };
     let marker = marker_dir.as_ref().map(|dir| dir.join("started"));
-    let mut spawn = shell_command(command, workdir, marker.as_deref())?;
-    spawn
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    if let Some(dir) = workdir {
-        // The namespace script uses this only to resolve the source
-        // bind path before chroot; the private mounts are the
-        // confinement.
-        spawn.current_dir(dir);
-    }
-    let mut child = spawn
-        .spawn()
-        .map_err(|error| format!("sandbox shell spawn failed: {error}"))?;
-    let stdout = drain_capped(child.stdout.take(), cap);
-    let stderr = drain_capped(child.stderr.take(), cap);
-    let started = std::time::Instant::now();
-    let mut status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    break None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(error) => return Err(format!("shell wait failed: {error}")),
-        }
-    };
-    let timed_out = status.is_none();
-    if timed_out {
-        // Best effort: reap what we can so no zombie outlives the turn.
-        let _ = child.kill();
-        status = child.wait().ok();
-    }
-    // Join after the wait: the child is dead (or reaped), so both
-    // readers are at EOF — including the timeout path, which is why
-    // partial output survives the kill.
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
-    let sandbox_started = marker.as_ref().map(|path| path.exists()).unwrap_or(true);
+    let captured = shell_command(command, workdir, marker.as_deref())
+        .and_then(|spawn| capture_shell(spawn, workdir, timeout, cap, stop));
+    let sandbox_started = marker.as_ref().is_none_or(|path| path.exists());
     if let Some(path) = marker_dir {
         let _ = std::fs::remove_dir_all(path);
     }
+    let ShellCapture {
+        status,
+        stdout,
+        stderr,
+    } = captured?;
     if workdir.is_some() {
-        // A child killed at the timeout has no code of its own; the
-        // forced 128 below stands in for it, and neither is 125.
         workspace_sandbox_verdict(
             sandbox_started,
             status.and_then(|exit| exit.code()),
             &stderr,
         )?;
     }
-    let output = std::process::Output {
-        status: status.unwrap_or_else(|| {
-            use std::os::unix::process::ExitStatusExt;
-            std::process::ExitStatus::from_raw(128 << 8)
-        }),
-        stdout,
-        stderr,
+    let verdict = match status {
+        None => format!("timed out after {}s; partial output", timeout.as_secs()),
+        Some(status) => format!(
+            "exit {}",
+            status
+                .code()
+                .map_or("killed".to_string(), |code| code.to_string())
+        ),
     };
-    Ok(render_shell_output(
-        command, &output, timed_out, timeout, cap,
-    ))
+    let report = render_shell_output(command, &stdout, &stderr, cap, &verdict);
+    let failure = (!status.is_some_and(|status| status.success())).then_some(verdict);
+    Ok((report, failure))
+}
+
+/// Poll both pipes alongside the child and the live input. The read ends
+/// stay nonblocking even if a descendant inherits a writer after the
+/// direct child exits.
+struct ShellCapture {
+    status: Option<std::process::ExitStatus>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn capture_shell(
+    mut spawn: std::process::Command,
+    workdir: Option<&Path>,
+    timeout: std::time::Duration,
+    cap: usize,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<ShellCapture, String> {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+    use rustix::process::{kill_process_group, Pid, Signal};
+    use std::os::unix::process::CommandExt;
+
+    let pipe = || {
+        let (reader, writer) = std::io::pipe()?;
+        fcntl_setfl(&reader, fcntl_getfl(&reader)? | OFlags::NONBLOCK)?;
+        Ok::<_, std::io::Error>((reader, writer))
+    };
+    let (stdout, stdout_writer) = pipe().map_err(|error| format!("shell pipe: {error}"))?;
+    let (stderr, stderr_writer) = pipe().map_err(|error| format!("shell pipe: {error}"))?;
+    spawn
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout_writer)
+        .stderr(stderr_writer);
+    if let Some(dir) = workdir {
+        spawn.current_dir(dir);
+    }
+    if stop() {
+        return Err("cancelled".into());
+    }
+    let mut child = spawn
+        .spawn()
+        .map_err(|error| format!("shell spawn failed: {error}"))?;
+    drop(spawn);
+
+    let mut stdout = Some(stdout);
+    let mut stderr = Some(stderr);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let started = std::time::Instant::now();
+    let status = loop {
+        drain_shell_pipe(&mut stdout, &mut out, cap);
+        drain_shell_pipe(&mut stderr, &mut err, cap);
+        let cancelled = stop();
+        let status = child
+            .try_wait()
+            .map_err(|error| format!("shell wait failed: {error}"))?;
+        if status.is_none() && (cancelled || started.elapsed() >= timeout) {
+            // The child has not been reaped, so its pid still names this
+            // process group even if the leader just exited.
+            let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+            let _ = child.kill();
+            let _ = child.wait();
+            if !cancelled {
+                break None;
+            }
+        }
+        if cancelled {
+            return Err("cancelled".into());
+        }
+        if status.is_some() {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    drain_shell_pipe(&mut stdout, &mut out, cap);
+    drain_shell_pipe(&mut stderr, &mut err, cap);
+    Ok(ShellCapture {
+        status,
+        stdout: out,
+        stderr: err,
+    })
+}
+
+fn drain_shell_pipe(pipe: &mut Option<std::io::PipeReader>, retained: &mut Vec<u8>, cap: usize) {
+    use std::io::{ErrorKind, Read};
+
+    let Some(reader) = pipe.as_mut() else {
+        return;
+    };
+    let mut chunk = [0u8; 8192];
+    // Limit work per tick and keep one extra byte to mark truncation.
+    for _ in 0..16 {
+        match reader.read(&mut chunk) {
+            Ok(count) if count > 0 => {
+                let keep = cap
+                    .saturating_add(1)
+                    .saturating_sub(retained.len())
+                    .min(count);
+                retained.extend_from_slice(&chunk[..keep]);
+                if retained.len() <= cap {
+                    continue;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return,
+            _ => {}
+        }
+        // Closing at the cap lets a writer that never stops see a broken pipe.
+        *pipe = None;
+        return;
+    }
 }
 
 /// Renders one finished escape: `$ command`, stdout, stderr
@@ -16242,10 +18777,10 @@ fn run_shell(
 /// within a small multiple of the caps so the journal bound holds.
 fn render_shell_output(
     command: &str,
-    output: &std::process::Output,
-    timed_out: bool,
-    timeout: std::time::Duration,
+    stdout: &[u8],
+    stderr: &[u8],
     cap: usize,
+    verdict: &str,
 ) -> String {
     let mut excerpt: String = command.chars().take(SHELL_COMMAND_EXCERPT).collect();
     // Byte lengths compare correctly here even though the take is by
@@ -16255,26 +18790,11 @@ fn render_shell_output(
         excerpt.push_str("[…command truncated]");
     }
     let mut text = format!("$ {excerpt}\n");
-    push_capped(&mut text, "", &output.stdout, cap);
-    if !output.stderr.is_empty() {
-        push_capped(&mut text, "[stderr]\n", &output.stderr, cap);
+    push_capped(&mut text, "", stdout, cap);
+    if !stderr.is_empty() {
+        push_capped(&mut text, "[stderr]\n", stderr, cap);
     }
-    if timed_out {
-        text.push_str(&format!(
-            "[timed out after {}s; partial output]",
-            timeout.as_secs()
-        ));
-    } else if output.status.success() {
-        text.push_str("[exit 0]");
-    } else {
-        text.push_str(&format!(
-            "[exit {}]",
-            output
-                .status
-                .code()
-                .map_or("killed".to_string(), |code| code.to_string())
-        ));
-    }
+    text.push_str(&format!("[{verdict}]"));
     text
 }
 
@@ -16282,8 +18802,9 @@ fn render_shell_output(
 /// bytes with a marker.
 fn push_capped(text: &mut String, label: &str, stream: &[u8], cap: usize) {
     text.push_str(label);
-    text.push_str(&String::from_utf8_lossy(&stream[..stream.len().min(cap)]));
-    if stream.len() > cap {
+    let decoded = String::from_utf8_lossy(&stream[..stream.len().min(cap)]);
+    text.push_str(utf8_prefix(&decoded, cap));
+    if stream.len() > cap || decoded.len() > cap {
         text.push_str(&format!("\n[…truncated at {cap} bytes]"));
     }
 }
@@ -16297,12 +18818,96 @@ const MAX_MENTION_TOTAL_BYTES: usize = 64 << 10;
 /// Per-image cap for `@picture.png` mentions: bigger files refuse
 /// rather than truncate, because a cropped image is a different
 /// picture, not a shorter file.
-const MAX_IMAGE_BYTES: usize = 8 << 20;
+pub(crate) const MAX_IMAGE_BYTES: usize = 8 << 20;
+/// Total image bytes per submitted line: images ride the turn as
+/// parts, never as inlined context, so charging their bytes
+/// against the 64 KiB text aggregate refused every real picture
+/// (a lone 100 KiB screenshot failed it). The per-image cap alone
+/// would let N images ride N x 8 MiB into one turn, so the
+/// aggregate stays — as its own budget, sized for pictures.
+const MAX_IMAGE_TOTAL_BYTES: usize = 8 << 20;
+
+/// Pixel dimensions from an image's own header bytes: PNG from
+/// IHDR, JPEG from the first start-of-frame scan, GIF from its
+/// screen descriptor. `None` means "unreadable or another format"
+/// (WebP included): the row draws without dimensions rather than
+/// guessing them. Dependency-free on purpose — three header
+/// shapes, no decoder.
+fn image_dimensions(bytes: &[u8], media_type: &str) -> Option<(u32, u32)> {
+    match media_type {
+        "image/png" => {
+            // Signature, then the IHDR chunk: length (8) + "IHDR" +
+            // width + height, all big-endian.
+            if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+                return None;
+            }
+            if &bytes[12..16] != b"IHDR" {
+                return None;
+            }
+            let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+            let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+            (width > 0 && height > 0).then_some((width, height))
+        }
+        "image/jpeg" => {
+            // Marker walk: SOI, then segments until a start-of-frame
+            // marker (C4, C8 and CC are DHT, JPG and DAC — same
+            // range, no dimensions). Lengths include their own two
+            // bytes.
+            if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+                return None;
+            }
+            let mut i = 2;
+            while i + 1 < bytes.len() {
+                if bytes[i] != 0xff {
+                    i += 1;
+                    continue;
+                }
+                while i < bytes.len() && bytes[i] == 0xff {
+                    i += 1;
+                }
+                let Some(&marker) = bytes.get(i) else {
+                    break;
+                };
+                i += 1;
+                if marker == 0x00 || (0xd0..=0xd9).contains(&marker) {
+                    continue;
+                }
+                if i + 2 > bytes.len() {
+                    break;
+                }
+                let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+                if seg_len < 2 || i + seg_len > bytes.len() {
+                    break;
+                }
+                if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+                    if seg_len < 7 {
+                        return None;
+                    }
+                    let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                    let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                    return (w > 0 && h > 0).then_some((w, h));
+                }
+                i += seg_len;
+            }
+            None
+        }
+
+        "image/gif" => {
+            if bytes.len() < 10 || (&bytes[..6] != b"GIF87a" && &bytes[..6] != b"GIF89a") {
+                return None;
+            }
+            let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+            let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        _ => None,
+    }
+}
 
 /// The media type for an image file name, by extension. `None`
 /// means "not an image mention": the token stays on the text path,
 /// where binary content is refused as before.
-fn image_media_type(token: &str) -> Option<&'static str> {
+pub(crate) fn image_media_type(token: &str) -> Option<&'static str> {
     // `rsplit_once`, not `rsplit`: a file with no dot is not an
     // image, and the whole name must never read as an extension.
     let (_, ext) = token.rsplit_once('.')?;
@@ -16430,9 +19035,10 @@ struct Mention {
 /// One image mention: the `@path` token, the file's bytes, and the
 /// wire media type. Kept apart from text mentions because images
 /// are never inlined as text — they ride the turn as parts.
+#[derive(Clone)]
 struct ImageMention {
     path: String,
-    bytes: Vec<u8>,
+    bytes: Rc<[u8]>,
     media_type: &'static str,
 }
 
@@ -16492,6 +19098,7 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
     let mut mentions: Vec<Mention> = Vec::new();
     let mut images: Vec<ImageMention> = Vec::new();
     let mut total: usize = 0;
+    let mut image_total: usize = 0;
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for token in tokens {
         if seen.contains_key(&token) {
@@ -16546,10 +19153,10 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
         // crate's, matched by extension; anything else stays a
         // text mention and binary stays refused.
         if let Some(media_type) = image_media_type(&token) {
-            // Images count against the turn's aggregate budget
-            // like text does: the doc promises refusal when
-            // inlined bytes would pass it, and the per-image cap
-            // alone let N images ride N x 8 MiB into one turn.
+            // Images count against their own aggregate, not the
+            // text one: a cropped image is a different picture, so
+            // nothing here truncates, and the per-image cap alone
+            // would let N images ride N x 8 MiB into one turn.
             // The size is known from metadata before reading, so
             // the memory taken is bounded by the budget, not the
             // file's own size.
@@ -16561,18 +19168,24 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
                     "@{token}: image is {size} bytes, over the {MAX_IMAGE_BYTES}-byte cap"
                 ));
             }
-            total += size;
-            if total > MAX_MENTION_TOTAL_BYTES {
+            let remaining = MAX_IMAGE_TOTAL_BYTES - image_total;
+            if size > remaining {
                 return Err(format!(
-                    "mentions exceed {MAX_MENTION_TOTAL_BYTES} bytes: @{token} refused"
+                    "images exceed {MAX_IMAGE_TOTAL_BYTES} bytes: @{token} refused"
                 ));
             }
-            let bytes = read_bounded(&target, MAX_MENTION_TOTAL_BYTES)
+            let bytes = read_bounded(&target, remaining)
                 .map_err(|_| format!("@{token}: cannot read file"))?;
+            if bytes.len() > remaining {
+                return Err(format!(
+                    "images exceed {MAX_IMAGE_TOTAL_BYTES} bytes: @{token} refused"
+                ));
+            }
+            image_total += bytes.len();
             seen.insert(token.clone(), mentions.len());
             images.push(ImageMention {
                 path: token,
-                bytes,
+                bytes: bytes.into(),
                 media_type,
             });
             continue;
@@ -16785,7 +19398,7 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    static ENV_SERIAL: Mutex<()> = Mutex::new(());
+    pub(crate) static ENV_SERIAL: Mutex<()> = Mutex::new(());
 
     /// A post-rename directory-sync failure reports saved, never
     /// "not saved": the replacement is live and resume reads it.
@@ -16805,7 +19418,7 @@ pub(crate) mod tests {
         );
         let dead = ChatSession::state_save_notice(&SessionStateError::Io("boom".to_string()));
         assert!(
-            dead.contains("resume will use defaults"),
+            dead.contains("any previous saved settings still apply"),
             "true failure keeps the old notice: {dead:?}"
         );
     }
@@ -18014,6 +20627,60 @@ pub(crate) mod tests {
             !session.view.palette_is_open(),
             "and the palette is dismissed, not stranded"
         );
+    }
+
+    #[test]
+    fn every_session_command_and_alias_dispatches_from_the_palette_with_its_tail() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        assert!(chat.refresh_palette_commands().is_some());
+        let specs = chat.commands.session_specs();
+        let mut palette = chat.view.palette().clone();
+        for spec in specs {
+            for name in std::iter::once(spec.canonical).chain(spec.aliases.iter().copied()) {
+                palette.open();
+                for ch in format!("{} /other  two", name.to_ascii_uppercase()).chars() {
+                    palette.handle_key(InputKey::Char(ch));
+                }
+                assert_eq!(palette.filtered().len(), 1, "{name}");
+                assert_eq!(
+                    palette.selected().expect("exact menu row").name,
+                    spec.canonical,
+                    "{name}"
+                );
+                let PaletteAction::Dispatch(line) = palette.handle_key(InputKey::Enter) else {
+                    panic!("exact command {name} did not dispatch");
+                };
+                let invocation = chat
+                    .commands
+                    .resolve_session(&line)
+                    .expect("command resolves");
+                assert_eq!(invocation.id, spec.id, "{name}");
+                assert_eq!(
+                    invocation.raw_tail.as_deref(),
+                    Some("/other  two"),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_palette_keeps_queue_recall_out_of_the_composer() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.pending_messages.push("queued draft".to_owned());
+        chat.handle_input(InputKey::ControlP, &mut |_| {});
+        chat.handle_input(InputKey::Char('d'), &mut |_| {});
+        chat.handle_input(InputKey::RecallQueue, &mut |_| {});
+        assert_eq!(chat.view.palette_query(), "d");
+        assert!(chat.view.input().is_empty());
+        assert_eq!(chat.pending_messages, ["queued draft"]);
+
+        chat.handle_input(InputKey::Esc, &mut |_| {});
+        chat.handle_input(InputKey::RecallQueue, &mut |_| {});
+        assert_eq!(chat.view.input(), "queued draft");
+        assert!(chat.pending_messages.is_empty());
     }
 
     /// Ctrl+P opens the command palette over the registry, the query
@@ -21864,6 +24531,7 @@ pub(crate) mod tests {
     fn mcp_connect_call_and_disconnect_drive_fixture_mcp() {
         let dir = scratch();
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
         let fixture = eve_test_support::binaries::sibling_bin("fixture-mcp");
         type_line(
             &mut session,
@@ -21957,6 +24625,7 @@ pub(crate) mod tests {
         // the journal writer refuses foreign files in its root.
         let fixtures = scratch();
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
         session.agent_loop.set_approval_default(PolicyRule::Allow);
         let key = eve_share::OperatorKey::generate().expect("keygen");
         let trust_path = fixtures.join("share-trust");
@@ -22373,7 +25042,7 @@ pub(crate) mod tests {
         sorted.sort();
         assert_eq!(
             sorted,
-            vec!["compact", "edit", "plugin", "policy", "restore", "trust", "undo"],
+            vec!["compact", "edit", "plugin", "policy", "recover", "restore", "trust", "undo"],
             "exactly the commands the command table marks destructive are \
              warned about, and no others"
         );
@@ -22423,6 +25092,7 @@ pub(crate) mod tests {
                 ("edit".to_string(), "approval".to_string()),
                 ("plugin".to_string(), "approval".to_string()),
                 ("policy".to_string(), "approval".to_string()),
+                ("recover".to_string(), "approval".to_string()),
                 ("restore".to_string(), "approval".to_string()),
                 ("trust".to_string(), "project".to_string()),
             ],
@@ -22477,11 +25147,14 @@ pub(crate) mod tests {
         assert_eq!(
             both,
             vec![
+                "changes",
                 "completion",
+                "doctor",
                 "fanout",
                 "help",
                 "login",
                 "mcp",
+                "recall",
                 "report",
                 "resume",
                 "share",
@@ -22505,6 +25178,7 @@ pub(crate) mod tests {
         assert_eq!(
             session_only,
             vec![
+                "agents",
                 "cancel",
                 "checkpoint",
                 "clone",
@@ -22521,14 +25195,19 @@ pub(crate) mod tests {
                 "hotkeys",
                 "image",
                 "import",
+                "init",
                 "loadout",
+                "memory",
                 "model",
                 "name",
                 "new",
                 "notify",
                 "policy",
                 "quit",
+                "recover",
+                "redo",
                 "reload",
+                "remember",
                 "restore",
                 "session",
                 "settings",
@@ -22577,14 +25256,27 @@ pub(crate) mod tests {
         }
     }
 
-    /// `/settings` shows the effective settings in one place — the
-    /// active theme, the approval policy, the project trust — and
-    /// changes only the theme, through the same file `/styles`
-    /// writes. Policy and trust are read-only here: a settings
-    /// surface must not launder a trust decision, so writes refuse
-    /// and name the owning command.
     #[test]
-    fn settings_shows_theme_policy_and_trust_and_switches_theme_only() {
+    fn welcome_art_previews_and_persists_across_sessions() {
+        let home = scratch();
+        let _store = ScopedEnv::scratch_store(&home);
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        assert_eq!(chat.view.welcome, Welcome::Classic);
+        type_line(&mut chat, "/settings welcome dusk");
+        assert_eq!(chat.view.welcome, Welcome::Dusk);
+        assert!(chat.view.hero());
+        type_line(&mut chat, "/settings welcome unknown");
+        drop(chat);
+        let mut reopened = session(&dir, None);
+        assert_eq!(reopened.view.welcome, Welcome::Dusk);
+        type_line(&mut reopened, "/settings welcome classic");
+        drop(reopened);
+        assert_eq!(session(&dir, None).view.welcome, Welcome::Classic);
+    }
+
+    #[test]
+    fn settings_switches_theme_and_keeps_policy_and_trust_read_only() {
         let home = scratch();
         let _store = ScopedEnv::scratch_store(&home);
         let dir = scratch();
@@ -22951,6 +25643,7 @@ pub(crate) mod tests {
             type_line(&mut chat, "hello from b");
             let mut noop = |_: &ChatView| {};
             chat.run_slash("/name t11beta", &mut noop);
+            chat.journal_session_phase(SessionPhase::Failed).unwrap();
         }
         let id_a = "chat";
         let mut chat = session(&root_a, None);
@@ -22967,15 +25660,10 @@ pub(crate) mod tests {
         for character in "t11beta".chars() {
             chat.handle_key(InputKey::Char(character), &mut draw);
         }
-        assert_eq!(
-            chat.view
-                .palette_selected()
-                .expect("a row matches")
-                .name
-                .as_str(),
-            id_b.as_str(),
-            "search found the second session"
-        );
+        let selected = chat.view.palette_selected().expect("a row matches");
+        assert_eq!(selected.name, id_b, "search found the second session");
+        assert!(selected.summary.contains("t11beta · run failed · "));
+        assert!(selected.summary.ends_with(" ago"));
 
         // Cancel is a no-op: same transcript, same root, no banner.
         chat.handle_key(InputKey::Esc, &mut draw);
@@ -23119,15 +25807,14 @@ pub(crate) mod tests {
             text.contains("Look at the diff."),
             "qualified expansion in the user line: {text}"
         );
-        // Bare `/review` falls through to the registry: no builtin
-        // owns it, so the registry's `unknown` error names the
-        // shape of the failure. T12 reserves the bare namespace.
+        // Bare `/review` is the session alias for working-tree review.
+        // The contributed command remains qualified.
         let mut noop = |_: &ChatView| {};
         chat.run_slash("/review", &mut noop);
         let banner = banner_text(&chat);
         assert!(
-            banner.contains("unknown session command"),
-            "bare contributed name refused: {banner}"
+            !banner.contains("unknown session command"),
+            "review alias ran: {banner}"
         );
     }
 
@@ -24510,7 +27197,7 @@ pub(crate) mod tests {
     /// `/import` on a file inside the session root opens the
     /// permission prompt and shows the resolved path; the
     /// view's permission slot is set, the operator sees the
-    /// `y allow / n deny` shape, and the file is not yet
+    /// `y allow once / n deny` shape, and the file is not yet
     /// loaded.
     #[test]
     fn import_opens_a_prompt_for_a_file_inside_the_root() {
@@ -24784,11 +27471,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// The tool prompt states its scope and risk: `y` on a shell call
-    /// is a session grant on a destructive tool, and the prompt says
-    /// both — the operator never mistakes it for a single safe call.
+    /// The shell prompt identifies the call scope and marks the risk.
     #[test]
-    fn tool_prompt_states_session_scope_and_destructive_risk() {
+    fn tool_prompt_states_call_scope_and_destructive_risk() {
         let mut draw = |_: &ChatView| {};
         let dir = scratch();
         let turns = vec![sse_tool_turn(
@@ -24802,11 +27487,11 @@ pub(crate) mod tests {
         chat.apply_policy_rule(PolicyRule::Ask);
         type_line(&mut chat, "run it");
         let prompt = chat.view.permission().expect("Ask leaves a prompt");
-        assert!(prompt.session_grant, "tool answers grant the session");
+        assert!(!prompt.session_grant, "the answer applies once");
         assert!(prompt.destructive, "shell is marked destructive");
         let text = prompt.ask();
         assert!(
-            text.contains("for this session") && text.contains("[destructive]"),
+            text.contains("y allow once") && text.contains("[destructive]"),
             "scope and risk on screen: {text}"
         );
         assert!(
@@ -24913,9 +27598,17 @@ pub(crate) mod tests {
                 "the resolved row is printed: {row:?} missing from {joined}"
             );
         }
+        let line_section = joined
+            .split("input (fullscreen surface):")
+            .next()
+            .unwrap_or(&joined);
+        for line_only_forbidden in ["composer", "scroll the transcript"] {
+            assert!(
+                !line_section.contains(line_only_forbidden),
+                "no fullscreen control leaks into the line section: {line_only_forbidden:?} in {line_section}"
+            );
+        }
         for retired in [
-            "composer",
-            "scroll the transcript",
             "WheelUp",
             "Esc — interrupt a running turn",
             "leave the surface",
@@ -25201,9 +27894,7 @@ pub(crate) mod tests {
 
     /// Without a live provider, the operator is told how to get one.
     ///
-    /// The start card's model row names the login pointer, and
-    /// `/model` opens the provider picker — every row there is a
-    /// provider the operator can log into, which is the way out.
+    /// The start card points to the in-session login picker.
     #[test]
     fn model_without_live_names_login() {
         let dir = scratch();
@@ -25215,13 +27906,13 @@ pub(crate) mod tests {
             .find(|fact| fact.label == "model")
             .expect("the model row");
         assert!(
-            model.value.contains("eve login <provider>"),
+            model.value.contains("/login"),
             "the card names the fix: {model:?}"
         );
-        type_line(&mut session, "/model");
+        type_line(&mut session, "/login");
         assert!(
-            session.view.palette_is_open(),
-            "the provider picker is the way out"
+            session.view.palette_is_open() && session.view.palette().is_provider_picker(),
+            "/login opens the provider picker"
         );
     }
 
@@ -25579,6 +28270,70 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn clipboard_image_is_composer_scoped_and_replays_through_the_attachment_journal() {
+        let dir = scratch();
+        let (url, requests, server) = script_server(vec![
+            sse_text_turn("unattached reply"),
+            sse_text_turn("image reply"),
+        ]);
+        let png = eve_core::envelope::b64_decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1sAAAAASUVORK5CYII=",
+        )
+        .unwrap();
+        let provider = mock_live_on("gpt-4o-mini", &url);
+        let mut chat = session(&dir, Some(provider.clone()));
+        chat.stage_clipboard_image(Ok(png.clone()));
+        chat.stage_clipboard_image(Ok(b"not an image".to_vec()));
+        assert!(chat.view.clipboard_image_staged());
+        assert!(!dir.join("assets").exists());
+
+        chat.view.open_masked("fixture");
+        let paste = chat.handle_input(InputKey::PasteImage, &mut |_| {});
+        assert_eq!(paste.surface_action, None);
+        chat.view.take_masked();
+        assert_eq!(
+            chat.handle_input(InputKey::PasteImage, &mut |_| {})
+                .surface_action,
+            Some(SurfaceAction::PasteImage)
+        );
+
+        chat.set_live(None);
+        type_line(&mut chat, "describe this image");
+        assert_eq!(chat.view.input(), "describe this image");
+        assert!(chat.view.clipboard_image_staged());
+        assert!(!dir.join("assets").exists());
+        chat.set_live(Some(provider));
+        chat.submit_with_pump("supervisor prompt", &mut |_| {}, &mut NullPump);
+        assert!(chat.view.clipboard_image_staged());
+        chat.handle_input(InputKey::Enter, &mut |_| {});
+        server.join().unwrap();
+        assert!(!chat.view.clipboard_image_staged());
+        let requests = requests.lock().unwrap();
+        assert!(!requests[0].contains("data:image/png"));
+        assert!(requests[1].contains(&format!(
+            "data:image/png;base64,{}",
+            eve_core::copy_seam::encode_base64(&png)
+        )));
+        assert_eq!(
+            std::fs::read(dir.join("assets/clipboard.png")).unwrap(),
+            png
+        );
+        drop(chat);
+
+        let mut reopened = session(&dir, None);
+        assert!(!reopened.view.clipboard_image_staged());
+        assert!(reopened
+            .view
+            .images()
+            .iter()
+            .any(|image| image.name == "clipboard.png"));
+        reopened.stage_clipboard_image(Ok(png));
+        let cleared = reopened.handle_input(InputKey::ControlC, &mut |_| {});
+        assert!(!cleared.quit);
+        assert!(!reopened.view.clipboard_image_staged());
+    }
+
     /// Attached images store one file per mention under
     /// `<root>/assets/`: the second `@a.png` from another directory
     /// gains a suffix instead of overwriting, no temp file is left
@@ -25590,12 +28345,12 @@ pub(crate) mod tests {
         let images = vec![
             ImageMention {
                 path: "a/pic.png".to_string(),
-                bytes: b"first".to_vec(),
+                bytes: b"first".as_slice().into(),
                 media_type: "image/png",
             },
             ImageMention {
                 path: "b/pic.png".to_string(),
-                bytes: b"second".to_vec(),
+                bytes: b"second".as_slice().into(),
                 media_type: "image/png",
             },
         ];
@@ -25931,10 +28686,8 @@ pub(crate) mod tests {
             "rows say which need a login: {rows:?}"
         );
         // A named provider goes straight to its row: not logged in,
-        // so it prints the exact login command and remembers the pick.
-        // (The palette was closed first, the way the picker's Enter
-        // closes it before dispatching — a fresh typed line in the
-        // real surface.)
+        // so it opens the masked key prompt directly instead of
+        // re-opening the provider list.
         session.view.close_palette();
         let mut noop = |_: &ChatView| {};
         session.run_slash("/login openai", &mut noop);
@@ -25942,17 +28695,12 @@ pub(crate) mod tests {
             !session.view.palette().is_provider_picker(),
             "a named provider does not re-open the list"
         );
-        let said = system_lines(&session);
         assert!(
-            said.iter().any(|line| line.contains("eve login openai")),
-            "the row names the exact shell command: {said:?}"
-        );
-        // And the loop closes next time the picker opens: the pending
-        // provider is remembered, so opening the picker again goes
-        // straight to it once credentials exist.
-        assert!(
-            session.pending_provider.as_deref() == Some("openai"),
-            "the choice is remembered for the next open"
+            session
+                .view
+                .masked_prompt()
+                .is_some_and(|prompt| prompt.provider == "openai" && !prompt.endpoint),
+            "an unauthenticated known provider opens the masked key prompt"
         );
     }
 
@@ -27337,6 +30085,20 @@ pub(crate) mod tests {
             openai.summary.contains("api.openai.com"),
             "and names its endpoint: {openai:?}"
         );
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.name == "ollama")
+                .unwrap()
+                .argument_hint,
+            "keyless"
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.name == "loopback")
+                .unwrap()
+                .argument_hint,
+            "needs endpoint"
+        );
         let _ = &mut draw;
     }
 
@@ -27382,7 +30144,7 @@ pub(crate) mod tests {
     /// remembers the choice: the key itself stays in `eve login`'s
     /// stdin, never in the composer that journals everything.
     #[test]
-    fn provider_pick_without_login_guides_and_remembers() {
+    fn provider_pick_without_login_opens_masked_prompt() {
         let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
@@ -27400,47 +30162,50 @@ pub(crate) mod tests {
         chat.handle_key(InputKey::Enter, &mut draw);
         assert!(
             !chat.view.palette_is_open(),
-            "the picker closes on a guided login"
+            "the picker closes when opening the masked prompt"
         );
-        let systems = system_lines(&chat).join("\n");
         assert!(
-            systems.contains("eve login openai"),
-            "the exact login command is printed: {systems:?}"
-        );
-        assert_eq!(
-            chat.pending_provider.as_deref(),
-            Some("openai"),
-            "and the choice is remembered"
+            chat.view
+                .masked_prompt()
+                .is_some_and(|prompt| prompt.provider == "openai" && !prompt.endpoint),
+            "picking an unauthenticated provider opens the masked key prompt"
         );
     }
 
-    /// The remembered choice closes the loop: once credentials resolve,
-    /// the next picker open fetches straight into the model picker.
     #[test]
-    fn pending_provider_fetches_on_next_open() {
+    fn masked_submit_closes_the_loop_at_once() {
         let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         let creds = home.join("credentials.env");
         std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &creds);
+        let (base_url, server) = get_stub(r#"{"data":[{"id":"gpt-x"}]}"#);
+        eve_config::credentials::store_keyless(&creds, "openai", &base_url)
+            .expect("keyless endpoint stages");
         let dir = scratch();
         let mut chat = session(&dir, Some(mock_live("m1")));
+        chat.configure_exec_provider(false);
         let mut draw = |_: &ChatView| {};
         type_line(&mut chat, "/model");
         for character in "openai".chars() {
             chat.handle_key(InputKey::Char(character), &mut draw);
         }
         chat.handle_key(InputKey::Enter, &mut draw);
-        assert_eq!(chat.pending_provider.as_deref(), Some("openai"));
-        // The operator runs `eve login openai` in their shell; the
-        // test stages the same credential line directly.
-        let (base_url, server) = get_stub(r#"{"data":[{"id":"gpt-x"}]}"#);
-        eve_config::credentials::store(&creds, "openai", "k", &base_url).expect("login stores");
-        type_line(&mut chat, "/model");
+        assert!(
+            chat.view
+                .masked_prompt()
+                .is_some_and(|prompt| prompt.provider == "openai" && !prompt.endpoint),
+            "picking openai opens the masked key prompt"
+        );
+        chat.handle_key(InputKey::Char('k'), &mut draw);
+        chat.handle_key(InputKey::Enter, &mut draw);
         assert!(
             chat.view.palette().is_model_picker() && !chat.view.palette().is_provider_picker(),
-            "the pending provider fetched straight into models"
+            "submitting the key fetches straight into models"
         );
-        assert_eq!(chat.pending_provider, None, "and the pending flag cleared");
+        assert!(
+            chat.view.masked_prompt().is_none(),
+            "masked prompt is wiped after submit"
+        );
         server.join().expect("server thread exits");
     }
 
@@ -28629,7 +31394,7 @@ pub(crate) mod tests {
             "the card carries one provider row: {facts:?}"
         );
         assert!(
-            tips[0].contains("eve login <provider>"),
+            tips[0].contains("/login"),
             "unconfigured sessions name the fix: {:?}",
             tips
         );
@@ -29277,6 +32042,20 @@ pub(crate) mod tests {
         }
         assert_eq!(chat.view.input(), "hello", "the draft is what was typed");
         assert!(!chat.view.completion_is_open(), "no candidates, no popup");
+        for (draft, expected) in [
+            ("/login zzzznotaprovider", Some("providers")),
+            ("/recover apply first-edit", None),
+        ] {
+            chat.view.take_input();
+            chat.view.replace_draft_range(0, 0, draft);
+            chat.refresh_completion();
+            assert_eq!(chat.view.completion_no_match_label(), expected, "{draft}");
+            assert_eq!(
+                chat.view.completion_is_open(),
+                expected.is_some(),
+                "{draft}"
+            );
+        }
     }
 
     /// The completion list's word about a command is the registry's.
@@ -30562,6 +33341,7 @@ pub(crate) mod tests {
             last_output: Rc::clone(&output),
             last_failure: Rc::new(RefCell::new(None)),
             applied_edits: Rc::new(RefCell::new(Vec::new())),
+            edit_receipt: RefCell::new(None),
             sandbox: Rc::new(RefCell::new(Sandbox {
                 level: SandboxLevel::Off,
                 root: dir.to_path_buf(),
@@ -30647,6 +33427,7 @@ pub(crate) mod tests {
         let project = scratch();
         std::fs::write(project.join("target.txt"), "aaa").expect("target writes");
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
         session.project_dir = project.clone();
         session.set_sandbox(SandboxLevel::Workspace);
         type_line(&mut session, "!echo hi");
@@ -30909,7 +33690,7 @@ pub(crate) mod tests {
     /// A torn `session.cache` never blocks open: safe defaults, one
     /// notice, and the journal still restores the transcript.
     #[test]
-    fn corrupt_state_falls_back_to_defaults() {
+    fn corrupt_state_falls_back_to_ask() {
         let dir = scratch();
         {
             let mut session = session(&dir, None);
@@ -30922,17 +33703,15 @@ pub(crate) mod tests {
         }
         std::fs::write(dir.join("session.cache"), b"torn-by-the-kill").expect("torn write");
         let reopened = session(&dir, None);
-        // Torn state falls back to the fresh Allow default for ordinary
-        // tools; production hard-deny names are loaded separately.
         assert_eq!(
             reopened.policy_rule,
-            PolicyRule::Allow,
-            "corrupt state falls back to the fresh default"
+            PolicyRule::Ask,
+            "corrupt state asks again"
         );
         assert_eq!(
             reopened.agent_loop.approval_rule(EDIT_TOOL),
-            PolicyRule::Allow,
-            "fresh sessions keep the YOLO default for ordinary tools"
+            PolicyRule::Ask,
+            "corrupt state asks before ordinary tools"
         );
         assert!(
             system_lines(&reopened)
@@ -30980,6 +33759,10 @@ pub(crate) mod tests {
             type_line(&mut session, "/policy ask");
             type_line(&mut session, "!printf 'before'");
             type_line(&mut session, "y");
+            session
+                .agent_loop
+                .restore_session_approvals(vec![SHELL_TOOL.to_string()]);
+            session.persist_ui_state();
             type_line(&mut session, "/checkpoint base");
             type_line(&mut session, "!printf 'cached'");
             assert!(
@@ -31054,8 +33837,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A `y`-banked session grant survives the kill: the reopened
-    /// session skips the prompt and records `AllowedBySession`.
+    /// A legacy session grant survives reopen and records its source.
     #[test]
     fn session_grant_survives_reopen() {
         let dir = scratch();
@@ -31066,6 +33848,10 @@ pub(crate) mod tests {
             assert!(session.view.permission().is_some(), "first escape prompts");
             type_line(&mut session, "y");
             assert!(session.view.permission().is_none(), "grant runs");
+            session
+                .agent_loop
+                .restore_session_approvals(vec![SHELL_TOOL.to_string()]);
+            session.persist_ui_state();
         }
         let mut reopened = session(&dir, None);
         assert!(
@@ -31132,6 +33918,7 @@ pub(crate) mod tests {
         let dir = scratch();
         {
             let mut session = session(&dir, None);
+            session.apply_policy_rule(PolicyRule::Allow);
             type_line(&mut session, "hello");
             type_line(&mut session, "!printf 'tool-out'");
         }
@@ -31152,12 +33939,13 @@ pub(crate) mod tests {
         assert!(
             reopened
                 .view
-                .tools()
+                .calls()
                 .iter()
                 .any(|tool| tool.name == "tool/shell" && tool.status == ToolStatus::Done),
             "settled tool standing restored: {:?}",
-            reopened.view.tools()
+            reopened.view.calls()
         );
+        assert!(reopened.view.tools().is_empty());
         assert!(
             system_lines(&reopened)
                 .iter()
@@ -31265,7 +34053,7 @@ pub(crate) mod tests {
         assert!(
             reopened
                 .view
-                .tools()
+                .calls()
                 .iter()
                 .all(|tool| tool.status != ToolStatus::Running),
             "nothing left running: {:?}",
@@ -31503,31 +34291,14 @@ pub(crate) mod tests {
         }
         // The journal keeps every fact: read it back through its own
         // reader, not the raw segment bytes.
-        let payloads = {
-            use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
-            let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
-                &segdir,
-                session_id.clone(),
-                eve_core::writer::WriteMode::Strict,
-                SegmentConfig {
-                    max_segment_bytes: 1 << 20,
-                },
-                eve_core::quota::QuotaConfig {
-                    budget_bytes: 1 << 26,
-                },
-            )
-            .expect("journal reopens");
-            let mut out = Vec::new();
-            writer
-                .replay(|item| {
-                    if let eve_core::journal::ReplayItem::Record(record) = item {
-                        out.push(String::from_utf8_lossy(&record.event().payload).into_owned());
-                    }
-                    true
-                })
-                .expect("journal replays");
-            out
-        };
+        let mut payloads = Vec::new();
+        eve_core::segments::replay_session_dir(&segdir, &session_id, |item| {
+            if let eve_core::journal::ReplayItem::Record(record) = item {
+                payloads.push(String::from_utf8_lossy(&record.event().payload).into_owned());
+            }
+            true
+        })
+        .expect("journal replays");
         let journal = payloads.join("\n");
         assert!(
             journal.contains("eve/session-phase-v0"),
@@ -32450,6 +35221,7 @@ pub(crate) mod tests {
     fn shell_escape_journals_bounded_output() {
         let dir = scratch();
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
         type_line(&mut session, "!printf 'shell-says-hi'");
         let shown = call_rows(&session);
         assert!(
@@ -32475,7 +35247,14 @@ pub(crate) mod tests {
     fn shell_failure_journals_exit_code() {
         let dir = scratch();
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
         type_line(&mut session, "!echo boom >&2; exit 3");
+        let collapsed = call_rows(&session);
+        assert!(
+            collapsed.iter().any(|text| text.contains("1 more line,")),
+            "{collapsed:?}"
+        );
+        session.view.toggle_results();
         let shown = call_rows(&session);
         assert!(
             shown.iter().any(|text| text.contains("[exit 3]")),
@@ -32495,6 +35274,7 @@ pub(crate) mod tests {
     fn shell_output_truncates_at_cap() {
         let dir = scratch();
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
         session.shell_limits.borrow_mut().cap = 64;
         type_line(&mut session, "!seq 1 100");
         // The executor's own output, whole: the row draws it
@@ -32534,6 +35314,7 @@ pub(crate) mod tests {
     fn an_infinite_emitter_is_truncated_at_the_cap_and_never_times_out() {
         let dir = scratch();
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
         session.shell_limits.borrow_mut().cap = 64;
         type_line(&mut session, "!yes");
         // The executor's own output, whole: the row draws it
@@ -32591,6 +35372,7 @@ pub(crate) mod tests {
     fn a_timed_out_escape_leaves_no_child_or_zombie_behind() {
         let dir = scratch();
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
         session.shell_limits.borrow_mut().timeout = std::time::Duration::from_millis(300);
         // `exec` keeps the pid: the shell is replaced by the sleep, so
         // the pid the fixture prints is the pid the host must reap, and
@@ -32707,6 +35489,7 @@ pub(crate) mod tests {
         let echoed = |command: String| -> String {
             let dir = scratch();
             let mut session = session(&dir, None);
+            session.apply_policy_rule(PolicyRule::Allow);
             // A command that cannot fail, so the only thing under test is
             // how the host echoes it back.
             type_line(&mut session, &format!("!echo ran {command}"));
@@ -32818,7 +35601,7 @@ pub(crate) mod tests {
     /// and a real shell call fits inside it.
     ///
     /// The session admits a shell call with
-    /// `max_output_bytes = 2 * SHELL_OUTPUT_MAX + PERMISSION_DETAIL_MAX`,
+    /// the reserved report size must accommodate both capped streams,
     /// and the design doc says the echoed `$ command` line is excerpted at
     /// 512 chars "so granted output always fits the admission bound (both
     /// capped streams plus slack)". Nothing pinned that arithmetic: the
@@ -32835,6 +35618,7 @@ pub(crate) mod tests {
     fn a_shell_call_larger_than_one_output_cap_is_still_admitted() {
         let dir = scratch();
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
         // `seq 1 2000` is ~9.9 KiB: past one 8 KiB cap, under the
         // 2 * cap + 2048 admission bound. No cap is lowered here.
         type_line(&mut session, "!seq 1 2000");
@@ -32863,8 +35647,12 @@ pub(crate) mod tests {
     fn shell_timeout_kills_and_keeps_partial() {
         let dir = scratch();
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
         session.shell_limits.borrow_mut().timeout = std::time::Duration::from_millis(200);
+        let started = std::time::Instant::now();
         type_line(&mut session, "!echo partial-line; sleep 30");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(session.run_failed());
         let shown = call_rows(&session);
         assert!(
             shown.iter().any(|text| text.contains("timed out")),
@@ -32874,6 +35662,16 @@ pub(crate) mod tests {
             shown.iter().any(|text| text.contains("partial-line")),
             "pre-kill output kept: {shown:?}"
         );
+    }
+
+    #[test]
+    fn shell_report_stays_within_the_journal_bound_after_utf8_replacement() {
+        let command = "😀".repeat(SHELL_COMMAND_EXCERPT + 1);
+        let bytes = vec![0xff; SHELL_OUTPUT_MAX];
+        let report = render_shell_output(&command, &bytes, &bytes, SHELL_OUTPUT_MAX, "exit 7");
+        assert!(report.len() <= SHELL_REPORT_MAX);
+        assert_eq!(report.matches("truncated at").count(), 2);
+        assert!(report.ends_with("[exit 7]"));
     }
 
     /// Default policy is Allow: the edit runs, the grant records
@@ -32889,6 +35687,7 @@ pub(crate) mod tests {
         let file = files.join("policy.txt");
         std::fs::write(&file, "alpha\n").expect("fixture writes");
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
         type_line(
             &mut session,
             &format!("/edit {} :: alpha :: allowed-run", file.display()),
@@ -33036,11 +35835,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// `y` approves for the session: the grant records
-    /// `AllowedByAsk`, the output shows, and the next escape skips
-    /// the prompt and records `AllowedBySession`.
+    /// `y` records the decision for the pending call. A changed
+    /// command must receive its own approval.
     #[test]
-    fn ask_yes_caches_session_approval() {
+    fn ask_yes_approves_only_the_pending_call() {
         let dir = scratch();
         let mut session = session(&dir, None);
         type_line(&mut session, "/policy ask");
@@ -33051,10 +35849,10 @@ pub(crate) mod tests {
             shown.iter().any(|text| text.contains("ask-yes")),
             "approved escape ran: {shown:?}"
         );
-        type_line(&mut session, "!printf 'ask-cached'");
+        type_line(&mut session, "!printf 'ask-again'");
         assert!(
-            session.view.permission().is_none(),
-            "session grant skips the prompt"
+            session.view.permission().is_some(),
+            "changed arguments require a fresh approval"
         );
         let log = session.agent_loop.approval_log();
         let decisions: Vec<String> = log
@@ -33066,8 +35864,8 @@ pub(crate) mod tests {
             "first grant asked: {decisions:?}"
         );
         assert!(
-            decisions.contains(&"AllowedBySession".to_string()),
-            "second grant cached: {decisions:?}"
+            !decisions.contains(&"AllowedBySession".to_string()),
+            "no tool grant cached: {decisions:?}"
         );
     }
 
@@ -33106,11 +35904,8 @@ pub(crate) mod tests {
         std::fs::write(&first_file, "one").expect("first fixture");
         std::fs::write(&second_file, "two").expect("second fixture");
         let mut session = session(&dir, None);
-        session.project_dir = project.to_path_buf();
-        // This test covers the explicit Ask default, not the retired
-        // destructive-classification prompt. The first call asks and
-        // the accepted session grant covers the next call to this tool.
         session.apply_policy_rule(PolicyRule::Ask);
+        session.project_dir = project.to_path_buf();
         let plan = |id: &str, path: &Path, old: &str, new: &str| crate::turn::ToolCallPlan {
             id: id.to_string(),
             name: EDIT_TOOL.to_string(),
@@ -33136,13 +35931,10 @@ pub(crate) mod tests {
         );
         let mut noop = |_: &ChatView| {};
         session.answer_pending_with_pump(special(InputKey::Char('y')), &mut noop, &mut NullPump);
-        // The first grant is consulted (AllowedByAsk); the accepted
-        // session grant then covers the second plan (AllowedBySession).
-        // The journal proves both decisions in provider order.
-        assert!(
-            session.view.permission().is_none(),
-            "the banked grant carries the second plan"
-        );
+        assert!(session.view.permission().is_some(), "the second edit asks");
+        assert_eq!(std::fs::read_to_string(&second_file).unwrap(), "two");
+        session.answer_pending_with_pump(special(InputKey::Char('y')), &mut noop, &mut NullPump);
+        assert!(session.view.permission().is_none());
 
         assert_eq!(std::fs::read_to_string(&first_file).unwrap(), "ONE");
         assert_eq!(std::fs::read_to_string(&second_file).unwrap(), "TWO");
@@ -33158,9 +35950,9 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 log[1].decision,
-                eve_plugin_api::approval::ApprovalDecision::AllowedBySession
+                eve_plugin_api::approval::ApprovalDecision::AllowedByAsk
             ),
-            "the cached Ask grant governs the later plan: {log:?}"
+            "the later plan consulted its own answer: {log:?}"
         );
         let journal_bytes =
             std::fs::read(dir.join("segments/seg-000001.evej")).expect("journal reads");
@@ -33471,7 +36263,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(rows.len(), 1, "one call, one row: {rows:?}");
         assert!(
-            rows[0].contains("a\nb\nc\n"),
+            rows[0].contains("a\nb\n") && !rows[0].contains("\nm\nn"),
             "the row carries the result that came back: {rows:?}"
         );
         // The shell's own output frames the run — the echoed command,
@@ -33645,6 +36437,7 @@ pub(crate) mod tests {
         let file = project.join("stale.txt");
         std::fs::write(&file, "before").expect("fixture");
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
         session.project_dir = project.clone();
         let args = br#"{"path":"PLACEHOLDER","old":"before","new":"after"}"#.to_vec();
         let first_args = String::from_utf8_lossy(&args)
@@ -33913,37 +36706,73 @@ pub(crate) mod tests {
         );
     }
 
-    /// The empty deny list does not mean the shell is unreachable.
-    ///
-    /// Under the default `Allow` posture a cataloged tool runs without
-    /// a prompt, and the shell route is a cataloged tool. A user-typed
-    /// `!command` takes the same path as a model call to the same
-    /// name.
     #[test]
-    fn a_shell_call_runs_under_the_allow_default() {
+    fn shell_allows_by_default_and_honors_a_saved_ask_policy() {
         let dir = scratch();
-        let mut session = session(&dir, None);
-        assert!(
-            session.hard_deny_tools.is_empty(),
-            "nothing is denied out of the box: {:?}",
-            session.hard_deny_tools
-        );
-        assert_eq!(
-            session.agent_loop.approval_rule(SHELL_TOOL),
-            PolicyRule::Allow,
-            "the shell route follows the ordinary default"
-        );
-
         let marker = dir.join("ran");
-        type_line(&mut session, &format!("!touch {}", marker.display()));
-        assert!(
-            marker.exists(),
-            "the shell route runs under the Allow default"
-        );
+        let command = format!("!touch {}", marker.display());
+        {
+            let mut chat = session(&dir, None);
+            type_line(&mut chat, &command);
+            assert!(marker.exists());
+            assert!(chat.view.permission().is_none());
+            std::fs::remove_file(&marker).expect("reset marker");
+            type_line(&mut chat, "/policy ask");
+        }
+        let mut chat = session(&dir, None);
+        type_line(&mut chat, &command);
+        assert!(chat.view.permission().is_some());
+        assert!(!marker.exists());
+        type_line(&mut chat, "n");
+        assert!(!marker.exists());
     }
 
-    /// The posture explicitly names the exact, immutable hard-deny
-    /// set while describing the ordinary Allow default accurately.
+    #[test]
+    fn an_unsaved_policy_change_never_enables_unattended_tools() {
+        let dir = scratch();
+        let state_path = dir.join(eve_core::session_state::SESSION_STATE_FILENAME);
+        let mut chat = session(&dir, None);
+        type_line(&mut chat, "/policy ask");
+        std::fs::remove_file(&state_path).expect("replace the state file with a directory");
+        std::fs::create_dir(&state_path).expect("force the state replacement to fail");
+
+        let error = chat
+            .exec_turn("/policy allow")
+            .expect_err("cannot save Allow");
+        assert!(error.contains("tool policy unchanged"), "{error}");
+        assert_eq!(chat.agent_loop.approval_rule(SHELL_TOOL), PolicyRule::Ask);
+        let marker = dir.join("must-not-run");
+        assert!(chat
+            .exec_turn(&format!("!touch {}", marker.display()))
+            .is_err());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn legacy_allow_migrates_to_ask_and_policy_ask_revokes_named_grants() {
+        let dir = scratch();
+        eve_core::session_state::save(
+            &dir,
+            &eve_core::session_state::SessionState {
+                approval_default: "allow".to_string(),
+                session_grants: vec![SHELL_TOOL.to_string()],
+                ..Default::default()
+            },
+        )
+        .expect("save legacy policy");
+        {
+            let mut chat = session(&dir, None);
+            assert_eq!(chat.policy_rule, PolicyRule::Ask);
+            assert_eq!(chat.agent_loop.session_approvals(), [SHELL_TOOL]);
+            type_line(&mut chat, "/policy ask");
+            assert!(chat.agent_loop.session_approvals().is_empty());
+        }
+        let mut chat = session(&dir, None);
+        type_line(&mut chat, "!printf revoked");
+        assert!(chat.view.permission().is_some());
+    }
+
+    /// The posture names the exact hard denies and the mutable default.
     #[test]
     fn posture_reports_default_allow_and_exact_hard_denies() {
         let dir = scratch();
@@ -34099,6 +36928,7 @@ pub(crate) mod tests {
         let file = files.join("poem.txt");
         std::fs::write(&file, "line1\nline2\nline3\n").expect("fixture writes");
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
         type_line(
             &mut session,
             &format!("/edit {} :: line2 :: LINE2", file.display()),
@@ -34108,6 +36938,10 @@ pub(crate) mod tests {
             "line1\nLINE2\nline3\n",
             "anchor replaced exactly once"
         );
+        assert!(call_rows(&session)
+            .iter()
+            .any(|text| text.contains(RESULT_CHORD)));
+        session.view.toggle_results();
         let shown = call_rows(&session);
         assert!(
             shown
@@ -35003,6 +37837,7 @@ pub(crate) mod tests {
     fn checkpoint_restores_byte_exact_state() {
         let dir = scratch();
         let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
         type_line(&mut session, "first turn");
         type_line(&mut session, "!printf 'checkpoint-me'");
         // The checkpoint command journals its own user-note first,
@@ -35815,6 +38650,141 @@ pub(crate) mod tests {
                 "a failure carries its reason: {row:?}"
             );
         }
+    }
+
+    #[test]
+    fn fanout_review_sends_only_the_completed_handoff_and_settles_the_review() {
+        use eve_subagents::{FailureStage, HandoffJournal, HandoffRecord};
+
+        let dir = scratch();
+        let worker = eve_core::SessionId::new("worker-proof-1").unwrap();
+        let (url, requests, server) = script_server(vec![
+            sse_text_turn_with_usage(
+                r#"{"approved":false,"summary":"Verification is missing."}"#,
+                100,
+                5,
+            ),
+            sse_tool_turn(
+                "invalid review",
+                "review_1",
+                SHELL_TOOL,
+                r#"{"command":"printf never"}"#,
+            ),
+        ]);
+        let mut session = session(&dir, Some(mock_live_on("gpt-4o-mini", &url)));
+        let parent = session.agent_loop.session_id().clone();
+        let handoffs = dir.join(eve_fanout::HANDOFF_DIR);
+        let mut journal = HandoffJournal::open(
+            &handoffs,
+            parent.clone(),
+            eve_core::BranchId::new("b").unwrap(),
+            eve_subagents::JournalConfig::default(),
+        )
+        .unwrap();
+        journal
+            .append(&HandoffRecord::Spawned {
+                child_session: worker.clone(),
+                task: b"worker task".to_vec(),
+                context: b"child private input marker".to_vec(),
+                budget: eve_subagents::HandoffBudget::default(),
+                depth: 1,
+            })
+            .unwrap();
+        journal
+            .append(&HandoffRecord::ChildCompleted {
+                child_session: worker.clone(),
+                output: b"worker evidence".to_vec(),
+                summary: b"worker summary".to_vec(),
+                turns: 1,
+                tool_calls: 0,
+                events: 2,
+            })
+            .unwrap();
+        drop(journal);
+        session.view.push_user("parent chat marker");
+        session.set_spend_limit(SpendLimit::Maximum(0));
+        type_line(&mut session, "/fanout review worker-proof-1 check evidence");
+        assert!(banner_text(&session).contains("spend-limited exec"));
+        session.spend_limit = None;
+        type_line(&mut session, "/fanout review missing check evidence");
+        assert!(banner_text(&session).contains("no completed handoff"));
+
+        type_line(&mut session, "/fanout review worker-proof-1 check evidence");
+        assert!(system_text(&session).contains("changes requested — Verification is missing."));
+        assert_eq!(session.usage.prompt, 100);
+        type_line(&mut session, "/fanout review worker-proof-1 check again");
+        assert!(banner_text(&session).contains("attempted a tool call"));
+        assert!(session.calls.borrow().is_empty());
+        server.join().unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (request, criteria) in requests.iter().zip(["check evidence", "check again"]) {
+            assert!(!request.contains("parent chat marker"));
+            assert!(!request.contains("child private input marker"));
+            let parsed = eve_provider::parse_json(request.as_bytes()).unwrap();
+            assert!(
+                match parsed.get("tools") {
+                    None => true,
+                    Some(eve_provider::JVal::Arr(tools)) => tools.is_empty(),
+                    _ => false,
+                },
+                "{request}"
+            );
+            let messages = parsed.get("messages").unwrap();
+            assert!(messages.nth(2).is_none(), "{request}");
+            let content = messages
+                .nth(1)
+                .unwrap()
+                .get("content")
+                .unwrap()
+                .as_str()
+                .unwrap();
+            let evidence = eve_provider::parse_json(content.as_bytes()).unwrap();
+            for (key, value) in [
+                ("worker", "worker-proof-1"),
+                ("task", "worker task"),
+                ("output", "worker evidence"),
+                ("summary", "worker summary"),
+                ("criteria", criteria),
+            ] {
+                assert_eq!(
+                    evidence.get(key).and_then(eve_provider::JVal::as_str),
+                    Some(value)
+                );
+            }
+        }
+        let records = eve_subagents::read_records(&handoffs, &parent).unwrap();
+        assert_eq!(records.len(), 6);
+        assert!(
+            matches!(&records[2], HandoffRecord::ReviewStarted { child_session, prompt }
+            if *child_session == worker && prompt == b"check evidence")
+        );
+        assert!(
+            matches!(&records[3], HandoffRecord::ReviewCompleted { child_session, approved: false, summary }
+            if *child_session == worker && summary == b"Verification is missing.")
+        );
+        assert!(
+            matches!(&records[4], HandoffRecord::ReviewStarted { prompt, .. } if prompt == b"check again")
+        );
+        assert!(
+            matches!(&records[5], HandoffRecord::Failed { child_session, stage: FailureStage::Review, .. }
+            if *child_session == worker)
+        );
+        assert_eq!(journaled_usage_count(&dir), 1);
+        drop(session);
+        let mut reopened = self::session(&dir, None);
+        let status = reopened
+            .exec_turn("/fanout status")
+            .expect("status replies on the line surface");
+        assert!(
+            status.contains("worker worker-proof-1 — completed worker summary"),
+            "{status}"
+        );
+        assert!(
+            status.contains("worker worker-proof-1 review: failed"),
+            "{status}"
+        );
     }
 
     /// Builds a real worker layout the way a parent fan-out does: the
@@ -38690,5 +41660,131 @@ pub(crate) mod tests {
         );
         let _ = std::fs::remove_dir_all(&first);
         let _ = std::fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn strict_budget_refuses_canonical_paid_and_catalogued_zero_price_routes() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.set_spend_limit(SpendLimit::Maximum(1_000_000));
+        for (name, model) in [
+            ("anthropic", "claude-sonnet-4"),
+            ("minimax-coding-plan", "MiniMax-M3.1-Flash"),
+        ] {
+            let url = eve_provider::default_base_url(name).expect("canonical route");
+            let adapter = eve_provider::OpenAiAdapter::with_shape(
+                &eve_provider::ProviderConfig::new(url, "fixture-key", model),
+                eve_provider::shape_for_provider(name),
+            )
+            .expect("the canonical adapter builds");
+            let provider = LiveProvider {
+                name: name.to_string(),
+                model: model.to_string(),
+                source: LiveSource::Http(adapter),
+            };
+            let error = chat
+                .check_spend_landing(&provider)
+                .expect_err("a catalog row does not establish a billing guarantee");
+            assert!(error.contains(&format!("{name}/{model}")), "{error}");
+            assert!(error.contains("--stop-after-budget-usd"), "{error}");
+        }
+    }
+
+    #[test]
+    fn model_context_window_normalizes_hyphenated_builtin_providers() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let previous = std::env::var_os(eve_config::credentials::CREDENTIALS_FILE_ENV);
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            dir.join("credentials.env"),
+        );
+        assert_eq!(
+            model_context_window("minimax-coding-plan", "MiniMax-M3.1-Flash"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            model_context_window("minimax_coding_plan", "MiniMax-M3.1-Flash"),
+            Some(1_000_000)
+        );
+        match previous {
+            Some(v) => std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, v),
+            None => std::env::remove_var(eve_config::credentials::CREDENTIALS_FILE_ENV),
+        }
+    }
+
+    #[test]
+    fn apply_explicit_model_override_fails_closed_when_none_and_persists_when_live() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let previous = std::env::var_os(eve_config::credentials::CREDENTIALS_FILE_ENV);
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            dir.join("credentials.env"),
+        );
+
+        let root_none = dir.join("sess-none");
+        std::fs::create_dir_all(&root_none).expect("create root_none");
+        let mut chat_none =
+            ChatSession::open_without_hard_denies(&root_none, None).expect("open without live");
+        assert!(chat_none
+            .apply_explicit_model_override(Some("openai"), Some("gpt-4o"))
+            .is_err());
+
+        let root_live = dir.join("sess-live");
+        std::fs::create_dir_all(&root_live).expect("create root_live");
+        eve_core::session_state::save(
+            &root_live,
+            &eve_core::session_state::SessionState {
+                approval_default: "ask".to_string(),
+                per_tool: Vec::new(),
+                session_grants: vec!["tool/shell".to_string()],
+                provider: Some("openai".to_string()),
+                model: Some("gpt-4o-mini".to_string()),
+                name: Some("Pinned Session".to_string()),
+            },
+        )
+        .expect("seed old session cache");
+
+        let adapter = eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig::new(
+            "http://127.0.0.1:1",
+            "test-key",
+            eve_provider::UNSET_MODEL,
+        ))
+        .expect("adapter");
+        let live = LiveProvider {
+            name: "openai".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            source: LiveSource::Http(adapter),
+        };
+        let mut chat =
+            ChatSession::open_without_hard_denies(&root_live, Some(live)).expect("open live");
+        chat.apply_explicit_model_override(Some("openai"), Some("gpt-4o"))
+            .expect("override succeeds");
+        assert_eq!(
+            chat.live
+                .as_ref()
+                .map(|l| (l.name.as_str(), l.model.as_str())),
+            Some(("openai", "gpt-4o"))
+        );
+        assert_eq!(
+            chat.live_handle
+                .borrow()
+                .as_ref()
+                .map(|l| (l.name.as_str(), l.model.as_str())),
+            Some(("openai", "gpt-4o"))
+        );
+        let persisted = eve_core::session_state::load(&root_live)
+            .expect("load persisted")
+            .expect("some state");
+        assert_eq!(persisted.provider.as_deref(), Some("openai"));
+        assert_eq!(persisted.model.as_deref(), Some("gpt-4o"));
+        assert_eq!(persisted.approval_default, "ask");
+        assert_eq!(persisted.name.as_deref(), Some("Pinned Session"));
+
+        match previous {
+            Some(v) => std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, v),
+            None => std::env::remove_var(eve_config::credentials::CREDENTIALS_FILE_ENV),
+        }
     }
 }

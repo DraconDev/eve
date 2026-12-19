@@ -211,11 +211,11 @@ fn the_title_says_where_the_pick_is() {
 fn a_list_that_matched_nothing_says_so() {
     let mut view = SessionView::new();
     view.insert_char('/');
-    view.set_completion_no_match();
+    view.set_completion_no_match("providers");
     let buffer = draw(&view);
     let frame = text(&buffer);
     assert!(
-        frame.contains("no matching commands"),
+        frame.contains("no matching providers"),
         "the list says it matched nothing: {frame}"
     );
     assert!(

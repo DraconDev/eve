@@ -6,7 +6,10 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    mpsc::{self, Receiver},
+    Mutex,
+};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,9 +19,13 @@ const EVE_BIN: &str = env!("CARGO_BIN_EXE_eve");
 const FIXTURE: &str = include_str!("fixtures/abi-echo.sh");
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVER_DEADLINE: Duration = Duration::from_secs(45);
+// A child spawned by a sibling fixture can inherit a store lock until
+// exec, even though the two stores live in distinct directories.
+static STORE_FIXTURES: Mutex<()> = Mutex::new(());
 
 #[test]
 fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
+    let _serial = STORE_FIXTURES.lock().unwrap_or_else(|err| err.into_inner());
     let temp = TempDir::new("local-plugins");
     let project = temp.path().join("project");
     let home = temp.path().join("home");
@@ -195,6 +202,7 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
         None,
         &[
             "exec",
+            "--demo",
             temp.path().join("untrusted-session").to_str().unwrap(),
             "--",
             "hello",
@@ -226,6 +234,17 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
         tool_response("fixture/echo"),
         text_response("local follow-up done"),
     ]);
+    let session = temp.path().join("local-session");
+    let policy = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&marker),
+        Some((&credentials, &base_url)),
+        &["exec", session.to_str().unwrap(), "--", "/policy allow"],
+    );
+    assert_success("authorize tools for the fixture session", &policy);
     let called = run_eve(
         &project,
         &home,
@@ -233,12 +252,7 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
         &trust,
         Some(&marker),
         Some((&credentials, &base_url)),
-        &[
-            "exec",
-            temp.path().join("local-session").to_str().unwrap(),
-            "--",
-            "call local",
-        ],
+        &["exec", session.to_str().unwrap(), "--", "call local"],
     );
     assert_success("local tool call", &called);
     let called_stdout = String::from_utf8_lossy(&called.stdout);
@@ -402,6 +416,7 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
 /// fetch, no cache file.
 #[test]
 fn models_lists_a_contributed_providers_declared_catalog() {
+    let _serial = STORE_FIXTURES.lock().unwrap_or_else(|err| err.into_inner());
     let temp = TempDir::new("contributed-models");
     let project = temp.path().join("project");
     let home = temp.path().join("home");

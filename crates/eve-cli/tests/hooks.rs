@@ -256,6 +256,15 @@ fn a_configured_hook_answers_a_tool_call() {
         r#"{"path":"hook-denied.txt"}"#,
     )]);
     let session = temp.join("hook-session");
+    let policy = run_eve(
+        &project,
+        &home,
+        &config,
+        &credentials,
+        &base_url,
+        &["exec", session.to_str().unwrap(), "--", "/policy allow"],
+    );
+    assert!(policy.status.success(), "{policy:?}");
     let called = run_eve(
         &project,
         &home,

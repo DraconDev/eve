@@ -430,7 +430,7 @@ pub(crate) fn resolve_git_binary() -> Result<PathBuf, String> {
     Err("coding loadout requires an executable git binary on PATH (or EVE_GIT_BINARY)".to_string())
 }
 
-fn resolve_member_binary(name: &str, binary: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_member_binary(name: &str, binary: &str) -> Result<PathBuf, String> {
     if binary.is_empty()
         || binary.contains('/')
         || binary.contains('\\')
@@ -864,6 +864,7 @@ pub(crate) fn activate_with_local_plugins(
     root: &Path,
     local: Option<&LocalPluginConfig>,
 ) -> Result<ActiveLoadout, String> {
+    ensure_source_tree_companions()?;
     let _profile = name.as_str();
     let loadout = load_default_loadout()?;
     let (mut planned, mut members) = preflight(root, &loadout)?;
@@ -968,9 +969,100 @@ pub(crate) fn activate_with_local_plugins(
     })
 }
 
+const COMPANIONS: [&str; 3] = ["eve-fs", "eve-bash", "eve-git"];
+
+/// Only build companions beside a CLI in its own checkout. A copied
+/// installation must pass normal sibling preflight even under target/debug.
+fn companion_build(bin_dir: &Path) -> Option<std::process::Command> {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2)?;
+    let target = workspace.join("target");
+    let profile = match bin_dir.strip_prefix(&target).ok()?.to_str()? {
+        "debug" => "dev",
+        "release" => "release",
+        _ => return None,
+    };
+    if !workspace.join("Cargo.toml").is_file()
+        || !workspace.join("dist/loadout/default.json").is_file()
+    {
+        return None;
+    }
+
+    let mut cargo = std::process::Command::new("cargo");
+    cargo
+        .current_dir(workspace)
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--profile",
+            profile,
+            "--target-dir",
+        ])
+        .arg(target);
+    for package in COMPANIONS {
+        cargo.args(["-p", package]);
+    }
+    Some(cargo)
+}
+
+/// Cargo run builds only the selected binary. Leave permission errors to preflight.
+fn ensure_source_tree_companions() -> Result<(), String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("coding loadout cannot locate the running executable: {error}"))?;
+    let Some(bin_dir) = executable.parent() else {
+        return Ok(());
+    };
+    if !COMPANIONS
+        .iter()
+        .any(|name| matches!(bin_dir.join(name).try_exists(), Ok(false)))
+    {
+        return Ok(());
+    }
+    let Some(mut cargo) = companion_build(bin_dir) else {
+        return Ok(());
+    };
+    let status = cargo
+        .status()
+        .map_err(|error| format!("coding loadout could not build companion binaries: {error}"))?;
+    if !status.success() {
+        return Err(format!(
+            "coding loadout could not build companion binaries (cargo exited {status})"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_build_is_locked_offline_and_scoped_to_the_checkout_profile() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        for (dir, profile) in [("debug", "dev"), ("release", "release")] {
+            let command = companion_build(&workspace.join("target").join(dir)).unwrap();
+            assert_eq!(command.get_current_dir(), Some(workspace));
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            assert_eq!(
+                &args[..5],
+                ["build", "--locked", "--offline", "--profile", profile]
+            );
+            assert_eq!(
+                &args[7..],
+                ["-p", "eve-fs", "-p", "eve-bash", "-p", "eve-git"]
+            );
+        }
+        for dir in ["bin", "other/target/debug", "target/debug/deps"] {
+            assert!(companion_build(&workspace.join(dir)).is_none());
+        }
+    }
 
     #[test]
     fn coding_is_a_named_alias_for_default() {

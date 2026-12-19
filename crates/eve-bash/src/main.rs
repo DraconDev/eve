@@ -94,11 +94,11 @@ struct InFlight {
 /// with the user's uid and no handle on it.
 static INFLIGHT: Mutex<Option<Arc<CancelState>>> = Mutex::new(None);
 
-/// Signals the in-flight command's process group, then leaves.
+/// Cancels the in-flight command, including one about to spawn.
 fn fatal_exit(code: i32) -> ! {
     let running = INFLIGHT.lock().ok().and_then(|mut slot| slot.take());
     if let Some(state) = running {
-        state.kill_if_live();
+        state.cancel();
     }
     std::process::exit(code);
 }

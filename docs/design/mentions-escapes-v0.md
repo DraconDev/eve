@@ -132,29 +132,15 @@ Three bounds, all marked in the journaled verdict line:
   carries the suite's one timing observation, deliberately: a host that
   stopped killing and merely waited would still reap, and the process
   table would come out clean thirty seconds later.
-- Per-stream caps (8 KiB stdout, 8 KiB stderr): each truncates
-  with a marker (`shell_output_truncates_at_cap`). Pipes drain on
-  reader threads — a child filling
-  its pipe cannot deadlock the waiter, and an infinite emitter
-  cannot OOM the active projection (readers stop past the cap and drop the
-  pipe). That last claim needed a fixture the earlier one could not be:
-  `shell_output_truncates_at_cap` runs a finite ~300-byte emitter under a
-  64-byte cap, so the reader always left on EOF and never crossed the cap
-  at all. A real `yes` does, and the distinction shows in the verdict —
-  an unbounded reader does not fail on a missing marker, it takes the full
-  ten-second wall timeout and reports `[timed out ...]`, which is a timeout
-  silently standing in for a working bound
-  (`an_infinite_emitter_is_truncated_at_the_cap_and_never_times_out`,
-  which requires the cap verdict, forbids the timeout one, and checks the
-  payload is exactly the cap plus the marker). The reader reads in 8 KiB
-  chunks and re-checks the cap between reads, so it may hold one chunk past
-  the bound; the *rendered* projection is what carries the cap, which is
-  what the fixture measures.
-- Verdict: `[exit 0]`, `[exit N]`, or the timeout note. Failing
-  commands journal output plus code — the output is the result,
-  not an error banner. Stderr journals labeled, only when
-  non-empty. Spawn failures become journaled text, never panics
-  (`cap_result_output_truncates_with_marker`).
+- Per-stream caps (8 KiB stdout, 8 KiB stderr): Eve polls both pipes
+  without blocking, retains at most one extra byte per stream to detect
+  truncation, and closes each pipe as soon as it crosses the cap. A
+  finite emitter and a continuous `yes` stream both exercise the
+  truncation marker in the shell fixtures.
+- Verdict: `[exit 0]`, `[exit N]`, `[exit killed]`, or the timeout
+  note. A nonzero exit, signal, or timeout settles the call as failed
+  and retains its bounded output in the journal. Stderr is labeled
+  when present. A spawn error settles the call with its diagnostic.
 
 Empty `!` lines error without running anything, and an escape that
 would otherwise continue the chain ends it

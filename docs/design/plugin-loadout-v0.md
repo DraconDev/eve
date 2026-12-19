@@ -6,7 +6,7 @@ Lock in Eve's product direction as a Rust-based coding harness in the
 lineage of Pi, DeepSeek Harness (`dsh`), and `omp`: a tiny trusted core,
 an everything-is-a-plugin architecture over the existing subprocess ABI,
 first-class **cargo plugins** for explicit-source distribution,
-Pi-leaning **YOLO by default** safety with opt-in gates, and an
+unattended tool execution by default with opt-in approval, and an
 `omp`-style **default loadout** that works out of the box yet stays
 composable underneath.
 
@@ -23,10 +23,9 @@ composable underneath.
   M2-equivalent mocked workflows with zero configuration. Optional
   local plugins are discoverable but remain off until the operator
   explicitly enables and allowlists them.
-- Safety posture is explicit and documented: default-permissive tool
-  execution, a project-trust gate for repo-local resources, an intact
-  approval seam for opt-in gates, and loud container guidance. No surface
-  claims sandboxing it does not provide.
+- Fresh sessions allow tools by default. Project trust gates supported
+  repo-local resources. Subprocess tools run with ambient user authority.
+  [Tool approval contract](safety-yolo-v0.md)
 - Every new contract ships with conformance coverage and passes the
   existing gates (`scripts/verify.sh`, `scripts/test-gates.sh`).
 
@@ -101,20 +100,11 @@ is no hot reload or hosted registry.
    protocol v0. Rejected: `cdylib` loading (ABI fragility, `unsafe`,
    crash coupling) and inventing a second wire format. The 1 MiB
    frames-over-stdio cost is unobservable next to LLM latency.
-2. **YOLO by default, Pi-style, with three honest mechanisms.**
-   Default-permissive tool execution; project trust currently gates
-   foreign project docs, while repo-local skills, templates, and
-   community plugins remain an explicit follow-up (EVE-83). The
-   user allowlist separately controls installed local plugin startup;
-   neither mechanism sandboxes a subprocess. Container/VM guidance is
-   stated loudly in docs and startup copy.
-   Rejected: default-deny (against the stated product leaning) and
-   silent permissiveness (no documented boundary at all).
-3. **Policy is a seam, `dsh`-style, never compiled out.**
-   The EVE-18 approval machinery and supervision policy stay intact
-   and replaceable so gates turn on via config without forking core.
-   The minimal shippable gate is destructive-tool prompting (the one
-   gate `omp` kept).
+2. **Allow by default.** Fresh CLI sessions run allowed tools without
+   confirmation. Operators can select Ask or Deny per session.
+   Project trust and the installed-plugin allowlist remain separate controls. [Tool approval contract](safety-yolo-v0.md)
+3. **Policy stays replaceable.** The EVE-18 approval machinery and
+   supervision policy support multiple callers without a core fork.
 4. **One manifest shape across the supported authoring tiers.**
    Skill (markdown + scripts, minutes) → script plugin (SDK, no
    protocol code) → cargo plugin (compiled Rust). The WASM substrate
@@ -148,7 +138,7 @@ the existing protocol, sequenced so each phase is usable alone:
    bundles from `dist/package.sh`, checksum provenance) without any
    hosted index.
 4. Ship the named default loadout with zero-migration discovery and
-   the documented YOLO posture + minimal gates.
+   the documented tool approval defaults.
 5. Take the audit backlog (missing `[lints]`, `eve-fs` atomic-write and
    unbounded-read hardening, credentials 0600-atomic creation, MSRV
    drift) as blocking correctness work inside the same program, since
@@ -213,8 +203,8 @@ whatever ships.
   Surfaces: `crates/eve-config` (native `AGENTS.md` + known-dirs
   readers), trust interaction with Unit 9 (foreign content is
   untrusted input until project-trust allows).
-- **Unit 9 — Safety posture: YOLO + project trust + minimal gates.**
-  Surfaces: default-permissive policy + intact approval seam
+- **Unit 9 — Tool approval and project trust.**
+  Surfaces: configurable defaults and the approval seam
   (`eve-plugin-api/src/approval.rs`), project trust
   ask/always/never for repo-local resources, destructive-tool
   prompt flag, container guidance in docs and startup copy,
@@ -255,9 +245,9 @@ whatever ships.
 
 ## Risks / Rollback
 
-- **YOLO default regresses trust posture.** Mitigation: project-trust
-  gate + destructive prompts ship in the same unit; docs state the
-  container boundary; rollback is a config default flip, not a rebuild.
+- **Legacy Allow state is ambiguous.** Reopened sessions ask first
+  until the user explicitly selects Allow. Legacy named grants retain
+  their source and can be revoked with `/policy ask`.
 - **ABI freeze too early.** Mitigation: freeze covers v0 wire bytes
   only; SDKs absorb evolution; v0→v1 migration path (EVE-39) stays
   the escape hatch.

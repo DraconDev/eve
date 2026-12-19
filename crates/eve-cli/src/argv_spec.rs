@@ -84,11 +84,13 @@ const PROVIDERS: &[&str] = &[
     "groq",
     "mistral",
     "openrouter",
+    "opencode-go",
     "together",
     "fireworks",
     "cerebras",
     "moonshot",
     "minimax",
+    "minimax-coding-plan",
     "qwen",
     "zai",
     "nvidia",
@@ -135,6 +137,16 @@ pub const ARGV_SPEC: &[ArgvCommand] = &[
         flags: &[],
         positionals: &[],
         values: &[],
+    },
+    ArgvCommand {
+        name: "changes",
+        verbs: &[],
+        flags: &["--model"],
+        positionals: &[],
+        values: &[ArgvValue {
+            flag: "--model",
+            candidates: &["staged", "unstaged"],
+        }],
     },
     ArgvCommand {
         name: "cmd",
@@ -192,6 +204,16 @@ pub const ARGV_SPEC: &[ArgvCommand] = &[
         values: &[],
     },
     ArgvCommand {
+        name: "doctor",
+        verbs: &[],
+        flags: &["--format", "--require-terminal", "--session-root"],
+        positionals: &[],
+        values: &[ArgvValue {
+            flag: "--format",
+            candidates: &["text", "json"],
+        }],
+    },
+    ArgvCommand {
         name: "events",
         verbs: &[],
         flags: &["--after", "--dir", "--follow", "--poll-ms", "--session"],
@@ -201,12 +223,32 @@ pub const ARGV_SPEC: &[ArgvCommand] = &[
     ArgvCommand {
         name: "exec",
         verbs: &[],
-        flags: &["--sandbox", "--"],
+        flags: &[
+            "--demo",
+            "--format",
+            "--max-budget-usd",
+            "--model",
+            "--provider",
+            "--sandbox",
+            "--session-root",
+            "--stop-after-budget-usd",
+            "--",
+        ],
         positionals: &[],
-        values: &[ArgvValue {
-            flag: "--sandbox",
-            candidates: SANDBOX_LEVELS,
-        }],
+        values: &[
+            ArgvValue {
+                flag: "--provider",
+                candidates: PROVIDERS,
+            },
+            ArgvValue {
+                flag: "--sandbox",
+                candidates: SANDBOX_LEVELS,
+            },
+            ArgvValue {
+                flag: "--format",
+                candidates: &["text", "json", "final-json"],
+            },
+        ],
     },
     ArgvCommand {
         name: "fanout",
@@ -480,11 +522,34 @@ pub const ARGV_SPEC: &[ArgvCommand] = &[
         values: &[],
     },
     ArgvCommand {
+        name: "recall",
+        verbs: &[],
+        flags: &[
+            "--session-root",
+            "--budget-kb",
+            "--provider",
+            "--model",
+            "--dry-run",
+        ],
+        positionals: &[],
+        values: &[],
+    },
+    ArgvCommand {
         name: "resume",
         verbs: &[],
         flags: &["--headless"],
         positionals: &[],
         values: &[],
+    },
+    ArgvCommand {
+        name: "review",
+        verbs: &[],
+        flags: &["--model"],
+        positionals: &[],
+        values: &[ArgvValue {
+            flag: "--model",
+            candidates: &["staged", "unstaged"],
+        }],
     },
     ArgvCommand {
         name: "run",
@@ -584,13 +649,6 @@ pub const ARGV_SPEC: &[ArgvCommand] = &[
         values: &[],
     },
     ArgvCommand {
-        name: "tui",
-        verbs: &[],
-        flags: &[],
-        positionals: &[],
-        values: &[],
-    },
-    ArgvCommand {
         name: "usage",
         verbs: &[],
         flags: &[],
@@ -614,7 +672,7 @@ pub const ARGV_SPEC: &[ArgvCommand] = &[
     ArgvCommand {
         name: "web",
         verbs: &[],
-        flags: &[],
+        flags: &["--port", "--demo"],
         positionals: &[],
         values: &[],
     },
@@ -1148,18 +1206,20 @@ pub fn render_fish() -> String {
 #[cfg(test)]
 mod tests {
     use super::ARGV_SPEC;
-    use eve_cli::command_registry::{CommandRegistry, InvocationSource};
+    use eve_cli::command_registry::{CommandId, CommandRegistry, InvocationSource};
 
-    /// The spec covers every command the registry resolves from a
-    /// shell: a command added to the registry without a spec entry is
-    /// a command completion forgot.
+    /// The spec covers the supported argv commands. The fullscreen
+    /// compatibility alias is intentionally absent.
     #[test]
     fn spec_covers_every_argv_command() {
         let registry = CommandRegistry::builtins().expect("built-in registry");
         let mut missing = Vec::new();
         for spec in registry.specs() {
             let argv = matches!(spec.surface.as_str(), "argv" | "argv+session");
-            if argv && !ARGV_SPEC.iter().any(|entry| entry.name == spec.canonical) {
+            let listed = ARGV_SPEC.iter().any(|entry| entry.name == spec.canonical);
+            if spec.id == CommandId::Tui {
+                assert!(!listed, "the compatibility alias stays out of completion");
+            } else if argv && !listed {
                 missing.push(spec.canonical.to_string());
             }
         }

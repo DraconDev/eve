@@ -67,6 +67,11 @@ same way in the ledger: a terminal.
   numbering regressed to restart at 1, the fixture goes red at the
   assertion, not at the retry).
 
+The session command `/fanout status` lists recorded workers and their
+latest review. `/fanout review <worker> <criteria...>` sends one
+tool-free request based on a completed handoff. See the [fresh review
+contract](subagents-v0.md#fresh-review).
+
 ## The order is the contract
 
 `Fanout::run` is five steps, and the order is what makes the ledger

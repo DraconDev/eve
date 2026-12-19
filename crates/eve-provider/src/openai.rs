@@ -28,8 +28,8 @@ pub const MAX_LINE_BYTES: usize = 64 << 10;
 pub const MAX_HEADER_BYTES: usize = 16 << 10;
 /// Non-2xx body head kept for diagnostics.
 pub const MAX_STATUS_BODY_HEAD: usize = 2048;
-/// `GET /models` body ceiling: ids are short, catalogs are not huge.
-pub const MAX_MODELS_BODY_BYTES: usize = 64 << 10;
+/// `GET /models` body ceiling: large gateways (OpenRouter, Vercel AI Gateway) return ~500 KB catalogs.
+pub const MAX_MODELS_BODY_BYTES: usize = 4 << 20;
 /// Cap on listed model ids, shared with the shape parsers and the
 /// pricing overlay (canonical definition in `crate::provider`).
 pub use crate::provider::MAX_MODELS_LISTED;
@@ -410,6 +410,16 @@ impl OpenAiAdapter {
     /// The wire shape this adapter speaks.
     pub fn shape(&self) -> ApiShape {
         self.shape
+    }
+
+    /// The resolved upstream hostname for this adapter.
+    pub fn host(&self) -> &str {
+        &self.target.host
+    }
+
+    /// Checks the actual HTTP target, including its path prefix.
+    pub fn matches_base_url(&self, base_url: &str) -> bool {
+        parse_target(base_url).is_ok_and(|target| target == self.target)
     }
 
     /// Streams one chat request, delivering chunks to `on_chunk`
@@ -1761,7 +1771,7 @@ mod redaction_tests {
     #[test]
     fn a_credential_shaped_run_is_redacted() {
         for secret in [
-            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSA1SWhxT2xjdmVjc21BZGxkeFhsTDllNC9NRmJBLzZLejE2bUFMNlQ5c3lJCkgrSWVtN2ZUN0hiNWxxb3Q3K1VhQTRXNnp2YzB0WGRCRk9mM1ArT2c3aFkKLT4gWDI1NTE5IHlsdHQ1TjNib1krVmRqRWg1endBS0JnV3ZPUHd3TzFQMnhGT1dKOFd6RFEKRS90MFlFblMzbUp5dUVacTljQ1JTeDJ2Rk0zT3crc2QvbUIvczFFeDZaSQotPiBYMjU1MTkgM29kWlhIM0Y3VitFVmNER0tnbW5JcGxVWlpXOHk0U3Z0K1FLYVo2M01XNApLR3pmTW40WTR6ZW45QnB0UFRsN3RRYlU4SWVTSUY2V2R1NFhwdlllVkZNCi0+IFgyNTUxOSB3T0dCb1Nya055QnBNR1lEZU1TT29TSVhCTTNEWmgvdjFDQXlQbmdqOVJzCjhMZHNRRk9jbHhldDZ1R0NWUjRyaUtVUnZFK2Vlb1AyKzlDWERRakh1akkKLT4gWDI1NTE5IFlRV2xVc1lJWElXcUVHVkRRaGZPT210a3FRNEV4cDIxTlBJTktaVWpWZ3MKNFpCWWYyc05xcTVJTzUwU244Wmd5c2Fsc1I3ZUdoamJqb0JLQytkdnF5NAotPiBpLWdyZWFzZSA3LG9HbyArCmdtLzlkbGhLa01Ca2M2QTA1a3FxTzY2Z1ZXZVdvbmgwWFZPeWxyeVg1RU5PZDd5ZGxENjErNDFKVWpvVFM2SngKdEFtaDc2V2kraDVaQ2JCVWJlWVVmL0tVMGFUTkc5K0cKLS0tIFE0bitaUzBXR01ZTC9TZjR0Z2JJK2hRbUF0WU5mNWpEK2d4bDdOczg5T0UKyf5ztUtBNN86mLElVXrVn67dVhWZ99GRgKRRC0KKy0aeTyipxDU4oASiRUzSWHxzjPmG7TaBRyS//KkANrjRhyjR]",
+            "[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSB0V05TcnJobGxPYjd3Yy9TekFWTzVsUTBCakFiRTNpWGprM3ZQZDlhRlNJClJudC9UU2ZMZDdFZTBPaWFYSkxxVXE4NEtnWURUQlFQRGRjMHU4d2wzS1kKLT4gWDI1NTE5IDBvTy9HQkw5UEwzd1B3dDdpaytsd0NkTmhRSVFvSmlsSytRd0J0QjRIRlEKTVZWWXI1Y25RYUZxYUNCeXo1dkEveWRoaVBtbWxua2c0Mm1uc0d1ME51NAotPiBYMjU1MTkgMFZXYzlDUGpDL0dYWUVkVGxidW9hR1BPRkhxMmpiYkZJWkJRbHVFNTlRVQp2NkRndWpQMmNiMXFWaUJIbW9wQ1FYK05HdmdzWGNpM2hiV0wybzBvN3ZjCi0+IFgyNTUxOSBFcS9HQWVraWF1akF4NXE1enBtZ0NnUmJLRk1rMFdTUDdvOG1kVzlrYmtVCmg4UUNFT21aaHdpZFg5MVJjZUs0YjB5dkFIVzFuNks5cjFoMURRdVhmckkKLT4gWDI1NTE5IGpvMnNwR1FLekI5aVhiZWszVjBneHAzK0pDQ2VXK2pJRXo5RlZWYVZPMkkKNW1yT0lPa0lIVzJneEFuV2h1Nm0rTVJIUU1sVXJjdm15Rmpjc0pTU284YwotPiBrOzpGLWdyZWFzZSBKM1lgU0NjIEwgSGdsUW4/KiByYAovY1JhdmxoaHlJalhZMU9SK1ppV1B1SlBhcm5ua2I0a3lEYW9lVnE0UXAyYUY0c0cyM0tyMmYvY1IzLzlWZG1ECmMyNnJjbGhEOENFeWpzNVZDbEtQYmN2V3ZrSjkzU1k1YVZ6ZWtUU1dqOUVCejVHbkpEaFlXWmo5L2x2ci9RCi0tLSBoT1VvNkJ1ODlzdlpPSVFSN1dqRkdYNjdKZnhZcDRhKzFwY3dxRW9DU0h3Ct1IBJmo7u/UZESE5gRyVkX9H5nQNeLUFflwDzlwK699toax1QxiQpResr216mOdrTplgUTxd2Fm/YOIAhrnpyo5KQ==]",
             "sk_abcdefghijklmnopqrstuvwxyz0123",
             "gsk_abcdefghijklmnopqrstuvwxyz",
             "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ123",

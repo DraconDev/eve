@@ -5,7 +5,6 @@
 //! production loadout activation, the provider adapter, the subprocess
 //! supervisor, and the journal rather than a test-only session clone.
 
-use eve_core::session_state::{self, SessionState};
 use eve_core::SessionId;
 use eve_frontend::headless::HeadlessRunner;
 use eve_loop::SessionPhase;
@@ -40,7 +39,195 @@ fn session_phases(root: &Path) -> Vec<SessionPhase> {
 }
 
 #[test]
+#[cfg(unix)]
+fn final_json_distinguishes_partial_and_interrupted_provider_runs() {
+    use eve_provider::{parse_json, JVal};
+
+    ensure_loadout_binaries();
+    let temp = TempDir::new("eve-exec-outcomes");
+    let root = temp.path();
+    let journal = root.join("session");
+    fs::write(
+        root.join("catalog-mock.json"),
+        r#"{"ids":["mock-model"],"fetched_at":1,"source":"loopback"}"#,
+    )
+    .unwrap();
+    let args = [
+        "exec",
+        "--format",
+        "final-json",
+        "--session-root",
+        journal.to_str().unwrap(),
+        "--",
+        "test provider outcomes",
+    ];
+    let (endpoint, requests, server) = start_fixture_server(vec![
+        text_response("partial answer").replace("\"stop\"", "\"length\""),
+        text_response("later complete answer"),
+    ]);
+    let command = |endpoint: &str| {
+        let mut command = Command::new(EVE_BIN);
+        command
+            .current_dir(root)
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", root)
+            .env("EVE_CONFIG_FILE", root.join("config"))
+            .env("EVE_CREDENTIALS_FILE", root.join("credentials"))
+            .env("EVE_TRUST_FILE", root.join("trust"))
+            .env("EVE_PROVIDER_MOCK_API_KEY", "loopback-key")
+            .env("EVE_PROVIDER_MOCK_BASE_URL", endpoint)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let partial = command(&endpoint).output().unwrap();
+    assert_eq!(partial.status.code(), Some(1), "{partial:?}");
+    let partial = parse_json(&partial.stdout).unwrap();
+    let field = |key| partial.get(key).and_then(JVal::as_str);
+    assert_eq!(field("outcome"), Some("partial"));
+    assert_eq!(field("reply"), Some("partial answer"));
+    assert_eq!(field("provider"), Some("mock"));
+    assert_eq!(field("model"), Some("mock-model"));
+    assert_eq!(field("run_id"), Some("chat:1"));
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = command(&format!("http://{}", listener.local_addr().unwrap()))
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let output = child.wait_with_output().unwrap();
+                panic!("interrupted request did not connect: {error}: {output:?}");
+            }
+        }
+    };
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+    read_http_request(&stream).unwrap();
+    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4096\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"interrupted suffix\"}}]}\n\n").unwrap();
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&child),
+        rustix::process::Signal::INT,
+    )
+    .unwrap();
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!("interrupted exec failed to exit: {output:?}");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let cancelled = child.wait_with_output().unwrap();
+    assert_eq!(cancelled.status.code(), Some(1), "{cancelled:?}");
+    let cancelled = parse_json(&cancelled.stdout).unwrap();
+    assert_eq!(
+        cancelled.get("outcome").and_then(JVal::as_str),
+        Some("cancelled")
+    );
+    assert_eq!(cancelled.get("reply"), Some(&JVal::Null));
+    assert_eq!(cancelled.get("event_start"), partial.get("event_end"));
+    assert_ne!(cancelled.get("run_id"), partial.get("run_id"));
+
+    let resumed = command(&endpoint).output().unwrap();
+    assert_success("resume after SIGINT", &resumed);
+    let resumed = parse_json(&resumed.stdout).unwrap();
+    assert_eq!(
+        resumed.get("outcome").and_then(JVal::as_str),
+        Some("completed")
+    );
+    assert_eq!(resumed.get("event_start"), cancelled.get("event_end"));
+    server.join().unwrap().unwrap();
+    let resumed_request = requests.try_iter().last().unwrap();
+    assert!(resumed_request.contains("partial answer"));
+    assert!(!resumed_request.contains("interrupted suffix"));
+    assert_eq!(
+        session_phases(&journal),
+        [
+            SessionPhase::Running,
+            SessionPhase::Failed,
+            SessionPhase::Running,
+            SessionPhase::Failed,
+            SessionPhase::Running,
+            SessionPhase::Done
+        ]
+    );
+}
+
+#[test]
 fn coding_loadout_drives_edit_verification_replay_and_resume() {
+    let installed: Vec<_> = ["EVE_SMOKE_NATIVE_BIN", "EVE_SMOKE_SOURCE_BIN"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .collect();
+    if installed.is_empty() {
+        ensure_loadout_binaries();
+        coding_journey(Path::new(EVE_BIN));
+    } else {
+        for binary in installed {
+            coding_journey(Path::new(&binary));
+        }
+    }
+}
+
+#[test]
+fn a_direct_edit_is_recoverable_after_reopen_without_touching_the_index() {
+    ensure_loadout_binaries();
+    let temp = TempDir::new("eve-recover-direct-edit");
+    let project = temp.path();
+    let root = project.join("session");
+    let home = project.join("home");
+    fs::create_dir(&home).unwrap();
+    let file = project.join("note.txt");
+    fs::write(&file, "before\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(project)
+            .env("HOME", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_success("Git fixture", &output);
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "note.txt"]);
+    let index = fs::read(project.join(".git/index")).unwrap();
+    let run = |line: &str| {
+        let output = Command::new(EVE_BIN)
+            .current_dir(project)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .args(["exec", "--session-root", root.to_str().unwrap(), "--", line])
+            .output()
+            .unwrap();
+        assert_success(line, &output);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run("/edit note.txt :: before :: after");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "after\n");
+    assert!(run("/recover").contains("call-1  note.txt"));
+    assert!(run("/recover preview call-1").contains("+before"));
+    fs::write(&file, "after\nkept\n").unwrap();
+    run("/recover apply call-1");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "before\nkept\n");
+    assert_eq!(fs::read(project.join(".git/index")).unwrap(), index);
+}
+
+fn coding_journey(binary: &Path) {
     let temp = TempDir::new("eve-coding-session");
     let project = temp.path().join("project");
     let session_root = temp.path().join("session");
@@ -72,26 +259,56 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600))
             .expect("protect config file");
     }
-    ensure_loadout_binaries();
+    let run = |base_url: &str, args: &[&str]| {
+        run_eve_at(
+            binary,
+            &project,
+            &home,
+            &credentials,
+            &config,
+            &trust,
+            base_url,
+            args,
+        )
+    };
+    #[cfg(unix)]
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").expect("Git is on PATH"))
+            .env("HOME", &home)
+            .current_dir(&project)
+            .args(args)
+            .output()
+            .expect("run Git")
+    };
+    #[cfg(unix)]
+    {
+        assert_success(
+            "initialize scratch Git repository",
+            &git(&["init", "--quiet"]),
+        );
+        assert_success("stage original bytes", &git(&["add", "note.txt"]));
+        fs::write(project.join(".gitignore"), "ignored.txt\n").unwrap();
+        fs::write(project.join("ignored.txt"), "after ignored\n").unwrap();
+        fs::write(project.join(".env"), "after secret\n").unwrap();
+        fs::write(project.join("binary.dat"), b"after\0binary").unwrap();
+        fs::write(project.join("untracked.txt"), "after untracked\n").unwrap();
+    }
 
     let edit_path = project.join("note.txt");
     let edit_path_json = json_string(&edit_path.to_string_lossy());
-    // R1 follow-ups run on the exec path too: the first turn's
-    // three settled plans queue one follow-up round, so the
-    // server scripts the plan, the follow-up answer, then the
-    // resumed turn's answer.
-    let (base_url, requests_rx, server_thread) = start_fixture_server(vec![
-        tool_plan_response(&edit_path_json),
+    let mut responses = vec![tool_plan_response(&edit_path_json)];
+    #[cfg(unix)]
+    responses.push(verification_plan_response());
+    responses.extend([
         text_response("verified after follow-up"),
         text_response("resumed"),
     ]);
+    let expected_requests = responses.len();
+    let (base_url, requests_rx, server_thread) = start_fixture_server(responses);
 
-    let first = run_eve(
-        &project,
-        &home,
-        &credentials,
-        &config,
-        &trust,
+    let first = run(
         &base_url,
         &[
             "exec",
@@ -102,12 +319,7 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
     );
     assert_success("first coding turn", &first);
 
-    let first_replay = run_eve(
-        &project,
-        &home,
-        &credentials,
-        &config,
-        &trust,
+    let first_replay = run(
         &base_url,
         &[
             "replay",
@@ -122,12 +334,7 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
     let first_replay_text = String::from_utf8_lossy(&first_replay.stdout);
     let first_high_water = high_water(&first_replay_text);
 
-    let second = run_eve(
-        &project,
-        &home,
-        &credentials,
-        &config,
-        &trust,
+    let second = run(
         &base_url,
         &[
             "exec",
@@ -161,8 +368,8 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
     let requests: Vec<String> = requests_rx.try_iter().collect();
     assert_eq!(
         requests.len(),
-        3,
-        "first exec sends initial plus one follow-up, resume sends one"
+        expected_requests,
+        "the server sees every planned round and the resumed turn"
     );
     assert!(
         requests[0].contains("fs/read"),
@@ -195,10 +402,49 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         requests[1]
     );
     assert!(
-        requests[2].contains("fs/edit"),
-        "resumed request tools: {}",
-        requests[2]
+        requests
+            .last()
+            .expect("resumed request")
+            .contains("fs/edit"),
+        "resumed request omits the edit tool: {requests:?}"
     );
+
+    #[cfg(unix)]
+    {
+        let verification = &requests[2];
+        assert!(requests[0].contains("\"name\":\"tool/search\""));
+        let wire = eve_provider::parse_json(verification.as_bytes()).unwrap();
+        let eve_provider::JVal::Arr(messages) = wire.get("messages").unwrap() else {
+            panic!("provider messages must be an array");
+        };
+        let search = messages
+            .iter()
+            .find(|message| {
+                message
+                    .get("tool_call_id")
+                    .and_then(eve_provider::JVal::as_str)
+                    == Some("call-search")
+            })
+            .and_then(|message| message.get("content"))
+            .and_then(eve_provider::JVal::as_str)
+            .unwrap();
+        assert!(search.contains("note.txt:1: after"), "{search}");
+        assert!(
+            search.contains("untracked.txt:1: after untracked"),
+            "{search}"
+        );
+        for excluded in ["ignored.txt:", ".env:", "binary.dat:"] {
+            assert!(!search.contains(excluded), "{search}");
+        }
+        assert!(
+            verification.contains("coding-check-passed"),
+            "the shell checked the edited bytes: {verification}"
+        );
+        assert!(
+            verification.contains("am note.txt"),
+            "the Git call returned the scratch repository status: {verification}"
+        );
+    }
 
     let journal = String::from_utf8_lossy(
         &fs::read(session_root.join("segments/seg-000001.evej")).expect("read coding journal"),
@@ -209,12 +455,7 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
     assert!(journal.contains("call-edit-1"), "journal: {journal}");
     assert!(journal.contains("call-read-1"), "journal: {journal}");
 
-    let final_replay = run_eve(
-        &project,
-        &home,
-        &credentials,
-        &config,
-        &trust,
+    let final_replay = run(
         &base_url,
         &[
             "replay",
@@ -246,6 +487,129 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         ],
         "each successful exec turn journals ordered RUNNING and DONE facts"
     );
+    let recover = |query: &str| {
+        run(
+            &base_url,
+            &["exec", session_root.to_str().unwrap(), "--", query],
+        )
+    };
+    let listed = recover("/recover");
+    assert_success("list verified edits after reopen", &listed);
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("call-edit-1  note.txt"));
+    let patch = recover("/recover preview call-edit-1");
+    assert_success("preview a journaled inverse", &patch);
+    assert!(
+        String::from_utf8_lossy(&patch.stdout).contains("Apply with /recover apply call-edit-1")
+    );
+
+    fs::write(&edit_path, "after modified by operator\n").unwrap();
+    let overlap = recover("/recover apply call-edit-1");
+    assert!(!overlap.status.success(), "{overlap:?}");
+    assert!(String::from_utf8_lossy(&overlap.stderr).contains("Edited lines have changed"));
+    assert_eq!(
+        fs::read_to_string(&edit_path).unwrap(),
+        "after modified by operator\n"
+    );
+
+    #[cfg(unix)]
+    {
+        fs::write(project.join("staged.txt"), "unrelated staged work\n").unwrap();
+        assert_success("stage an unrelated file", &git(&["add", "staged.txt"]));
+    }
+    let index = fs::read(project.join(".git/index")).ok();
+    fs::write(&edit_path, "after\noperator later line\n").unwrap();
+    let untracked = project.join("operator.txt");
+    fs::write(&untracked, "untracked work\n").unwrap();
+    #[cfg(unix)]
+    let check = r#"!if read -r line < note.txt && test "$line" = before; then printf '%s\n' recovery-check-passed; else printf '%s\n' recovery-check-failed; exit 1; fi"#;
+    #[cfg(unix)]
+    {
+        let failed = recover(check);
+        assert!(!failed.status.success(), "{failed:?}");
+        let (base_url, requests, server) = start_fixture_server(vec![
+            text_response(
+                r#"[{"path":"note.txt","line":1,"message":"The check requires the original first line."}]"#,
+            ),
+            text_response(r#"[{"path":"operator.txt","line":1,"message":"Unrelated finding."}]"#),
+        ]);
+        let review = run(
+            &base_url,
+            &[
+                "exec",
+                session_root.to_str().unwrap(),
+                "--",
+                "/review --model unstaged note.txt",
+            ],
+        );
+        assert_success("review selected changes after a failed check", &review);
+        assert!(String::from_utf8_lossy(&review.stdout)
+            .contains("note.txt:1: The check requires the original first line."));
+        let outside = run(&base_url, &["review", "--model", "unstaged", "note.txt"]);
+        assert!(!outside.status.success(), "{outside:?}");
+        assert!(String::from_utf8_lossy(&outside.stderr).contains("outside the selected diff"));
+        server.join().unwrap().unwrap();
+        let requests: Vec<_> = requests.try_iter().collect();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert!(request.contains("+++ b/note.txt"), "{request}");
+            assert!(request.contains("+operator later line"), "{request}");
+            assert!(request.contains("\"tools\":[]"), "{request}");
+            for excluded in [
+                "untracked work",
+                "unrelated staged work",
+                "recovery-check-passed",
+                "recovery-check-failed",
+                "edit and verify",
+            ] {
+                assert!(!request.contains(excluded), "{request}");
+            }
+        }
+        assert_eq!(fs::read(project.join(".git/index")).ok(), index);
+    }
+    assert_success("require approval for recovery", &recover("/policy ask"));
+    let unanswered = recover("/recover apply call-edit-1");
+    assert!(!unanswered.status.success(), "{unanswered:?}");
+    assert!(String::from_utf8_lossy(&unanswered.stderr).contains("approval required"));
+    assert_eq!(
+        fs::read_to_string(&edit_path).unwrap(),
+        "after\noperator later line\n"
+    );
+    assert_success(
+        "explicitly authorize unattended recovery",
+        &recover("/policy allow"),
+    );
+    let restored = recover("/recover apply call-edit-1");
+    assert_success("apply guarded inverse after reopen", &restored);
+    assert_eq!(
+        fs::read_to_string(&edit_path).unwrap(),
+        "before\noperator later line\n"
+    );
+    assert_eq!(fs::read_to_string(untracked).unwrap(), "untracked work\n");
+    assert_eq!(fs::read(project.join(".git/index")).ok(), index);
+    #[cfg(unix)]
+    {
+        let passed = recover(check);
+        assert_success("rerun the failed check after selective recovery", &passed);
+        assert!(String::from_utf8_lossy(&passed.stdout).contains("recovery-check-passed"));
+        let journal = HeadlessRunner::open(
+            &session_root.join("segments"),
+            SessionId::new("chat").unwrap(),
+            "review-replay",
+        )
+        .unwrap()
+        .replay(None)
+        .unwrap();
+        let has_payload = |text| {
+            journal
+                .events
+                .iter()
+                .any(|event| String::from_utf8_lossy(&event.payload).contains(text))
+        };
+        assert!(has_payload("The check requires the original first line."));
+        assert!(has_payload("recovery-check-failed"));
+        assert!(session_phases(&session_root).contains(&SessionPhase::Failed));
+    }
+    assert!(!recover("/recover apply call-edit-1").status.success());
 }
 
 #[test]
@@ -372,6 +736,14 @@ fn a_relative_path_reaches_the_fs_plugin_and_is_honoured() {
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600))
             .expect("protect config file");
     }
+    eve_core::session_state::save(
+        &session_root,
+        &eve_core::session_state::SessionState {
+            approval_default: "allow-explicit".to_string(),
+            ..Default::default()
+        },
+    )
+    .expect("save explicit tool policy");
     ensure_loadout_binaries();
 
     // The path a model writes: relative to the project it is editing.
@@ -456,6 +828,14 @@ fn an_outside_root_path_is_refused_with_an_actionable_hint() {
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600))
             .expect("protect config file");
     }
+    eve_core::session_state::save(
+        &session_root,
+        &eve_core::session_state::SessionState {
+            approval_default: "allow-explicit".to_string(),
+            ..Default::default()
+        },
+    )
+    .expect("save explicit tool policy");
     ensure_loadout_binaries();
 
     // The absolute spelling a model reaches for when it has not been told
@@ -513,7 +893,7 @@ fn an_outside_root_path_is_refused_with_an_actionable_hint() {
 }
 
 #[test]
-fn restored_ask_fails_headless_before_a_valid_edit_dispatches() {
+fn exec_with_ask_fails_before_an_unapproved_edit_dispatches() {
     let temp = TempDir::new("eve-headless-ask");
     let project = temp.path().join("project");
     let session_root = temp.path().join("session");
@@ -542,15 +922,16 @@ fn restored_ask_fails_headless_before_a_valid_edit_dispatches() {
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600))
             .expect("protect config file");
     }
-    session_state::save(
+    ensure_loadout_binaries();
+
+    eve_core::session_state::save(
         &session_root,
-        &SessionState {
+        &eve_core::session_state::SessionState {
             approval_default: "ask".to_string(),
-            ..SessionState::default()
+            ..Default::default()
         },
     )
-    .expect("persist the explicit Ask posture");
-    ensure_loadout_binaries();
+    .expect("save Ask policy");
 
     let arguments = format!(
         r#"{{"path":{},"expected":"before","replacement":"after"}}"#,
@@ -895,6 +1276,19 @@ fn tool_plan_response(edit_path_json: &str) -> String {
     )
 }
 
+#[cfg(unix)]
+fn verification_plan_response() -> String {
+    let command =
+        r#"read -r line < note.txt && test "$line" = after && printf '%s\n' coding-check-passed"#;
+    let arguments = format!(r#"{{"command":{}}}"#, json_string(command));
+    let run = tool_delta(0, "call-verify", "bash/run", &arguments);
+    let status = tool_delta(1, "call-status", "git/status", "{}");
+    let search = tool_delta(2, "call-search", "tool/search", r#"{"query":"after"}"#);
+    format!(
+        "{run}{status}{search}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n"
+    )
+}
+
 fn single_tool_response(id: &str, name: &str, arguments_json: &str) -> String {
     format!(
         "{}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}}}\n\ndata: [DONE]\n\n",
@@ -961,7 +1355,29 @@ fn run_eve(
     base_url: &str,
     args: &[&str],
 ) -> Output {
-    let mut command = Command::new(EVE_BIN);
+    run_eve_at(
+        Path::new(EVE_BIN),
+        project,
+        home,
+        credentials,
+        config,
+        trust,
+        base_url,
+        args,
+    )
+}
+
+fn run_eve_at(
+    binary: &Path,
+    project: &Path,
+    home: &Path,
+    credentials: &Path,
+    config: &Path,
+    trust: &Path,
+    base_url: &str,
+    args: &[&str],
+) -> Output {
+    let mut command = Command::new(binary);
     command
         .current_dir(project)
         .args(args)

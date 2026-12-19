@@ -29,8 +29,9 @@ use eve_core::ids::PluginId;
 use eve_core::{BranchId, SessionId};
 use eve_plugin_api::MAX_FRAME_BYTES;
 use eve_subagents::{
-    ChildError, ChildEvent, ChildRuntime, ChildTicket, HandoffBudget, HandoffCoordinator,
-    HandoffError, HandoffJournal, HandoffRecord, HandoffRequest, JournalConfig, MAX_HANDOFF_DEPTH,
+    ChildError, ChildEvent, ChildRuntime, ChildTicket, FailureStage, HandoffBudget,
+    HandoffCoordinator, HandoffError, HandoffJournal, HandoffRecord, HandoffRequest, JournalConfig,
+    MAX_HANDOFF_DEPTH,
 };
 use eve_supervise::cancel::{CancelSession, WorkId, WorkOutcome};
 use eve_supervise::{SuperviseConfig, Supervisor};
@@ -612,6 +613,16 @@ pub struct WorkerStatus {
     pub reason: String,
     /// Admitted output bytes of a completed worker.
     pub output_bytes: u64,
+    /// Latest review, tracked separately from the worker's execution.
+    pub review: Option<WorkerReview>,
+}
+
+/// Latest review recorded for a worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerReview {
+    Pending,
+    Completed { approved: bool, summary: String },
+    Failed { reason: String },
 }
 
 /// Projected state of a journaled worker.
@@ -1011,60 +1022,78 @@ pub fn read_workers(root: &Path, parent: &SessionId) -> Result<Vec<WorkerStatus>
     if !dir.exists() {
         return Ok(Vec::new());
     }
-    let records = eve_subagents::read_records(&dir, parent)?;
     let mut order: Vec<String> = Vec::new();
     let mut rows: std::collections::BTreeMap<String, WorkerStatus> =
         std::collections::BTreeMap::new();
-    for record in records {
-        match record {
-            HandoffRecord::Spawned {
-                child_session,
-                depth,
-                ..
-            } => {
-                let child = child_session.to_string();
-                if !rows.contains_key(&child) {
-                    order.push(child.clone());
-                    rows.insert(
-                        child.clone(),
-                        WorkerStatus {
-                            child_session: child,
-                            depth,
-                            state: WorkerState::Running,
-                            summary: String::new(),
-                            reason: String::new(),
-                            output_bytes: 0,
-                        },
-                    );
-                }
+    eve_subagents::visit_records(&dir, parent, |record| match record {
+        HandoffRecord::Spawned {
+            child_session,
+            depth,
+            ..
+        } => {
+            let child = child_session.to_string();
+            if !rows.contains_key(&child) {
+                order.push(child.clone());
+                rows.insert(
+                    child.clone(),
+                    WorkerStatus {
+                        child_session: child,
+                        depth,
+                        state: WorkerState::Running,
+                        summary: String::new(),
+                        reason: String::new(),
+                        output_bytes: 0,
+                        review: None,
+                    },
+                );
             }
-            HandoffRecord::ChildCompleted {
-                child_session,
-                summary,
-                output,
-                ..
-            } => {
-                if let Some(row) = rows.get_mut(child_session.as_str()) {
-                    row.state = WorkerState::Completed;
-                    row.summary = summary_of(&summary);
-                    row.output_bytes = output.len() as u64;
-                }
-            }
-            HandoffRecord::Failed {
-                child_session,
-                reason,
-                ..
-            } => {
-                if let Some(row) = rows.get_mut(child_session.as_str()) {
-                    row.state = WorkerState::Failed;
-                    row.reason = bounded(&reason);
-                }
-            }
-            // A child-journal fact and a review fact say nothing about the
-            // parent's worker row; they belong to another reader.
-            _ => {}
         }
-    }
+        HandoffRecord::ChildCompleted {
+            child_session,
+            summary,
+            output,
+            ..
+        } => {
+            if let Some(row) = rows.get_mut(child_session.as_str()) {
+                row.state = WorkerState::Completed;
+                row.summary = summary_of(&summary);
+                row.output_bytes = output.len() as u64;
+            }
+        }
+        HandoffRecord::Failed {
+            child_session,
+            stage,
+            reason,
+        } => {
+            if let Some(row) = rows.get_mut(child_session.as_str()) {
+                let reason = bounded(&reason);
+                if stage == FailureStage::Review {
+                    row.review = Some(WorkerReview::Failed { reason });
+                } else {
+                    row.state = WorkerState::Failed;
+                    row.reason = reason;
+                }
+            }
+        }
+        HandoffRecord::ReviewStarted { child_session, .. } => {
+            if let Some(row) = rows.get_mut(child_session.as_str()) {
+                row.review = Some(WorkerReview::Pending);
+            }
+        }
+        HandoffRecord::ReviewCompleted {
+            child_session,
+            approved,
+            summary,
+        } => {
+            if let Some(row) = rows.get_mut(child_session.as_str()) {
+                row.review = Some(WorkerReview::Completed {
+                    approved,
+                    summary: summary_of(&summary),
+                });
+            }
+        }
+        HandoffRecord::ChildStarted { .. } => {}
+    })?;
     Ok(order
         .into_iter()
         .filter_map(|child| rows.remove(&child))

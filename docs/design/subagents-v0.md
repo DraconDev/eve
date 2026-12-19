@@ -98,6 +98,22 @@ Review is advisory until its durable `ReviewCompleted` record is present. A
 crash before that record leaves the earlier child result intact and a replay
 can show that review is incomplete.
 
+From an Eve session, `/fanout review <worker> <criteria...>` reviews a
+completed worker from that session's handoff journal. The request to
+the active provider contains the worker ID, original task, bounded
+output and summary, and the supplied criteria. The reviewer receives no
+parent transcript, worker-private context, project resources, or tools.
+It makes one request and expects a JSON decision with an `approved`
+boolean and a nonempty `summary` string. Both a positive and a negative
+decision are advisory. Reported tokens enter the session usage journal
+before the terminal review record. Spend-limited exec refuses review.
+
+`/fanout status` reads the worker result and its latest review from the
+handoff journal, including after reopening the session. Escape cancels
+an active review. An explicit retry settles a previous interrupted
+review as failed before starting another attempt. Review failure leaves
+the completed worker result available.
+
 ## Durable wire form
 
 All lifecycle facts are `EventKind::Custom` envelopes with plugin

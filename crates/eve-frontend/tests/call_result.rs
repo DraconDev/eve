@@ -107,6 +107,23 @@ fn the_chord_expands_the_result_and_collapses_it_again() {
     );
 }
 
+#[test]
+fn a_long_single_line_is_abbreviated_without_losing_the_result() {
+    let mut view = SessionView::new();
+    let row = view.push_call("fs/read", "path=wide.txt");
+    let body = format!("{}END\n", "界".repeat(1024));
+    view.attach_result(row, &body);
+    let collapsed = &view.lines()[row].text;
+    assert!(collapsed.contains("界…"));
+    assert!(collapsed.contains(RESULT_CHORD));
+    assert!(!collapsed.contains("END"));
+    assert_eq!(view.result_text_at(row), Some(body.as_str()));
+    view.toggle_results();
+    assert!(view.lines()[row].text.ends_with("END"));
+    view.toggle_results();
+    assert_eq!(view.last_result_text(0), Some(body.as_str()));
+}
+
 /// The row's text is what the operator reads, and the executor's own
 /// text is what the pipe prints: the same bytes, read from two
 /// places.

@@ -15,6 +15,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -33,7 +34,10 @@ use eve_plugin_api::approval::{
 use eve_plugin_api::registry::{Activator, Contribution, ContributionKind, Disposable, Registry};
 
 /// Hard cap on sessions per fleet: bounded fan-out, never implicit.
-pub const MAX_SESSIONS: usize = 64;
+pub const MAX_SESSIONS: usize = 100;
+
+/// Hard cap on simultaneously active workers.
+pub const MAX_CONCURRENCY: usize = 64;
 
 /// Re-exported: session outcomes ride on [`SessionReport`].
 pub use eve_loop::RunOutcome;
@@ -56,7 +60,7 @@ pub enum ScriptEvent {
 pub struct FleetSpec {
     /// Session count, capped at [`MAX_SESSIONS`].
     pub sessions: usize,
-    /// How many workers may run at once, capped at [`MAX_SESSIONS`].
+    /// How many workers may run at once, capped at [`MAX_CONCURRENCY`].
     ///
     /// A fleet's memory is its pool's memory: sixty-four workers open
     /// at once are sixty-four agents' worth of resident bytes at the
@@ -107,6 +111,8 @@ pub enum WorkerState {
     /// different rows, and a table that cannot tell them apart is a
     /// table the operator cannot act on.
     Queued,
+    /// Cancellation took the brief out of the queue before it could run.
+    Cancelled,
     /// The run has not finished yet.
     Running,
     /// The run stopped without delivering a completed result — out of
@@ -129,6 +135,7 @@ impl WorkerState {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
+            Self::Cancelled => "cancelled",
             Self::Running => "running",
             Self::Verifying => "verifying",
             Self::WaitingForHuman => "waiting-for-human",
@@ -171,6 +178,9 @@ impl SessionReport {
             return WorkerState::Failed;
         }
         if !self.opened {
+            if self.outcome == Some(RunOutcome::Cancelled) {
+                return WorkerState::Cancelled;
+            }
             return WorkerState::Queued;
         }
         if self.calls_denied > 0 {
@@ -529,6 +539,7 @@ fn run_one_inner(
     name: &str,
     script: &[ScriptEvent],
     merge_lock: &Mutex<()>,
+    cancel: Arc<AtomicBool>,
 ) -> SessionReport {
     let blank = SessionReport {
         session: name.to_string(),
@@ -646,7 +657,7 @@ fn run_one_inner(
         executor,
         ScriptedProvider { events },
     ) {
-        Ok(agent_loop) => agent_loop,
+        Ok(agent_loop) => agent_loop.with_shared_cancellation(cancel),
         Err(error) => {
             let mut report = blank;
             report.error = Some(format!("open: {error}"));
@@ -704,6 +715,18 @@ fn to_session_report(name: &str, report: RunReport) -> SessionReport {
 /// outcome when it finishes. The observer therefore sees a fleet, not
 /// a set of workers that happen to be running.
 pub fn spawn(dir: &Path, spec: &FleetSpec) -> Result<(FleetHandle, FleetObserver), String> {
+    spawn_with_cancellation(dir, spec, Arc::default())
+}
+
+/// Spawns a fleet sharing a one-shot cancellation latch. Workers settle at
+/// loop checkpoints. Briefs still in the queue get an unopened cancelled
+/// outcome. Worktree setup and landing operations already underway finish
+/// through their normal deadlines.
+pub fn spawn_with_cancellation(
+    dir: &Path,
+    spec: &FleetSpec,
+    cancel: Arc<AtomicBool>,
+) -> Result<(FleetHandle, FleetObserver), String> {
     if spec.sessions == 0 || spec.sessions > MAX_SESSIONS {
         return Err(format!(
             "fleet sessions {} outside 1..={}",
@@ -712,10 +735,10 @@ pub fn spawn(dir: &Path, spec: &FleetSpec) -> Result<(FleetHandle, FleetObserver
     }
     // A pool with no workers is a fleet that never runs, and a pool
     // wider than the cap is a fleet that opens more than it should.
-    if spec.concurrency == 0 || spec.concurrency > MAX_SESSIONS {
+    if spec.concurrency == 0 || spec.concurrency > MAX_CONCURRENCY {
         return Err(format!(
             "fleet concurrency {} outside 1..={}",
-            spec.concurrency, MAX_SESSIONS
+            spec.concurrency, MAX_CONCURRENCY
         ));
     }
     // One brief per worker: a fleet that repeats a brief is a fixture
@@ -765,30 +788,51 @@ pub fn spawn(dir: &Path, spec: &FleetSpec) -> Result<(FleetHandle, FleetObserver
         let tx = tx.clone();
         let queue = Arc::clone(&queue);
         let merge_lock = Arc::clone(&merge_lock);
+        let worker_cancel = Arc::clone(&cancel);
         let dir = dir.to_path_buf();
-        threads.push(
-            std::thread::Builder::new()
-                .name(format!("fleet-{worker}"))
-                .spawn(move || {
-                    loop {
-                        let next = queue
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .pop();
-                        let Some((index, script)) = next else {
-                            break;
-                        };
-                        let name = format!("s-{index}");
-                        let root = dir.join(&name);
-                        // The worker is running: the table says so
-                        // before it finishes.
-                        let _ = tx.send(running_report(&name));
-                        let report = run_one_inner(&spec, &root, &name, &script, &merge_lock);
+        let thread = std::thread::Builder::new()
+            .name(format!("fleet-{worker}"))
+            .spawn(move || {
+                loop {
+                    let next = queue
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .pop();
+                    let Some((index, script)) = next else {
+                        break;
+                    };
+                    let name = format!("s-{index}");
+                    if worker_cancel.load(Ordering::SeqCst) {
+                        let mut report = queued_report(&name);
+                        report.outcome = Some(RunOutcome::Cancelled);
                         let _ = tx.send(report);
+                        continue;
                     }
-                })
-                .map_err(|e| format!("spawn: {e}"))?,
-        );
+                    let root = dir.join(&name);
+                    // The worker is running: the table says so
+                    // before it finishes.
+                    let _ = tx.send(running_report(&name));
+                    let report = run_one_inner(
+                        &spec,
+                        &root,
+                        &name,
+                        &script,
+                        &merge_lock,
+                        Arc::clone(&worker_cancel),
+                    );
+                    let _ = tx.send(report);
+                }
+            });
+        match thread {
+            Ok(thread) => threads.push(thread),
+            Err(error) => {
+                cancel.store(true, Ordering::SeqCst);
+                for thread in threads {
+                    let _ = thread.join();
+                }
+                return Err(format!("spawn: {error}"));
+            }
+        }
     }
     drop(tx);
     Ok((

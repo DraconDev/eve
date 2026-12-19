@@ -333,159 +333,16 @@ impl Drop for TermGuard {
     }
 }
 
-/// What an external editor handover came to: the rewritten draft,
-/// or the draft kept as-is with the one notice line the operator
-/// sees.
-enum EditOutcome {
-    Rewrote(String),
-    Kept(String),
-}
-
-/// Hands the draft to `$VISUAL`/`$EDITOR` and reads it back.
-///
-/// `$VISUAL` wins, `$EDITOR` is the fallback, empties are
-/// skipped; the value splits on whitespace (the `git` convention,
-/// so `code --wait` works) with the draft file appended last.
-/// The terminal is restored to `term_saved` across the spawn and
-/// raw mode re-entered after, so the editor sees a normal tty
-/// and the line editor resumes exactly where it left off. Only a
-/// zero exit with a readable file rewrites the draft — every
-/// other outcome keeps it, with one notice line.
-fn external_edit(current: &str, term_saved: &str) -> EditOutcome {
-    let configured = std::env::var_os("VISUAL")
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("EDITOR").filter(|value| !value.is_empty()));
-    let Some(configured) = configured else {
-        return EditOutcome::Kept(
-            "no editor configured: set $VISUAL or $EDITOR to edit the draft outside the line"
-                .to_string(),
-        );
-    };
-    let Some(command) = configured.to_str() else {
-        return EditOutcome::Kept(
-            "the editor name is not valid UTF-8: fix $VISUAL or $EDITOR".to_string(),
-        );
-    };
-    let mut words = command.split_whitespace();
-    let Some(binary) = words.next() else {
-        return EditOutcome::Kept(
-            "no editor configured: set $VISUAL or $EDITOR to edit the draft outside the line"
-                .to_string(),
-        );
-    };
-    let extra: Vec<&str> = words.collect();
-
-    // One directory per handover, owner-only: the draft can hold
-    // a pasted secret, and the file lives exactly as long as the
-    // editor runs. `prompt.md` names the shape for editors that
-    // pick a mode from the extension.
-    static EDIT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut dir = std::path::PathBuf::new();
-    let mut placed = false;
-    for _ in 0..16 {
-        let attempt = EDIT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|span| span.as_nanos())
-            .unwrap_or(0);
-        dir =
-            std::env::temp_dir().join(format!("eve-edit-{}-{nanos}-{attempt}", std::process::id()));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => {
-                placed = true;
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return EditOutcome::Kept(format!("cannot stage the draft for editing: {error}"));
-            }
-        }
-    }
-    if !placed {
-        return EditOutcome::Kept(
-            "cannot stage the draft for editing: temp dir collision".to_string(),
-        );
-    }
-    struct EditGuard(std::path::PathBuf);
-    impl Drop for EditGuard {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).ok();
-        }
-    }
-    let _guard = EditGuard(dir.clone());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_err() {
-            return EditOutcome::Kept(
-                "cannot stage the draft for editing: temp dir not owner-only".to_string(),
-            );
-        }
-    }
-    let file = dir.join("prompt.md");
-    if std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&file)
-        .and_then(|mut handle| {
-            use std::io::Write;
-            handle.write_all(current.as_bytes())
-        })
-        .is_err()
-    {
-        return EditOutcome::Kept(
-            "cannot stage the draft for editing: prompt file unwritable".to_string(),
-        );
-    }
-
-    // The editor inherits everything: it is the operator's own
-    // program, replacing the line for the width of the edit. The
-    // stty calls fail without a tty (tests, pipes) and succeed
-    // with one; either way the spawn below is what matters.
-    let _ = std::process::Command::new("stty")
-        .arg(term_saved)
-        .stdin(std::process::Stdio::inherit())
-        .status();
-    let status = std::process::Command::new(binary)
-        .args(&extra)
-        .arg(&file)
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .status();
-    let _ = std::process::Command::new("stty")
-        .args(["raw", "-echo"])
-        .status();
-    let status = match status {
-        Ok(status) => status,
-        Err(error) => {
-            return EditOutcome::Kept(format!("cannot run the editor ({binary}): {error}"));
-        }
-    };
-    if !status.success() {
-        #[cfg(unix)]
-        if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-            return EditOutcome::Kept(format!("editor killed by signal {signal}: draft kept"));
-        }
-        return match status.code() {
-            Some(code) => EditOutcome::Kept(format!("editor failed (exit {code}): draft kept")),
-            None => EditOutcome::Kept("editor failed: draft kept".to_string()),
-        };
-    }
-    let rewritten = match std::fs::read(&file) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return EditOutcome::Kept(format!(
-                "editor left no readable file ({error}): draft kept"
-            ));
-        }
-    };
-    let Ok(text) = String::from_utf8(rewritten) else {
-        return EditOutcome::Kept("editor wrote non-UTF-8: draft kept".to_string());
-    };
-    // Editors terminate the file; the draft is not a file.
-    let text = text.trim_end_matches(['\r', '\n']).to_string();
-    EditOutcome::Rewrote(text)
+/// Restores the line terminal for the editor and resumes raw input afterward.
+fn external_edit(current: &str, term_saved: &str) -> crate::external_editor::EditOutcome {
+    crate::external_editor::edit(current, |command| {
+        let _ = std::process::Command::new("stty").arg(term_saved).status();
+        let status = command.status();
+        let _ = std::process::Command::new("stty")
+            .args(["raw", "-echo"])
+            .status();
+        status
+    })
 }
 
 /// Saved terminal state with echo turned off, restored when the guard
@@ -2006,6 +1863,7 @@ impl Editor {
                 // unreadable file — leaves the draft exactly as it
                 // was, with one notice line saying what happened.
                 if let Some(saved) = term_saved {
+                    use crate::external_editor::EditOutcome;
                     match external_edit(&self.text(), saved) {
                         EditOutcome::Rewrote(text) => {
                             // The rewrite replaces the draft

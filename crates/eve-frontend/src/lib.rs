@@ -20,6 +20,7 @@ pub mod contrib;
 /// of JSON, for a consumer that is not the journal decoder.
 pub mod events_json;
 pub mod headless;
+pub mod search;
 
 /// The shared presentation-neutral view model: the session state every
 /// surface draws from, and the state machine behind it.

@@ -17,6 +17,7 @@ chat time (`eve_provider::shape_for_provider`).
 | Groq, Mistral, Cerebras, Fireworks, Together, OpenRouter, Moonshot/Kimi, MiniMax, Qwen, ZAI, NVIDIA NIM | OpenAi | Bearer | same (each vendor's `{p}`, see Default endpoints) | same |
 | Ollama, LM Studio, llama.cpp | OpenAi | Bearer (dummy key accepted) | same (loopback `{p}`) | same |
 | Anthropic | Anthropic | `x-api-key` + `anthropic-version: 2023-06-01` | `POST {p}/v1/messages`, `max_tokens: 4096`, `stream:true` | `GET {p}/v1/models`, `data[].id` |
+| MiniMax Token Plan (`minimax-coding-plan`) | Anthropic | `x-api-key` (key bridged read-only from the local harness auth file) | `POST {p}/v1/messages` (`{p}` = `/anthropic`), `stream:true` | `GET {p}/v1/models`, `data[].id` |
 | Gemini (`gemini`, `google`) | Gemini | `x-goog-api-key` | `POST {p}/v1beta/models/{model}:streamGenerateContent?alt=sse` | `GET {p}/v1beta/models`, `models[].name` (`models/` stripped) |
 | anything else | OpenAi | Bearer | OpenAI-compatible custom endpoint | `data[].id` |
 
@@ -172,6 +173,8 @@ URL and says so.
 | `fireworks` | `https://api.fireworks.ai/inference/v1` | `EVE_PROVIDER_FIREWORKS_API_KEY` |
 | `together`, `togetherai` | `https://api.together.xyz/v1` | `EVE_PROVIDER_TOGETHER_API_KEY` |
 | `openrouter` | `https://openrouter.ai/api/v1` | `EVE_PROVIDER_OPENROUTER_API_KEY` |
+| `opencode-go` | `https://opencode.ai/inference/go/openai/v1` | read-only from `~/.local/share/opencode/auth.json`, overridable with `EVE_PROVIDER_OPENCODE_GO_API_KEY` |
+| `minimax-coding-plan` | `https://api.minimax.io/anthropic` (Anthropic shape) | read-only from the OpenCode `minimax-coding-plan.key`, overridable with `EVE_PROVIDER_MINIMAX_CODING_PLAN_API_KEY` |
 | `moonshot`, `kimi` | `https://api.moonshot.ai/v1` | `EVE_PROVIDER_MOONSHOT_API_KEY` |
 | `minimax` | `https://api.minimax.io/v1` | `EVE_PROVIDER_MINIMAX_API_KEY` |
 | `qwen` (+ `alibaba`, `dashscope`) | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `EVE_PROVIDER_QWEN_API_KEY` |
@@ -185,6 +188,20 @@ Names normalize before matching (case, `-`/`_` ignored), and the
 same normalization names credential keys and catalog files, so
 dashed vendors (`lm-studio` → `lm_studio`) resolve to one identity
 at login, fetch, and picker time.
+
+`opencode-go` and `minimax-coding-plan` support borrowing an OpenCode
+API key when the operator explicitly sets `EVE_OPENCODE_AUTH_FILE`.
+Eve accepts a regular auth file up to 1 MiB and reads the matching API
+entry. Borrowed credentials use the provider's canonical HTTPS
+endpoint. Endpoint overrides apply to Eve's own credentials.
+Eve credentials take precedence and an expired Eve OAuth grant retains
+its refresh path. The bridge leaves the source file and Eve's store
+untouched. `eve logout` removes Eve's stored credential. Unset
+`EVE_OPENCODE_AUTH_FILE` to disconnect the bridge. The MiniMax plan
+ships one first-class model, `MiniMax-M3.1-Flash`: zero published cost,
+1,000,000 context tokens, 524,288 output tokens, text+image input,
+tool calls, and `low`/`medium`/`high`/`xhigh`/`max` reasoning on the
+Anthropic wire. Other MiniMax plan models are not registered.
 
 ## Login → models → picker flow
 

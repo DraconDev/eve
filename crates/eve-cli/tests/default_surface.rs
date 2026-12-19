@@ -1,12 +1,12 @@
-//! What bare `eve` does: the plain prompt loop, on a terminal and
-//! without one.
+//! What bare `eve` does: the local browser opener on a terminal, and
+//! the plain prompt loop without one.
 //!
 //! The default is one line in `resolve_argv`, and that is exactly why
 //! it needs a fixture at the process boundary. Every other way of
 //! checking it — a unit test on the registry, reading the dispatch —
 //! proves the branch was taken, not that a person running `eve` gets a
 //! prompt loop. Two facts only a real process can show: with a
-//! terminal, bare `eve` prints the prompt and quits cleanly on Ctrl-D;
+//! terminal, bare `eve` prints a private loopback URL and stays alive;
 //! without one, piped stdin is read as prompts and EOF quits cleanly —
 //! never an escape sequence either way.
 //!
@@ -253,40 +253,84 @@ fn wait_bounded(child: &mut Child) -> Option<i32> {
     }
 }
 
-/// Bare `eve` on a terminal opens the fullscreen surface.
+/// Bare `eve` on a terminal starts the local browser companion.
 ///
-/// The bytes are the claim: the alternate screen is entered and the
-/// line loop's `eve> ` prompt is never printed. `Ctrl-D` leaves the
-/// surface cleanly. A test that only checked the exit status would
-/// pass for a process that refused to start.
+/// The process is bounded because the browser server intentionally stays
+/// alive. The bytes are the claim: a private loopback URL is printed and no
+/// terminal frame or line prompt is opened.
 #[test]
-fn bare_eve_on_a_terminal_opens_the_fullscreen_surface() {
+fn bare_eve_on_a_terminal_starts_the_browser_companion() {
     assert!(
         have_script(),
         "default-surface: `script(1)` is unavailable, so the terminal \
          this gate asserts on was never allocated. Install util-linux \
          `script` rather than reading this green as proof that bare \
-         `eve` opens the fullscreen surface."
+         `eve` starts the browser companion."
     );
     let dir = Scratch::new();
-    let (code, seen) = run_on_a_terminal_expecting(&[], dir.path(), "\u{1b}[?1049h", &[0x04], &[]);
-
+    let home = dir.path().join("test-home");
+    std::fs::create_dir_all(&home).expect("isolated test home");
+    use std::os::unix::fs::PermissionsExt;
+    let opener = dir.path().join(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    });
+    std::fs::write(
+        &opener,
+        r#"#!/bin/sh
+printf '%s\n' "$@" >> opened
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let paths = std::iter::once(dir.path().to_owned()).chain(std::env::split_paths(&path));
+    let command = format!("timeout 3s {}", shell_quote(&eve()));
+    let output = Command::new("script")
+        .args(["-qec", &command, "/dev/null"])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("HOME", &home)
+        .env("EVE_CREDENTIALS_FILE", home.join("credentials.json"))
+        .env("EVE_CONFIG_FILE", home.join("missing-config"))
+        .env(
+            "EVE_PROJECT_CONFIG_FILE",
+            dir.path().join("missing-project-config"),
+        )
+        .output()
+        .expect("the pty runner starts");
+    let seen = String::from_utf8_lossy(&output.stdout);
+    let opened = std::fs::read_to_string(dir.path().join("opened")).unwrap();
+    let url = seen
+        .lines()
+        .find_map(|line| line.strip_prefix("Eve web companion listening at "))
+        .unwrap();
+    assert_eq!(opened, format!("{url}\n"));
+    assert!(seen.contains("Open the full private URL"));
+    assert_eq!(
+        output.status.code(),
+        Some(124),
+        "server survives launcher failure"
+    );
     assert!(
-        seen.contains("\u{1b}[?1049h"),
-        "the alternate screen is entered: {:?}",
-        seen.escape_debug()
+        seen.contains("Eve web companion listening at http://127.0.0.1:"),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains("/#"),
+        "the URL carries a private fragment token: {seen:?}"
     );
     assert!(
         !seen.contains("eve> "),
-        "and the line loop's prompt is never printed: {:?}",
-        seen.escape_debug()
+        "the line prompt is not printed: {seen:?}"
     );
     assert!(
-        !seen.contains("Eve web workbench"),
-        "a bare `eve` does not serve the workbench: {:?}",
-        seen.escape_debug()
+        !seen.contains("\u{1b}[?1049h"),
+        "the terminal frame is not opened: {seen:?}"
     );
-    assert_eq!(code, Some(0), "and Ctrl-D leaves it, cleanly");
 }
 
 /// The line surface's card carries the session's own inventory.
@@ -534,30 +578,24 @@ fn run_on_a_terminal_stepping(
     (status, out)
 }
 
-/// The plain terminal's shell escape follows the ordinary approval
-/// gate: Eve ships no deny list, so under the default `Allow` posture
-/// the command runs, and a name the operator denied in
-/// `policy.deny_tools` is refused ahead of the gate.
-///
-/// Both halves are the same promise read from opposite ends: the
-/// host refuses nothing on its own, and everything the operator wrote
-/// is refused exactly.
+/// A line terminal with Ask waits for consent. Exact configured denials
+/// still refuse before a question can be presented.
 #[test]
-fn the_plain_surface_refuses_only_what_the_operator_denied() {
-    // The default: nothing is denied, so the escape runs.
+fn the_plain_surface_asks_and_honors_exact_denials() {
     let dir = Scratch::new();
     let marker = dir.path().join("ran");
-    let command = format!("!touch {}\n", marker.display());
+    let command = "!touch ran\n";
     let (_status, _out) = run_on_a_terminal_stepping(
         &["chat", dir.path().join("sess").to_str().expect("path")],
         dir.path(),
         &[],
-        &[("eve> ", &command), ("[exit 0]", "/quit\n")],
+        &[
+            ("eve> ", &format!("/policy ask\n{command}")),
+            ("y allow once", "y\n"),
+            ("[exit 0]", "/quit\n"),
+        ],
     );
-    assert!(
-        marker.exists(),
-        "the shell escape runs under the default Allow posture"
-    );
+    assert!(marker.exists(), "the shell escape runs after approval");
 
     // The operator's own deny list: the same escape is refused.
     let dir = Scratch::new();
@@ -565,7 +603,7 @@ fn the_plain_surface_refuses_only_what_the_operator_denied() {
     let config = dir.path().join("project-config");
     std::fs::write(&config, "policy.deny_tools = tool/shell\n").expect("fixture writes");
     protect_private(&config);
-    let command = format!("!touch {}\n", marker.display());
+    let command = "!touch must-not-run\n";
     let (status, out) = run_on_a_terminal_stepping(
         &["chat", dir.path().join("sess").to_str().expect("path")],
         dir.path(),
@@ -573,7 +611,7 @@ fn the_plain_surface_refuses_only_what_the_operator_denied() {
             "EVE_PROJECT_CONFIG_FILE",
             config.to_string_lossy().into_owned(),
         )],
-        &[("eve> ", &command), ("DeniedByHardDeny", "/quit\n")],
+        &[("eve> ", command), ("DeniedByHardDeny", "/quit\n")],
     );
     assert!(
         out.contains("denied tool/shell"),
@@ -588,21 +626,31 @@ fn the_plain_surface_refuses_only_what_the_operator_denied() {
 }
 
 /// Approval answers dispatch only after an explicit `yes` at the
-/// process boundary: with the policy set to ask, an edit call prints
+/// process boundary: an edit under Ask prints
 /// its question, `y` applies it, `n` leaves the file alone, and EOF
 /// refuses visibly. Each answer runs in its own session root so the
 /// three outcomes cannot leak into each other.
 #[test]
 fn piped_chat_approvals_need_an_explicit_yes() {
+    let save_ask = |root: &Path| {
+        std::fs::create_dir(root).expect("create session root");
+        eve_core::session_state::save(
+            root,
+            &eve_core::session_state::SessionState {
+                approval_default: "ask".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("save Ask policy");
+    };
+
     for (answer, expect_changed) in [("y\n", true), ("n\n", false)] {
         let dir = Scratch::new();
         let session = dir.path().join("sess");
+        save_ask(&session);
         let target = dir.path().join("edit.txt");
         std::fs::write(&target, "before\n").expect("fixture writes");
-        let commands = format!(
-            "/policy ask\n/edit {} :: before :: after\n{answer}",
-            target.display()
-        );
+        let commands = format!("/edit {} :: before :: after\n{answer}", target.display());
         let mut child = isolated_eve(dir.path())
             .args(["chat", session.to_str().expect("path")])
             .stdin(Stdio::piped())
@@ -655,12 +703,10 @@ fn piped_chat_approvals_need_an_explicit_yes() {
     // EOF with a question pending refuses without granting anything.
     let dir = Scratch::new();
     let session = dir.path().join("sess");
+    save_ask(&session);
     let target = dir.path().join("edit.txt");
     std::fs::write(&target, "before\n").expect("fixture writes");
-    let commands = format!(
-        "/policy ask\n/edit {} :: before :: after\n",
-        target.display()
-    );
+    let commands = format!("/edit {} :: before :: after\n", target.display());
     let mut child = isolated_eve(dir.path())
         .args(["chat", session.to_str().expect("path")])
         .stdin(Stdio::piped())
@@ -717,7 +763,7 @@ fn a_failed_turn_is_actionable_and_fails_the_run() {
         .stdin
         .take()
         .expect("piped stdin")
-        .write_all(b"first\n/no-such-command\nsecond\n")
+        .write_all(b"first\n/no-such-command\n!echo check-output; exit 7\nsecond\n")
         .expect("prompts write");
     let output = child.wait_with_output().expect("eve runs");
     assert_eq!(
@@ -733,6 +779,8 @@ fn a_failed_turn_is_actionable_and_fails_the_run() {
         "the turns around the failure still settle: {stdout:?}"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("check-output"), "{stdout:?}");
+    assert!(stderr.contains("check-output\n[exit 7]"), "{stderr:?}");
     assert!(
         stderr.contains("eve:"),
         "and the failure is actionable on stderr: {stderr:?}"
@@ -802,72 +850,35 @@ fn sigint_stops_the_loop_without_a_result() {
     );
 }
 
-/// `eve web` is retired: the argv handler must print the notice and
-/// exit non-zero without ever starting a listener. The fixture
-/// probes a free port, hands it to the workbench parser, and then
-/// checks that the port is still free after the child exits — the
-/// contract is that no socket was ever bound, not just that the
-/// binary returned quickly.
+/// The browser companion is an argv surface and advertises its local bind
+/// contract without changing the terminal default.
 #[test]
-fn eve_web_exits_non_zero_without_binding_a_listener() {
+fn eve_web_is_a_local_argv_surface() {
     let dir = Scratch::new();
-    let port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-        let port = probe.local_addr().expect("its address").port();
-        drop(probe);
-        port
-    };
-    let port = port.to_string();
-    let root = dir.path().join("sess");
-    std::fs::create_dir_all(&root).expect("session root");
     let output = isolated_eve(dir.path())
-        .args(["web", root.to_str().expect("path"), "--port", &port])
-        .env(
-            "EVE_CREDENTIALS_FILE",
-            dir.path().join("no-credentials.env"),
-        )
+        .args(["web", "--help"])
         .output()
         .expect("eve runs");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(
-        output.status.code(),
-        Some(2),
-        "`eve web` exits non-zero, never returns 0: stderr={stderr:?} stdout={stdout:?}"
-    );
-    assert!(
-        stderr.contains("retired"),
-        "the argv handler prints the retirement notice: {stderr:?}"
-    );
-    // The port is free again: nothing bound it. Re-binding is the
-    // concrete proof the listener was never started, and works
-    // whether the OS released the port cleanly or the binary never
-    // touched it.
-    let listener = std::net::TcpListener::bind(("127.0.0.1", port.parse().expect("port")))
-        .expect("the port is still free; the workbench never bound it");
-    drop(listener);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("workspace-root"));
 }
 
-/// The supported help surface no longer advertises `eve web` as a
-/// runnable command. The `CommandSpec::summary` and the canonical
-/// `usage()` text are the two surfaces a discoverer reads; both
-/// must mark the variant retired, and the registry must still
-/// resolve the name so the argv handler's notice reaches the
-/// operator who types it.
+/// The supported help surface advertises `eve web` as a local visual
+/// workspace and keeps it separate from the interactive slash inventory.
 #[test]
-fn supported_help_no_longer_advertises_eve_web() {
+fn supported_help_advertises_eve_web() {
     let dir = Scratch::new();
     let registry = eve_cli::command_registry::CommandRegistry::builtins().expect("registry loads");
     let spec = registry
         .spec(eve_cli::command_registry::CommandId::Web)
-        .expect("the variant still resolves so the argv notice runs");
+        .expect("web command registered");
     assert!(
-        spec.summary.contains("retired"),
-        "the summary marks the command retired: {spec:?}"
+        spec.summary.contains("browser companion"),
+        "the summary names the browser companion: {spec:?}"
     );
     assert!(
-        spec.usage.contains("retired"),
-        "the usage line marks the command retired: {spec:?}"
+        spec.usage.contains("workspace-root"),
+        "the usage line names the workspace root: {spec:?}"
     );
     let help = isolated_eve(dir.path())
         .arg("--help")
@@ -875,8 +886,8 @@ fn supported_help_no_longer_advertises_eve_web() {
         .expect("eve --help runs");
     let text = String::from_utf8_lossy(&help.stdout);
     assert!(
-        text.contains("retired"),
-        "`eve --help` mentions the retirement: {text}"
+        text.contains("/web") && text.contains("local browser companion"),
+        "`eve --help` advertises the local companion: {text}"
     );
 }
 

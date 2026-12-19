@@ -700,7 +700,6 @@ mod tests {
         assert!(default_name(Path::new("queues/ok.queue")).is_ok());
     }
 
-    #[test]
     /// A named queue that does not exist is refused, not reported empty.
     ///
     /// `journal_names` returned no names as soon as the named
@@ -728,6 +727,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn status_reads_nothing_when_nothing_ran() {
         let dir = eve_test_support::scratch::scratch("eve-queue-status");
         let plan = Plan {

@@ -11,8 +11,8 @@
 //!
 //! - **A refused fleet writes nothing.** Parse and bound failures
 //!   exit before a thread starts or a record lands. Exit 2 is "did
-//!   not run"; exit 1 is "ran, and something in it failed"; exit 0
-//!   is "every session opened clean".
+//!   not run"; exit 1 is a failure or interruption; exit 0 is
+//!   "every session opened clean".
 //! - **Status never creates.** `status` reads the persisted rows
 //!   lock-free, so it is answered while a run is still writing, and
 //!   an inspection never materialises a fleet.
@@ -234,10 +234,10 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
                 concurrency = count
                     .parse()
                     .map_err(|_| format!("--concurrency needs a number; {USAGE}"))?;
-                if concurrency == 0 || concurrency > eve_fleet::MAX_SESSIONS {
+                if concurrency == 0 || concurrency > eve_fleet::MAX_CONCURRENCY {
                     return Err(format!(
                         "--concurrency must be 1..={}; {USAGE}",
-                        eve_fleet::MAX_SESSIONS
+                        eve_fleet::MAX_CONCURRENCY
                     ));
                 }
             }
@@ -365,6 +365,12 @@ pub(crate) fn render_row(report: &SessionReport) -> String {
     if state == WorkerState::Queued {
         return format!("{} queued state={}", report.session, state.as_str());
     }
+    if state == WorkerState::Cancelled {
+        return format!(
+            "{} NOT-OPENED outcome=Cancelled state=cancelled",
+            report.session
+        );
+    }
     if !report.opened {
         return format!(
             "{} NOT-OPENED state={} error={}",
@@ -407,7 +413,7 @@ pub(crate) fn render_table(reports: &[SessionReport], dir: &Path) -> String {
     let mut rows: Vec<[String; 7]> = Vec::with_capacity(reports.len());
     for report in reports {
         let state = report.state();
-        let note = if state == WorkerState::Queued {
+        let note = if matches!(state, WorkerState::Queued | WorkerState::Cancelled) {
             // Nothing to say about a worker that has not started.
             "-".to_string()
         } else if !report.opened {
@@ -757,13 +763,16 @@ fn run_fleet(plan: &Plan) -> i32 {
             .collect(),
         project: plan.project.clone(),
     };
-    let (handle, mut observer) = match eve_fleet::spawn(&plan.dir, &spec) {
-        Ok(fleet) => fleet,
-        Err(error) => {
-            eprintln!("fleet run: {error}");
-            return 2;
-        }
-    };
+    let stop = StopFlag::new();
+    install_sigint(&stop);
+    let (handle, mut observer) =
+        match eve_fleet::spawn_with_cancellation(&plan.dir, &spec, stop.shared()) {
+            Ok(fleet) => fleet,
+            Err(error) => {
+                eprintln!("fleet run: {error}");
+                return 2;
+            }
+        };
     // The rows are a view of the fleet *while it runs*: the status
     // file is written as the fleet moves, so a supervisor watching
     // from another shell sees the workers it has now — queued,
@@ -776,6 +785,8 @@ fn run_fleet(plan: &Plan) -> i32 {
             previous = rows.clone();
             if let Err(error) = persist_reports(&plan.dir, &rows, false) {
                 eprintln!("{error}");
+                stop.raise();
+                handle.join();
                 return 1;
             }
         }
@@ -794,11 +805,11 @@ fn run_fleet(plan: &Plan) -> i32 {
         return 1;
     }
     println!("{}", render_report(&reports));
-    // Exit 0 is every session opened clean; an unopened session or a
-    // session error is a run with a failure, not a refusal.
-    if reports
-        .iter()
-        .all(|report| report.opened && report.error.is_none())
+    // An interrupt still publishes all terminal rows before it exits.
+    if !stop.stopped()
+        && reports
+            .iter()
+            .all(|report| report.opened && report.error.is_none())
     {
         0
     } else {
@@ -1001,7 +1012,7 @@ fn run_promote(plan: &Plan) -> i32 {
 }
 
 /// Entry point for `eve fleet …`. Exit 0 is every session opened
-/// clean, 1 is a run with a failure (or a read that failed), 2 is a
+/// clean, 1 is an interruption or failure, and 2 is a
 /// refusal that wrote nothing.
 pub(crate) fn run(args: Vec<String>) -> ! {
     let plan = match plan(&args) {
@@ -1120,7 +1131,7 @@ mod tests {
     #[test]
     fn plan_bounds_sessions_and_rejects_status_flags() {
         assert!(plan(&args(&["run", "--dir", "f", "--sessions", "0"])).is_err());
-        assert!(plan(&args(&["run", "--dir", "f", "--sessions", "65"])).is_err());
+        assert!(plan(&args(&["run", "--dir", "f", "--sessions", "101"])).is_err());
         assert!(plan(&args(&["run", "--dir", "f", "--turns", "0"])).is_err());
         assert!(plan(&args(&["run", "--dir", "f", "--tools", ""])).is_err());
         assert!(plan(&args(&["status", "--dir", "f", "--sessions", "2"])).is_err());

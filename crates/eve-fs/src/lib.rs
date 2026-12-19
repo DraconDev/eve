@@ -455,13 +455,25 @@ impl ScopedRoot {
     }
 
     fn open_existing(&self, relative: &Path) -> Result<std::fs::File, RpcError> {
+        self.open_existing_with_symlinks(relative, true)
+    }
+
+    fn open_existing_with_symlinks(
+        &self,
+        relative: &Path,
+        follow_symlinks: bool,
+    ) -> Result<std::fs::File, RpcError> {
         use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+        let mut resolve = ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS;
+        if !follow_symlinks {
+            resolve |= ResolveFlags::NO_SYMLINKS;
+        }
         let fd = openat2(
             &self.file,
             relative,
-            OFlags::RDONLY | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+            resolve,
         )
         .map_err(|error| scoped_error(error, relative))?;
         Ok(std::fs::File::from(fd))
@@ -490,7 +502,12 @@ impl ScopedRoot {
         Ok((std::fs::File::from(fd), name))
     }
 
-    fn place_atomic(&self, relative: &Path, bytes: &[u8]) -> Result<(), RpcError> {
+    fn place_atomic(
+        &self,
+        relative: &Path,
+        bytes: &[u8],
+        original: Option<&[u8]>,
+    ) -> Result<(), RpcError> {
         use rustix::fs::{openat, renameat, unlinkat, AtFlags, Mode, OFlags};
         let (parent, name) = self.open_parent(relative)?;
         let pid = std::process::id();
@@ -527,6 +544,16 @@ impl ScopedRoot {
                 file.write_all(bytes).map_err(io)?;
                 file.sync_all().map_err(io)?;
                 drop(file);
+                if let Some(original) = original {
+                    let current = openat(
+                        &parent,
+                        &name,
+                        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|error| scoped_error(error, relative))?;
+                    check_original(std::fs::File::from(current), original)?;
+                }
                 renameat(&parent, &temp, &parent, &name)
                     .map_err(|error| scoped_error(error, relative))?;
                 parent.sync_all().map_err(io)
@@ -681,7 +708,7 @@ const MAX_TEMP_ATTEMPTS: u64 = 100;
 /// parent-dir fsyncs match the Linux branch, so a crash leaves the
 /// old or the new file, never a torn replacement.
 #[cfg(not(target_os = "linux"))]
-fn place_atomic(path: &Path, bytes: &[u8]) -> Result<(), RpcError> {
+fn place_atomic(path: &Path, bytes: &[u8], original: Option<&[u8]>) -> Result<(), RpcError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -722,6 +749,13 @@ fn place_atomic(path: &Path, bytes: &[u8]) -> Result<(), RpcError> {
             // is Unix-only: std cannot open a directory on Windows.
             file.sync_all()?;
             drop(file);
+            if let Some(original) = original {
+                if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+                    return Err(std::io::Error::other("stale edit: target changed"));
+                }
+                check_original(std::fs::File::open(path)?, original)
+                    .map_err(|error| std::io::Error::other(error.message))?;
+            }
             std::fs::rename(&temp, path)?;
             #[cfg(unix)]
             std::fs::File::open(parent)?.sync_all()?;
@@ -745,13 +779,71 @@ fn op_write(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
         return Err(too_large(format!("content over {MAX_WRITE_BYTES}")));
     }
     #[cfg(target_os = "linux")]
-    ScopedRoot::open(root)?.place_atomic(&relative, content.as_bytes())?;
+    ScopedRoot::open(root)?.place_atomic(&relative, content.as_bytes(), None)?;
     #[cfg(not(target_os = "linux"))]
     place_atomic(
         &scope_path(root, params.get_str("path")?)?,
         content.as_bytes(),
+        None,
     )?;
     Ok(format!("wrote {} bytes", content.len()).into_bytes())
+}
+
+/// Reads the bounded byte image used by a text replacement. The host
+/// also uses this reader to verify the edit's before and after images.
+pub fn read_edit_source(root: &Path, path: &str) -> Result<Vec<u8>, RpcError> {
+    let relative = relative_scoped_path(root, path)?;
+    #[cfg(not(target_os = "linux"))]
+    if !std::fs::metadata(scope_path(root, path)?)
+        .map_err(io)?
+        .is_file()
+    {
+        return Err(wrong_type("not-a-file"));
+    }
+    let file = open_scoped_file(root, &relative)?;
+    read_edit_image(file)
+}
+
+/// Read a bounded regular file for repository search, excluding symbolic links.
+pub fn read_search_source(root: &Path, path: &str) -> Result<Vec<u8>, RpcError> {
+    let relative = relative_scoped_path(root, path)?;
+    #[cfg(target_os = "linux")]
+    let file = ScopedRoot::open(root)?.open_existing_with_symlinks(&relative, false)?;
+    #[cfg(not(target_os = "linux"))]
+    let file = {
+        let candidate = root.canonicalize().map_err(io)?.join(&relative);
+        let canonical = candidate.canonicalize().map_err(io)?;
+        if candidate != canonical || !std::fs::metadata(&canonical).map_err(io)?.is_file() {
+            return Err(wrong_type("not-a-regular-file"));
+        }
+        std::fs::File::open(canonical).map_err(io)?
+    };
+    read_edit_image(file)
+}
+
+fn check_original(current: std::fs::File, original: &[u8]) -> Result<(), RpcError> {
+    if read_edit_image(current)? != original {
+        return Err(conflict("stale edit: file changed during replacement"));
+    }
+    Ok(())
+}
+
+fn read_edit_image(file: std::fs::File) -> Result<Vec<u8>, RpcError> {
+    let meta = file.metadata().map_err(io)?;
+    if !meta.is_file() {
+        return Err(wrong_type("not-a-file"));
+    }
+    if meta.len() > MAX_WRITE_BYTES as u64 {
+        return Err(too_large(format!("file over {MAX_WRITE_BYTES}")));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_WRITE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io)?;
+    if bytes.len() > MAX_WRITE_BYTES {
+        return Err(too_large(format!("file over {MAX_WRITE_BYTES}")));
+    }
+    Ok(bytes)
 }
 
 fn op_edit(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
@@ -764,25 +856,7 @@ fn op_edit(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
     if replacement.len() > MAX_WRITE_BYTES {
         return Err(too_large(format!("replacement over {MAX_WRITE_BYTES}")));
     }
-    let mut source_file = open_scoped_file(root, &relative)?;
-    let meta = source_file.metadata().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            not_found(relative.display().to_string())
-        } else {
-            io(error)
-        }
-    })?;
-    if !meta.is_file() {
-        return Err(wrong_type("not-a-file"));
-    }
-    // Edit scans the whole input, so the input is capped like the
-    // output: an unbounded scan is the same DoS the read window
-    // closed above.
-    if meta.len() > MAX_WRITE_BYTES as u64 {
-        return Err(too_large(format!("file over {MAX_WRITE_BYTES}")));
-    }
-    let mut bytes = Vec::new();
-    source_file.read_to_end(&mut bytes).map_err(io)?;
+    let bytes = read_edit_source(root, params.get_str("path")?)?;
     let needle = expected.as_bytes();
     let mut matches = Vec::new();
     let mut from = 0;
@@ -811,9 +885,13 @@ fn op_edit(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
                 return Err(too_large(format!("edited file over {MAX_WRITE_BYTES}")));
             }
             #[cfg(target_os = "linux")]
-            ScopedRoot::open(root)?.place_atomic(&relative, &next)?;
+            ScopedRoot::open(root)?.place_atomic(&relative, &next, Some(&bytes))?;
             #[cfg(not(target_os = "linux"))]
-            place_atomic(&scope_path(root, params.get_str("path")?)?, &next)?;
+            place_atomic(
+                &scope_path(root, params.get_str("path")?)?,
+                &next,
+                Some(&bytes),
+            )?;
             Ok(b"replaced 1 occurrence".to_vec())
         }
     }

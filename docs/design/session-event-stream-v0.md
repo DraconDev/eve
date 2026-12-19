@@ -99,6 +99,28 @@ one encoder**: `eve_core::write_json_string` and `eve_core::b64_encode`,
 the same functions the journal's envelope codec uses. Two surfaces that
 could disagree about how to spell a string are the bug this avoids.
 
+## Spend attempt facts and exec receipts
+
+Estimated-spend admission writes a loop-owned `custom` record. Its
+decoded payload is `eve/spend-attempt-v0`, one LF, and either
+`started` or `settled`. Eve commits `started` before sending the
+request. It commits `settled` after committing reported usage. A
+started attempt without a settlement leaves the journal's spend
+unknown for future capped requests. Uncapped requests leave that
+state alone.
+
+Older journals can contain `eve/spend-reservation-v0`, with
+`reserved:<micro-usd>` before the request and `settled` after usage
+was committed. Replay treats the latest reservation as outstanding
+until a later settlement fact appears. Current exec
+writes estimated attempt records.
+
+`eve exec --format json` uses the same event encoding for its
+receipt. It emits records after the invocation's first cursor
+through its final committed sequence, both captured while the
+invocation holds the journal writer. A later writer cannot extend
+the receipt by appending before replay begins.
+
 ## The stream is a view of the journal, never a second truth
 
 Every line is a record the session's journal actually holds. The

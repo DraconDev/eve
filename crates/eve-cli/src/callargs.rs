@@ -87,6 +87,8 @@ pub(crate) fn subject(name: &str, args: &[u8]) -> String {
         fields.get(&PATH_KEYS)
     } else if name == "bash/run" || name == "tool/shell" {
         fields.get(&COMMAND_KEYS)
+    } else if name == "tool/search" {
+        fields.get(&["query"])
     } else if name.starts_with("git/") {
         fields.get(&PATH_KEYS).or_else(|| fields.get(&REPO_KEYS))
     } else {

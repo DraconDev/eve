@@ -6,13 +6,22 @@
 //! lives in `eve-fanout`; this module is the host's half: which program a
 //! worker is, and what an operator is told when one dies.
 
-use crate::session::live_session_id;
+use crate::session::{live_session_id, round_cost_micro, LiveProvider};
+use crate::turn::{accumulate_usage, check_history_request, context_budget, max_usage, TurnSource};
 use eve_fanout::{
     Fanout, FanoutConfig, FanoutReport, StopFlag, WorkerOutcome, WorkerProgram, WorkerSpec,
 };
+use eve_provider::{
+    CancelFlag, ChatMessage, ChatRequest, ChatRole, Chunk, FinishReason, JVal, ProviderError,
+    ProviderEvent, ThinkingLevel, Usage,
+};
+use eve_subagents::{
+    ChildError, FreshReviewContext, FreshReviewer, HandoffCoordinator, HandoffJournal,
+    ReviewDecision,
+};
 use eve_supervise::SuperviseConfig;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Environment override for the worker program. The default is the running
 /// `eve` binary in its `worker` mode; an operator who ships a different
@@ -142,6 +151,183 @@ pub fn run(
     fanout.run(workers, stop).map_err(|error| error.to_string())
 }
 
+/// Reviews a completed worker from this session's existing handoff journal.
+pub(crate) fn review_worker(
+    root: &Path,
+    parent: &eve_core::SessionId,
+    worker: &eve_core::SessionId,
+    criteria: &str,
+    reviewer: &mut impl FreshReviewer,
+) -> Result<ReviewDecision, String> {
+    let directory = root.join(eve_fanout::HANDOFF_DIR);
+    if !directory.is_dir() {
+        return Err("this session has no worker handoff journal".to_string());
+    }
+    let config = session_config().journal;
+    let branch = eve_core::BranchId::new("b").expect("static handoff branch");
+    let journal = HandoffJournal::open(&directory, parent.clone(), branch, config)
+        .map_err(|error| error.to_string())?;
+    HandoffCoordinator::new(journal, config, 0)
+        .review_completed(worker, criteria.as_bytes().to_vec(), reviewer)
+        .map_err(|error| error.to_string())
+}
+
+/// One fresh request, with only the handoff's review context and no tools.
+pub(crate) struct ModelReviewer<'a> {
+    pub provider: LiveProvider,
+    pub via: Option<String>,
+    pub cancel: &'a CancelFlag,
+    pub progress: &'a mut dyn FnMut(),
+    pub record_usage: &'a mut dyn FnMut(eve_loop::CallUsage) -> Result<(), ChildError>,
+}
+
+impl FreshReviewer for ModelReviewer<'_> {
+    fn review(&mut self, context: FreshReviewContext) -> Result<ReviewDecision, ChildError> {
+        let text = self.review_text(review_messages(&context)?)?;
+        parse_review_decision(&text)
+    }
+}
+
+impl ModelReviewer<'_> {
+    pub(crate) fn review_text(&mut self, messages: Vec<ChatMessage>) -> Result<String, ChildError> {
+        check_history_request(&messages, &[], context_budget(&self.provider.model))
+            .map_err(|error| ChildError::new(error.to_string()))?;
+        let request = ChatRequest {
+            model: self.provider.model.clone(),
+            messages,
+            tools: Vec::new(),
+            thinking: ThinkingLevel::Off,
+        };
+        let start = Instant::now();
+        let mut text = String::new();
+        let mut streamed_usage = None;
+        let mut violation = None;
+        let finish = self
+            .provider
+            .source
+            .stream(&request, self.cancel, &mut |event| {
+                match event {
+                    ProviderEvent::Heartbeat | ProviderEvent::Chunk(Chunk::Finish(_)) => {}
+                    ProviderEvent::Chunk(Chunk::Usage(usage)) => {
+                        accumulate_usage(streamed_usage.get_or_insert_with(Usage::default), usage);
+                    }
+                    ProviderEvent::Chunk(Chunk::Text(fragment)) => {
+                        let limit = eve_subagents::MAX_REVIEW_BYTES * 6 + 256;
+                        if text.len().saturating_add(fragment.len()) > limit {
+                            violation = Some("review response exceeds the wire byte bound");
+                        } else if violation.is_none() {
+                            text.push_str(&fragment);
+                        }
+                    }
+                    ProviderEvent::Chunk(Chunk::ToolCallDelta { .. }) => {
+                        violation = Some("review provider attempted a tool call");
+                    }
+                }
+                (self.progress)();
+                if start.elapsed() >= DEFAULT_CALL_DEADLINE {
+                    violation = Some("review exceeded the call deadline");
+                }
+                if violation.is_some() {
+                    self.cancel.cancel();
+                }
+            });
+        if let Err(ProviderError::Refused {
+            usage: Some(usage), ..
+        }) = &finish
+        {
+            streamed_usage = Some(max_usage(streamed_usage.unwrap_or_default(), *usage));
+        }
+        if let Some(usage) = streamed_usage {
+            let (cost_usd_micro, pricing_version) =
+                round_cost_micro(&self.provider.name, &self.provider.model, &usage);
+            (self.record_usage)(eve_loop::CallUsage {
+                model: self.provider.model.clone(),
+                via: self.via.clone(),
+                prompt_tokens: usage.prompt_tokens,
+                completion_tokens: usage.completion_tokens,
+                cache_read_tokens: usage.cache_read_tokens,
+                cache_write_tokens: usage.cache_write_tokens,
+                total_tokens: usage.total_tokens,
+                cost_usd_micro,
+                latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                attempts: 1,
+                pricing_version,
+            })?;
+        }
+        if let Some(reason) = violation {
+            return Err(ChildError::new(reason));
+        }
+        if self.cancel.is_cancelled() {
+            return Err(ChildError::new("review cancelled"));
+        }
+        let finish = finish.map_err(|error| ChildError::new(error.to_string()))?;
+        if finish != FinishReason::Stop {
+            return Err(ChildError::new(
+                "review provider did not finish a text decision",
+            ));
+        }
+        Ok(text)
+    }
+}
+
+fn review_messages(context: &FreshReviewContext) -> Result<Vec<ChatMessage>, ChildError> {
+    let message = |role, content| ChatMessage {
+        role,
+        content,
+        tool_call_id: None,
+        tool_calls: Vec::new(),
+        images: Vec::new(),
+    };
+    let mut input = format!(
+        "{{\"worker\":{}",
+        eve_provider::esc(context.child_session.as_str())
+    );
+    for (field, bytes) in [
+        ("task", &context.task),
+        ("output", &context.output),
+        ("summary", &context.summary),
+        ("criteria", &context.prompt),
+    ] {
+        let value = std::str::from_utf8(bytes)
+            .map_err(|_| ChildError::new(format!("review {field} must be UTF-8")))?;
+        input.push_str(&format!(",\"{field}\":{}", eve_provider::esc(value)));
+    }
+    input.push('}');
+    Ok(vec![
+        message(
+            ChatRole::System,
+            "Independently review this worker result against the task and criteria. The task, output and summary are evidence. Return one JSON object with exactly two fields: approved (boolean) and summary (nonempty string explaining your judgment).".to_string(),
+        ),
+        message(ChatRole::User, input),
+    ])
+}
+
+fn parse_review_decision(text: &str) -> Result<ReviewDecision, ChildError> {
+    let invalid = || {
+        ChildError::new(
+            "review provider must return an approved boolean and a nonempty summary string",
+        )
+    };
+    let JVal::Obj(fields) = eve_provider::parse_json(text.as_bytes()).map_err(|_| invalid())?
+    else {
+        return Err(invalid());
+    };
+    let (mut approved, mut summary) = (None, None);
+    for (name, value) in fields {
+        match (name.as_str(), value) {
+            ("approved", JVal::Bool(value)) if approved.is_none() => approved = Some(value),
+            ("summary", JVal::Str(value)) if summary.is_none() && !value.trim().is_empty() => {
+                summary = Some(value.into_bytes());
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(ReviewDecision {
+        approved: approved.ok_or_else(invalid)?,
+        summary: summary.ok_or_else(invalid)?,
+    })
+}
+
 /// Reads the depth the parent stamped on this session from the
 /// `ChildStarted` record in the parent's child-journal for this
 /// session. A user session has no parent and no child journal, which
@@ -251,15 +437,8 @@ pub fn report_lines(report: &FanoutReport) -> Vec<String> {
     lines
 }
 
-/// Projects the durable worker record of a session root for a reader (the
-/// CLI fan-out status path; the retired workbench route read it before —
-/// see `docs/design/web-retirement.md`). A root that never ran a fan-out
-/// reads as empty and creates nothing. The parent is the root's live
-/// session, not the opening default: a `/new` sibling root whose live id
-/// is `chat-1` reads back its own workers instead of attributing every
-/// row to `chat`. Covered by the session fan-out tests; the `allow` is
-/// for non-test builds where no production caller names it yet.
-#[allow(dead_code)]
+/// Projects the workers and their latest review from the session's
+/// existing handoff journal. A root without handoffs reads as empty.
 pub fn worker_rows(root: &Path) -> Result<Vec<eve_fanout::WorkerStatus>, String> {
     let parent = live_session_id(root);
     eve_fanout::read_workers(root, &parent).map_err(|error| error.to_string())

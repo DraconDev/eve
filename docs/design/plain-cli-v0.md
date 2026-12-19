@@ -1,15 +1,12 @@
 # Line CLI prompt/result contract
 
-> **Surface update (2026-11-12):** the fullscreen terminal surface
-> returned under [`tui-return-v0.md`](tui-return-v0.md). A **bare `eve`
-> on a terminal** (stdin and stdout both tty) opens it; `eve tui
-> [session-root]` opens it by name. This document is unchanged and still
-> binds every path that is not those two: `eve chat [session-root]`, a
-> pipe, a redirect, a script, `eve exec`, and `eve events`. Those bytes
-> are the contract the fullscreen surface does not touch.
+**Run `eve tui` in a terminal** for the fullscreen interface. A bare `eve`
+on a terminal starts the local browser companion. `eve chat [session-root]` opens the line prompt
+loop explicitly. Pipes, scripts, redirects, `eve exec`, and `eve events`
+use the line contracts below. [Fullscreen design](tui-return-v0.md)
 
 The supported full-auto and non-terminal surfaces are line-oriented.
-`eve chat` and a bare `eve` with no terminal run a prompt loop; `eve exec`
+`eve chat` and a bare `eve` without a terminal run a prompt loop; `eve exec`
 runs one pipe-safe prompt and exits. The fullscreen renderer's source,
 tests, captures, and design artifacts remain recorded under
 `archive/tui/retirement-20261029/` with the pre-cut revision in
@@ -24,8 +21,8 @@ tests, captures, and design artifacts remain recorded under
   Intermediate model fragments update session state but are not printed.
   The answer and settled tool results print once, with actionable errors
   on refusal or failure. No alternate screen or fullscreen repaint path is
-  active on this surface; a bare `eve` on a terminal is the fullscreen
-  surface, per `tui-return-v0.md`.
+  active on this surface; a bare `eve` on a terminal starts the browser
+  companion, while `eve tui` is the explicit fullscreen surface.
 - When stdin and stderr are terminals, the prompt has a byte-wise editor
   with Tab completion, bounded history, and the word-wise motions and
   kills an operator's fingers reach for: `Alt-B`/`Alt-F` and
@@ -41,8 +38,14 @@ tests, captures, and design artifacts remain recorded under
   of keys, or `[]` to unbind — with unknown actions, bad keys,
   fixed-key claims (Enter, Ctrl-C, Ctrl-D stay structural), and
   conflicts refusing the file loudly; `/reload` re-reads it and
-  `/hotkeys` prints the resolved map. Terminal mode is entered only while a
-  line is read and is restored before execution. Pipes and scripts
+  `/hotkeys` prints the resolved map. The fullscreen surface reads
+  the same file for its own 27 `tui.*` actions — openers, scroll,
+  recall, completion, history, caret and word motion, kills, yank,
+  undo, attach — with the same conventions, plus Esc among the structural
+  keys; conflicts refuse per surface, since one process runs one
+  surface, and `/hotkeys` prints both resolved maps. Terminal mode
+  is entered only while a line is read and is restored before
+  execution. Pipes and scripts
   use plain line discipline and emit no terminal styling. If approval is
   pending, the next input line is consumed as its `y`/`n` answer—not as a
   second prompt—and EOF refuses. On a terminal, settled output may use the
@@ -94,26 +97,235 @@ tests, captures, and design artifacts remain recorded under
   error, no timeout — and `@pipe` submitted directly hung the turn the
   same way. A FIFO, socket, or device now refuses by name
   (`not a regular file, so it cannot be inlined`) and is never offered.
+- File completion ranks exact names and filename prefixes first, then
+  matches shorthand within the named directory. An adjacent-letter
+  swap is tried when the query returns nothing. The scan reads up to
+  8,192 directory entries and returns up to 64 suggestions.
 - A directory is a move, not an answer: Enter on `@src/` walks into it
   and leaves the line open, so the next menu is that directory's
   contents. Every other pick is submitted.
 - A user-typed `!command` maps to the exact `tool/shell` name, which the
   gate treats like any cataloged tool. `tool/shell` and `bash/run` carry
-  no built-in hard denial: under the default `Allow` posture they run
-  without a prompt, `policy.deny_tools` can name either one, and `/policy
-  ask` prompts for each call. Eve does not filter shell arguments by
-  pattern. Subprocess plugins and shell calls run with ambient user
+  no built-in hard denial. The default `Allow` policy runs tools without prompts.
+  `/policy ask` requests permission for one call at a time. `policy.deny_tools` can deny either name.
+  A nonzero child exit or timeout records a failed call with its bounded
+  output. The line interface and text-mode exec print the failed result
+  to stderr and exit with status 1. JSON-mode exec sends journal events
+  to stdout, with diagnostics on stderr and the same failure exit.
+  In fullscreen, Escape stops a running shell call and its process group.
+  The journal records cancellation with unknown working-tree effects.
+  Subprocess plugins and shell calls run with ambient user
   authority, so run untrusted repositories in a container or VM. The
   posture change is specified in [`safety-yolo-v0.md`](safety-yolo-v0.md).
-- `eve exec [session-root] [--sandbox LEVEL] [--] <prompt...>` remains a
-  one-shot, pipe-safe turn. It prints one settled result and exits with a
-  failure status for a refused or failed call. It does not consume extra
-  piped lines as approval answers; an unresolved Ask fails closed.
-- `eve tui [session-root]` opens the fullscreen surface by name and
-  requires a terminal: without one it says so and exits 2, naming the
-  surfaces that do not need one. It is an argv command, never a session
-  slash command. A bare `eve` with a terminal is the same surface;
-  `eve chat` is not. See `tui-return-v0.md`.
+- `eve exec [--session-root <path>] [--sandbox LEVEL] [--] <prompt...>`
+  runs one pipe-safe turn. Without a separator, all positional words
+  belong to the prompt. The legacy `eve exec ROOT -- PROMPT` syntax is
+  accepted. Use the named flag when updating scripts that used a root
+  without the separator.
+- A prompt with no selected provider returns exit 1 and an actionable
+  diagnostic. With `--format json`, the receipt contains a failed phase
+  and no assistant message. Add `--demo` to run a local echo explicitly.
+  Its text and journal message identify it as a demo. Demo accepts a
+  prompt and skips provider discovery, queued control commands, and
+  steering. Local slash and shell commands on regular exec still work
+  without a model. Exec never reads piped lines as approval answers.
+- The legacy argv spelling `eve tui [session-root]` still resolves for
+  existing scripts. It is omitted from help and completion. Without a
+  terminal it exits 2 before opening the session root.
+
+## Fullscreen first connection
+
+Run bare `eve`, open `/login`, and choose a provider. A provider that
+requires an API key opens a masked prompt. A keyless provider with no
+configured URL opens a server URL field. Use the provider's API base URL,
+for example `http://127.0.0.1:8080/v1`. A successful catalog response
+opens model selection. Escape returns to the composer with its draft
+intact. An unreachable server or invalid URL keeps the field available
+for correction. Starting Eve and opening the provider list work offline.
+
+When a catalog refresh fails, Eve keeps the last usable list and
+reports its age. If a refreshed list omits the selected model, Eve
+asks for a replacement and retains the composer draft. Selecting a
+keyed provider after its active connection returns HTTP 401 or 403
+opens the masked key prompt again. Reconnecting preserves the stored
+endpoint and keeps the current model when it is still in the catalog.
+
+## Working-tree review
+
+`/changes` shows the Git branch and status. `/changes staged` compares
+the index to HEAD. `/changes unstaged` compares the working tree to
+the index. Add a literal path after the view name to focus the review,
+including spaces in the path. These commands show rename, conflict,
+and binary markers produced by Git. Git review does not update the
+index. The fullscreen panel scrolls with the arrow and page keys,
+and Escape closes it. Large output has a truncation marker.
+`/diff` still opens session edit previews and compares the transcript
+to the journal.
+
+`eve review --model [staged|unstaged] [path]` and
+`/review --model [staged|unstaged] [path]` send the selected diff to the
+active model, defaulting to unstaged changes. The request contains the
+review prompt and patch, with tools disabled and no prior conversation.
+Eve rejects truncated diffs and findings that refer to locations outside
+the selected hunks. Findings are shown as `path:line: message` and
+recorded in the session.
+
+## Repository content search
+
+`/find --files <phrase>` searches the current Git directory for a
+case-sensitive literal phrase. Results include the path, line number,
+and a short excerpt. Eve searches current working-tree contents in
+tracked files and non-ignored untracked files. It skips binary and
+non-UTF-8 files, symlinks, common build directories, and secret-shaped
+paths. The command caps results at 200 matching lines and reports
+when the file, output, or byte limit cuts a search short. Git's local
+and global exclude files apply to untracked files along with
+`.gitignore`. Press Escape while a fullscreen search is running to
+cancel it.
+
+The default coding session offers the same search to the model as
+`tool/search` with a required `query` string and a smaller result byte
+limit. Tool policy and cancellation apply to model calls.
+
+## Selective file recovery
+
+`/recover` lists up to 32 recorded edits in the current session.
+`/recover preview <call-id>` displays the inverse patch.
+`/recover apply <call-id>` sends the replacement through the
+first-party `fs/edit` approval policy. Eve applies it only where the
+recorded post-edit lines still have one unambiguous match. Other
+lines in the working copy, the Git index, and other files remain
+as they were. Overlap opens the recorded preview and blocks the write.
+With Ask policy, the approval panel shows the inverse before dispatch.
+Escape cancels the proposal. A headless call that needs approval exits
+with an error.
+
+Recovery receipts are recorded for verified first-party model edits and
+`/edit` changes to in-project UTF-8 text, with up to 4 KiB of before and
+after context. `/undo` removes a transcript exchange from the view.
+Existing journal entries without a receipt are excluded. Shell side
+effects, binary files, whole-file deletions without an anchor, and
+other mutating tools are outside this recovery path. `/checkpoint`
+and `/restore` operate on the journal and leave working-tree changes
+in place.
+
+## Offline startup diagnostics
+
+`eve doctor` works before opening a session. It checks the user and
+project config, credential presence, executable paths for Git and the
+coding tools, and live writer locks for the session and goal journals.
+`--session-root <path>` selects a root. The default is `.eve-chat`.
+The checks leave the session and its lock owner records untouched.
+Tool checks inspect executable paths. Authentication can be checked
+separately with `eve auth check`.
+
+`--format json` returns an `eve/doctor-v0` object with `ok` and
+`checks`. Each check contains an ID, a status, a path or null, and
+a diagnostic. A blocking check exits 1. Invalid arguments exit 2.
+Missing credentials are a note. Use `--require-terminal` if an
+unavailable fullscreen session should fail the command.
+
+## Headless spend controls
+
+Spend controls apply to Eve's provider requests and use the session's
+journaled usage across invocations. The flags are mutually exclusive
+and accept non-negative dollar amounts with up to six decimal places.
+
+- `--max-budget-usd` admits local activity such as an explicit demo.
+  Provider requests fail before model dispatch until a hard ceiling can
+  account for the complete request and the provider's billing terms.
+- `--stop-after-budget-usd` admits priced routes while recorded estimated
+  spend is below the threshold. One request can exceed it. If settled
+  spend exceeds the threshold, the run exits with an error and retains
+  the billed usage. A request that settles exactly at the threshold
+  can finish, and subsequent paid requests refuse.
+
+Capped requests disable transport retries and automatic model
+compaction. Explicit compaction, image generation, and fan-out are
+refused in capped exec until those paths support admission. With
+`--format json`, a rejected prompt still emits the journal's running and
+failed phase events. The reason is printed on standard error. A receipt
+reads through the last sequence captured under the invocation's writer
+lock. Events from a subsequent writer are outside that range.
+
+`--format final-json` emits one `eve/final-result-v0` object. Its
+`outcome` is `completed`, `failed`, `partial`, or `cancelled`.
+The `demo` boolean identifies explicit demo runs. A completed run
+carries `reply`. If the provider reaches its output limit, the typed
+result carries the committed reply, reports `partial`, and exits 1.
+An interrupted stream reports `cancelled`, exits 1, and discards
+uncommitted text. Both outcomes use the existing failed journal phase.
+A failed or cancelled run carries `error`. The `provider` and `model`
+fields identify the physical route resolved for the turn when known.
+The event range uses the previous high-water mark
+as its exclusive start and the captured high-water mark as its
+inclusive end. When the run appends events, `run_id` joins the session
+ID and the first sequence in that range. An early startup failure can
+have null session and event fields. Invalid invocation syntax still
+exits 2.
+
+Eve commits an attempt marker before making an estimated-spend request.
+After a provider reports usage and the usage is committed, Eve commits
+a settlement marker. An interrupted or unmetered request can leave its
+attempt outstanding. Reopening that session refuses further capped
+requests while usage is unknown. An uncapped request cannot clear this
+marker. Use a separate session if you need to run under a new budget.
+
+Older journals can contain `eve/spend-reservation-v0` facts from
+strict paid admission. Replay still reads them. An outstanding
+reservation blocks capped requests, and an unrelated uncapped request
+cannot settle it.
+
+## Project memory and named agents
+
+`/remember <fact>` records one project fact. `/memory` lists active
+facts with stable IDs, and `/memory forget <id>` stops offering that fact
+as memory on future turns. Eve refreshes memory from disk for each listing and
+before building provider context. Two sessions share the same IDs
+and committed changes. If a writer is busy, retry the command.
+
+The project log is `.eve-chat/memory/facts.log`. It retains complete
+add records and tombstones, so forgotten text remains in earlier log
+records. Each transaction atomically extends the committed prefix and
+discards an incomplete final record left by an older writer. The log
+allows 512 live facts, 2,048 bytes per fact, and 8 MiB total. The add
+limit reserves space to forget existing facts. Archive a full log
+with all project sessions closed before starting a new one.
+
+Projects marked `never` leave memory and named agent briefs unopened,
+including when their directories are set through `EVE_CHAT_MEMORY_DIR`
+or `EVE_CHAT_AGENTS_DIR`. Selecting `/trust never` clears any selected
+agent. Changing trust back makes the resources available for selection.
+
+A named agent can restrict its tools with a header directive in its
+`.eve-chat/agents/<name>.md` brief.
+
+```markdown
+# reviewer
+> Reviews the proposed change.
+> @tools: ["fs/read"]
+---
+Check the proposed change against the task.
+```
+
+The directive takes one JSON array of exact names in the active tool
+catalog. `[]` disables cataloged calls and omitting the directive
+inherits the session's tools. Selection rejects malformed, duplicate
+and unknown names. Offers to the provider and dispatch through the
+session's approval gate both enforce the restriction. Session grants,
+operator policy and sandbox checks still apply. The directive does
+not change subprocess privileges.
+
+The selected profile lives in the active session. `/agents off`, a
+new or resumed session, or `/trust never` clears it. Catalog refresh
+and checkpoint restoration within the active session reapply it. A
+settled turn marker names its agent and, when restricted, points to
+an `eve/agent-tool-scope-v0` custom event with the exact allowlist.
+After the schema line the event payload starts with `agent=<name>`,
+followed by one tool name per line in sorted order. An empty allowlist
+has only the agent line. The marker's `scope` field encodes the event's
+sequence in hexadecimal. Old markers and unrestricted agents omit it.
+
 
 ## Theme
 
@@ -136,14 +348,12 @@ accent), `high-contrast`, and `mono`.
 
 ## Approval and execution boundary
 
-The production CLI's mutable approval default is `Allow` for cataloged,
-schema-valid calls except the exact names user/project
-`policy.deny_tools` denies. Eve ships no deny list of its own, so
-`tool/shell` and `bash/run` are ordinary catalog entries. Those
-entries may add exact denials and never grant. `/policy ask` prints a
-question and waits in the line CLI; headless `eve exec` cannot ask and
-fails closed. `/policy allow` changes only the mutable default and
-cannot release a denied name.
+Fresh sessions run allowed tools without prompts. With `/policy ask`,
+each affirmative answer applies to one call and headless `eve exec`
+fails if a call requires approval. To enable unattended execution on an
+existing root, run `eve exec --session-root <path> -- /policy allow`.
+Configured exact-name denials take precedence.
+[Tool approval contract](safety-yolo-v0.md)
 
 `--sandbox off|workspace|read-only` retains its existing fail-closed
 scoping for supported tools. It does not override a hard denial and does

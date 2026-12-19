@@ -138,10 +138,8 @@ fn the_renderer_is_an_active_workspace_member_behind_the_tui_feature() {
 /// The shipped docs describe the surfaces that exist.
 ///
 /// The front page, the line contract, the development guidance and
-/// the release report each have to name the returned surface and the
-/// line loop that stayed. A doc that still said `eve tui` was an
-/// unknown command would send an operator looking for a command that
-/// works.
+/// the release report describe the fullscreen entry and line loop.
+/// The front page teaches bare `eve` for fullscreen.
 #[test]
 fn the_shipped_docs_describe_the_returned_surface_and_the_line_loop() {
     let readme = read("README.md");
@@ -154,19 +152,23 @@ fn the_shipped_docs_describe_the_returned_surface_and_the_line_loop() {
     let architecture = read("docs/design/eve-architecture.md");
     let pi_gap = read("docs/reviews/pi-gap-tasklist.md");
 
+    let readme_prose = readme.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        readme.contains("fullscreen terminal surface returned") && readme.contains("`eve tui`"),
-        "the front page names both openers: {readme}"
+        readme_prose.contains("A bare `eve` on a terminal (stdin and stdout both tty) starts the local browser companion")
+            && readme_prose.contains("`eve chat`, a pipe, a redirect, and a script run the line-oriented prompt loop")
+            ,
+        "the front page teaches bare eve for fullscreen and eve chat for the line loop: {readme}"
     );
     assert!(
         !readme.contains("fullscreen TUI is retired"),
         "the front page no longer claims the surface is retired"
     );
+    let plain_prose = plain.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         plain.contains("tui-return-v0.md")
             && plain.contains("`eve chat [session-root]`")
             && plain.contains("emit no terminal styling")
-            && plain.contains("stdin and stdout both tty"),
+            && plain_prose.contains("bare `eve` on a terminal starts the local browser companion"),
         "the line contract binds the pipe/script path and names the terminal boundary: {plain}"
     );
     // The line editor's boundary is stdin and stderr (the code gates the
@@ -218,11 +220,11 @@ fn the_cli_suite_pins_both_openers_and_the_line_loops_bytes() {
     let surface_test = read("crates/eve-cli/tests/default_surface.rs");
 
     assert!(
-        registry_test.contains("help_lists_tui_as_an_argv_command_but_not_a_session_command"),
+        registry_test.contains("help_teaches_bare_eve_and_hides_the_legacy_tui_alias"),
         "the registry suite pins the argv surface and the absent slash command"
     );
     assert!(
-        surface_test.contains("bare_eve_on_a_terminal_opens_the_fullscreen_surface")
+        surface_test.contains("bare_eve_on_a_terminal_starts_the_browser_companion")
             && surface_test.contains("eve_tui_on_a_pipe_refuses_and_creates_no_session_root"),
         "the surface suite pins both openers and the refusal on a pipe"
     );
@@ -233,9 +235,8 @@ fn the_cli_suite_pins_both_openers_and_the_line_loops_bytes() {
     );
     assert!(
         registry_test.contains("CommandId::Tui")
-            && registry_test.contains("surface=argv")
-            && registry_test.contains("bare eve runs the prompt loop"),
-        "the registry fixture pins the named argv opener and the implicit line opener"
+            && registry_test.contains("bare eve resolves through the shared opener"),
+        "the registry fixture pins the compatibility alias and the implicit opener"
     );
     // The fixture names alone would pass on a gutted body, so pin the
     // bytes the surface fixtures actually assert: the alternate-screen

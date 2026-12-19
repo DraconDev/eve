@@ -61,7 +61,8 @@ pub fn shape_for_provider(name: &str) -> ApiShape {
         .flat_map(|c| c.to_lowercase())
         .collect();
     match flat.as_str() {
-        "anthropic" => ApiShape::Anthropic,
+        // `minimax-coding-plan` and `kimi-coding` speak the Anthropic Messages wire shape.
+        "anthropic" | "minimaxcodingplan" | "kimicoding" => ApiShape::Anthropic,
         "gemini" | "google" => ApiShape::Gemini,
         _ => ApiShape::OpenAi,
     }
@@ -92,13 +93,27 @@ pub fn default_base_url(provider: &str) -> Option<&'static str> {
         "fireworks" => Some("https://api.fireworks.ai/inference/v1"),
         "together" | "togetherai" => Some("https://api.together.xyz/v1"),
         "openrouter" => Some("https://openrouter.ai/api/v1"),
+        "opencodego" => Some("https://opencode.ai/inference/go/openai/v1"),
         "moonshot" | "kimi" => Some("https://api.moonshot.ai/v1"),
         "minimax" => Some("https://api.minimax.io/v1"),
+        // `minimax-coding-plan` base; the adapter appends `/v1/messages`.
+        "minimaxcodingplan" => Some("https://api.minimax.io/anthropic"),
         "qwen" | "alibaba" | "dashscope" => {
             Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
         }
         "zai" | "zhipu" | "bigmodel" => Some("https://api.z.ai/api/paas/v4"),
         "nvidia" | "nim" => Some("https://integrate.api.nvidia.com/v1"),
+        "subq" | "savant" | "subqsavant" => Some("https://api.subq.ai/v1"),
+        "opencode" => Some("https://opencode.ai/inference/openai/v1"),
+        "vercelaigateway" | "vercel" => Some("https://ai-gateway.vercel.sh/v1"),
+        "kilocode" | "kilo" => Some("https://api.kilo.ai/api/gateway"),
+        "cline" => Some("https://api.cline.bot/api/v1"),
+        "agnes" => Some("https://apihub.agnes-ai.com/v1"),
+        "agnescn" => Some("https://api.agnes-ai.cn/v1"),
+        "qwentokenplan" => Some("https://token-plan.maas.qwencloudapi.com/compatible-mode/v1"),
+        "kimicoding" => Some("https://api.kimi.com/coding"),
+        "baseten" => Some("https://inference.baseten.co/v1"),
+        "huggingface" => Some("https://router.huggingface.co/v1"),
         "ollama" => Some("http://localhost:11434/v1"),
         "lmstudio" => Some("http://localhost:1234/v1"),
         "llamacpp" | "llama" | "llamaserver" => Some("http://localhost:8080/v1"),
@@ -141,11 +156,19 @@ pub fn known_providers() -> Vec<(&'static str, Option<&'static str>)> {
         ("groq", Some("https://api.groq.com/openai/v1")),
         ("mistral", Some("https://api.mistral.ai/v1")),
         ("openrouter", Some("https://openrouter.ai/api/v1")),
+        (
+            "opencode-go",
+            Some("https://opencode.ai/inference/go/openai/v1"),
+        ),
         ("together", Some("https://api.together.xyz/v1")),
         ("fireworks", Some("https://api.fireworks.ai/inference/v1")),
         ("cerebras", Some("https://api.cerebras.ai/v1")),
         ("moonshot", Some("https://api.moonshot.ai/v1")),
         ("minimax", Some("https://api.minimax.io/v1")),
+        (
+            "minimax-coding-plan",
+            Some("https://api.minimax.io/anthropic"),
+        ),
         (
             "qwen",
             Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
@@ -232,7 +255,13 @@ impl ApiShape {
             ));
         }
         Ok(match self {
-            ApiShape::OpenAi => format!("Authorization: Bearer {api_key}"),
+            ApiShape::OpenAi => {
+                if host == "opencode.ai" || host.ends_with(".opencode.ai") {
+                    format!("Authorization: Bearer {api_key}\r\nx-opencode-session: eve-session")
+                } else {
+                    format!("Authorization: Bearer {api_key}")
+                }
+            }
             ApiShape::Anthropic => {
                 format!("x-api-key: {api_key}\r\nanthropic-version: 2023-06-01")
             }
@@ -314,7 +343,7 @@ impl ApiShape {
     /// prefix stripped. Empty or over-long ids are skipped; the
     /// list is truncated at `MAX_MODELS_LISTED` (one shared bound).
     pub fn parse_models(&self, body: &[u8]) -> Result<Vec<crate::ModelInfo>, ProviderError> {
-        let doc = json::parse(body).map_err(|e| ProviderError::Protocol(e.to_string()))?;
+        let doc = json::parse_floats(body).map_err(|e| ProviderError::Protocol(e.to_string()))?;
         let (key, strip_prefix) = match self {
             ApiShape::OpenAi | ApiShape::Anthropic => ("data", ""),
             ApiShape::Gemini => ("models", "models/"),

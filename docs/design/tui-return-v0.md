@@ -1,10 +1,24 @@
 # The fullscreen terminal surface returns — v0 contract
 
+Fresh sessions run allowed tools without prompts. [Current tool approval contract](safety-yolo-v0.md)
+
 > **Status:** operator decision, 2026-11-12. Supersedes the
 > 2026-10-29 retirement (`archive/tui/retirement-20261029/PROVENANCE.md`,
 > pre-cut revision `1187bbc5`). The archive stays as historical
 > reference and as the source tree this contract restores from; it is
 > not deleted and its provenance anchor does not move.
+
+## Conversation layout
+
+Wide terminals center the transcript, composer, and status in a
+112-column reading area. Short conversations start at the top with the
+composer fixed near the bottom. Taller conversations show the newest
+rows that fit. Page Up and the mouse wheel reach earlier messages.
+
+On reopen, the startup card shows the resume status. Typing reveals the
+recent transcript at the current terminal size. Replayed tool calls
+appear inline with their original results. The strip above the composer
+shows recent tool activity and keeps replayed failures visible.
 
 ## The decision
 
@@ -198,6 +212,11 @@ restored renderer:
 | approval prompt | the question with its risk marker, answerable by key | `PermissionPrompt`, `ApprovalFact` |
 | collapse | `Ctrl+T` expands and collapses every result at once | `toggle_results`, `RESULT_CHORD` |
 
+The transcript previews up to three lines of each tool result and abbreviates
+long lines. Tool headings use the call accent, while output uses the quieter
+status color. Empty assistant messages take no screen space, and the activity
+strip shows the three most recent tool entries.
+
 That is a complete operator loop: type, watch, approve, read, collapse.
 The restore is wholesale, so the surface draws more than that core loop
 on day one: the archived renderer and the shared session it reconnects
@@ -232,13 +251,24 @@ recompiled against the moved view model.
   line `/find` is unchanged; the search render test pins the bar and a
   session test drives the chord through to a scrolled match.
 - **Command palette** — `Ctrl+P` (`InputKey::ControlP`) opens the
-  fuzzy, registry-backed list of every command over the palette widget
+  searchable, registry-backed list of commands over the palette widget
   (`open_command_palette`, `CommandPalette`); the rows are the same
   `CommandRegistry` the slash router dispatches (builtins plus trusted
   contributions), so the list and the dispatcher cannot disagree — one
   registry, no second command list. Selecting a row dispatches that
   command through `run_slash_with_pump`, the same path a typed line
-  uses; the `palette` frame pins the widget, a render test pins the
+  uses. Every search word must match a row. An exact command or alias
+  keeps the rest of the input as its arguments. Search accepts ordered
+  shorthand in names and providers, so `minimax3` finds `MiniMax-M3`.
+  Literal matches rank before shorthand matches. Model searches can match
+  words across the model ID and provider, and Enter switches to the
+  highlighted pair. An unmatched multiword search stays open for editing.
+  Use `/model <provider> <id>` to enter an uncached qualified model directly.
+  The menu shows the selection position in its title and keyboard
+  actions in the footer. Rows put command descriptions next to the
+  command and highlight the full selection. Destructive actions carry
+  an exclamation mark. Model rows show their provider, and saved session
+  rows show their name. The `palette` frame pins the widget, a render test pins the
   command rows, and a session test drives the chord through filtering
   to a dispatched command. The line CLI's `/`-on-empty-composer palette
   is unchanged.
@@ -249,13 +279,51 @@ recompiled against the moved view model.
   driver test types the slash line through the palette and asserts the
   script is drawn in a real frame; the argv `eve completion` is
   unchanged.
+- **The `@`-path picker** — typing `@` opens the completion popup over
+  the project's files (`mention_candidates`, the same completer and
+  the same project root the line CLI drives), so the list and the
+  resolver cannot disagree — one engine, no second picker. A file pick
+  keeps its `@` and submits as a mention the resolver inlines; a
+  directory pick walks in with its trailing slash and the line stays
+  open; the `@` in an email address opens nothing. Session tests drive
+  the keystrokes through the popup to the inserted text; the resolver
+  rules (regular files only, secret shapes and escapes never offered)
+  are pinned once, at the engine. The line CLI's picker is unchanged.
+
+### Image attachment and clipboard
+
+`Alt+A` opens the project file picker for a file attachment. In a local
+Linux fullscreen session, `Ctrl+V` reads a PNG from the clipboard using
+`wl-paste` on Wayland or `xclip` on X11. The key is configurable as
+`tui.paste-image`. An existing fullscreen Ctrl+V binding takes precedence.
+
+The composer border shows `clipboard.png attached`. Paste replaces the
+staged image, and Ctrl+C clears the draft and its image. Enter with a
+prompt sends the image through the same model capability check and
+8 MiB total image limit as file attachments. Images stored for a turn
+are recorded with the session's other attachments. Clipboard access is
+limited to the idle composer. A failing clipboard read leaves the prior
+draft intact. The helper read is limited to 8 MiB and two seconds.
+
+### External editor and context gauge
+
+`Ctrl+G` opens the idle composer draft in `$VISUAL` or `$EDITOR`.
+Rebind it with `tui.external-edit` in `keybindings.json`. An existing
+fullscreen binding for Ctrl+G takes precedence over the editor default.
+Eve leaves the alternate screen and restores the terminal mode for the editor. A
+successful edit returns as a single undoable draft change. Launch and
+editor failures leave the draft intact. Modal prompts retain keyboard
+ownership, and the gesture is ignored while a turn streams.
+
+The footer's context gauge uses the latest reported fresh input, cache
+reads, and cache writes against the live model's context window. It uses
+the theme's cancellation colour above 70% and its error colour above
+90%, matching the thresholds in `/usage`. Unknown or zero windows omit
+the gauge. Narrow footers may omit it to fit higher-priority fields.
 
 ### Still planned absence, in this order
 
-1. **The `@`-path picker**, already specified and shipped in the line
-   CLI (`plain-cli-v0.md`), promoted to a menu over the same resolver
-   rules (regular files only, secret shapes and escapes never offered).
-2. **Images** in the transcript, through the provider input-limits
+1. **Images** in the transcript, through the provider input-limits
    path rather than a second image stack.
 
 ## Long conversations: three folds, none of them destructive

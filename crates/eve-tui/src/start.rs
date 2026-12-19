@@ -16,7 +16,9 @@
 //! frame, so it scrolls away with the conversation instead of standing
 //! over it.
 
-use eve_frontend::view::{StartBlock, START_MODEL_LABEL, START_NOTICE_LABEL};
+use eve_frontend::view::{
+    StartBlock, Welcome, START_MODEL_LABEL, START_NOTICE_LABEL, START_RESUME_LABEL,
+};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -24,6 +26,19 @@ use ratatui::text::{Line, Span};
 /// and `dist/themes/default.toml` use, so the header's brand reads as
 /// the session's accent rather than a plain white label.
 const ACCENT: Color = Color::Rgb(0x2d, 0xd4, 0xbf);
+/// A low-contrast background mark gives the idle canvas a visual anchor
+/// without competing with the prompt or the welcome copy.
+const BACKGROUND: Color = Color::Rgb(34, 37, 52);
+
+/// Each pair frames one logo row. Keep the orbit out of the model and notice rows.
+const ORBIT: [(&str, &str); 6] = [
+    ("        ···", "···        "),
+    ("    ··     ", "     ··    "),
+    ("  ·        ", "        ·  "),
+    ("  ·        ", "        ·  "),
+    ("    ··     ", "     ··    "),
+    ("        ···", "···        "),
+];
 
 /// The header's rows at a width: the brand, the model row, and the
 /// standing note. Borderless, so it reads as a heading rather than a
@@ -90,6 +105,35 @@ const LOGO: [&str; 6] = [
     "╚══════╝  ╚═══╝  ╚══════╝",
 ];
 
+/// Two RGB pixels per terminal cell. The black matte becomes the
+/// terminal's own background, including along the silhouette.
+fn portrait(pixels: &'static [u8], cols: usize, width: usize) -> Vec<Line<'static>> {
+    let color = |rgb: &[u8]| {
+        if rgb.iter().all(|c| *c < 12) {
+            Color::Reset
+        } else {
+            Color::Rgb(rgb[0], rgb[1], rgb[2])
+        }
+    };
+    pixels
+        .chunks_exact(cols * 6)
+        .map(|pair| {
+            let (top, bottom) = pair.split_at(cols * 3);
+            let mut spans = Vec::with_capacity(cols + 1);
+            spans.push(Span::raw(" ".repeat((width - cols) / 2)));
+            for (a, b) in top.chunks_exact(3).zip(bottom.chunks_exact(3)) {
+                let (glyph, style) = match (color(a), color(b)) {
+                    (Color::Reset, Color::Reset) => (" ", Style::default()),
+                    (Color::Reset, lower) => ("▄", Style::default().fg(lower)),
+                    (upper, lower) => ("▀", Style::default().fg(upper).bg(lower)),
+                };
+                spans.push(Span::styled(glyph, style));
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
 /// The centered start hero: the accent logo, the brand and model, a
 /// usage hint, and the standing note — vertically and horizontally
 /// centered in the transcript, the way the field's CLIs open. It is
@@ -97,56 +141,98 @@ const LOGO: [&str; 6] = [
 /// dismisses it. Every row is centered by display columns and the whole
 /// block is bounded by the frame, so a narrow or short window degrades
 /// to fewer centered lines rather than overflowing.
-pub(crate) fn hero_rows(block: &StartBlock, width: u16, height: u16) -> Vec<Line<'static>> {
+pub(crate) fn hero_rows(
+    block: &StartBlock,
+    width: u16,
+    height: u16,
+    welcome: Welcome,
+) -> Vec<Line<'static>> {
     let width = usize::from(width);
     let height = usize::from(height);
-    let mut content: Vec<(String, Style)> = Vec::new();
+    let inner = width.saturating_sub(4).max(1);
+    let accent = Style::default().fg(ACCENT);
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    let model = block
+        .facts
+        .iter()
+        .find(|f| f.label == START_MODEL_LABEL)
+        .map(|f| f.value.as_str())
+        .unwrap_or_default();
+    let heading = format!("{} · {model}", block.brand);
+    let heading_rows = if crate::layout::display_width(&heading) <= inner {
+        vec![heading]
+    } else {
+        [block.brand.as_str(), model]
+            .into_iter()
+            .flat_map(|text| wrap_columns(text, inner))
+            .collect()
+    };
+    let mut content: Vec<_> = heading_rows.into_iter().map(|row| (row, accent)).collect();
+    if let Some(resume) = block.facts.iter().find(|f| f.label == START_RESUME_LABEL) {
+        content.extend(
+            wrap_columns(&resume.value, inner)
+                .into_iter()
+                .map(|row| (row, Style::default())),
+        );
+    }
+    let note = block.facts.iter().find(|f| f.label == START_NOTICE_LABEL);
+    if let Some(note) = note {
+        content.extend(
+            wrap_columns(&note.value, inner)
+                .into_iter()
+                .map(|row| (row, dim)),
+        );
+    }
     let logo_width = LOGO
         .iter()
         .map(|l| crate::layout::display_width(l))
         .max()
         .unwrap_or(0);
-    if width >= logo_width + 4 {
-        for row in LOGO {
-            content.push((
-                row.to_string(),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ));
+    // Reserve space for every fact and a blank line before choosing artwork.
+    let available = height.saturating_sub(content.len() + 1);
+    let art = match welcome {
+        Welcome::Dusk if width >= 116 && available >= 29 => {
+            portrait(include_bytes!("dusk-116.rgb"), 116, width)
         }
-        content.push((String::new(), Style::default()));
-    }
-    // Brand · model on one centered line.
-    let model = block
-        .facts
-        .iter()
-        .find(|f| f.label == START_MODEL_LABEL)
-        .map(|f| f.value.clone())
-        .unwrap_or_default();
-    content.push((
-        format!("{}  ·  {}", block.brand, model),
-        Style::default().fg(ACCENT),
-    ));
-    content.push((
-        "type a message · / for commands · Enter to send".to_string(),
-        Style::default().add_modifier(Modifier::DIM),
-    ));
-    if let Some(note) = block.facts.iter().find(|f| f.label == START_NOTICE_LABEL) {
-        for row in wrap_columns(&note.value, width.saturating_sub(4).max(1)) {
-            content.push((row, Style::default().add_modifier(Modifier::DIM)));
+        Welcome::Dusk if width >= 60 && available >= 15 => {
+            portrait(include_bytes!("dusk-60.rgb"), 60, width)
         }
+        _ => Vec::new(),
+    };
+    let show_logo =
+        art.is_empty() && width >= 60 && inner >= logo_width && height > content.len() + LOGO.len();
+    if show_logo {
+        let logo = LOGO.map(|row| (row.to_string(), accent.add_modifier(Modifier::BOLD)));
+        content.splice(
+            0..0,
+            logo.into_iter().chain([(String::new(), Style::default())]),
+        );
     }
     // Trim to the frame, then center vertically and horizontally.
     content.truncate(height);
-    let lead = height.saturating_sub(content.len()) / 2;
+    let lead = height.saturating_sub(content.len() + art.len() + usize::from(!art.is_empty())) / 2;
     let mut rows: Vec<Line<'static>> = vec![Line::default(); lead];
-    for (text, style) in content {
+    if !art.is_empty() {
+        rows.extend(art);
+        rows.push(Line::default());
+    }
+    for (index, (text, style)) in content.into_iter().enumerate() {
         let used = crate::layout::display_width(&text);
         let pad = width.saturating_sub(used) / 2;
         let mut spans = Vec::new();
-        if pad > 0 {
+        if show_logo && index < ORBIT.len() {
+            let (left, right) = ORBIT[index];
+            let orbit = Style::default().fg(BACKGROUND);
+            spans.push(Span::raw(
+                " ".repeat(pad.saturating_sub(crate::layout::display_width(left))),
+            ));
+            spans.push(Span::styled(left, orbit));
+            spans.push(Span::styled(text, style));
+            spans.push(Span::styled(right, orbit));
+        } else {
             spans.push(Span::raw(" ".repeat(pad)));
+            spans.push(Span::styled(text, style));
         }
-        spans.push(Span::styled(text, style));
         rows.push(Line::from(spans));
     }
     rows
@@ -232,6 +318,47 @@ mod tests {
                     "header row fits its {width}-column frame: {used}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dusk_fits_above_the_facts_or_falls_back_to_classic() {
+        let block = eve_frontend::view::start_block("eve", "mock".into(), "hint".into(), "notice");
+        for (width, height, expected) in [(190, 44, 29), (80, 19, 15), (80, 17, 0), (40, 22, 0)] {
+            let rows = hero_rows(&block, width, height, Welcome::Dusk);
+            assert!(rows.len() <= usize::from(height));
+            assert!(rows.iter().all(|row| row.width() <= usize::from(width)));
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row.to_string().contains('▀'))
+                    .count(),
+                expected
+            );
+            assert!(rows.iter().any(|row| row.to_string().contains("notice")));
+            if expected == 0 {
+                assert_eq!(rows, hero_rows(&block, width, height, Welcome::Classic));
+            }
+        }
+    }
+
+    #[test]
+    fn orbit_only_frames_the_logo() {
+        let block = eve_frontend::view::start_block("eve", "mock".into(), "hint".into(), "notice");
+        for (width, height, expected) in [(120, 35, 6), (60, 20, 6), (40, 20, 0), (120, 5, 0)] {
+            let rows = hero_rows(&block, width, height, Welcome::Classic);
+            let mut marked = 0;
+            for row in rows {
+                assert!(row.width() <= usize::from(width));
+                if row
+                    .spans
+                    .iter()
+                    .any(|span| span.style.fg == Some(BACKGROUND))
+                {
+                    assert!(row.to_string().contains(LOGO[marked]));
+                    marked += 1;
+                }
+            }
+            assert_eq!(marked, expected);
         }
     }
 

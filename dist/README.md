@@ -12,9 +12,14 @@ and nothing publishes or uploads.
 ./dist/smoke.sh /tmp/eve-dist
 ```
 
+Packaging uses Python 3 to read Cargo build messages. Smoke uses
+`tmux` to run both installed layouts through first connection, model
+selection, and an approved edit at 44×16 and 80×24.
+
 Output:
 
-- `eve-<version>-<target>.tar.gz` — `bin/eve`,
+- `eve-<version>-<target>.tar.gz` — `bin/eve` and its three companions
+  (`eve-fs`, `eve-bash`, and `eve-git`),
   `THIRD-PARTY-NOTICES`, `README`, `manifest.json`.
 - `eve-wasm-<version>.tar.gz` — `eve-guest-fixture.wasm`,
   `plugin.wit`, notices, manifest. Platform-independent.
@@ -35,19 +40,31 @@ crate). Its version probe is `eve --version`.
 4. Compare `manifest.json` (`cargo_lock_sha256`, toolchain,
    target) before trusting a rebuild.
 
-## Install (headline channel)
+## Install
+
+Keep all four executables in the same directory. The coding loadout also
+requires Git on `PATH` and `/bin/sh` for shell calls.
+
+To install a verified native archive, extract it into a local directory,
+put that directory's `bin` on `PATH`, and run `eve plugin loadout` to
+check the companion paths. Run bare `eve` from your project to open the
+terminal interface.
+
+If Eve cannot open a session, run `eve doctor` from the project to check
+the installation, config files, and writer locks offline.
+
+To build and install the same executables directly from the checkout:
 
 ```sh
-cargo install --locked --offline --path crates/eve-cli
-eve --version   # matches workspace version in Cargo.toml
+bash dist/install-local.sh "$HOME/.local/eve"
+export PATH="$HOME/.local/eve/bin:$PATH"
+eve plugin loadout
 ```
 
-Local-only: installs from this checkout with vendored deps
-(`--offline`), nothing published, no registry involved.
-Verified from a clean checkout on Linux x86_64; the macOS and
-Windows runners in `dist/runners/` repeat the same command.
-
-## Cargo-install channel (exercise in smoke)
+The source installer uses Cargo with locked, offline resolution. It
+defaults to the release profile and accepts `--debug` for development.
+The POSIX smoke test runs a loopback edit, shell verification, Git status,
+and session resume from both installed layouts.
 
 ## Platforms
 

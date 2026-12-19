@@ -14,6 +14,14 @@ rechecked on 2026-10-29 after the line-first cut.
 > are therefore live gaps again rather than descriptions of a retired
 > surface. The body is left as written so the record is dated, not rewritten.
 
+**Worktree update (2026-11-27).** G13 and the colour portion of G17
+have shipped in the current worktree. Both composers open `$VISUAL`
+or `$EDITOR` with Ctrl+G. The fullscreen PTY fixture covers the
+cooked-mode handoff, multiline readback, undo, editor failure and
+terminal restoration. The fullscreen context gauge uses the thresholds
+and effective input accounting from `/usage`, which also prints the
+separate cache counts. [Fullscreen contract](../design/tui-return-v0.md#external-editor-and-context-gauge)
+
 ## What this is
 
 The operator's words: *"better but still need a ton of work we really
@@ -89,7 +97,7 @@ and documents **virtual models** (`docs/virtual-models.md:3`) and four
 |---|---|
 | The composer | **Well behind.** Pi's editor is a text editor — word-wise motion, word and line kills, a kill ring, snapshot undo, bracketed paste, a 100-entry history. Eve's is a line editor with a handful of chords. |
 | The keys | **Well behind.** Pi has 90 named actions, a `keybindings.json`, a disable convention, conflict detection and `/hotkeys` printing the *resolved* map. Eve has no binding file and no printable map of its own chords. |
-| The commands | **About level on reach, behind on count.** Eve's registry has 69 entries in seven groups, compared with Pi's 24 built-ins; **25 are argv-only**, so a third of the registry cannot be typed in a session. `eve tui` is one of them: the fullscreen surface is a shell command, not a slash command. |
+| The commands | **About level on reach, behind on count.** Eve's registry has 78 entries in seven groups, compared with Pi's 24 built-ins; **25 are argv-only**, so a third of the registry cannot be typed in a session. `eve tui` is one of them: the fullscreen surface is a shell command, not a slash command. |
 | The context window | **Behind, and behind in the way that hurts.** Both compact. Pi asks the model to write the summary; Eve's policy throws the detail away and leaves a byte count. |
 | The turn | **Behind.** Pi steers a running turn and queues a follow-up. Eve preserves what was typed and replays it after the turn ends — the code says so itself. |
 | The session | **Behind on branching, ahead on durability.** Pi's session is a tree that can fork and clone; Eve's journal is linear but is replayable, auditable and exportable. |
@@ -391,17 +399,12 @@ echoed, and the transcript carries no trace of it.
 the extension, prompt and skill commands merged into one namespace
 with provenance.
 
-**What Eve does.** The command registry that produces help has
-**69 commands** in seven groups, each tagged with a surface. Rechecked on
-2026-11-14, when `/completion` was promoted from argv-only to
-`argv+session` so the fullscreen surface can emit the completion script
-without leaving it (the total is unchanged; `eve tui` had been the 69th
-entry, added 2026-11-12, with `default` the 68th, argv-only, and `answer`
-and `ui` the 66th and 67th):
-**25 are `surface=argv`,
-10 are `surface=argv+session`,
-34 are `surface=session`**. `eve tui` is a registry entry on the argv surface
-now, so the restore moves the gated count by one.
+**What Eve does.** The registry resolves **78 commands** in seven groups.
+As of 2026-12-18, **25 are `surface=argv`,
+13 are `surface=argv+session`,
+40 are `surface=session`**. Doctor runs from the shell and within a
+session. Bare Eve opens fullscreen in a terminal. The legacy `tui`
+spelling still resolves and is omitted from discovery.
 The 25 argv-only commands are `/plugin`, `/skills`, `/auth`,
 `/logout`, `/default`, `/models`, `/chat`, `/cmd`, `/eval`, `/events`, `/exec`,
 `/fleet`, `/goals`, `/list`, `/queue`, `/replay`, `/run`, `/steer`,
@@ -434,8 +437,8 @@ something the session's cannot — the goal ledger's repair path, a
 named provider's catalogue, an arbitrary segments directory.
 `/auth`, `/logout`, `/skills` and `/plugin` are the shell's business
 outright: a credential store, an install, an approval. `/chat` is the
-supported line surface; `/tui` is the fullscreen surface and is a shell
-command rather than a slash command (`docs/design/tui-return-v0.md`);
+supported line surface. Bare `eve` opens fullscreen, with an argv-only
+compatibility alias (`docs/design/tui-return-v0.md`);
 `/web` is retired, and `/version` is on the start card.
 
 **Current disposition.** The 2026-10-23 recommendation is historical:

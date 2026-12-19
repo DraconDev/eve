@@ -490,24 +490,32 @@ impl HandoffJournal {
     /// Replays all recognized handoff records in durable order.
     pub fn records(&mut self) -> Result<Vec<HandoffRecord>, HandoffError> {
         let mut records = Vec::new();
-        let mut malformed: Option<HandoffError> = None;
+        self.visit_records(|record| {
+            records.push(record);
+            Ok(())
+        })?;
+        Ok(records)
+    }
+
+    fn visit_records(
+        &mut self,
+        mut visit: impl FnMut(HandoffRecord) -> Result<(), HandoffError>,
+    ) -> Result<(), HandoffError> {
+        let mut failure = None;
         self.writer
             .replay(|item| {
                 if let eve_core::journal::ReplayItem::Record(record) = item {
                     if is_handoff(record.event()) {
-                        match decode_envelope(record.event()) {
-                            Ok(decoded) => records.push(decoded),
-                            Err(error) => {
-                                malformed = Some(error);
-                                return false;
-                            }
+                        if let Err(error) = decode_envelope(record.event()).and_then(&mut visit) {
+                            failure = Some(error);
+                            return false;
                         }
                     }
                 }
                 true
             })
             .map_err(HandoffError::Journal)?;
-        malformed.map_or(Ok(records), Err)
+        failure.map_or(Ok(()), Err)
     }
 }
 
@@ -544,6 +552,16 @@ fn decode_envelope(event: &EventEnvelope) -> Result<HandoffRecord, HandoffError>
 /// inventing one.
 pub fn read_records(dir: &Path, session: &SessionId) -> Result<Vec<HandoffRecord>, HandoffError> {
     let mut records = Vec::new();
+    visit_records(dir, session, |record| records.push(record))?;
+    Ok(records)
+}
+
+/// Visits durable records in order while retaining one decoded fact at a time.
+pub fn visit_records(
+    dir: &Path,
+    session: &SessionId,
+    mut visit: impl FnMut(HandoffRecord),
+) -> Result<(), HandoffError> {
     let mut malformed: Option<HandoffError> = None;
     eve_core::segments::replay_session_dir(dir, session, |item| {
         if let eve_core::journal::ReplayItem::Record(record) = item {
@@ -551,7 +569,7 @@ pub fn read_records(dir: &Path, session: &SessionId) -> Result<Vec<HandoffRecord
             // to read; a handoff envelope we cannot parse is corruption.
             if is_handoff(record.event()) {
                 match decode_envelope(record.event()) {
-                    Ok(decoded) => records.push(decoded),
+                    Ok(decoded) => visit(decoded),
                     Err(error) => {
                         malformed = Some(error);
                         return false;
@@ -562,7 +580,7 @@ pub fn read_records(dir: &Path, session: &SessionId) -> Result<Vec<HandoffRecord
         true
     })
     .map_err(HandoffError::Journal)?;
-    malformed.map_or(Ok(records), Err)
+    malformed.map_or(Ok(()), Err)
 }
 
 /// One begun handoff: the `Spawned` fact is already durable in the parent
@@ -877,6 +895,102 @@ impl HandoffCoordinator {
             }
         };
         self.settle(ticket, runtime)
+    }
+
+    /// Reviews a worker's durable completion using only its recorded task,
+    /// output and summary plus the new review prompt.
+    pub fn review_completed<R: FreshReviewer>(
+        &mut self,
+        child: &SessionId,
+        prompt: Vec<u8>,
+        reviewer: &mut R,
+    ) -> Result<ReviewDecision, HandoffError> {
+        if prompt.len() > MAX_REVIEW_PROMPT_BYTES {
+            return Err(HandoffError::Invalid("review prompt exceeds handoff cap"));
+        }
+
+        let mut spawn = None;
+        let mut result = None;
+        let mut pending_review = false;
+        self.parent.visit_records(|record| {
+            match record {
+                HandoffRecord::Spawned {
+                    child_session,
+                    task,
+                    context,
+                    budget,
+                    ..
+                } if child_session == *child => {
+                    if spawn.is_some() || result.is_some() {
+                        return Err(HandoffError::Invalid("worker has multiple spawn records"));
+                    }
+                    budget.validate()?;
+                    if task.len().saturating_add(context.len()) > budget.max_input_bytes as usize {
+                        return Err(HandoffError::Invalid(
+                            "recorded worker input exceeds its handoff bound",
+                        ));
+                    }
+                    spawn = Some((task, budget));
+                }
+                HandoffRecord::ChildCompleted {
+                    child_session,
+                    output,
+                    summary,
+                    turns,
+                    tool_calls,
+                    events,
+                } if child_session == *child => {
+                    let (task, budget) = spawn.take().ok_or(HandoffError::Invalid(
+                        "worker completion lacks a unique preceding spawn",
+                    ))?;
+                    if output.len().saturating_add(summary.len()) > budget.max_output_bytes as usize
+                        || turns > budget.max_turns
+                        || tool_calls > budget.max_tool_calls
+                        || events > budget.max_events
+                    {
+                        return Err(HandoffError::Invalid(
+                            "recorded worker completion exceeds its handoff bounds",
+                        ));
+                    }
+                    result = Some(ChildResult {
+                        child_session,
+                        task,
+                        output,
+                        summary,
+                        turns,
+                        tool_calls,
+                        events,
+                        review_prompt: Vec::new(),
+                        budget,
+                    });
+                }
+                HandoffRecord::Failed {
+                    child_session,
+                    stage,
+                    ..
+                } if child_session == *child => {
+                    if stage != FailureStage::Review {
+                        return Err(HandoffError::Invalid("worker failed before completing"));
+                    }
+                    pending_review = false;
+                }
+                HandoffRecord::ReviewStarted { child_session, .. } if child_session == *child => {
+                    pending_review = true;
+                }
+                HandoffRecord::ReviewCompleted { child_session, .. } if child_session == *child => {
+                    pending_review = false;
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        let mut result = result.ok_or(HandoffError::Invalid("worker has no completed handoff"))?;
+        if pending_review {
+            let interrupted = HandoffError::Review("previous review was interrupted".to_string());
+            self.record_parent_failure(child, FailureStage::Review, &interrupted)?;
+        }
+        result.review_prompt = prompt;
+        self.review(&result, reviewer)
     }
 
     /// Reviews a completed result through a fresh-context reviewer and
@@ -1539,6 +1653,69 @@ mod tests {
         let records = coordinator.parent_records().unwrap();
         assert!(matches!(records[2], HandoffRecord::ReviewStarted { .. }));
         assert!(matches!(records[3], HandoffRecord::ReviewCompleted { .. }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_completed_replays_the_worker_and_settles_an_interrupted_review_before_retry() {
+        let root = temp("review-completed");
+        let child = id("child-1");
+        let mut first = coordinator(&root);
+        let mut spawner = Spawner {
+            seen: None,
+            events: VecDeque::from([
+                Ok(ChildEvent::Output(b"observed output".to_vec())),
+                Ok(ChildEvent::Complete {
+                    summary: b"child proof".to_vec(),
+                }),
+            ]),
+        };
+        first
+            .spawn(&root.join("child"), request(), &mut spawner)
+            .unwrap();
+        first
+            .parent
+            .append(&HandoffRecord::ReviewStarted {
+                child_session: child.clone(),
+                prompt: b"abandoned criteria".to_vec(),
+            })
+            .unwrap();
+        drop(first);
+
+        let mut reopened = coordinator(&root);
+        let mut reviewer = Reviewer { seen: None };
+        let error = reopened
+            .review_completed(&id("unknown"), b"criteria".to_vec(), &mut reviewer)
+            .unwrap_err();
+        assert!(error.to_string().contains("no completed handoff"));
+        assert!(reviewer.seen.is_none());
+        assert_eq!(reopened.parent_records().unwrap().len(), 3);
+
+        let decision = reopened
+            .review_completed(&child, b"explicit new criteria".to_vec(), &mut reviewer)
+            .unwrap();
+        assert!(decision.approved);
+        assert_eq!(
+            reviewer.seen.unwrap(),
+            FreshReviewContext {
+                child_session: child.clone(),
+                task: b"inspect the patch".to_vec(),
+                output: b"observed output".to_vec(),
+                summary: b"child proof".to_vec(),
+                prompt: b"explicit new criteria".to_vec(),
+            }
+        );
+        let records = reopened.parent_records().unwrap();
+        assert!(
+            matches!(&records[3], HandoffRecord::Failed { child_session, stage: FailureStage::Review, reason }
+            if *child_session == child && reason.contains("interrupted"))
+        );
+        assert!(
+            matches!(&records[4], HandoffRecord::ReviewStarted { child_session, .. } if *child_session == child)
+        );
+        assert!(
+            matches!(&records[5], HandoffRecord::ReviewCompleted { child_session, approved: true, .. } if *child_session == child)
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

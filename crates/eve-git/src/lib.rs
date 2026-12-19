@@ -65,9 +65,13 @@ fn join_pumps_bounded(
     out: std::thread::JoinHandle<Vec<u8>>,
     err_pump: std::thread::JoinHandle<Vec<u8>>,
     budget: Duration,
+    cancelled: &mut dyn FnMut() -> bool,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     let deadline = std::time::Instant::now().checked_add(budget)?;
     while (!out.is_finished() || !err_pump.is_finished()) && std::time::Instant::now() < deadline {
+        if cancelled() {
+            return None;
+        }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     if !out.is_finished() || !err_pump.is_finished() {
@@ -429,6 +433,41 @@ pub fn run_git(
     args: &[&str],
     timeout: Duration,
 ) -> Result<Vec<u8>, RpcError> {
+    let (mut stdout, truncated) = run_git_bounded(git, repo, args, timeout, MAX_OUTPUT_BYTES)?;
+    if truncated {
+        if let Some(line) = stdout.iter().rposition(|byte| *byte == b'\n') {
+            stdout.truncate(line + 1);
+        }
+        stdout.extend_from_slice(
+            format!("\n[eve-git: output truncated at {MAX_OUTPUT_BYTES} bytes]\n").as_bytes(),
+        );
+    }
+    Ok(stdout)
+}
+
+/// Capture bounded raw output and indicate whether its tail was cut.
+pub fn run_git_bounded(
+    git: &Path,
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+    output_limit: usize,
+) -> Result<(Vec<u8>, bool), RpcError> {
+    run_git_bounded_with_cancel(git, repo, args, timeout, output_limit, &mut || false)
+}
+
+/// Capture bounded Git output while polling the caller's cancellation hook.
+pub fn run_git_bounded_with_cancel(
+    git: &Path,
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+    output_limit: usize,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<(Vec<u8>, bool), RpcError> {
+    if cancelled() {
+        return Err(err(-32022, "git cancelled"));
+    }
     let started = std::time::Instant::now();
     let mut command = std::process::Command::new(git);
     // Held across spawn (see `start_held`): the binding outlives
@@ -453,7 +492,7 @@ pub fn run_git(
     let out_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout
-            .take((MAX_OUTPUT_BYTES + 1) as u64)
+            .take((output_limit.saturating_add(1)) as u64)
             .read_to_end(&mut buf);
         buf
     });
@@ -485,7 +524,19 @@ pub fn run_git(
         let status = waiter.lock().expect("wait lock").wait();
         let _ = status_tx.send(status);
     });
-    match status_rx.recv_timeout(timeout) {
+    let mut stopped = false;
+    let status = loop {
+        stopped |= cancelled();
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if stopped || remaining.is_zero() {
+            break Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        }
+        match status_rx.recv_timeout(remaining.min(Duration::from_millis(20))) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            result => break result,
+        }
+    };
+    match status {
         Ok(Ok(status)) => {
             // The output pumps are joined inside the call's remaining
             // budget. A repository-configured helper (`core.fsmonitor`,
@@ -497,27 +548,28 @@ pub fn run_git(
             // the budget runs out is therefore the timeout, never a
             // partial result.
             let remaining = timeout.saturating_sub(started.elapsed());
-            let Some((stdout, stderr)) = join_pumps_bounded(out_handle, err_handle, remaining)
+            let Some((stdout, stderr)) =
+                join_pumps_bounded(out_handle, err_handle, remaining, cancelled)
             else {
+                if cancelled() {
+                    #[cfg(unix)]
+                    if let Some(pid) = Pid::from_raw(pid as i32) {
+                        let _ = kill_process_group(pid, Signal::KILL);
+                    }
+                    return Err(err(-32022, "git cancelled"));
+                }
                 return Err(err(-32021, "timeout: git output pipe still open"));
             };
             // Saturation wins: a capped pipe take SIGPIPEs large
             // outputs, so a signal-death with a full buffer is still
             // a truncated success, never a failure.
-            if stdout.len() > MAX_OUTPUT_BYTES {
+            if stdout.len() > output_limit {
                 let mut capped = stdout;
-                capped.truncate(MAX_OUTPUT_BYTES);
-                if let Some(line) = capped.iter().rposition(|b| *b == b'\n') {
-                    capped.truncate(line + 1);
-                }
-                capped.extend_from_slice(
-                    format!("\n[eve-git: output truncated at {MAX_OUTPUT_BYTES} bytes]\n")
-                        .as_bytes(),
-                );
-                return Ok(capped);
+                capped.truncate(output_limit);
+                return Ok((capped, true));
             }
             if status.success() {
-                return Ok(stdout);
+                return Ok((stdout, false));
             }
             let code = status.code().unwrap_or(-1);
             // Outside a repo the verbs disagree: `status`/`log`
@@ -573,7 +625,11 @@ pub fn run_git(
             let _ = status_rx.recv_timeout(REAP_GRACE);
             drop(out_handle);
             drop(err_handle);
-            Err(err(-32021, "timeout: git child killed"))
+            if stopped {
+                Err(err(-32022, "git cancelled"))
+            } else {
+                Err(err(-32021, "timeout: git child killed"))
+            }
         }
     }
 }

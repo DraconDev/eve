@@ -658,11 +658,9 @@ fn long_resumed_session_to_tsv() {
 
 /// Build a SessionView that mirrors a reopened session at open time:
 /// the resume frame, eleven replayed turns, the counts row, the
-/// nudge, and the brand block — with the pending fold recorded the
-/// way `ChatSession::open` records it. At 24 rows the replay stands
-/// taller than the viewport, so the first fitted frame folds it: the
-/// pair mate `short-resume` below stays verbatim.
-fn folded_resume() -> SessionView {
+/// nudge, and the brand block. At 24 rows the frame shows the latest
+/// entries, while `short-resume` fits the full history.
+fn long_resume() -> SessionView {
     let mut view = SessionView::new();
     view.push_system("resumed session history from journal");
     for turn in 0..11 {
@@ -684,14 +682,11 @@ fn folded_resume() -> SessionView {
         "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Esc interrupts a turn · Ctrl+D leaves · `y`/`n` approves".to_string(),
         "Eve is not a sandbox — run untrusted repos in a container",
     ));
-    view.set_pending_resume_fold(0);
     view
 }
 
 /// Build a SessionView that mirrors a short reopen: the same resume
-/// chrome with two turns, which fits the viewport and settles to
-/// verbatim — the pair mate that proves folding only ever triggers
-/// on height, never on the mere fact of a resume.
+/// chrome with two turns, which fits the viewport.
 fn short_resume() -> SessionView {
     let mut view = SessionView::new();
     view.push_system("resumed session history from journal");
@@ -707,15 +702,11 @@ fn short_resume() -> SessionView {
         "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Esc interrupts a turn · Ctrl+D leaves · `y`/`n` approves".to_string(),
         "Eve is not a sandbox — run untrusted repos in a container",
     ));
-    view.set_pending_resume_fold(0);
     view
 }
 
 /// Like `render_to_tsv`, but through the production driver's geometry
-/// first: `fit_scroll` is what settles a pending resume fold (and what
-/// tells the view its viewport on every real frame), so a screenshot
-/// that skips it would paint a fold-less surface the operator never
-/// sees.
+/// first, so viewport sizing matches the interactive surface.
 fn render_fitted_to_tsv(name: &str, view: &mut SessionView, height: u16) {
     fit_scroll(view, Rect::new(0, 0, WIDTH, height));
     render_to_tsv(name, view, height);
@@ -723,8 +714,8 @@ fn render_fitted_to_tsv(name: &str, view: &mut SessionView, height: u16) {
 
 #[test]
 #[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
-fn folded_resume_to_tsv() {
-    render_fitted_to_tsv("folded-resume", &mut folded_resume(), HEIGHT_FRESH);
+fn long_resume_to_tsv() {
+    render_fitted_to_tsv("long-resume", &mut long_resume(), HEIGHT_FRESH);
 }
 
 #[test]
@@ -814,7 +805,7 @@ fn the_settled_frame_shows_the_collapsed_result_with_its_marker() {
         .find(|row| row.contains("more lines"))
         .expect("the collapsed result carries its marker");
     assert!(
-        marker.contains("4 more lines"),
+        marker.contains("11 more lines"),
         "the marker counts the lines it hides: {marker:?}"
     );
     assert!(

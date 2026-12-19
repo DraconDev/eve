@@ -6,10 +6,8 @@
 //! local flag and the command's own loop notices it, so the command
 //! ends the way it was meant to end rather than by dying mid-step.
 //!
-//! Two commands use it today: `eve fanout` (whose cancel ladder
-//! settles every promised worker) and the headless followers
-//! (`eve events --follow`, and the fleet's live viewport). They share
-//! this module rather than each carrying a copy of the same flag.
+//! Fleet and fan-out runs use it to settle workers. Headless followers
+//! use it to stop polling.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -39,33 +37,23 @@ impl StopFlag {
     pub(crate) fn stopped(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
+
+    /// The same latch for worker loops that need to observe the signal.
+    pub(crate) fn shared(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
+    }
 }
 
 /// Installs the SIGINT handler that raises `stop`.
 ///
 /// The handler raises the flag instead of killing the process, so the
 /// command ends at its next check and exits with the status its own
-/// contract names. It runs on its own thread because the `Signals`
-/// iterator blocks on `read`; the thread stays open until the process
-/// exits.
+/// contract names.
 pub(crate) fn install_sigint(stop: &StopFlag) {
-    let stop = stop.clone();
-    match signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT]) {
-        Ok(mut signals) => {
-            std::thread::Builder::new()
-                .name("eve-stop-sigint".into())
-                .spawn(move || {
-                    // The first signal is what we want; later ones are
-                    // no-ops, because the flag is idempotent.
-                    if signals.forever().next().is_some() {
-                        stop.raise();
-                    }
-                })
-                .ok();
-        }
-        Err(error) => eprintln!(
+    if let Err(error) = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.shared()) {
+        eprintln!(
             "eve: cannot install SIGINT handler: {error}; Ctrl-C will exit the process instead of ending the command cleanly"
-        ),
+        );
     }
 }
 

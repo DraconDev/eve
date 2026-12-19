@@ -619,7 +619,14 @@ fn loadout_production_host_startup_and_resume() {
         let mut command = std::process::Command::new(sibling_bin("eve"));
         command
             .current_dir(&project)
-            .args(["exec", session_root.to_str().unwrap(), "--", prompt])
+            .args([
+                "exec",
+                "--demo",
+                "--session-root",
+                session_root.to_str().unwrap(),
+                "--",
+                prompt,
+            ])
             .env_clear()
             .env(
                 "PATH",

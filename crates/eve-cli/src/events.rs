@@ -193,7 +193,25 @@ fn consumer_gone(error: &std::io::Error) -> bool {
 /// and asks for the next one after the last sequence it wrote. A
 /// consumer that reads the whole stream sees every event, in order,
 /// without the command ever holding the whole session in memory.
-fn stream(plan: &Plan) -> Result<(), String> {
+/// Streams one plan's events; shared with `eve exec --format json`,
+/// whose receipt is the run's own events through this same grammar.
+pub(crate) fn stream(plan: &Plan) -> Result<(), String> {
+    stream_range(plan, None, &mut emit)
+}
+
+/// Projects a settled invocation's journal range, inclusive of its last record.
+pub(crate) fn stream_through(plan: &Plan, through: u64) -> Result<(), String> {
+    stream_range(plan, Some(through), &mut emit)
+}
+
+fn stream_range(
+    plan: &Plan,
+    through: Option<u64>,
+    write: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> Result<(), String> {
+    if through.is_some_and(|end| plan.after.is_some_and(|start| start >= end)) {
+        return Ok(());
+    }
     let session_id = SessionId::new(plan.session.clone())
         .map_err(|error| format!("session id refused: {error}"))?;
     let segments = plan.dir.join("segments");
@@ -223,11 +241,17 @@ fn stream(plan: &Plan) -> Result<(), String> {
             .map_err(|error| format!("events: read {}: {error}", segments.display()))?;
         let mut last = after;
         for event in &page.events {
-            if let Err(error) = emit(&event_to_json(event)) {
+            if through.is_some_and(|end| event.sequence > end) {
+                return Ok(());
+            }
+            if let Err(error) = write(&event_to_json(event)) {
                 if consumer_gone(&error) {
                     return Ok(());
                 }
                 return Err(format!("events: write: {error}"));
+            }
+            if through == Some(event.sequence) {
+                return Ok(());
             }
             if event.sequence > 0 {
                 last = Some(event.sequence);
@@ -396,9 +420,77 @@ pub(crate) fn run(args: Vec<String>) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eve_core::quota::QuotaConfig;
+    use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+    use eve_core::writer::WriteMode;
+    use eve_core::{BranchId, EventEnvelope, EventKind, SchemaVersion};
 
     fn words(list: &[&str]) -> Vec<String> {
         list.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    #[test]
+    fn a_receipt_excludes_events_committed_by_the_next_writer() {
+        let scratch = eve_test_support::scratch::scratch("eve-receipt-range");
+        let root = scratch.as_path();
+        let session = SessionId::new("chat").unwrap();
+        let open_writer = || {
+            LockedSegmentWriter::create_or_recover_with_quota(
+                &root.join("segments"),
+                session.clone(),
+                WriteMode::Strict,
+                SegmentConfig {
+                    max_segment_bytes: 1 << 20,
+                },
+                QuotaConfig {
+                    budget_bytes: 1 << 20,
+                },
+            )
+            .unwrap()
+            .0
+        };
+        let append = |writer: &mut LockedSegmentWriter, sequence: u64| {
+            let event = EventEnvelope {
+                session: session.clone(),
+                branch: BranchId::new("main").unwrap(),
+                sequence: Sequence::new(sequence).unwrap(),
+                parent: Sequence::new(sequence - 1).ok(),
+                kind: EventKind::Message,
+                call: None,
+                plugin: None,
+                schema: SchemaVersion::V0,
+                payload: b"fixture".to_vec(),
+            };
+            writer
+                .append(eve_core::encode_envelope(&event).as_bytes())
+                .unwrap();
+        };
+        {
+            let mut writer = open_writer();
+            append(&mut writer, 1);
+            append(&mut writer, 2);
+            writer.commit().unwrap();
+        }
+        {
+            let mut later_writer = open_writer();
+            append(&mut later_writer, 3);
+            later_writer.commit().unwrap();
+        }
+        let plan = Plan {
+            dir: root.to_path_buf(),
+            session: session.as_str().to_string(),
+            after: Some(1),
+            follow: false,
+            poll_ms: 0,
+        };
+        let mut lines = Vec::new();
+        stream_range(&plan, Some(2), &mut |line| {
+            lines.push(line.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("\"sequence\":2"));
     }
 
     #[test]

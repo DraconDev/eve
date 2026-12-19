@@ -358,6 +358,33 @@ fn saturation_is_reported_so_hosts_can_refuse_a_killed_build() {
     assert_eq!(plain, b"quiet\n");
 }
 
+#[test]
+#[cfg(unix)]
+fn a_cancel_before_spawn_prevents_command_side_effects() {
+    let root = workspace("cancel-before-spawn");
+    let cancel = eve_bash::CancelState::new();
+    cancel.cancel();
+    let error = eve_bash::run_command(
+        ": > should-not-exist",
+        Duration::from_secs(5),
+        Some(&root),
+        &cancel,
+    )
+    .expect_err("a cancelled call cannot spawn");
+    assert_eq!(error.code, -32022);
+    assert!(!root.join("should-not-exist").exists());
+
+    let error = eve_bash::run_argv_reporting(
+        &root.join("missing-executable"),
+        &[],
+        Duration::from_secs(5),
+        Some(&root),
+        &cancel,
+    )
+    .expect_err("cancellation wins before even a failing spawn");
+    assert_eq!(error.code, -32022);
+}
+
 #[cfg(unix)]
 fn cleaned(pid: &str) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {

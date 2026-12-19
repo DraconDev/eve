@@ -12,10 +12,10 @@ use std::thread;
 use std::time::Duration;
 
 use eve_provider::{
-    default_base_url, key_optional, known_providers, shape_for_provider, thinking_supported,
-    ApiShape, CancelFlag, ChatImage, ChatMessage, ChatRequest, ChatRole, Chunk, FinishReason,
-    ImageGenRequest, OpenAiAdapter, ProviderConfig, ProviderError, SseStreamState, ThinkingLevel,
-    Usage,
+    cost_estimate_usd_micro, default_base_url, key_optional, known_providers, shape_for_provider,
+    thinking_supported, ApiShape, CancelFlag, ChatImage, ChatMessage, ChatRequest, ChatRole, Chunk,
+    FinishReason, ImageGenRequest, OpenAiAdapter, ProviderConfig, ProviderError, SseStreamState,
+    ThinkingLevel, Usage,
 };
 
 const API_KEY: &str = "test-key-that-must-never-leak";
@@ -229,6 +229,21 @@ fn default_base_urls_are_documented_https() {
         ("zai", Some("https://api.z.ai/api/paas/v4")),
         ("nvidia", Some("https://integrate.api.nvidia.com/v1")),
         ("nim", Some("https://integrate.api.nvidia.com/v1")),
+        ("subq", Some("https://api.subq.ai/v1")),
+        ("subq-savant", Some("https://api.subq.ai/v1")),
+        ("opencode", Some("https://opencode.ai/inference/openai/v1")),
+        (
+            "opencode-go",
+            Some("https://opencode.ai/inference/go/openai/v1"),
+        ),
+        ("vercel-ai-gateway", Some("https://ai-gateway.vercel.sh/v1")),
+        ("kilocode", Some("https://api.kilo.ai/api/gateway")),
+        ("cline", Some("https://api.cline.bot/api/v1")),
+        ("agnes", Some("https://apihub.agnes-ai.com/v1")),
+        (
+            "qwen-token-plan",
+            Some("https://token-plan.maas.qwencloudapi.com/compatible-mode/v1"),
+        ),
         ("ollama", Some("http://localhost:11434/v1")),
         ("lmstudio", Some("http://localhost:1234/v1")),
         ("LM-Studio", Some("http://localhost:1234/v1")),
@@ -785,6 +800,49 @@ fn image_parts_render_per_shape_and_incapable_models_refuse() {
         !plain.contains("image_url") && plain.contains(r#""content":"look""#),
         "no images keeps the string content form: {plain}"
     );
+}
+
+/// The MiniMax plan tier is a built-in Anthropic-shape model: image
+/// parts render, reasoning becomes a budget, and its published zero
+/// price is never overwritten by a fuzzy family rate.
+#[test]
+fn minimax_m31_flash_renders_capabilities_and_costs_zero() {
+    let image = ChatImage {
+        media_type: "image/png".to_string(),
+        data_base64: "iVBORw0KGgo=".to_string(),
+    };
+    let mut req = ChatRequest {
+        thinking: ThinkingLevel::Off,
+        model: "MiniMax-M3.1-Flash".to_string(),
+        messages: vec![ChatMessage {
+            role: ChatRole::User,
+            content: "look".to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            images: vec![image],
+        }],
+        tools: Vec::new(),
+    };
+    let plan = shape_for_provider("minimax-coding-plan");
+    assert_eq!(plan, ApiShape::Anthropic, "the plan speaks Messages");
+    let body = plan.chat_body(&req.model, &req).expect("image renders");
+    assert!(body.contains(r#""type":"image""#), "{body}");
+
+    req.thinking = ThinkingLevel::High;
+    let body = plan.chat_body(&req.model, &req).expect("reasoning renders");
+    assert!(
+        body.contains(r#""thinking":{"type":"enabled","budget_tokens":2600}"#),
+        "{body}"
+    );
+
+    let usage = Usage {
+        prompt_tokens: 1_000_000,
+        completion_tokens: 1_000_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        total_tokens: 2_000_000,
+    };
+    assert_eq!(cost_estimate_usd_micro(&req.model, &usage), Some(0));
 }
 
 /// Anthropic prompt-caching fields arrive alongside `input_tokens`
@@ -2111,6 +2169,16 @@ fn every_shape_truncates_models_at_the_shared_bound() {
         );
         assert_eq!(ids[1023].id, "m-1023");
     }
+    let float_models = shape_for_provider("mistral")
+        .parse_models(
+            br#"{"data":[{"id":"mistral-small","pricing":{"prompt":0.0001,"ratio":1.5}}]}"#,
+        )
+        .expect("decimal metadata in /models must parse");
+    assert_eq!(float_models[0].id, "mistral-small");
+    let opencode_hdrs = shape_for_provider("opencode-go")
+        .auth_headers("sk-test", "opencode.ai")
+        .expect("opencode headers");
+    assert!(opencode_hdrs.contains("x-opencode-session: eve-session"));
 }
 
 /// A JSON document fragmented across two `data:` lines is refused,
@@ -2420,6 +2488,7 @@ fn thinking_support_is_a_precise_family_match() {
     for (shape, model) in [
         (OpenAi, "gpt-5-mini"),
         (OpenAi, "gpt-5-2025-08-07"),
+        (Anthropic, "MiniMax-M3.1-Flash"),
         (OpenAi, "o3-mini"),
         (OpenAi, "o1-2024-12-17"),
         (OpenAi, "o4-mini"),

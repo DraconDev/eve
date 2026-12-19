@@ -51,7 +51,7 @@ fn a_list_that_matched_nothing_is_open_and_says_so() {
     assert!(!view.completion_is_open(), "nothing to show yet");
     assert!(!view.completion_is_no_match(), "and no claim about a match");
 
-    view.set_completion_no_match();
+    view.set_completion_no_match("commands");
     assert!(
         view.completion_is_open(),
         "the popup is open: the operator has to be told something"
@@ -67,7 +67,7 @@ fn a_list_that_matched_nothing_is_open_and_says_so() {
 #[test]
 fn a_new_list_closes_the_failed_match() {
     let mut view = SessionView::new();
-    view.set_completion_no_match();
+    view.set_completion_no_match("commands");
     view.set_completion_candidates(vec![candidate("/quit", "leave the session")]);
     assert!(
         !view.completion_is_no_match(),

@@ -608,11 +608,18 @@ pub fn entry_row_count(entry: &ChatLine, width: usize) -> u16 {
     // cached fill and the uncached fallback route through it.
     #[cfg(test)]
     crate::test_counting::note_count();
+    if empty_assistant_entry(entry) {
+        return 0;
+    }
     wrapped_rows_at(
         &entry_display_text(entry),
         entry_text_width(entry, width),
         width,
     )
+}
+
+pub(crate) fn empty_assistant_entry(entry: &ChatLine) -> bool {
+    entry.role == Role::Assistant && entry.text.is_empty()
 }
 
 /// The text `entry` is drawn and measured as.
@@ -636,6 +643,56 @@ fn count_every_line(view: &SessionView, width: usize) -> Vec<u16> {
         .collect()
 }
 
+/// Cell columns one attached image spans: the transcript width
+/// capped, so a wide window does not stretch a picture past
+/// reading. The renderer sites the placement with this same
+/// number — one function, so the counter and the paint cannot
+/// disagree about an image's width either.
+pub fn image_block_cols(area_width: u16) -> u16 {
+    area_width.clamp(1, 72)
+}
+
+/// Rows one attached image's block occupies: the text row always,
+/// plus spacers the picture covers when inline is on. The renderer
+/// builds exactly this many rows, so the scroll math and the paint
+/// cannot disagree about an image's height.
+pub fn image_block_rows(
+    width_px: Option<u32>,
+    height_px: Option<u32>,
+    inline: bool,
+    area_width: u16,
+) -> u16 {
+    if !inline {
+        return 1;
+    }
+    let spacers = match (width_px, height_px) {
+        (Some(width), Some(height)) if width > 0 && height > 0 => {
+            // Rows by aspect over the 1:2 cell every terminal
+            // approximates. Clamped: a block taller than the
+            // window could never draw whole, and blocks draw whole
+            // or not at all.
+            let cols = u64::from(image_block_cols(area_width));
+            let rows = cols * u64::from(height) / u64::from(width) / 2;
+            rows.clamp(2, 10) as u16
+        }
+        // Unknown dimensions reserve a modest block rather than
+        // guessing the picture's shape.
+        _ => 6,
+    };
+    1 + spacers
+}
+
+/// Every attached image's rows at this width: what the scroll math
+/// adds beside the transcript lines. Images are few and the count
+/// is arithmetic, so this stays outside the row-count cache.
+pub fn image_rows_total(view: &SessionView, width: u16) -> u16 {
+    let inline = view.inline_images();
+    view.images()
+        .iter()
+        .map(|image| image_block_rows(image.width, image.height, inline, width))
+        .fold(0u16, |total, rows| total.saturating_add(rows))
+}
+
 /// Every row the transcript occupies at `width` columns, counted now.
 ///
 /// This is the whole-transcript cost, and it is what the cache exists to
@@ -645,7 +702,10 @@ fn count_every_line(view: &SessionView, width: usize) -> Vec<u16> {
 /// that draws the newest two dozen rows.
 pub fn count_transcript_rows(view: &SessionView, width: u16) -> u16 {
     let lines = saturating_total(&count_every_line(view, usize::from(width)));
-    start_card_rows(view, width).saturating_add(lines).max(1)
+    start_card_rows(view, width)
+        .saturating_add(lines)
+        .saturating_add(image_rows_total(view, width))
+        .max(1)
 }
 
 /// The start card's rows, if the session opened with one.
@@ -691,7 +751,10 @@ fn saturating_total(rows: &[u16]) -> u16 {
 pub fn transcript_rows(view: &mut SessionView, width: u16) -> u16 {
     let card = start_card_rows(view, width);
     if let Some(total) = view.row_counts().total(width) {
-        return total.saturating_add(card).max(1);
+        return total
+            .saturating_add(card)
+            .saturating_add(image_rows_total(view, width))
+            .max(1);
     }
     let lines = view.lines().len();
     // The counts are moved out rather than read in place: the view
@@ -713,7 +776,10 @@ pub fn transcript_rows(view: &mut SessionView, width: u16) -> u16 {
     }
     let total = saturating_total(&rows);
     view.row_counts_mut().set(width as u16, rows, lines);
-    total.saturating_add(card).max(1)
+    total
+        .saturating_add(card)
+        .saturating_add(image_rows_total(view, width as u16))
+        .max(1)
 }
 /// The rows at `width`, from the cache when it is fresh and counted when
 /// it is not, without taking a mutable borrow.
@@ -725,7 +791,10 @@ pub fn transcript_rows(view: &mut SessionView, width: u16) -> u16 {
 /// do — is still correct, only not faster.
 pub(crate) fn transcript_rows_readonly(view: &SessionView, width: u16) -> u16 {
     match view.row_counts().total(width) {
-        Some(total) => total.saturating_add(start_card_rows(view, width)).max(1),
+        Some(total) => total
+            .saturating_add(start_card_rows(view, width))
+            .saturating_add(image_rows_total(view, width))
+            .max(1),
         None => count_transcript_rows(view, width),
     }
 }
@@ -753,30 +822,7 @@ pub fn fit_scroll(view: &mut SessionView, area: Rect) -> Regions {
     let height = regions.transcript.height;
     let width = regions.transcript.width;
     let total = transcript_rows(view, width);
-    // A journal resume recorded at open settles here: this is the
-    // first place with real geometry — viewport height for the tail
-    // budget, fresh row counts at this width for the walk. A short
-    // replay dissolves to verbatim; a tall one folds. The cache this
-    // just filled is what the walk reads, so a frame pays nothing
-    // extra for the decision.
-    if view.has_pending_resume_fold() {
-        let fresh = view
-            .row_counts()
-            .for_width(width)
-            .filter(|&(_, _, pending)| pending == usize::MAX)
-            .map(|(_, rows, _)| rows.to_vec());
-        if let Some(counts) = fresh {
-            view.finalize_resume_fold(&counts);
-        }
-    }
-    // The fold frame is a rendered row like any other: scrollback
-    // reaches past it, so the bound counts it.
-    let fold_rows = view
-        .resume_frame_entry()
-        .map(|entry| entry_row_count(&entry, width.into()))
-        .unwrap_or(0);
-    let max_scroll = total.saturating_add(fold_rows).saturating_sub(height);
-    view.set_max_scroll(max_scroll);
+    view.set_max_scroll(total.saturating_sub(height));
     regions
 }
 
@@ -798,7 +844,7 @@ pub const fn overlay_body_height(height: u16) -> u16 {
     height.saturating_sub(2)
 }
 
-/// Splits the frame into the regions the surface draws: the status
+/// Splits the full-width frame into the regions the surface draws: the status
 /// strip first when a snapshot is published, then the completion list
 /// when one is open, then input, then the permission hint, then the
 /// banner, then the tool strip, and the transcript takes what is left
@@ -871,7 +917,7 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
     let banner_height = u16::from(u8::from(view.banner().is_some())).min(remaining);
     remaining -= banner_height;
 
-    // A tool row per call, clamped to what the frame has left. While the
+    // Keep recent tool activity above the composer. While the
     // start hero is up the session is at rest: the restored last turn's
     // settled calls are history, not live activity, so they must not
     // stack lines above the composer. The strip returns once the hero
@@ -879,7 +925,7 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
     let tool_rows = if view.hero() && view.scroll_offset() == 0 {
         0
     } else {
-        u16::try_from(view.tools().len()).unwrap_or(u16::MAX)
+        view.tools().len().min(3) as u16
     };
     let tools_height = tool_rows.min(remaining);
     remaining -= tools_height;
@@ -889,7 +935,18 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
     // that comes and goes with the operator's typing, so it is the
     // first thing to go when the frame is small — and the only thing
     // that may take a row from the conversation.
-    let completion_height = completion_list_height(view).min(remaining);
+    let completion_space = if area.height < 20 {
+        remaining.saturating_sub(4)
+    } else {
+        remaining
+    };
+    let completion_height = completion_list_height(view).min(completion_space);
+    // A bordered list with no visible choice would just obscure the draft.
+    let completion_height = if completion_height >= 3 {
+        completion_height
+    } else {
+        0
+    };
     remaining -= completion_height;
 
     // Now place, bottom-up, in the order the frame stacks them.

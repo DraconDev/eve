@@ -141,14 +141,20 @@ fn has_evidence(pane: &str, evidence: &[Evidence]) -> bool {
 /// reacts to, rather than for a fixed interval. An interval is a
 /// guess about the surface's speed, and the guess is what made this
 /// group flaky.
-enum Step {
+enum Step<'a> {
     /// Press one key.
     Press(&'static str),
+    /// Resize the live terminal, including when a picker owns input.
+    Resize(u16, u16),
     /// Type text, one character at a time. A burst arrives as one
     /// paste and is answered differently than the same keys typed.
-    Type(&'static str),
+    Type(&'a str),
     /// Wait for the pane to show this text.
     Wait(&'static str),
+    /// Wait for the activity label to clear before sending another key.
+    WaitGone(&'static str),
+    /// Assert the project file while the terminal is waiting for input.
+    File(&'a Path, &'static str),
     /// Wait this many seconds. Only for stepping into a window the
     /// harness has widened on purpose.
     Sleep(f64),
@@ -168,7 +174,7 @@ enum Teardown {
 /// One pty case: what to do, and what to look for.
 struct Case<'a> {
     /// The steps of the interaction.
-    script: &'a [Step],
+    script: &'a [Step<'a>],
     /// Extra environment for the pane.
     env: &'a [(&'a str, String)],
     /// What to do with the surface after the capture.
@@ -235,6 +241,29 @@ fn wait_for_exit(tmux: &str, session: &str) -> i32 {
 }
 
 fn run_surface(name: &str, dir: &Path, binary: &str, case: Case<'_>) -> Run {
+    run_surface_command(name, dir, binary, "chat", "eve>", case)
+}
+
+fn run_surface_command(
+    name: &str,
+    dir: &Path,
+    binary: &str,
+    surface: &str,
+    ready: &str,
+    case: Case<'_>,
+) -> Run {
+    run_sized_surface(name, dir, binary, surface, ready, (COLUMNS, ROWS), case)
+}
+
+fn run_sized_surface(
+    name: &str,
+    dir: &Path,
+    binary: &str,
+    surface: &str,
+    ready: &str,
+    size: (u16, u16),
+    case: Case<'_>,
+) -> Run {
     let tmux = tmux();
     let _serial = PTY_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let session = format!("eve-pty-{name}-{}", std::process::id());
@@ -287,8 +316,20 @@ fn run_surface(name: &str, dir: &Path, binary: &str, case: Case<'_>) -> Run {
     // lifetime, and it has to outlast every wait this harness makes:
     // a session that ends first takes its pane with it, and a capture
     // of a gone pane is an empty string rather than an error.
-    let script =
-        format!("cd {dir} && {environment} {binary} chat; printf '__EVE_EXIT__%d__' $?; sleep 300");
+    // The browser is now the bare terminal opener. TUI fixtures name the
+    // terminal surface explicitly so these renderer tests keep exercising
+    // the same contract without depending on the default opener.
+    let surface = if surface.is_empty() { "tui" } else { surface };
+    let script = if surface == "tui" {
+        format!(
+            "cd {dir} || exit; saved_mode=$(stty -g); export saved_mode; \
+             {environment} {binary} {surface}; status=$?; \
+             [ \"$(stty -g)\" = \"$saved_mode\" ] || status=99; \
+             printf '__EVE_EXIT__%d__' \"$status\"; sleep 300"
+        )
+    } else {
+        format!("cd {dir} && {environment} {binary} chat; printf '__EVE_EXIT__%d__' $?; sleep 300")
+    };
 
     let started = Command::new(&tmux)
         .args([
@@ -297,9 +338,9 @@ fn run_surface(name: &str, dir: &Path, binary: &str, case: Case<'_>) -> Run {
             "-s",
             &session,
             "-x",
-            &COLUMNS.to_string(),
+            &size.0.to_string(),
             "-y",
-            &ROWS.to_string(),
+            &size.1.to_string(),
             "-c",
             &dir,
             "sh",
@@ -325,7 +366,7 @@ fn run_surface(name: &str, dir: &Path, binary: &str, case: Case<'_>) -> Run {
     // pane lands in the shell behind it.
     let mut prompted = false;
     for _ in 0..80 {
-        if run_pane(&tmux, &session).0.contains("eve>") {
+        if run_pane(&tmux, &session).0.contains(ready) {
             prompted = true;
             break;
         }
@@ -341,6 +382,21 @@ fn run_surface(name: &str, dir: &Path, binary: &str, case: Case<'_>) -> Run {
     for step in case.script {
         match *step {
             Step::Press(key) => send(key),
+            Step::Resize(width, height) => {
+                assert!(Command::new(&tmux)
+                    .args([
+                        "resize-window",
+                        "-t",
+                        &session,
+                        "-x",
+                        &width.to_string(),
+                        "-y",
+                        &height.to_string()
+                    ])
+                    .status()
+                    .unwrap()
+                    .success());
+            }
             Step::Type(text) => {
                 for character in text.chars() {
                     send(&character.to_string());
@@ -355,6 +411,36 @@ fn run_surface(name: &str, dir: &Path, binary: &str, case: Case<'_>) -> Run {
                     "the pane never showed {shows:?} \
                      (waited {waited:.1}s, pane empty: {empty}, tmux said: {error:?}):\n{text}"
                 );
+            }
+            Step::WaitGone(label) => {
+                let deadline = Instant::now() + EVIDENCE_TIMEOUT;
+                loop {
+                    let (pane, error) = run_pane(&tmux, &session);
+                    assert!(!pane.is_empty() && error.is_empty(), "{error}");
+                    if !pane.contains(label) {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{label:?} still visible:\n{pane}"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+            Step::File(path, expected) => {
+                let deadline = Instant::now() + EVIDENCE_TIMEOUT;
+                loop {
+                    let data = std::fs::read_to_string(path);
+                    if data.as_deref().is_ok_and(|text| text == expected) {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{path:?}: {data:?}\n{}",
+                        run_pane(&tmux, &session).0
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                }
             }
             Step::Sleep(seconds) => std::thread::sleep(Duration::from_secs_f64(seconds)),
         }
@@ -1174,4 +1260,1175 @@ fn up_arrow_recalls_history_and_the_history_file_is_owner_only() {
             .mode();
         assert_eq!(mode & 0o777, 0o600, "history file is owner-only");
     }
+}
+
+#[cfg(all(unix, feature = "tui"))]
+#[test]
+fn fullscreen_external_editor_round_trips_through_cooked_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("fullscreen-editor");
+    std::fs::create_dir(&dir).unwrap();
+    let editor = dir.join("editor.sh");
+    std::fs::write(
+        &editor,
+        r#"#!/bin/sh
+[ "$(stty -g)" = "$saved_mode" ] || exit 91
+case "$(cat "$1")" in
+    base-draft) printf 'EDITOR READY FIRST\n' ;;
+    'rewritten first
+rewritten second') printf 'EDITOR READY SECOND\n' ;;
+    *) exit 92 ;;
+esac
+IFS= read -r answer || exit 93
+case "$answer" in
+    a) printf 'rewritten first\nrewritten second\n' >"$1" ;;
+    b) printf 'discard this change\n' >"$1"; exit 7 ;;
+    *) exit 94 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let run = run_surface_command(
+        "fullscreen-editor",
+        &dir,
+        env!("CARGO_BIN_EXE_eve"),
+        "tui",
+        "Enter to send",
+        Case {
+            script: &[
+                Step::Type("base-draft"),
+                Step::Wait("base-draft"),
+                Step::Press("C-p"),
+                Step::Wait("filter commands"),
+                Step::Press("C-g"),
+                Step::Press("Escape"),
+                Step::Wait("base-draft"),
+                Step::Press("C-g"),
+                Step::Wait("EDITOR READY FIRST"),
+                Step::Press("a"),
+                Step::Press("Enter"),
+                Step::Wait("rewritten second"),
+                Step::Press("C-g"),
+                Step::Wait("EDITOR READY SECOND"),
+                Step::Press("b"),
+                Step::Press("Enter"),
+                Step::Wait("editor failed (exit 7)"),
+                Step::Wait("rewritten first"),
+                Step::Wait("rewritten second"),
+                Step::Press("C-_"),
+                Step::Wait("base-draft"),
+                Step::Press("C-c"),
+            ],
+            env: &[("VISUAL", editor.display().to_string())],
+            teardown: Teardown::Leave,
+            wait_for: &[Evidence::once("editor failed (exit 7)")],
+        },
+    );
+    let screen = run.screen.join("\n");
+    assert_eq!(run.exit, 0, "{screen}");
+    assert!(!screen.contains("discard this change"), "{screen}");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(unix, feature = "tui"))]
+#[test]
+fn bare_eve_asks_again_for_a_changed_shell_command() {
+    let installed: Vec<_> = ["EVE_SMOKE_NATIVE_BIN", "EVE_SMOKE_SOURCE_BIN"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .collect();
+    if installed.is_empty() {
+        first_approval_journey(env!("CARGO_BIN_EXE_eve"));
+    } else {
+        for binary in installed {
+            first_approval_journey(&binary);
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "tui"))]
+fn first_approval_journey(binary: &str) {
+    let dir = eve_test_support::scratch::scratch("eve-pty-first-approval");
+    let root = dir.as_path();
+    let automatic = root.join("automatic");
+    let run = run_surface_command(
+        "first-approval",
+        root,
+        binary,
+        "",
+        "Enter to send",
+        Case {
+            script: &[
+                Step::Type("!echo ran > automatic"),
+                Step::Press("Enter"),
+                Step::File(&automatic, "ran\n"),
+                Step::Wait("[exit 0]"),
+                Step::Type("/policy ask"),
+                Step::Press("Enter"),
+                Step::Wait("tool approval default: Ask"),
+                Step::Type("!touch approved"),
+                Step::Press("Enter"),
+                Step::Wait("y allow once"),
+                Step::Press("y"),
+                Step::Type("!touch refused"),
+                Step::Press("Enter"),
+                Step::Wait("y allow once"),
+                Step::Press("n"),
+            ],
+            env: &[("EVE_CONFIG_FILE", root.join("config").display().to_string())],
+            teardown: Teardown::Leave,
+            wait_for: &[Evidence::once("DeniedByAsk")],
+        },
+    );
+    let screen = run.screen.join("\n");
+    assert!(screen.contains("DeniedByAsk"), "{screen}");
+    assert_eq!(run.exit, 1, "{screen}");
+    assert!(root.join("approved").is_file(), "{screen}");
+    assert!(!root.join("refused").exists(), "{screen}");
+
+    let failed = run_surface_command(
+        "shell-check-failed",
+        root,
+        binary,
+        "",
+        "Enter to send",
+        Case {
+            script: &[
+                Step::Type("!sh -c 'echo check-output && exit 7'"),
+                Step::Press("Enter"),
+                Step::Wait("y allow once"),
+                Step::Press("y"),
+                Step::Wait("[exit 7]"),
+            ],
+            env: &[("EVE_CONFIG_FILE", root.join("config").display().to_string())],
+            teardown: Teardown::Leave,
+            wait_for: &[Evidence::once("failed: exit 7")],
+        },
+    );
+    let frame = failed.screen.join("\n");
+    assert_eq!(failed.exit, 1, "{frame}");
+    assert!(frame.contains("failed: exit 7"), "{frame}");
+
+    let started = root.join("check-started");
+    let cancelled = run_surface_command(
+        "shell-check-cancelled",
+        root,
+        binary,
+        "",
+        "Enter to send",
+        Case {
+            script: &[
+                Step::Type("!echo started > check-started && sleep 30"),
+                Step::Press("Enter"),
+                Step::Wait("y allow once"),
+                Step::Press("y"),
+                Step::File(&started, "started\n"),
+                Step::Press("Escape"),
+                Step::Wait("tool cancelled"),
+                Step::Type("!echo check-after-cancel"),
+                Step::Press("Enter"),
+                Step::Wait("y allow once"),
+                Step::Press("y"),
+                Step::Wait("[exit 0]"),
+            ],
+            env: &[("EVE_CONFIG_FILE", root.join("config").display().to_string())],
+            teardown: Teardown::Leave,
+            wait_for: &[Evidence::once("check-after-cancel")],
+        },
+    );
+    assert_eq!(cancelled.exit, 1, "{:?}", cancelled.screen);
+
+    let journal = eve_frontend::headless::HeadlessRunner::open(
+        &root.join(".eve-chat/segments"),
+        eve_core::SessionId::new("chat").unwrap(),
+        "shell-approval-fixture",
+    )
+    .unwrap()
+    .replay(None)
+    .unwrap();
+    assert!(journal.events.iter().any(|event| {
+        event.kind == "call-settled"
+            && event.payload[1] == 2
+            && event.payload.ends_with(b"cancelled")
+    }));
+}
+
+#[cfg(all(unix, feature = "tui"))]
+#[test]
+fn bare_eve_file_completion_accepts_a_shorthand_match() {
+    let dir = eve_test_support::scratch::scratch("eve-pty-file-search");
+    let root = dir.as_path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/application.rs"), "fixture").unwrap();
+    std::fs::write(root.join("src/template.rs"), "another file").unwrap();
+    let run = run_surface_command(
+        "file-search",
+        root,
+        env!("CARGO_BIN_EXE_eve"),
+        "",
+        "Enter to send",
+        Case {
+            script: &[
+                Step::Type("Review @src/aplrs"),
+                Step::Wait("application.rs"),
+                Step::Press("Tab"),
+                Step::Wait("Review @src/application.rs"),
+                Step::Press("Enter"),
+                Step::Wait("no model selected"),
+            ],
+            env: &[("EVE_CONFIG_FILE", root.join("config").display().to_string())],
+            teardown: Teardown::Keep,
+            wait_for: &[
+                Evidence::once("Review @src/application.rs"),
+                Evidence::once("no model selected"),
+            ],
+        },
+    );
+    let screen = run.screen.join("\n");
+    assert!(screen.contains("Review @src/application.rs"), "{screen}");
+    assert!(screen.contains("no model selected"), "{screen}");
+    assert!(!screen.contains("echo:"), "{screen}");
+}
+
+#[cfg(all(unix, feature = "tui"))]
+#[test]
+fn bare_eve_model_picker_uses_all_words_and_switches_the_highlighted_row() {
+    let dir = eve_test_support::scratch::scratch("eve-pty-model-search");
+    let root = dir.as_path();
+    std::fs::write(
+        root.join("catalog-menuaudit.json"),
+        br#"{"ids":["audit-alpha","audit-beta","MiniMax-M3-Lightning","MiniMax-M3"]}"#,
+    )
+    .expect("catalog fixture");
+    let run = run_surface_command(
+        "model-search",
+        root,
+        env!("CARGO_BIN_EXE_eve"),
+        "",
+        "Enter to send",
+        Case {
+            script: &[
+                Step::Type("keep this draft"),
+                Step::Wait("keep this draft"),
+                Step::Press("C-l"),
+                Step::Wait("search models"),
+                Step::Type("audit-alpha xyz"),
+                Step::Wait("audit-alpha xyz"),
+                Step::Wait("no matching model"),
+                Step::Press("Enter"),
+                // The picker must stay open and accept edits after Enter.
+                Step::Press("BSpace"),
+                Step::Press("BSpace"),
+                Step::Press("BSpace"),
+                Step::Wait("models · 1 of 1"),
+                Step::Press("Escape"),
+                Step::Press("C-l"),
+                Step::Type("menuaudit minmiax3"),
+                Step::Wait("menuaudit minmiax3"),
+                Step::Wait("models · 1 of 2"),
+                Step::Press("Enter"),
+            ],
+            env: &[
+                ("EVE_CONFIG_FILE", root.join("config").display().to_string()),
+                ("EVE_PROVIDER_MENUAUDIT_API_KEY", "fixture-key".into()),
+                (
+                    "EVE_PROVIDER_MENUAUDIT_BASE_URL",
+                    "http://127.0.0.1:9/v1".into(),
+                ),
+            ],
+            teardown: Teardown::Keep,
+            wait_for: &[
+                Evidence::once("menuaudit/MiniMax-M3"),
+                Evidence::once("keep this draft"),
+            ],
+        },
+    );
+    let frame = run.screen.join("\n");
+    assert!(frame.contains("menuaudit/MiniMax-M3"), "{frame}");
+    assert!(!frame.contains("menuaudit/MiniMax-M3-Lightning"), "{frame}");
+    assert!(frame.contains("keep this draft"), "{frame}");
+    assert!(!frame.contains("Enter switch"), "{frame}");
+}
+
+#[cfg(all(unix, feature = "tui"))]
+#[test]
+fn bare_eve_resolves_an_ambiguous_start_inside_the_model_picker() {
+    use std::io::{BufRead as _, Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("loopback provider");
+    listener.set_nonblocking(true).expect("nonblocking accept");
+    let endpoint = format!(
+        "http://{}/v1",
+        listener.local_addr().expect("socket address")
+    );
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "Eve never called the selected model"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept provider connection: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .expect("write timeout");
+        let mut request = std::io::BufReader::new(&mut stream);
+        let mut length = 0;
+        let mut header = String::new();
+        loop {
+            header.clear();
+            assert_ne!(
+                request.read_line(&mut header).expect("header"),
+                0,
+                "premature EOF"
+            );
+            if header == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse::<usize>().expect("request length");
+                }
+            }
+        }
+        assert!((1..=1_048_576).contains(&length));
+        let mut body = vec![0; length];
+        request.read_exact(&mut body).expect("read model request");
+        let sent = String::from_utf8(body).expect("JSON request");
+        assert!(sent.contains("test-beta"), "{sent}");
+        assert!(sent.contains("waiting for a model"), "{sent}");
+        let reply = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"fixture model answered\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        ).expect("send model reply");
+    });
+
+    let dir = eve_test_support::scratch::scratch("eve-pty-provider-choice");
+    let root = dir.as_path();
+    eve_config::credentials::store_keyless(&root.join("credentials.env"), "loopback", &endpoint)
+        .expect("configure a keyless loopback provider");
+    for (provider, model) in [("pickalpha", "test-alpha"), ("loopback", "test-beta")] {
+        std::fs::write(
+            root.join(format!("catalog-{provider}.json")),
+            format!(r#"{{"ids":["{model}"]}}"#),
+        )
+        .expect("cached model");
+    }
+
+    let run = run_surface_command(
+        "provider-choice",
+        root,
+        env!("CARGO_BIN_EXE_eve"),
+        "",
+        "search models",
+        Case {
+            script: &[
+                Step::Wait("test-alpha"),
+                Step::Wait("test-beta"),
+                Step::Press("Escape"),
+                Step::Type("waiting for a model"),
+                Step::Press("Enter"),
+                Step::Wait("no model selected"),
+                Step::Press("C-l"),
+                Step::Type("loopback"),
+                Step::Wait("models · 1 of 1"),
+                Step::Press("Enter"),
+                Step::Wait("loopback/test-beta"),
+                Step::Wait("waiting for a model"),
+                Step::Press("Enter"),
+            ],
+            env: &[
+                ("EVE_CONFIG_FILE", root.join("config").display().to_string()),
+                ("EVE_PROVIDER_PICKALPHA_API_KEY", "fixture-key".into()),
+                (
+                    "EVE_PROVIDER_PICKALPHA_BASE_URL",
+                    "http://127.0.0.1:9/v1".into(),
+                ),
+            ],
+            teardown: Teardown::Keep,
+            wait_for: &[
+                Evidence::once("loopback/test-beta"),
+                Evidence::once("fixture model answered"),
+            ],
+        },
+    );
+    let frame = run.screen.join("\n");
+    assert!(frame.contains("fixture model answered"), "{frame}");
+    server.join().expect("loopback provider completed");
+    assert!(!frame.contains("echo: waiting for a model"), "{frame}");
+    assert!(!frame.contains("Enter switch"), "{frame}");
+}
+
+#[cfg(all(unix, feature = "tui"))]
+#[test]
+fn bare_eve_recovers_from_provider_failures_without_losing_the_draft() {
+    use std::io::{BufRead, Read, Write};
+    use std::net::TcpListener;
+
+    const OLD_KEY: &str = "fixture-expired-key";
+    const NEW_KEY: &str = "fixture-replacement-key";
+    let mut binaries: Vec<_> = ["EVE_SMOKE_NATIVE_BIN", "EVE_SMOKE_SOURCE_BIN"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .collect();
+    if binaries.is_empty() {
+        binaries.push(env!("CARGO_BIN_EXE_eve").into());
+    }
+    for binary in binaries {
+        for scenario in [
+            "offline-catalog",
+            "removed-model",
+            "rejected-key",
+            "expired-oauth",
+        ] {
+            let removed = scenario == "removed-model";
+            let rejected = scenario == "rejected-key";
+            let oauth = scenario == "expired-oauth";
+            let provider = if rejected || oauth {
+                "openai"
+            } else {
+                "loopback"
+            };
+            let dir = eve_test_support::scratch::scratch("eve-pty-catalog-recovery");
+            let root = dir.as_path();
+            let cache = root.join(format!("catalog-{provider}.json"));
+            let cached = r#"{"ids":["old-model"]}"#;
+            std::fs::write(&cache, cached).unwrap();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+            let credentials = root.join("credentials.env");
+            if oauth {
+                eve_config::credentials::store_keyless(&credentials, provider, &endpoint).unwrap();
+                eve_config::credentials::store_oauth(
+                    &credentials,
+                    provider,
+                    OLD_KEY,
+                    "fixture-refresh-token",
+                    1,
+                    &format!("{endpoint}/token"),
+                    "fixture-client",
+                )
+                .unwrap();
+            } else if rejected {
+                eve_config::credentials::store(&credentials, provider, OLD_KEY, &endpoint).unwrap();
+            } else {
+                eve_config::credentials::store_keyless(&credentials, provider, &endpoint).unwrap();
+            }
+            let server = std::thread::spawn(move || {
+                let chat = "POST /v1/chat/completions";
+                for (index, method) in [
+                    if oauth {
+                        "POST /v1/token"
+                    } else if rejected {
+                        chat
+                    } else {
+                        "GET /v1/models"
+                    },
+                    chat,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let deadline = Instant::now() + Duration::from_secs(45);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::WouldBlock
+                                    && Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(Duration::from_millis(10))
+                            }
+                            Err(error) => panic!("waiting for {method}: {error}"),
+                        }
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut reader = std::io::BufReader::new(&mut stream);
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    assert!(header.starts_with(method), "{header}");
+                    let mut length = 0;
+                    let mut auth = String::new();
+                    loop {
+                        header.clear();
+                        assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+                        if header == "\r\n" {
+                            break;
+                        }
+                        if let Some((key, value)) = header.split_once(':') {
+                            if key.eq_ignore_ascii_case("content-length") {
+                                length = value.trim().parse::<usize>().unwrap();
+                            } else if key.eq_ignore_ascii_case("authorization") {
+                                auth = value.trim().to_string();
+                            }
+                        }
+                    }
+                    let (kind, body) = if method.ends_with("/token") {
+                        assert!(length <= 4096);
+                        let mut request = vec![0; length];
+                        reader.read_exact(&mut request).unwrap();
+                        assert!(String::from_utf8_lossy(&request)
+                            .contains("refresh_token=fixture-refresh-token"));
+                        (
+                            "application/json",
+                            r#"{"access_token":"fixture-replacement-key","expires_in":3600}"#,
+                        )
+                    } else if method.starts_with("GET") {
+                        if !removed {
+                            continue;
+                        }
+                        ("application/json", r#"{"data":[{"id":"new-model"}]}"#)
+                    } else {
+                        assert!(length <= 1 << 20);
+                        let mut bytes = vec![0; length];
+                        reader.read_exact(&mut bytes).unwrap();
+                        let request = eve_provider::parse_json(&bytes).unwrap();
+                        assert_eq!(
+                            request.get("model").and_then(eve_provider::JVal::as_str),
+                            Some(if removed { "new-model" } else { "old-model" })
+                        );
+                        if oauth {
+                            assert_eq!(auth, format!("Bearer {NEW_KEY}"));
+                        }
+                        if rejected {
+                            let expected = if index == 0 { OLD_KEY } else { NEW_KEY };
+                            assert_eq!(auth, format!("Bearer {expected}"));
+                            if index == 0 {
+                                let body = format!("rejected token {OLD_KEY}");
+                                write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                                continue;
+                            }
+                        }
+                        assert!(String::from_utf8_lossy(&bytes).contains("keep my draft"));
+                        ("text/event-stream", concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Recovery reply\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        ))
+                    };
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let mut script = if rejected {
+                vec![
+                    Step::Type("First attempt"),
+                    Step::Press("Enter"),
+                    Step::Wait("credentials rejected"),
+                    Step::Type("keep my draft"),
+                    Step::Press("C-l"),
+                    Step::Wait("search providers"),
+                    Step::Type("openai"),
+                    Step::Press("Enter"),
+                    Step::Wait("openai key:"),
+                    Step::Resize(80, 24),
+                    Step::Wait("openai key:"),
+                    Step::Type(NEW_KEY),
+                    Step::Press("Enter"),
+                    Step::Wait("keep my draft"),
+                ]
+            } else if oauth {
+                vec![Step::Type("keep my draft")]
+            } else {
+                vec![
+                    Step::Type("keep my draft"),
+                    Step::Press("C-l"),
+                    Step::Wait("search models"),
+                    Step::Wait(if removed {
+                        "new-model"
+                    } else {
+                        "cached models"
+                    }),
+                    Step::Resize(80, 24),
+                    Step::Wait("search models"),
+                    Step::Press("Escape"),
+                    Step::Wait("keep my draft"),
+                ]
+            };
+            if removed {
+                script.extend([
+                    Step::Press("Enter"),
+                    Step::Wait("Selected model unavailable"),
+                    Step::Wait("keep my draft"),
+                    Step::Press("C-l"),
+                    Step::Wait("new-model"),
+                    Step::Press("Enter"),
+                    Step::Wait("keep my draft"),
+                ]);
+            }
+            script.push(Step::Press("Enter"));
+            let run = run_sized_surface(
+                scenario,
+                root,
+                &binary,
+                "",
+                "Enter to send",
+                (44, 16),
+                Case {
+                    script: &script,
+                    env: &[
+                        ("HOME", root.display().to_string()),
+                        ("EVE_CONFIG_FILE", root.join("config").display().to_string()),
+                        (
+                            "EVE_CATALOG_TTL_SECS",
+                            if rejected || oauth { "86400" } else { "0" }.into(),
+                        ),
+                    ],
+                    teardown: Teardown::Leave,
+                    wait_for: &[Evidence::once("Recovery reply")],
+                },
+            );
+            server.join().unwrap();
+            assert_eq!(run.exit, 0, "{:?}", run.screen);
+            let frame = run.screen.join("\n");
+            let effective_model = if removed { "new-model" } else { "old-model" };
+            assert!(
+                frame.contains(&format!("{provider}/{effective_model}")),
+                "{frame}"
+            );
+            if oauth {
+                let entries = eve_config::credentials::load_file(&credentials).unwrap();
+                assert_eq!(
+                    eve_config::credentials::oauth_grant(&entries, provider)
+                        .unwrap()
+                        .access_token,
+                    NEW_KEY
+                );
+            }
+            if rejected || oauth {
+                for key in [OLD_KEY, NEW_KEY] {
+                    assert!(!run.screen.join("\n").contains(key));
+                    for entry in std::fs::read_dir(root.join(".eve-chat/segments"))
+                        .unwrap()
+                        .flatten()
+                    {
+                        if entry.path().extension().is_some_and(|ext| ext == "evej") {
+                            assert!(!String::from_utf8_lossy(
+                                &std::fs::read(entry.path()).unwrap()
+                            )
+                            .contains(key));
+                        }
+                    }
+                }
+            }
+            let after = std::fs::read_to_string(cache).unwrap();
+            if removed {
+                assert!(after.contains("new-model") && !after.contains("old-model"));
+            } else {
+                assert_eq!(after, cached);
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "tui"))]
+#[test]
+fn bare_eve_cancels_a_repository_search_and_accepts_the_next_query() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = eve_test_support::scratch::scratch("eve-search-cancel");
+    let root = dir.as_path();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(root.join("note.txt"), "next needle\n").unwrap();
+    let wrapper = root.join("fixture-git");
+    std::fs::write(
+        &wrapper,
+        concat!(
+            "#!/bin/sh\n",
+            "case \" $* \" in\n",
+            "  *' ls-files '*) if [ ! -e search-started ]; then\n",
+            "    echo started > search-started; exec sleep 30\n",
+            "  fi;;\n",
+            "esac\n",
+            "exec git \"$@\"\n",
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = root.join("config");
+    let started = root.join("search-started");
+    let run = run_sized_surface(
+        "search-cancel",
+        root,
+        env!("CARGO_BIN_EXE_eve"),
+        "",
+        "Enter to send",
+        (44, 16),
+        Case {
+            script: &[
+                Step::Type("/find --files needle"),
+                Step::Press("Enter"),
+                Step::File(&started, "started\n"),
+                Step::Press("Escape"),
+                Step::Wait("repository search cancelled"),
+                Step::Type("/find --files next"),
+                Step::Press("Enter"),
+            ],
+            env: &[
+                ("EVE_GIT_BINARY", wrapper.display().to_string()),
+                ("EVE_CONFIG_FILE", config.display().to_string()),
+            ],
+            teardown: Teardown::Leave,
+            wait_for: &[Evidence::once("note.txt:1: next needle")],
+        },
+    );
+    assert_eq!(run.exit, 1, "{:?}", run.screen);
+}
+
+#[cfg(all(unix, feature = "tui"))]
+#[test]
+fn bare_eve_connects_a_fresh_profile_and_approves_a_model_edit() {
+    let mut binaries: Vec<_> = ["EVE_SMOKE_NATIVE_BIN", "EVE_SMOKE_SOURCE_BIN"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .collect();
+    if binaries.is_empty() {
+        binaries.push(env!("CARGO_BIN_EXE_eve").into());
+    }
+    for binary in binaries {
+        for size in [(44, 16), (80, 24)] {
+            fresh_profile_edit(&binary, size);
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "tui"))]
+fn fresh_profile_edit(binary: &str, size: (u16, u16)) {
+    use std::io::{BufRead, Read, Write};
+    use std::net::TcpListener;
+
+    let (release_stream, hold_stream) = std::sync::mpsc::channel();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let edit = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"first-edit\",",
+            "\"function\":{\"name\":\"fs/edit\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\",",
+            "\\\"expected\\\":\\\"before\\\",\\\"replacement\\\":\\\"after\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let reply = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"First edit completed\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let check = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"failed-check\",",
+            "\"function\":{\"name\":\"bash/run\",\"arguments\":\"{\\\"command\\\":\\\"grep -qx before note.txt\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let failed = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"The note check failed\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let review = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"[{\\\"path\\\":\\\"note.txt\\\",",
+            "\\\"line\\\":1,\\\"message\\\":\\\"The check requires before.\\\"}]\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let partial =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Partial fixture reply\"}}]}\n\n";
+        let resumed = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Resumed fixture reply\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        for (method, expected, content_type, body) in [
+            (
+                "GET /v1/models",
+                None,
+                "application/json",
+                r#"{"data":[{"id":"fixture-model"}]}"#,
+            ),
+            (
+                "POST /v1/chat/completions",
+                Some("Change the note"),
+                "text/event-stream",
+                edit,
+            ),
+            (
+                "POST /v1/chat/completions",
+                Some("first-edit"),
+                "text/event-stream",
+                reply,
+            ),
+            (
+                "POST /v1/chat/completions",
+                Some("Verify the note"),
+                "text/event-stream",
+                check,
+            ),
+            (
+                "POST /v1/chat/completions",
+                Some("exit-status(1)"),
+                "text/event-stream",
+                failed,
+            ),
+            (
+                "POST /v1/chat/completions",
+                Some("+++ b/note.txt"),
+                "text/event-stream",
+                review,
+            ),
+            (
+                "POST /v1/chat/completions",
+                Some("Interrupt this turn"),
+                "text/event-stream",
+                partial,
+            ),
+            (
+                "POST /v1/chat/completions",
+                Some("Continue the session"),
+                "text/event-stream",
+                resumed,
+            ),
+        ] {
+            let deadline = Instant::now() + Duration::from_secs(150);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "waiting for {method}");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("loopback accept: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with(method), "{line:?}, expected {method}");
+            let mut length = 0;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':') {
+                    if key.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+            }
+            assert!(length <= 1_048_576);
+            let mut request = vec![0; length];
+            reader.read_exact(&mut request).unwrap();
+            if let Some(expected) = expected {
+                let request = String::from_utf8(request).unwrap();
+                assert!(
+                    request.contains("fixture-model") && request.contains(expected),
+                    "{request}"
+                );
+                if body == resumed {
+                    assert!(request.contains("First edit completed"), "{request}");
+                    assert!(!request.contains("Partial fixture reply"), "{request}");
+                }
+                if body == review {
+                    assert!(request.contains("\"tools\":[]"), "{request}");
+                    assert!(!request.contains("Verify the note"), "{request}");
+                }
+            }
+            let length = if body == partial {
+                body.len() + 4096
+            } else {
+                body.len()
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                length
+            ).unwrap();
+            if body == partial {
+                hold_stream.recv_timeout(Duration::from_secs(45)).unwrap();
+            }
+        }
+    });
+    let dir = eve_test_support::scratch::scratch("eve-pty-first-edit");
+    let root = dir.as_path();
+    let home = root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let path = root.join("note.txt");
+    std::fs::write(&path, "before\n").unwrap();
+
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("missing-global-config"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "note.txt"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "base",
+    ]);
+    std::fs::write(root.join("staged.txt"), "operator staging\n").unwrap();
+    git(&["add", "staged.txt"]);
+    let index = std::fs::read(root.join(".git/index")).unwrap();
+    let env = [
+        ("HOME", home.display().to_string()),
+        ("EVE_CONFIG_FILE", root.join("config").display().to_string()),
+        (
+            "EVE_PROJECT_CONFIG_FILE",
+            root.join("project-config").display().to_string(),
+        ),
+        ("EVE_TRUST_FILE", root.join("trust").display().to_string()),
+    ];
+
+    let run = run_sized_surface(
+        "first-edit",
+        root,
+        binary,
+        "",
+        "Enter to send",
+        size,
+        Case {
+            script: &[
+                Step::Type("/policy ask"),
+                Step::Press("Enter"),
+                Step::Wait("tool approval default: Ask"),
+                Step::Type("Change the note"),
+                Step::Press("C-p"),
+                Step::Wait("filter commands"),
+                Step::Wait("/login"),
+                Step::Wait("/changes"),
+                Step::Press("Escape"),
+                Step::Wait("Change the note"),
+                Step::Press("Enter"),
+                Step::Wait("no model selected"),
+                Step::Press("C-l"),
+                Step::Wait("search providers"),
+                Step::Type("loopback"),
+                Step::Press("Enter"),
+                Step::Wait("Server URL:"),
+                Step::Press("Escape"),
+                Step::Wait("Change the note"),
+                Step::Press("C-l"),
+                Step::Type("loopback"),
+                Step::Press("Enter"),
+                Step::Wait("Server URL:"),
+                Step::Type("invalid"),
+                Step::Press("Enter"),
+                Step::Wait("valid HTTP"),
+                Step::Press("BSpace"),
+                Step::Press("BSpace"),
+                Step::Press("BSpace"),
+                Step::Press("BSpace"),
+                Step::Press("BSpace"),
+                Step::Press("BSpace"),
+                Step::Press("BSpace"),
+                Step::Type(&endpoint),
+                Step::Press("Enter"),
+                Step::Wait("fixture-model"),
+                Step::Press("Enter"),
+                Step::Wait("Change the note"),
+                Step::Press("Enter"),
+                Step::Wait("y allow once"),
+                Step::File(&path, "before\n"),
+                Step::Press("y"),
+                Step::Wait("First edit completed"),
+                Step::Type("Verify the note"),
+                Step::Press("Enter"),
+                Step::Wait("y allow once"),
+                Step::Press("y"),
+                Step::Wait("exit-status(1)"),
+                Step::Wait("The note check failed"),
+                Step::Type("/review --model unstaged note.txt"),
+                Step::Press("Enter"),
+                Step::Wait("note.txt:1: The check requires"),
+                Step::Type("/changes unstaged note.txt"),
+                Step::Press("Enter"),
+                Step::Wait("unstaged changes against the index"),
+                Step::Press("End"),
+            ],
+            env: &env,
+            teardown: Teardown::Leave,
+            wait_for: &[Evidence::once("+ after")],
+        },
+    );
+    let frame = run.screen.join("\n");
+    assert!(frame.contains("+ after"), "{size:?}\n{frame}");
+    assert_eq!(run.exit, 1, "{frame}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+    assert!(root.join("catalog-loopback.json").is_file());
+
+    std::fs::write(&path, "after\noperator later line\n").unwrap();
+    let untracked = root.join("operator.txt");
+    std::fs::write(&untracked, "operator scratch\n").unwrap();
+    let recovered = run_sized_surface(
+        "recover-edit",
+        root,
+        binary,
+        "",
+        "Enter to send",
+        size,
+        Case {
+            script: &[
+                Step::Wait("1 failed tool call"),
+                Step::Type("/recover preview first-edit"),
+                Step::Press("Enter"),
+                Step::Wait("file recovery preview"),
+                Step::Wait("+ before"),
+                Step::Press("Escape"),
+                Step::Type("/recover apply first-edit"),
+                Step::Press("Enter"),
+                Step::Wait("y allow once"),
+                Step::Wait("file recovery preview"),
+                Step::Press("Escape"),
+                Step::WaitGone("file recovery preview"),
+                Step::WaitGone("y allow once"),
+                Step::File(&path, "after\noperator later line\n"),
+                Step::Type("/recover apply first-edit"),
+                Step::Press("Enter"),
+                Step::Wait("y allow once"),
+                Step::File(&path, "after\noperator later line\n"),
+                Step::Press("y"),
+                Step::File(&path, "before\noperator later line\n"),
+                Step::WaitGone("running"),
+                Step::Type("!grep -x before note.txt"),
+                Step::Press("Enter"),
+                Step::Wait("y allow once"),
+                Step::Press("y"),
+                Step::WaitGone("y allow once"),
+                Step::WaitGone("running"),
+            ],
+            env: &env,
+            teardown: Teardown::Leave,
+            wait_for: &[Evidence::once("done")],
+        },
+    );
+    assert_eq!(recovered.exit, 0, "{:?}", recovered.screen);
+
+    let interrupted = run_sized_surface(
+        "interrupt-provider",
+        root,
+        binary,
+        "",
+        "Enter to send",
+        size,
+        Case {
+            script: &[
+                Step::Type("Interrupt this turn"),
+                Step::Press("Enter"),
+                Step::Wait("Partial fixture reply"),
+                Step::Press("Escape"),
+            ],
+            env: &env,
+            teardown: Teardown::Leave,
+            wait_for: &[Evidence::once("turn cancelled")],
+        },
+    );
+    assert_eq!(interrupted.exit, 1, "{:?}", interrupted.screen);
+    assert!(
+        interrupted.screen.join("\n").contains("turn cancelled"),
+        "{:?}",
+        interrupted.screen
+    );
+    release_stream.send(()).unwrap();
+
+    let resumed = run_sized_surface(
+        "resume-provider",
+        root,
+        binary,
+        "",
+        "Enter to send",
+        size,
+        Case {
+            script: &[Step::Type("Continue the session"), Step::Press("Enter")],
+            env: &env,
+            teardown: Teardown::Leave,
+            wait_for: &[Evidence::once("Resumed fixture reply")],
+        },
+    );
+    assert!(resumed.screen.join("\n").contains("Resumed fixture reply"));
+    assert_eq!(resumed.exit, 0, "{:?}", resumed.screen);
+    server.join().unwrap();
+
+    let journal = eve_frontend::headless::HeadlessRunner::open(
+        &root.join(".eve-chat/segments"),
+        eve_core::SessionId::new("chat").unwrap(),
+        "first-edit-fixture",
+    )
+    .unwrap()
+    .replay(None)
+    .unwrap();
+    assert!(!journal.truncated);
+    let sequence = |kind: &str, call: Option<&str>, contains: &str| {
+        journal
+            .events
+            .iter()
+            .find(|event| {
+                event.kind == kind
+                    && call.is_none_or(|id| event.call.as_deref() == Some(id))
+                    && String::from_utf8_lossy(&event.payload).contains(contains)
+            })
+            .unwrap_or_else(|| panic!("missing {kind} {call:?} {contains:?}"))
+            .sequence
+    };
+    let stages = [
+        sequence("call-settled", Some("first-edit"), ""),
+        sequence("custom", None, "eve/edit-receipt-v0"),
+        sequence("call-settled", Some("failed-check"), "exit-status(1)"),
+        sequence("message", None, "before\n[exit 0]"),
+        sequence("message", None, "Resumed fixture reply"),
+    ];
+    assert!(
+        stages.windows(2).all(|pair| pair[0] < pair[1]),
+        "{stages:?}"
+    );
+    assert!(
+        !journal.events.iter().any(|event| {
+            String::from_utf8_lossy(&event.payload).contains("Partial fixture reply")
+        }),
+        "interrupted content must stay outside the journal"
+    );
+    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        std::fs::read_to_string(untracked).unwrap(),
+        "operator scratch\n"
+    );
 }

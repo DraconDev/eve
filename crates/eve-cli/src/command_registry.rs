@@ -10,6 +10,9 @@ use eve_frontend::view::HelpEntry;
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// Command-specific exec usage shared by help and the argv parser.
+pub const EXEC_USAGE: &str = "eve exec [--session-root <path>] [--provider <name>] [--model <id>] [--demo] [--sandbox off|workspace|read-only] [--max-budget-usd <n> | --stop-after-budget-usd <n>] [--format text|json|final-json] [--] <prompt...>";
+
 /// User-facing command families. The categories are part of the
 /// command contract and are used by generated help and discovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -167,7 +170,7 @@ pub const ARGV_ONLY_DECISIONS: &[(CommandId, &str)] = &[
     ),
     (
         CommandId::Tui,
-        "a terminal cannot be opened from inside one: run `eve tui` at a shell",
+        "run `eve tui` from a terminal shell to open the fullscreen interface",
     ),
     (
         CommandId::Version,
@@ -175,7 +178,7 @@ pub const ARGV_ONLY_DECISIONS: &[(CommandId, &str)] = &[
     ),
     (
         CommandId::Web,
-        "the web surface is retired and has no shell form to run",
+        "the browser companion runs at a shell: start it with `eve web`",
     ),
     (
         CommandId::Worker,
@@ -195,14 +198,17 @@ pub fn argv_only_decision(id: CommandId) -> Option<&'static str> {
 /// never on an unvalidated string comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CommandId {
+    Agents,
+    Init,
+    Redo,
+    Doctor,
+    Remember,
+    Memory,
     Chat,
     /// The fullscreen terminal surface, by name.
     Tui,
-    // `eve web` is retired: the browser workbench is gone (see
-    // `docs/design/web-retirement.md`). The variant stays so the
-    // registry still resolves the name and the argv handler can
-    // print the retirement notice, until the next removal item
-    // deletes the variant itself.
+    // The browser companion is an argv-only local service. Its protocol and
+    // project/session projection are specified in web-companion-v0.md.
     Web,
     Exec,
     Usage,
@@ -234,12 +240,16 @@ pub enum CommandId {
     Completion,
     Compact,
     Diff,
+    Changes,
+    Recover,
     Find,
     Undo,
     Loadout,
     Tools,
     Status,
     Report,
+    /// Whole-journal recall: one question, one request, the whole session.
+    Recall,
     Styles,
     New,
     Name,
@@ -302,18 +312,27 @@ impl CommandId {
             Self::Checkpoint => "checkpoint",
             Self::Restore => "restore",
             Self::Tree => "tree",
+            Self::Agents => "agents",
+            Self::Remember => "remember",
+            Self::Memory => "memory",
+            Self::Init => "init",
+            Self::Redo => "redo",
+            Self::Doctor => "doctor",
             Self::Fork => "fork",
             Self::Clone => "clone",
             Self::ForkTo => "fork-to",
             Self::Completion => "completion",
             Self::Compact => "compact",
             Self::Diff => "diff",
+            Self::Changes => "changes",
+            Self::Recover => "recover",
             Self::Find => "find",
             Self::Undo => "undo",
             Self::Loadout => "loadout",
             Self::Tools => "tools",
             Self::Status => "status",
             Self::Report => "report",
+            Self::Recall => "recall",
             Self::Styles => "styles",
             Self::New => "new",
             Self::Name => "name",
@@ -415,7 +434,7 @@ pub struct CommandInvocation {
     /// This is the one piece of information the resolved id cannot
     /// carry: `eve chat` and a bare `eve` both resolve to
     /// [`CommandId::Chat`], and only the first is an explicit request
-    /// for the line loop. The surface chooser reads this flag, so the
+    /// for the line loop. The process opener reads this flag, so the
     /// distinction is recorded where the argv is parsed rather than
     /// re-inferred from an empty argument list later.
     pub implicit: bool,
@@ -599,11 +618,10 @@ impl CommandRegistry {
     /// existing nested command parsers keep their documented syntax.
     ///
     /// A bare `eve` resolves to [`CommandId::Chat`] with
-    /// [`CommandInvocation::implicit`] set: the surface chooser opens
-    /// the fullscreen terminal surface when both stdin and stdout are
-    /// terminals, and the line loop otherwise. `eve chat` names the
-    /// line loop explicitly and is never implicit, whatever the
-    /// terminal says.
+    /// [`CommandInvocation::implicit`] set: the process opener starts the
+    /// local browser companion on a terminal and the line loop otherwise.
+    /// `eve chat` names the line loop explicitly and is never implicit,
+    /// whatever the terminal says.
     pub fn resolve_argv(&self, args: &[String]) -> Result<CommandInvocation, CommandError> {
         let Some(first) = args.first() else {
             return Ok(CommandInvocation {
@@ -711,7 +729,7 @@ impl CommandRegistry {
         let mut lines: Vec<&CommandSpec> = self
             .specs
             .values()
-            .filter(|spec| spec.category == category)
+            .filter(|spec| spec.category == category && spec.id != CommandId::Tui)
             .collect();
         lines.sort_by_key(|spec| spec.canonical);
         lines
@@ -776,7 +794,9 @@ impl CommandRegistry {
 
     /// Full built-in help, grouped by category.
     pub fn help(&self) -> String {
-        let mut out = String::from("eve commands:\n");
+        let mut out = String::from(
+            "Run `eve` in a terminal to open the local browser companion. Use `eve tui` for the fullscreen interface.\neve commands:\n",
+        );
         for category in Self::help_categories() {
             out.push_str(&self.help_for(category));
         }
@@ -834,8 +854,8 @@ fn builtin_specs() -> Vec<CommandSpec> {
             &[],
             CommandCategory::Session,
             CommandSurface::Argv,
-            "retired: the browser workbench is gone (use `eve chat` or `eve exec`)",
-            "eve web [session-root] [--port <port>]  → retired, prints notice and exits 2",
+            "open the local browser companion",
+            "eve web [workspace-root] [--port <port>] [--demo]  → local visual workspace",
         ),
         spec(
             CommandId::Tui,
@@ -863,7 +883,7 @@ fn builtin_specs() -> Vec<CommandSpec> {
             // `/export` a hole before its own fix.
             CommandSurface::Argv,
             "run one headless turn",
-            "eve exec [session-root] [--sandbox off|workspace|read-only] [--] <prompt...>",
+            EXEC_USAGE,
         ),
         spec(
             CommandId::Usage,
@@ -1107,19 +1127,35 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "/diff",
         ),
         spec(
+            CommandId::Changes,
+            &["review"],
+            CommandCategory::Coding,
+            CommandSurface::Both,
+            "inspect project changes or ask the active model to review a diff",
+            "eve review [path] | /changes [status|staged|unstaged] [path] | /review --model [staged|unstaged] [path]",
+        ),
+        spec(
+            CommandId::Recover,
+            &[],
+            CommandCategory::Coding,
+            CommandSurface::Session,
+            "list, preview or reverse a recorded file edit",
+            "/recover [preview|apply <call-id>]",
+        ),
+        spec(
             CommandId::Find,
             &[],
             CommandCategory::Navigation,
             CommandSurface::Session,
-            "search the journal transcript, step with --next/--prev",
-            "/find <phrase> [--regex] | /find --next | /find --prev",
+            "search the transcript or use --files to search the Git working tree",
+            "/find <phrase> [--regex] | /find --files <phrase> | /find --next | /find --prev",
         ),
         spec(
             CommandId::Undo,
             &[],
             CommandCategory::Navigation,
             CommandSurface::Session,
-            "remove the last view exchange",
+            "remove the last transcript exchange (use /recover for files)",
             "/undo",
         ),
         spec(
@@ -1157,6 +1193,19 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandSurface::Both,
             "print a static report of the settled run",
             "eve report [session-root] [--out <file>]",
+        ),
+        spec(
+            CommandId::Recall,
+            &[],
+            // Both surfaces, because the question is the same one: the
+            // shell form reads a finished journal, and `/recall` asks the
+            // live session's own journal through the provider that
+            // session is on. Neither summarises, and both refuse rather
+            // than trim.
+            CommandCategory::Session,
+            CommandSurface::Both,
+            "answer one question from the whole session in a single request",
+            "eve recall --session-root <dir> \"<question>\" [--budget-kb <n>] [--dry-run]",
         ),
         spec(
             CommandId::Styles,
@@ -1267,8 +1316,8 @@ fn builtin_specs() -> Vec<CommandSpec> {
             &[],
             CommandCategory::Session,
             CommandSurface::Both,
-            "run a bounded fan-out of supervised worker agents",
-            "eve fanout <session-root> <workers> <task words...>; /fanout <workers> <task words...>",
+            "run, inspect or review supervised workers",
+            "eve fanout <session-root> <workers> <task words...>; /fanout <workers> <task words...> | /fanout review <worker> <criteria...> | /fanout status",
         ),
         spec(
             CommandId::Fleet,
@@ -1429,12 +1478,60 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "eve share keygen|export|verify|import|trust-add|trust-list|trust-remove ...; /share export|import|verify <file>",
         ),
         spec(
+            CommandId::Agents,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Session,
+            "list named worker agents; select one to run turns under",
+            "/agents [list|<name>|off]",
+        ),
+        spec(
+            CommandId::Init,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Session,
+            "scaffold the project's agent files, never overwriting",
+            "/init",
+        ),
+        spec(
+            CommandId::Redo,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Session,
+            "restore the exchange /undo took back",
+            "/redo",
+        ),
+        spec(
+            CommandId::Doctor,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Both,
+            "report local startup checks and session health",
+            "/doctor",
+        ),
+        spec(
+            CommandId::Remember,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Session,
+            "store one cross-session fact for this project",
+            "/remember <fact...>",
+        ),
+        spec(
+            CommandId::Memory,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Session,
+            "list remembered facts; forget one by sequence",
+            "/memory [forget <seq>]",
+        ),
+        spec(
             CommandId::Settings,
             &[],
             CommandCategory::Session,
             CommandSurface::Session,
-            "show the effective settings; switch the theme",
-            "/settings [theme [<name>]|policy|trust]",
+            "choose a theme or welcome artwork and inspect policy and trust",
+            "/settings [theme [<name>]|welcome [classic|dusk]|policy|trust]",
         ),
         spec(
             CommandId::State,
@@ -1467,7 +1564,7 @@ fn spec(
             ("[session-root]", CommandTrust::Builtin, false)
         }
         CommandId::Web => (
-            "[session-root] [--port <port>]",
+            "[workspace-root] [--port <port>] [--demo]",
             CommandTrust::Builtin,
             false,
         ),
@@ -1490,8 +1587,14 @@ fn spec(
         CommandId::Model => ("[id]", CommandTrust::Builtin, false),
         CommandId::Thinking => ("[level]", CommandTrust::Builtin, false),
         CommandId::Styles => ("[show|reload|reset|list|<name>]", CommandTrust::Builtin, false),
+        CommandId::Agents => ("[list|<name>|off]", CommandTrust::Builtin, false),
+        CommandId::Init => ("", CommandTrust::Builtin, false),
+        CommandId::Redo => ("", CommandTrust::Builtin, false),
+        CommandId::Doctor => ("", CommandTrust::Builtin, false),
+        CommandId::Remember => ("<fact...>", CommandTrust::Builtin, false),
+        CommandId::Memory => ("[forget <seq>]", CommandTrust::Builtin, false),
         CommandId::Settings => (
-            "[theme [<name>]|policy|trust]",
+            "[theme [<name>]|welcome [classic|dusk]|policy|trust]",
             CommandTrust::Builtin,
             false,
         ),
@@ -1520,8 +1623,15 @@ fn spec(
         CommandId::Completion => ("<bash|zsh|fish>", CommandTrust::Builtin, false),
         CommandId::Compact => ("", CommandTrust::Approval, true),
         CommandId::Diff => ("", CommandTrust::Builtin, false),
+        CommandId::Changes => ("[status|staged|unstaged] [path]", CommandTrust::Builtin, false),
+        CommandId::Recover => ("[preview|apply <call-id>]", CommandTrust::Approval, true),
         CommandId::Find => (
-            "<phrase> [--regex] | --next | --prev",
+            "<phrase> [--regex] | --files <phrase> | --next | --prev",
+            CommandTrust::Builtin,
+            false,
+        ),
+        CommandId::Recall => (
+            "--session-root <dir> [--budget-kb <n>] [--provider <p>] [--model <m>] [--dry-run] <question>",
             CommandTrust::Builtin,
             false,
         ),
@@ -1533,7 +1643,11 @@ fn spec(
             CommandTrust::Builtin,
             false,
         ),
-        CommandId::Fanout => ("<workers> <task words...>", CommandTrust::Builtin, false),
+        CommandId::Fanout => (
+            "<workers> <task words...> | review <worker> <criteria...> | status",
+            CommandTrust::Builtin,
+            false,
+        ),
         CommandId::Fleet => ("", CommandTrust::Builtin, false),
         // No arguments: the run being cancelled is the one the session
         // started, and there is no other fan-out to name. Builtin and
@@ -1663,8 +1777,8 @@ mod tests {
     /// Only the empty argv is implicit.
     ///
     /// A bare `eve` and `eve chat` resolve to the same id, and the
-    /// surface chooser must still tell them apart: one may open the
-    /// fullscreen surface, the other is a request for the line loop.
+    /// process opener must still tell them apart: one starts the browser
+    /// companion on a terminal, the other is a request for the line loop.
     #[test]
     fn only_a_bare_eve_is_an_implicit_invocation() {
         let registry = CommandRegistry::builtins().expect("builtins build");
@@ -1948,8 +2062,8 @@ mod tests {
             argv_only,
             [
                 "answer", "auth", "chat", "cmd", "default", "eval", "events", "exec", "fleet",
-                "goals", "list", "logout", "models", "plugin", "queue", "replay", "run", "skills",
-                "steer", "tui", "ui", "version", "web", "worker", "worktree",
+                "goals", "list", "logout", "models", "plugin", "queue", "recall", "replay", "run",
+                "skills", "steer", "tui", "ui", "version", "web", "worker", "worktree",
             ],
             "the argv-only set is exact: a command added here must have a \
              session-side handler, and flipping one in must update this \

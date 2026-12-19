@@ -98,6 +98,25 @@ pub struct SessionLock {
     poisoned: bool,
 }
 impl SessionLock {
+    /// Checks an existing lock without creating it or changing its owner
+    /// record. Availability is a snapshot and grants no ownership to callers.
+    pub fn check_available(path: &Path) -> Result<(), LockError> {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(io::Error::other("lock path is not a regular file").into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let mut file = File::open(path)?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => read_owner(&mut file).map(|_| ()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Err(LockError::Held(read_owner(&mut file).ok().flatten()))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn acquire(path: PathBuf) -> Result<Self, LockError> {
         let mut file = OpenOptions::new()
             .read(true)

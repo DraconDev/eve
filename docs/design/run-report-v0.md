@@ -26,8 +26,9 @@ static page per run: transcript, calls, durations, approvals, and spend.
 3. Calls: one row per settled call — tool name, arguments, outcome, and
    `Took …` from the measured `took` fact (the same duration format
    retained from the former TUI strip).
-4. Results: bounded by the same policy as the former TUI row — first K lines
-   plus `… (N more lines)` and the byte count; full bytes stay in the
+4. Results: shares the TUI's preview of the first three lines, with long lines
+   abbreviated. The report shows the hidden-line count and total byte count.
+   Full bytes stay in the
    journal/`export` JSONL.
 5. Approvals: one row per approval — tool, scope, decision, policy source.
 6. Spend: billed turns, tokens in/out, estimated cost (the `eve usage`

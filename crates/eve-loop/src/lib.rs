@@ -8,6 +8,7 @@
 //! injected [`ToolExecutor`], and an approval grant never implies a
 //! sandbox.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -27,6 +28,8 @@ use eve_plugin_api::approval::{
 
 /// Journal/wire schema tag for turn-boundary markers.
 pub const TURN_MARKER_SCHEMA: &str = "eve/loop-turn-v0";
+/// Snapshot of the exact agent tool allowlist referenced by a turn marker.
+pub const AGENT_TOOL_SCOPE_SCHEMA: &str = "eve/agent-tool-scope-v0";
 /// Journal/wire schema tag for compaction summaries (EVE-36). A
 /// summary is an appended `Custom` entry like any other: it narrows
 /// future model-context views, never history.
@@ -66,6 +69,11 @@ pub const CMD_NOTE_SCHEMA: &str = "eve/chat-cmd-v0";
 /// the turns the summary covers, so a reader knows *what* is being
 /// described and not only that something was.
 pub const ABANDONED_SCHEMA: &str = "eve/loop-abandoned-v0";
+/// Host-verified inverse context for a successfully settled file edit.
+pub const EDIT_RECEIPT_SCHEMA: &str = "eve/edit-receipt-v0";
+/// Physical provider and model selected for a submitted prompt.
+pub const TURN_PROVIDER_SCHEMA: &str = "eve/turn-provider-v0";
+
 /// Journal/wire schema tag for a **run fact**: one settled call, or
 /// one approval the gate decided.
 ///
@@ -116,6 +124,92 @@ pub const SESSION_PHASE_VERSION: u32 = 1;
 pub const PROVIDER_FAILURE_SCHEMA: &str = "eve/provider-failure-v0";
 /// Version of the provider-failure payload shape.
 pub const PROVIDER_FAILURE_VERSION: u32 = 1;
+
+/// Schema tag of a journaled image attachment. Like the
+/// provider-failure fact it rides the existing `Custom` envelope,
+/// so the frozen event-kind contract is unchanged. The fact
+/// references the stored asset by session-relative path — the 1 MiB
+/// envelope cap cannot hold image bytes, and the assets directory
+/// lives and dies with the session root, so one copy is enough.
+pub const IMAGE_ATTACHED_SCHEMA: &str = "eve/image-attached-v0";
+/// Version of the image-attached payload shape.
+pub const IMAGE_ATTACHED_VERSION: u32 = 1;
+
+/// Durable boundary for an estimated-spend provider attempt.
+pub const SPEND_ATTEMPT_SCHEMA: &str = "eve/spend-attempt-v0";
+/// Durable boundary for a strict, preflight spend reservation.
+pub const SPEND_RESERVATION_SCHEMA: &str = "eve/spend-reservation-v0";
+
+/// A request is outstanding until its usage has been committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpendAttempt {
+    Started,
+    Settled,
+}
+
+impl SpendAttempt {
+    fn body(self) -> &'static [u8] {
+        match self {
+            Self::Started => b"started",
+            Self::Settled => b"settled",
+        }
+    }
+
+    /// Recognizes the journal payload after the schema line.
+    pub fn parse_body(body: &str) -> Option<Self> {
+        match body.as_bytes() {
+            b"started" => Some(Self::Started),
+            b"settled" => Some(Self::Settled),
+            _ => None,
+        }
+    }
+}
+
+/// Legacy strict spend record. Existing journals can contain a proposed
+/// bound in micro-USD and a later settlement record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpendReservation {
+    Reserved(u64),
+    Settled,
+}
+
+impl SpendReservation {
+    fn body(self) -> String {
+        match self {
+            Self::Reserved(micro) => format!("reserved:{micro}"),
+            Self::Settled => "settled".to_string(),
+        }
+    }
+
+    /// Recognizes the journal payload after the schema line.
+    pub fn parse_body(body: &str) -> Option<Self> {
+        if body == "settled" {
+            return Some(Self::Settled);
+        }
+        body.strip_prefix("reserved:")
+            .and_then(|amount| amount.parse::<u64>().ok())
+            .map(Self::Reserved)
+    }
+}
+
+#[cfg(test)]
+mod spend_reservation_tests {
+    use super::SpendReservation;
+
+    #[test]
+    fn reservation_payload_round_trips_and_rejects_malformed_values() {
+        assert_eq!(
+            SpendReservation::parse_body("reserved:42"),
+            Some(SpendReservation::Reserved(42))
+        );
+        assert_eq!(
+            SpendReservation::parse_body("settled"),
+            Some(SpendReservation::Settled)
+        );
+        assert_eq!(SpendReservation::parse_body("reserved:-1"), None);
+        assert_eq!(SpendReservation::parse_body("reserved:42x"), None);
+    }
+}
 
 /// The durable state of the latest submitted run. Each transition is
 /// an ordered journal fact, not a projection reconstructed from prose.
@@ -289,6 +383,13 @@ pub struct CallUsage {
 }
 
 impl CallUsage {
+    /// Fresh and cached input tokens presented to the model for this call.
+    pub fn context_tokens(&self) -> u64 {
+        self.prompt_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+    }
+
     /// Encodes one JSON object line. The model string is escaped;
     /// every other field is numeric or null, so the payload is
     /// one line with no framing ambiguity.
@@ -545,6 +646,66 @@ impl ProviderFailure {
     }
 }
 
+/// One attached image: the mention as typed, the stored asset it
+/// resolved to (session-relative), and the readings the row draws.
+/// Dimensions are `None` when the header parser knew no shape for
+/// the bytes — the row draws without them rather than guessing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageAttached {
+    /// The mention token as typed (`pic.png`, not the stored copy).
+    pub path: String,
+    /// The stored asset, relative to the session root
+    /// (`assets/pic.png`).
+    pub stored: String,
+    /// The wire media type (`image/png`).
+    pub media: String,
+    /// The file's bytes on attach.
+    pub bytes_len: usize,
+    /// Pixel width, when the header named one.
+    pub width: Option<u32>,
+    /// Pixel height, when the header named one.
+    pub height: Option<u32>,
+}
+
+impl ImageAttached {
+    /// Encodes the versioned JSON body stored after the schema tag,
+    /// every free-text field escaped.
+    pub fn encode(&self) -> String {
+        let number_or_null =
+            |value: Option<u32>| value.map_or("null".to_string(), |number| number.to_string());
+        format!(
+            "{{\"v\":{v},\"path\":\"{path}\",\"stored\":\"{stored}\",\"media\":\"{media}\",\"bytes_len\":{bytes_len},\"width\":{width},\"height\":{height}}}",
+            v = IMAGE_ATTACHED_VERSION,
+            path = esc(&self.path),
+            stored = esc(&self.stored),
+            media = esc(&self.media),
+            bytes_len = self.bytes_len,
+            width = number_or_null(self.width),
+            height = number_or_null(self.height),
+        )
+    }
+
+    /// Parses exactly what [`ImageAttached::encode`] emits. An
+    /// unrecognised frame is `None`, never a guess.
+    pub fn parse(payload: &str) -> Option<Self> {
+        let body = payload.trim();
+        if !is_object_frame(body) {
+            return None;
+        }
+        if field_number(body, "\"v\":")? != u64::from(IMAGE_ATTACHED_VERSION) {
+            return None;
+        }
+        Some(Self {
+            path: field_string(body, "\"path\":\"")?,
+            stored: field_string(body, "\"stored\":\"")?,
+            media: field_string(body, "\"media\":\"")?,
+            bytes_len: field_number(body, "\"bytes_len\":")? as usize,
+            width: field_number_or_null(body, "\"width\":")?.map(|number| number as u32),
+            height: field_number_or_null(body, "\"height\":")?.map(|number| number as u32),
+        })
+    }
+}
+
 /// JSON string escaping for the one free-text field (`model`).
 fn esc(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -745,11 +906,13 @@ pub trait Provider {
     fn cancel(&mut self);
 }
 
-/// Why a tool invocation did not produce output.
+/// Why a tool invocation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolError {
     /// The tool ran and reported failure; the bytes are its report.
     Failed(Vec<u8>),
+    /// The invocation failed and produced output worth retaining.
+    FailedWithOutput { reason: Vec<u8>, output: Vec<u8> },
     /// The tool never ran (missing binary, refused spawn, ...).
     Unavailable(&'static str),
 }
@@ -935,7 +1098,7 @@ impl TurnOutcome {
 /// The parent is the marker's **journal sequence**, not a turn number:
 /// turn numbers count the turns of the journal, and the two branches
 /// of one fork point would otherwise share a number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnMarker {
     /// The turn's own number: 1 for the session's first turn.
     pub turn: u32,
@@ -946,19 +1109,32 @@ pub struct TurnMarker {
     /// The marker of the turn this one descends from, or `None` for a
     /// root turn.
     pub parent: Option<Sequence>,
+    /// The named agent the turn ran under, or `None` for an
+    /// unselected turn. Optional like the parent pointer: journals
+    /// written before agents existed carry no field.
+    pub agent: Option<String>,
+    /// Sequence of the recorded tool allowlist, when the agent restricts tools.
+    pub agent_tool_scope: Option<Sequence>,
 }
 
 impl TurnMarker {
     /// Parses one turn-marker payload.
     ///
     /// The payload is `"<schema>\nturn=<n> outcome=<word> parent=<p>"`,
-    /// where `<p>` is a journal sequence or the word `root`.
+    /// where `<p>` is a journal sequence or the word `root`, plus an
+    /// optional `agent=<name>` naming the worker the turn ran under.
+    /// A restricted agent can also carry `scope=<hex sequence>` pointing
+    /// to its allowlist record earlier in the same journal.
     ///
     /// The parent field is **optional** in what this accepts: a
     /// journal written before the parent pointer existed carries
     /// markers without one, and those are roots of their own chain.
     /// Refusing them would make an old journal unreadable, which is a
     /// worse failure than reading it as the linear chain it was.
+    /// The agent field is optional the same way — and lenient where
+    /// the parent is strict: an annotation that fails its shape
+    /// reads as unselected rather than voiding the turn, because a
+    /// bad annotation is not a bad marker.
     pub fn parse(payload: &[u8], at: Sequence) -> Option<TurnMarker> {
         let body = payload
             .strip_prefix(TURN_MARKER_SCHEMA.as_bytes())?
@@ -967,6 +1143,8 @@ impl TurnMarker {
         let mut turn = None;
         let mut outcome = None;
         let mut parent = None;
+        let mut agent = None;
+        let mut agent_tool_scope = None;
         for field in text.split(' ') {
             if let Some(value) = field.strip_prefix("turn=") {
                 turn = value.parse::<u32>().ok();
@@ -977,6 +1155,17 @@ impl TurnMarker {
                     "root" => None,
                     other => Some(Sequence::new(other.parse::<u64>().ok()?).ok()?),
                 };
+            } else if let Some(value) = field.strip_prefix("agent=") {
+                if is_agent_name(value) {
+                    agent = Some(value.to_string());
+                }
+            } else if let Some(value) = field.strip_prefix("scope=") {
+                agent_tool_scope = (value.len() <= 16
+                    && value.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| u64::from_str_radix(value, 16).ok())
+                .flatten()
+                .and_then(|sequence| Sequence::new(sequence).ok())
+                .filter(|sequence| *sequence < at);
             }
         }
         Some(TurnMarker {
@@ -984,6 +1173,8 @@ impl TurnMarker {
             outcome: outcome?,
             at,
             parent,
+            agent_tool_scope: agent.as_ref().and(agent_tool_scope),
+            agent,
         })
     }
 }
@@ -1275,6 +1466,10 @@ pub struct AgentLoop<P, E> {
     /// A fork waiting to happen: the next turn descends from this
     /// marker rather than from the leaf.
     pending_parent: Option<Sequence>,
+    /// The named agent turns run under, if one is selected: every
+    /// turn marker carries it until the selection clears. Session
+    /// memory, not journal state — a resumed session reselects.
+    current_agent: Option<String>,
     compactor: Option<Compactor>,
     /// Recovery evidence observed while opening the durable journal.
     /// The CLI projects this into its visible transcript; lower-level
@@ -1333,6 +1528,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             next_turn,
             leaf,
             pending_parent: None,
+            current_agent: None,
             compactor: None,
             recovery_notice,
         })
@@ -1569,6 +1765,14 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         self.cancel.store(true, Ordering::SeqCst);
     }
 
+    /// Uses a host-owned cancellation latch for this loop and its tools.
+    /// For a one-shot group of loops, raise the latch once and leave it set
+    /// until every loop has finished.
+    pub fn with_shared_cancellation(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
     /// Clears a cancel that has already been accounted for.
     ///
     /// A cancel belongs to the turn it stopped, not to the session: the
@@ -1652,6 +1856,11 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         self.gate.set_approver(approver);
     }
 
+    /// Drops a transient approver after dispatch.
+    pub fn clear_approver(&mut self) {
+        self.gate.clear_approver();
+    }
+
     /// Replaces the default approval rule mid-session. Prior
     /// records stand; the next dispatch records under the new rule.
     pub fn set_approval_default(&mut self, rule: PolicyRule) {
@@ -1697,6 +1906,11 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
     /// across restarts). See `ApprovalGate::restore_session_approvals`.
     pub fn restore_session_approvals(&mut self, tools: Vec<String>) {
         self.gate.restore_session_approvals(tools);
+    }
+
+    /// Revokes all remembered approvals in this session.
+    pub fn clear_session_approvals(&mut self) {
+        self.gate.clear_session_approvals();
     }
 
     /// Drives the provider stream to a terminal event. Each turn ends
@@ -1838,12 +2052,33 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         report: &mut RunReport,
     ) -> Result<(), WriterError> {
         let parent = self.pending_parent.take().or(self.leaf);
-        let payload = format!(
+        let mut payload = format!(
             "turn={} outcome={} parent={}",
             self.next_turn,
             outcome.word(),
             parent_word(parent)
         );
+        // The selected agent rides the marker: which worker ran is
+        // a fact about the turn, not the session. Defensive shape
+        // check — selection validates, but the writer must never
+        // emit a marker its own parser would misread.
+        if let Some(agent) = self
+            .current_agent
+            .as_deref()
+            .filter(|name| is_agent_name(name))
+        {
+            payload.push_str(" agent=");
+            payload.push_str(agent);
+            if let Some(tools) = self.gate.tool_allowlist() {
+                let mut scope = format!("agent={agent}\n");
+                for tool in tools {
+                    scope.push_str(tool);
+                    scope.push('\n');
+                }
+                let at = self.append_custom(AGENT_TOOL_SCOPE_SCHEMA, scope.into_bytes())?;
+                payload.push_str(&format!(" scope={:x}", at.get()));
+            }
+        }
         debug_assert!(payload.len() <= MAX_TURN_MARKER_BYTES);
         let at = self.append_custom(TURN_MARKER_SCHEMA, payload.into_bytes())?;
         self.writer.commit()?;
@@ -1960,43 +2195,26 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             return self.settle_cancelled(&call_id);
         }
         match executed {
-            Ok(output) => {
-                if output.len() as u64 > self.config.admission.max_output_bytes {
-                    // Oversize output fails closed: nothing journaled for
-                    // the output, call closed as Failed (EVE-12).
-                    self.writer
-                        .fail_call(&token, self.branch.clone(), b"output over bound")
-                        .map_err(DispatchHalt::Writer)?;
-                    Ok(SettledAs::Failed)
-                } else {
-                    let output_frame = self.output_frame(&call_id, &output)?;
-                    match self.writer.settle_output(&token, &output_frame) {
-                        Ok(_) => {
-                            self.sync_parent();
-                            match self.writer.settle_terminal(
-                                &token,
-                                self.branch.clone(),
-                                CallOutcome::Settled,
-                                b"ok",
-                            ) {
-                                Ok(_) => Ok(SettledAs::Settled),
-                                // Mirror the dispatch arm: Unknown exactly
-                                // when the admission contract holds the
-                                // call unknown; anything else is a loop bug
-                                // (refused loop-built frame) and halts loud.
-                                Err(_) if self.writer.unknown_calls().contains(&call_id) => {
-                                    Ok(SettledAs::Unknown)
-                                }
-                                Err(error) => Err(DispatchHalt::Writer(error)),
-                            }
-                        }
-                        // Oversize is unreachable (pre-checked above); any
-                        // other failure ran the effect without a durable
-                        // output record: honestly unknown.
-                        Err(_) => Ok(SettledAs::Unknown),
-                    }
-                }
+            Ok(output) | Err(ToolError::FailedWithOutput { output, .. })
+                if output.len() as u64 > self.config.admission.max_output_bytes =>
+            {
+                // Oversize output fails closed: nothing journaled for
+                // the output, call closed as Failed (EVE-12).
+                self.writer
+                    .fail_call(&token, self.branch.clone(), b"output over bound")
+                    .map_err(DispatchHalt::Writer)?;
+                Ok(SettledAs::Failed)
             }
+            Ok(output) => {
+                self.settle_call_output(&token, &call_id, &output, CallOutcome::Settled, b"ok")
+            }
+            Err(ToolError::FailedWithOutput { reason, output }) => self.settle_call_output(
+                &token,
+                &call_id,
+                &output,
+                CallOutcome::Failed,
+                &truncate_reason(&reason),
+            ),
             Err(ToolError::Failed(report_bytes)) => {
                 let reason = truncate_reason(&report_bytes);
                 match self.writer.fail_call(&token, self.branch.clone(), &reason) {
@@ -2013,6 +2231,41 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
                     Err(_) => Ok(SettledAs::Unknown),
                 }
             }
+        }
+    }
+
+    fn settle_call_output(
+        &mut self,
+        token: &eve_core::segments::AdmittedCall,
+        call_id: &CallId,
+        output: &[u8],
+        outcome: CallOutcome,
+        reason: &[u8],
+    ) -> Result<SettledAs, DispatchHalt> {
+        let output_frame = self.output_frame(call_id, output)?;
+        match self.writer.settle_output(token, &output_frame) {
+            Ok(_) => {
+                self.sync_parent();
+                match self
+                    .writer
+                    .settle_terminal(token, self.branch.clone(), outcome, reason)
+                {
+                    Ok(_) if outcome == CallOutcome::Failed => Ok(SettledAs::Failed),
+                    Ok(_) => Ok(SettledAs::Settled),
+                    // Mirror the dispatch arm: Unknown exactly
+                    // when the admission contract holds the
+                    // call unknown; anything else is a loop bug
+                    // (refused loop-built frame) and halts loud.
+                    Err(_) if self.writer.unknown_calls().contains(call_id) => {
+                        Ok(SettledAs::Unknown)
+                    }
+                    Err(error) => Err(DispatchHalt::Writer(error)),
+                }
+            }
+            // Oversize is unreachable (pre-checked above); any
+            // other failure ran the effect without a durable
+            // output record: honestly unknown.
+            Err(_) => Ok(SettledAs::Unknown),
         }
     }
 
@@ -2085,6 +2338,31 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         let raw = encode_envelope(&event).into_bytes();
         self.writer.append(&raw)?;
         self.sync_parent();
+        Ok(())
+    }
+
+    /// Records the resolved physical provider, not credentials or request data.
+    pub fn append_turn_provider(&mut self, provider: &str, model: &str) -> Result<(), WriterError> {
+        let payload = format!(
+            r#"{{"provider":"{}","model":"{}"}}"#,
+            esc(provider),
+            esc(model)
+        );
+        if payload.len() > 4096 {
+            return Err(WriterError::InvalidMetadata);
+        }
+        self.append_custom(TURN_PROVIDER_SCHEMA, payload.into_bytes())?;
+        self.writer.commit()?;
+        Ok(())
+    }
+
+    /// Records an edit receipt after the tool outcome is durable.
+    pub fn append_edit_receipt(&mut self, payload: &[u8]) -> Result<(), WriterError> {
+        if payload.len() > 64 * 1024 {
+            return Err(WriterError::InvalidMetadata);
+        }
+        self.append_custom(EDIT_RECEIPT_SCHEMA, payload.to_vec())?;
+        self.writer.commit()?;
         Ok(())
     }
 
@@ -2188,6 +2466,23 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         Ok(())
     }
 
+    /// Commits spend admission before a request or settlement after usage.
+    pub fn append_spend_attempt(&mut self, attempt: SpendAttempt) -> Result<(), WriterError> {
+        self.append_custom(SPEND_ATTEMPT_SCHEMA, attempt.body().to_vec())?;
+        self.writer.commit()?;
+        Ok(())
+    }
+
+    /// Commits a strict spend reservation transition.
+    pub fn append_spend_reservation(
+        &mut self,
+        reservation: SpendReservation,
+    ) -> Result<(), WriterError> {
+        self.append_custom(SPEND_RESERVATION_SCHEMA, reservation.body().into_bytes())?;
+        self.writer.commit()?;
+        Ok(())
+    }
+
     /// Journals one provider failure and commits it before returning.
     ///
     /// The raw payload is kept here so the transcript never has to
@@ -2199,6 +2494,19 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         failure: &ProviderFailure,
     ) -> Result<(), WriterError> {
         self.append_custom(PROVIDER_FAILURE_SCHEMA, failure.encode().into_bytes())?;
+        self.writer.commit()?;
+        Ok(())
+    }
+
+    /// Journals one image attachment and commits it before returning.
+    ///
+    /// The fact references the stored asset; the bytes live in the
+    /// session's assets directory, which resume, replay and export
+    /// read beside the journal. A replay reconstructs the image row
+    /// from this fact, so a resumed session draws exactly what the
+    /// live one drew.
+    pub fn append_image_attached(&mut self, attached: &ImageAttached) -> Result<(), WriterError> {
+        self.append_custom(IMAGE_ATTACHED_SCHEMA, attached.encode().into_bytes())?;
         self.writer.commit()?;
         Ok(())
     }
@@ -2298,6 +2606,21 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         }
         self.pending_parent = Some(marker);
         Ok(())
+    }
+
+    /// Selects the named agent for subsequent turns, or clears the
+    /// selection: every turn marker from now on carries the name
+    /// until it clears. Session memory — a reopened loop starts
+    /// unselected, and the operator reselects.
+    pub fn set_agent(&mut self, agent: Option<String>) {
+        self.set_agent_profile(agent, None);
+    }
+
+    /// Applies an exact tool allowlist for the selected agent and records it
+    /// with subsequent turn markers. Existing policy restrictions still apply.
+    pub fn set_agent_profile(&mut self, agent: Option<String>, tools: Option<BTreeSet<String>>) {
+        self.gate.set_tool_allowlist(agent.as_ref().and(tools));
+        self.current_agent = agent;
     }
 
     /// Writes down what an abandoned branch was doing.
@@ -2484,6 +2807,18 @@ fn parent_word(parent: Option<Sequence>) -> String {
     }
 }
 
+/// Whether a name may ride a turn marker: short, lowercase,
+/// spaceless — so the field survives the marker's word-split
+/// parse and the 128-byte cap with room to spare however long
+/// the turn and sequence numbers grow.
+fn is_agent_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        })
+}
+
 /// Per-call settlement standing for the run report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettledAs {
@@ -2548,6 +2883,64 @@ mod run_fact_bound_tests {
         );
     }
 
+    #[test]
+    fn agent_tool_scope_fits_the_turn_marker_and_old_markers_still_parse() {
+        let at = Sequence::new(u64::MAX).unwrap();
+        let prior = Sequence::new(u64::MAX - 1).unwrap();
+        let body = format!(
+            "turn={} outcome=quota-halted parent={} agent={} scope={:x}",
+            u32::MAX,
+            prior.get(),
+            "a".repeat(32),
+            prior.get(),
+        );
+        assert!(body.len() <= MAX_TURN_MARKER_BYTES);
+        let parse = |body: &str| {
+            TurnMarker::parse(format!("{TURN_MARKER_SCHEMA}\n{body}").as_bytes(), at).unwrap()
+        };
+        assert_eq!(parse(&body).agent_tool_scope, Some(prior));
+        for annotation in ["", " scope=+a", " scope=0", " scope=ffffffffffffffff"] {
+            assert_eq!(
+                parse(&format!(
+                    "turn=1 outcome=completed agent=reviewer{annotation}"
+                ))
+                .agent_tool_scope,
+                None,
+            );
+        }
+        assert_eq!(
+            parse("turn=1 outcome=completed scope=a").agent_tool_scope,
+            None
+        );
+    }
+
+    /// A turn marker carries its agent, and old markers still
+    /// parse: the field is optional like the parent pointer, and a
+    /// malformed annotation reads as unselected rather than voiding
+    /// the turn — a bad annotation is not a bad marker.
+    #[test]
+    fn turn_markers_carry_an_optional_agent() {
+        let at = Sequence::FIRST;
+        let marked =
+            format!("{TURN_MARKER_SCHEMA}\nturn=3 outcome=completed parent=root agent=reviewer");
+        let parsed = TurnMarker::parse(marked.as_bytes(), at).expect("parses");
+        assert_eq!(parsed.turn, 3);
+        assert_eq!(parsed.agent.as_deref(), Some("reviewer"));
+        let plain = format!("{TURN_MARKER_SCHEMA}\nturn=3 outcome=completed parent=root");
+        let parsed = TurnMarker::parse(plain.as_bytes(), at).expect("parses");
+        assert_eq!(parsed.agent, None, "journals before agents read unselected");
+        let hostile =
+            format!("{TURN_MARKER_SCHEMA}\nturn=3 outcome=completed parent=root agent=has\\ space");
+        let parsed = TurnMarker::parse(hostile.as_bytes(), at).expect("still parses");
+        assert_eq!(
+            parsed.agent, None,
+            "a malformed annotation voids the field, not the marker"
+        );
+        assert!(!is_agent_name(""), "empty names never ride");
+        assert!(!is_agent_name("Has Caps"), "only the charset rides");
+        assert!(is_agent_name("reviewer-2_x"), "the charset rides");
+    }
+
     /// Whatever the provider sends, the malformed-call fact stays
     /// inside the cap: control bytes expand sixfold, so they are the
     /// worst case the bound has to survive.
@@ -2562,6 +2955,49 @@ mod run_fact_bound_tests {
         );
         let parsed = RunFact::parse(&fact).expect("the fact parses back");
         assert!(matches!(parsed, RunFact::Call { .. }));
+    }
+
+    /// An image attachment round-trips through its fact: the
+    /// encoded frame parses back to the same readings, and a frame
+    /// with the wrong version or a missing field parses to nothing
+    /// rather than a guess.
+    #[test]
+    fn image_attached_round_trips_and_refuses_foreign_frames() {
+        let attached = ImageAttached {
+            path: "pic.png".to_string(),
+            stored: "assets/pic.png".to_string(),
+            media: "image/png".to_string(),
+            bytes_len: 1024,
+            width: Some(800),
+            height: Some(600),
+        };
+        let fact = attached.encode();
+        assert_eq!(
+            ImageAttached::parse(&fact),
+            Some(attached.clone()),
+            "the fact parses back"
+        );
+        let undimensioned = ImageAttached {
+            width: None,
+            height: None,
+            ..attached.clone()
+        };
+        let fact = undimensioned.encode();
+        assert_eq!(
+            ImageAttached::parse(&fact),
+            Some(undimensioned),
+            "absent dimensions round-trip as null"
+        );
+        assert_eq!(
+            ImageAttached::parse(&fact.replace("\"v\":1", "\"v\":2")),
+            None,
+            "a foreign version is not parsed"
+        );
+        assert_eq!(
+            ImageAttached::parse("not a frame"),
+            None,
+            "a non-frame is not parsed"
+        );
     }
 
     /// The fixed part of the fact — the template, the schema version,

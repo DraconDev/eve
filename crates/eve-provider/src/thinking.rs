@@ -37,7 +37,7 @@
 
 use std::fmt;
 
-use crate::shapes::ApiShape;
+use crate::{builtin_model, shapes::ApiShape};
 
 /// One of Pi's seven thinking levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -132,6 +132,10 @@ impl fmt::Display for ThinkingLevel {
 /// refuse: a future reasoning model needs a table row, and until it
 /// has one the level is refused rather than sent.
 pub fn thinking_supported(shape: ApiShape, model: &str) -> bool {
+    if let Some(builtin) = builtin_model(model) {
+        return !builtin.reasoning_efforts.is_empty()
+            && matches!(shape, ApiShape::OpenAi | ApiShape::Anthropic);
+    }
     const OPENAI_FAMILIES: &[&str] = &["o1", "o3", "o4", "gpt-5"];
     const ANTHROPIC_FAMILIES: &[&str] = &[
         "claude-3-7",
@@ -171,6 +175,17 @@ fn is_o_series(model: &str) -> bool {
 /// effort name (`xhigh` on `gpt-5`, `high` on the o-series); the
 /// o-series clamps `minimal` up to `low`.
 pub fn effort_name(model: &str, level: ThinkingLevel) -> Option<&'static str> {
+    if let Some(builtin) = builtin_model(model) {
+        let name = match level {
+            ThinkingLevel::Off => return None,
+            ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            ThinkingLevel::High => "high",
+            ThinkingLevel::XHigh => "xhigh",
+            ThinkingLevel::Max => "max",
+        };
+        return builtin.reasoning_efforts.contains(&name).then_some(name);
+    }
     let o_series = is_o_series(model);
     match level {
         ThinkingLevel::Off => None,

@@ -9,6 +9,7 @@
 //! until project trust allows them (the Unit 9 seam); only
 //! Eve-native `EVE.md` is first-party content.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 /// Project context files, in load order: the Codex-convention
@@ -58,9 +59,17 @@ pub fn discover_project_docs(dir: &Path) -> Vec<DiscoveredDoc> {
         if !meta.file_type().is_file() {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(file) = std::fs::File::open(&path) else {
             continue;
         };
+        let mut bytes = Vec::new();
+        if file
+            .take((DOC_FILE_MAX + 1) as u64)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            continue;
+        }
         if bytes.contains(&0) {
             continue;
         }
@@ -84,4 +93,31 @@ pub fn discover_project_docs(dir: &Path) -> Vec<DiscoveredDoc> {
         });
     }
     docs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_docs_are_read_only_to_the_cap() {
+        let root = std::env::temp_dir().join(format!(
+            "eve-discover-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("scratch creates");
+        std::fs::write(root.join("AGENTS.md"), vec![b'x'; DOC_FILE_MAX + 1]).expect("doc writes");
+        let docs = discover_project_docs(&root);
+        assert_eq!(docs.len(), 1);
+        assert!(docs[0].truncated);
+        assert_eq!(
+            docs[0].bytes.len(),
+            DOC_FILE_MAX + DOC_TRUNCATED_MARKER.len()
+        );
+        std::fs::remove_dir_all(root).expect("scratch removes");
+    }
 }

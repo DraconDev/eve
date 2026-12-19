@@ -1,11 +1,8 @@
 # Approval prompts (EVE-58)
 
-`!command` escapes are real tool calls: `tool/shell`, the one
-entry in the chat loop's catalog, dispatched through the
-`ApprovalGate` like any plugin tool. The policy default is
-`Allow` (escapes run, as before); `/policy [allow|ask|deny]`
-reports or switches it mid-session. Prior audit rows stand — the
-log is append-only truth.
+A `!command` escape dispatches `tool/shell` through the same approval
+gate as a plugin tool. Fresh sessions use `Allow`. Use
+`/policy [allow|ask|deny]` to inspect or change the session default.
 
 ## The three rules
 
@@ -27,13 +24,13 @@ log is append-only truth.
   (`unknown_stored_approval_rule_fails_closed`), and a kill while an
   Ask is pending settles the call instead of leaving it open
   (`killed_pending_approval_fails_closed`).
-- **Ask**: the first escape pauses for the active frontend approval prompt
-  (`y allow / n deny: allow tool/shell <command>?`), rendered from the
-  existing `PermissionPrompt` with the decision hint first
-  (`ask_pauses_for_prompt`, and the keyboard precedence in
-  `pending_approval_keeps_keyboard_priority_over_an_open_palette`). `y` seeds one approval and dispatches — the gate caches
-  it, so later escapes skip the prompt and record
-  `AllowedBySession` (`ask_yes_caches_session_approval`). `n` seeds one refusal and still dispatches,
+- **Ask**. The escape pauses for the frontend prompt
+  (`y allow once / n deny: allow tool/shell <command>?`). The decision
+  hint comes first and the prompt owns the keyboard. An affirmative
+  answer dispatches the pending call and records `AllowedByAsk`.
+  Changed arguments require a new answer
+  (`ask_yes_approves_only_the_pending_call`). A negative answer records
+  a refusal through the same gate,
   so the `DeniedByAsk` row exists before it journals; refusals
   never cache, so the next escape re-prompts
   (`ask_no_records_denial_and_reprompts`). `Esc` backs out:
@@ -55,11 +52,9 @@ log is append-only truth.
   this?* A UI is exactly where a peek gets added, to show "this will
   prompt" before the user acts.
 
-  Each dispatched `check` writes exactly one row, and the two dispatches
-  of a session-riding tool write different decisions: `AllowedByAsk`
-  then `AllowedBySession`. Both are decisions, so both are owed a row —
-  a session ride that recorded nothing would leave the dispatch that
-  actually let the call through with no trace at all.
+  Each dispatched `check` writes one row. A restored legacy tool
+  grant records `AllowedBySession`. Use `/policy ask` to revoke
+  those grants and require an answer for later calls.
 - Args are exactly `{"command": "…"}` (hand-rolled codec: the CLI
   ships no JSON dependency, and the gate schema-validates before
   the executor decodes). Anything else fails closed.

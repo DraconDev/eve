@@ -99,6 +99,12 @@ that name, including in `eve exec`; an Ask-ruled call prints and waits
 in the line CLI, while headless `exec` fails closed rather than
 hanging.
 
+The host catalog also contributes `tool/search`, a read-only literal
+search of Git project files. It uses the same search as
+`/find --files`, with results capped to fit a model tool response.
+It is available through the coding session's normal tool policy and
+journal.
+
 A deliberately unresolved follow-up model turn is outside this first
 slice: provider response text and usage are journaled before dispatch,
 and each admitted call is represented by the existing durable call

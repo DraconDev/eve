@@ -1,5 +1,10 @@
 # Eve roadmap: from alpha to Codex/Pi parity and beyond
 
+Current product direction is to keep the CLI and terminal surfaces first-class
+while making a local browser companion the visual workspace for projects and
+sessions. The active contract is
+[`design/web-companion-v0.md`](design/web-companion-v0.md).
+
 Standing rule: **take aggressively from the best, reimplement cleanly.**
 Ideas, protocols, and UX patterns are fair game; verbatim code is not —
 check licenses before porting, and keep every take behind Eve's own
@@ -13,6 +18,12 @@ frontend parity, starter templates, community guide, observability,
 bounded soak harness, local packaging + smoke, provider auth +
 model catalog.
 
+The [2026-11-28 readiness audit](audit-2026-11-28.md) and
+[prioritized tasklist](reviews/readiness-tasklist.md) set the delivery
+order for install, first run, and daily coding workflows.
+The browser parity audit and implementation order live in
+[`reviews/web-competitive-audit-2026-12-14.md`](reviews/web-competitive-audit-2026-12-14.md).
+
 ## Coding-harness vertical slice (shipped seam)
 
 The first Pi-like coding slice is documented in
@@ -22,18 +33,21 @@ bundle; it is strictly preflighted and transactionally activated, then
 its active catalog feeds the provider schema adapter and the existing
 `AgentLoop` approval/executor/journal/replay/usage path. One typed command
 registry serves `eve` argv and interactive slash commands. The human
-interface has two surfaces: a bare `eve` on a terminal opens the
-**fullscreen terminal surface**, and every other path — `eve chat`, a pipe,
-a redirect, a script — runs the line-oriented prompt loop, while `eve exec`
-is the pipe-safe one-shot path.
+interface has two primary surfaces: a bare `eve` on a terminal starts the
+**local browser companion** on a unique loopback URL, while `eve tui` opens
+the fullscreen terminal surface explicitly. Every other path — `eve chat`, a
+pipe, a redirect, a script — runs the line-oriented prompt loop, while
+`eve exec` is the pipe-safe one-shot path.
 
 The fullscreen renderer and its CLI driver were retired on 2026-10-29 and
 restored on 2026-11-12; source, tests, captures, and TUI-specific design
 artifacts remain recorded under `archive/tui/retirement-20261029/` with
 pre-cut provenance, and the restored surface is specified in
 `docs/design/tui-return-v0.md`. The frozen `FrontendKind::Tui` v2 tag still
-serves compatibility fixtures. The local web workbench stays retired: there
-is no browser UI. See `docs/design/plain-cli-v0.md` for CLI behavior and
+serves compatibility fixtures. The local browser companion now ships its
+first shell, project/session discovery, journal replay and prompt submission
+under `docs/design/web-companion-v0.md`. See
+`docs/design/plain-cli-v0.md` for CLI behavior and
 `docs/design/safety-yolo-v0.md` for the current approval posture.
 
 The human surface is no longer the gap. The line CLI carries the field's
@@ -43,14 +57,14 @@ and a rebindable key set live. What is still behind the field is the
 single-session ergonomics list in `docs/reviews/pi-gap-tasklist.md`, and
 that is sequenced after the surface, one increment at a time.
 
-The current slice deliberately ends at a durable provider response plus
-complete, approved tool plans; provider follow-up turns, LSP/DAP, remote
-execution, hosted distribution, and multi-user fleet operation remain
-future work. Subprocess tools run with ambient user authority and are not
-sandboxed. The next phases are:
+The current slice journals provider responses, approved tool plans and
+their results. It returns structured tool results in bounded follow-up
+rounds. Subprocess tools run with ambient user authority. LSP/DAP
+remains in the backlog, and hosted distribution and remote execution
+remain outside the local program. [Model follow-up contract](design/model-followup-v0.md)
 
-1. **Model follow-up contract:** return structured tool results to the
-   provider and resume the same durable loop without changing ABI v0.
+1. **Model follow-up contract (implemented):** structured tool results
+   return to the provider through the durable loop under ABI v0.
 2. **Provider strategy:** retain one OpenAI-compatible contract while
    adding cached model switching, explicit timeout/budget policy, and
    recorded per-model evals.
@@ -63,8 +77,8 @@ sandboxed. The next phases are:
    `docs/design/tui-return-v0.md`; its source and captures remain in
    `archive/tui/retirement-20261029/`. The line CLI stays a supported
    surface with its prompt/result and pipe-safe contracts unchanged
-   (`docs/design/plain-cli-v0.md`). The local web contract is still
-   retired (`docs/design/web-retirement.md`).
+   (`docs/design/plain-cli-v0.md`). The local browser companion ships under
+   `docs/design/web-companion-v0.md`; hosted web remains out of scope.
 5. **Orchestration:** bounded background tasks, fresh-context review,
    and session-owned goal/checkpoint workflows over the existing journal.
 
@@ -112,15 +126,16 @@ shipped capability". Several are now built and in the graph:
   command surfaces, a frozen plugin ABI with a conformance runner, an
   offline-first build with no distribution, and honesty about what the
   harness is not.
-- Behind: the composer is a line editor with word-wise motion, a kill ring, undo, and an external editor (`$VISUAL`/`$EDITOR`); the transcript search engine, the shell-completion generator, and the mid-turn queue are built and the fullscreen surface now draws them back (search by chord, completion by a palette-listed registry command, the queue by its row); images,
-and a picker for `@` mentions, which are expanded on submit, stay unimplemented.
+- Composer and transcript: both surfaces have word motion, undo, an
+  external editor, and an `@` path picker. The fullscreen surface draws
+  the queue and inline images on supporting terminals, and provides a
+  transcript-search chord and a command palette. Fullscreen Ctrl+V
+  stages clipboard PNGs on Linux through Wayland or X11.
 - Deliberately not: hosted surfaces (web, desktop, IDE, cloud) and a
   long provider list. The offline-first thesis is the point.
 
-The remaining UX opportunities are a richer editor, rebindable keys,
-images on the fullscreen surface, and an `@`-path picker. The masked-key prompt is
-not a gap: both surfaces mask login input. Session branching has landed
-as a journal boundary rather than a file copy.
+Both surfaces support rebindable keys and mask login input. Session
+branching records a journal boundary.
 
 ### The gap to Pi, measured against the version that runs
 
@@ -188,7 +203,7 @@ fix, and the tasklist has been re-ranked to match:
    that promotes a worker that needs a human into an interactive
    session without leaving the table. Shipped: `eve fleet status
    --table` renders one aligned row per worker with its state
-   (`queued`, `running`, `verifying`, `waiting-for-human`, `done`,
+   (`queued`, `cancelled`, `running`, `verifying`, `waiting-for-human`, `done`,
    `failed`), and `eve fleet promote` opens the session that worker
    actually ran — its own root, its own journal. The table is **live**:
    every session is a row from the first moment, and `eve fleet run`
@@ -210,6 +225,9 @@ fix, and the tasklist has been re-ranked to match:
    repository) with an executor rooted at that tree — `fs/*` calls
    dispatch to the file tools, everything else is unavailable — and
    each finished branch merges back under one fleet-wide merge lock.
+   Ctrl+C cancels queued briefs and stops active loops at their
+   cancellation checkpoints. The fleet joins all workers before
+   writing the final snapshot and exiting with status 1.
    Without `--project` the pool's workers stay the scripted fixtures
    that never touch a repository.
 5. **The visible mid-turn queue:** the archived TUI showed and edited a
@@ -319,21 +337,17 @@ under "The adjustment: scale first, not ergonomics".
   shape is now a **plugin**, not a release — the session's turn path
   asks a `TurnSource` for a stream, so an endpoint pushes and a
   contributed provider is pulled
-  (`docs/design/provider-subprocess-v0.md`). The endpoint table was
-  inventoried against Pi 1.4.0's vendors on 2026-11-02 (M2): the one
-  missing vendor that fits the shipped shapes and Bearer auth —
-  llama.cpp's local server — is now a row (`llamacpp`,
-  `http://localhost:8080/v1`, keyless), bringing the table to twenty
-  names. Every other Pi vendor the table lacks needs new auth, not a
-  new row: Azure OpenAI (api-key header plus deployment paths),
-  Bedrock (SigV4), Vertex (GCP OAuth), the subscription OAuth flows
-  (Copilot, ChatGPT, Codex, Kimi coding, Meta Muse), and Cloudflare
-  Workers AI (account id in the path — a custom endpoint today).
-  Each of those is its own follow-up with its own credential
-  design; none of them is a table row.
-- **EVE-55: cost/latency ledger.** Per-call usage records in the
-  session journal; `eve usage` summary. Needed before agents can
-  spend money unattended.
+  (`docs/design/provider-subprocess-v0.md`). The matrix includes
+  the keyless local llama.cpp endpoint. The OpenCode Go and MiniMax
+  Token Plan adapters can borrow an explicitly selected OpenCode API
+  key for the canonical endpoint. Resource-specific endpoints and
+  vendor-specific auth follow the credential designs listed in the
+  matrix. [Provider matrix](design/provider-matrix-v0.md)
+- **EVE-55: cost/latency ledger.** Per-call usage, cache counts and
+  latency are journaled. `eve usage`, session `/usage` and the footer
+  share context inputs. Strict headless admission currently refuses
+  provider requests. The estimated threshold checks spend between
+  requests and records each attempt and settlement. [Headless controls](design/plain-cli-v0.md#headless-spend-controls)
 
 ## Phase 2 — Chat parity with Codex (EVE-56–EVE-62)
 
@@ -349,6 +363,15 @@ under "The adjustment: scale first, not ergonomics".
   containers; no shipped subprocess tool is sandboxed.
 
 ## Phase 3 — Orchestration depth vs Pi (EVE-63–EVE-70)
+
+- A named session agent can carry an exact tool allowlist. It narrows
+  tool offers and dispatch through the normal approval gate. A
+  restricted turn's marker points to a durable copy of the allowlist.
+  [Named-agent contract](design/plain-cli-v0.md#project-memory-and-named-agents)
+- `/fanout review` opens a fresh, tool-free provider context for a
+  completed worker. The parent handoff journal records the verdict
+  and `/fanout status` reads it alongside the worker's own outcome.
+  [Fresh review contract](design/subagents-v0.md#fresh-review)
 
 - Subagents with bounded handoffs and fresh-context review, and the
   session-driven fan-out on top of them (see
@@ -413,7 +436,8 @@ under "The adjustment: scale first, not ergonomics".
 Decided in the plugin-loadout program (`docs/design/plugin-loadout-v0.md`,
 Units 1–11 shipped): the v0 ABI is frozen with SDK-first authoring, the
 default loadout is core + fs/bash/git/provider/skills behind the
-public ABI, safety is YOLO with the shell gate + project trust, and the
+public ABI, fresh sessions allow tools by default, with exact hard denials and
+project trust, and the
 core is hardened (workspace lints, O_EXCL placement, bounded reads,
 0600-atomic secret stores, 1.95 MSRV). Left for owners:
 
@@ -427,21 +451,21 @@ core is hardened (workspace lints, O_EXCL placement, bounded reads,
   `eve-plugin-wasm`; the minutes-to-working story does not). This is
   future work, not an available plugin-authoring workflow today.
 - **EVE-83: trust for repo-local skills, templates, and community
-  plugins.** Project trust currently gates foreign docs; the same
-  ask/always/never decision should cover the other prompt-injection
-  vectors Pi actually gates. The separate user allowlist already
-  controls whether an installed local subprocess copy may start.
+  plugins.** The project trust decision already gates foreign docs and
+  contributed commands. The current worktree also gates project memory
+  and named agent briefs. Repo-local skills, templates and community
+  plugins need the same resource review. The installed-plugin
+  allowlist controls whether a local subprocess copy may start.
 - **EVE-84: recursive discovery.** `AGENTS.md` per subdirectory and
   glob includes, arriving with sandbox scoping (deferred by
   `docs/design/project-docs-v0.md`).
 - **EVE-85: destructive classification beyond shell (done).**
-  The gate already pinned `fs/write`/`fs/edit`/`bash/run` beside
-  `tool/shell`; it now classifies every catalog name by shape
-  (`destructive_class` in `eve-plugin-api`): skill tools are
-  execution, write-verb methods mutation, fetch-verb methods
-  network, and classified names pin to Ask under the YOLO default
-  alongside the static four. Command trust/destructive markers
-  remain discoverability metadata; this policy is authoritative.
+  Shape classification is available through `destructive_class` in
+  `eve-plugin-api`. It informs the prompt badge and read-only tool
+  scoping. The loop's shape-based Ask gate is optional. The production
+  CLI starts at Allow for eligible tools, with exact configured
+  hard denials and explicit `/policy ask`.
+  [Shipping approval policy](design/safety-yolo-v0.md)
 - **EVE-86: LSP/DAP tools.** Backlog item only — needs design +
   conformance before any implementation.
 - Guardrail (standing): any hosted marketplace, registry/index/upload,

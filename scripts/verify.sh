@@ -98,7 +98,12 @@ gate() {
         clippy) run clippy cargo clippy --workspace --lib --bins --examples --locked --offline -- -D warnings && run clippy-build-scripts bash scripts/clippy-build-scripts.sh ;;
         # With the check gate pre-building the test profile, this is
         # execution only: cargo only re-checks freshness before running.
-        test) run test cargo test --workspace --locked --offline ;;
+        # PTY integration cases share tmux and provider listener resources.
+        # Run each test binary's cases serially so the suite remains
+        # deterministic on constrained hosts; the package smoke test uses
+        # its fast artifact-only mode here, while platform smoke keeps the
+        # full PTY journeys.
+        test) run test cargo test --workspace --locked --offline -- --test-threads=1 ;;
         # Lint coverage is a manifest invariant, not a code one: a crate that
         # restates `[lints]` instead of inheriting it can silently stop
         # receiving a workspace level. `crates/eve-core` must restate (its

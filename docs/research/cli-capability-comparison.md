@@ -21,14 +21,15 @@ competitor was installed or run.
 - **Eve** — the shipped binary in this tree and the code behind it.
   The active key set was read from the line editor in
   `crates/eve-cli/src/plain.rs`; the command set is the registry in
-  `crates/eve-cli/src/command_registry.rs` (sixty-nine commands in seven
-  groups, counted on 2026-11-14). `eve tui` is a registry entry on the
-  argv surface, so the fullscreen surface's return moved this registry
-  count by one. The
-  provider list from `crates/eve-provider/src/shapes.rs` (twenty
+  `crates/eve-cli/src/command_registry.rs` (seventy-seven commands in seven
+  groups, counted on 2026-11-28). Bare `eve` opens fullscreen in a
+  terminal. The
+  provider list from `crates/eve-provider/src/shapes.rs` (twenty-two
   names: openai, anthropic, gemini, deepseek, xai, groq, mistral,
-  openrouter, together, fireworks, cerebras, moonshot, minimax, qwen,
-  zai, nvidia, ollama, lmstudio, llamacpp, loopback), the `@`-mention expansion
+  openrouter, opencode-go, together, fireworks, cerebras, moonshot,
+  minimax, minimax-coding-plan, qwen, zai, nvidia, ollama, lmstudio,
+  llamacpp, loopback), the
+  `@`-mention expansion
   from `crates/eve-cli/src/session.rs` (`expand_mentions`, on the
   submit path), the context documents from
   `crates/eve-config/src/discover.rs` (`AGENTS.md`, `CLAUDE.md`,
@@ -85,7 +86,7 @@ distinguish the two where their input behavior differs.
 
 | | Eve | Pi | Claude Code | Codex CLI | Aider | OpenCode | Goose |
 |---|---|---|---|---|---|---|---|
-| Terminal TUI | yes (`eve tui` or bare `eve` on a terminal) | yes | yes | yes | no | yes | yes |
+| Terminal TUI | yes (bare `eve` on a terminal) | yes | yes | yes | no | yes | yes |
 | Alternate-screen (whole-window) UI | yes (fullscreen surface) | yes | yes | — | no | — | — |
 | Completion list under the caret | yes (fullscreen surface); line CLI shows slash suggestions under the prompt | yes | — | yes | — | — | — |
 | Completion is fuzzy, not prefix-only | yes (Tab) | — | — | — | — | — | — |
@@ -94,15 +95,15 @@ distinguish the two where their input behavior differs.
 | Command entry on `/` | yes | yes | yes | yes | — | — | — |
 | Multi-line input | yes (`shift+enter`) | yes | yes | — | yes | yes (`shift+enter`) | yes (`ctrl+j`) |
 | External editor | yes (line CLI, `$VISUAL`/`$EDITOR`) | yes (`ctrl+g`) | — | yes (`ctrl+g`) | yes (`/editor`) | — | yes (`GOOSE_PROMPT_EDITOR`) |
-| Word-wise motion and kill | yes (line CLI) | yes | yes | partial (`/vim`) | — | no | no |
-| Kill-ring, yank, undo | yes (line CLI) | yes | yes | — | — | partial (a prompt stash) | — |
+| Word-wise motion and kill | yes (both surfaces) | yes | yes | partial (`/vim`) | — | no | no |
+| Kill-ring, yank, undo | yes (both surfaces) | yes | yes | — | — | partial (a prompt stash) | — |
 | History recall | yes | yes | yes | — | — | — | yes (`ctrl+r`) |
-| Remappable keys | yes (line CLI) | yes | yes | yes (`/keymap`) | — | yes (`tui.json`) | partial (the newline key) |
-| `@`-file mentions | yes (`@path` expands on submit) | yes (`@file` as an argument) | yes | yes (`/mention`) | — | — | — |
+| Remappable keys | yes (both surfaces) | yes | yes | yes (`/keymap`) | — | yes (`tui.json`) | partial (the newline key) |
+| `@`-file mentions | yes (`@path` expands on submit, with a picker on both surfaces) | yes (`@file` as an argument) | yes | yes (`/mention`) | — | — | — |
 | Image input | no | — | yes (`ctrl+v`) | — | yes (`/paste`) | — | — |
 | Shell escapes (`!`) | yes (cataloged; `policy.deny_tools` can refuse a name) | — | yes | yes | yes (`/run`) | — | — |
 | Tool output in the transcript, collapsed with a key to expand it | yes (fullscreen surface) | yes (`ctrl+o`) | — | — | — | — | — |
-| Transcript search | partial (line CLI search; no fullscreen chord yet) | yes (`ctrl+shift+f`) | — | — | — | — | — |
+| Transcript search | yes (line search; fullscreen Ctrl+Shift+F) | yes (`ctrl+shift+f`) | — | — | — | — | — |
 | Queued follow-up while a turn runs | yes (line queue; fullscreen queue row, `Alt+Up` recall) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
 | Shortcut help in the app | yes (`/hotkeys`) | yes (`/hotkeys`) | yes (`?`) | — | — | — | — |
 
@@ -113,8 +114,10 @@ word-wise motion, a kill ring, undo, an external editor
 (`$VISUAL`/`$EDITOR`), remappable keys, and a short slash-command
 suggestion block below the prompt. The fullscreen surface puts the
 completion list under the caret and says what each candidate is. What
-Eve still lacks against Pi and Claude Code is images, a transcript-search
-chord, and an `@`-path picker menu.
+Eve still lacks against Pi and Claude Code is images and a fullscreen
+external editor; `@`-paths have a picker menu on both surfaces,
+transcript search has a fullscreen chord, and both composers move by
+word with a kill ring and undo.
 
 The line editor's Tab candidates come from the registry's commands and
 contributed commands, providers, model ids, session ids, named
@@ -163,7 +166,7 @@ larger than Pi's.
 | Non-interactive mode | `eve exec`, `eve queue run` | `--print`, `--mode json` | `-p`, `--output-format json` | `codex exec` | — | CLI | — |
 | Embeddable protocol | no | RPC, TypeScript SDK | Agent SDK | app-server | — | server, SDK | — |
 | Shell completion script | yes (`eve completion` for bash, zsh, fish; `/completion` in-session) | — | — | yes | — | — | yes |
-| Model/provider breadth | 19 named providers | many, plus custom providers | Anthropic-first, third-party on the terminal | OpenAI-first, configurable | many | many | many |
+| Model/provider breadth | 22 named providers | many, plus custom providers | Anthropic-first, third-party on the terminal | OpenAI-first, configurable | many | many | many |
 
 The **journal** row is the one that is Eve's alone. Every other tool
 keeps a transcript; Eve keeps an append-only journal of turns, tool
@@ -204,26 +207,24 @@ truth while in Eve it is a view over the journal.
 The ranking is by how often an operator meets the gap in a normal
 coding session, weighted by how cheap the fix is.
 
-1. **The composer is a line editor.** No word-wise motion
-   (`alt+left`, `alt+right`), no word kill (`ctrl+w`), no kill-ring
-   (`ctrl+y`), no undo, and no external editor (`ctrl+g`). Pi has all
-   of these and documents them; Claude Code has the whole emacs set
-   (`ctrl+a/e/k/u/w/y`, `alt+b/f/d`, `ctrl+_`); Codex has the external
-   editor and a vim mode; Goose has the external editor. *Cost:* the
-   input layer is the line editor in `crates/eve-cli/src/plain.rs`, and
-   its fixed key set is small. *Close it.*
-2. **The key set is fixed.** Pi's `keybindings.json`, Codex's `/keymap`
-   and Claude Code's custom keybindings all let an operator rebind
-   actions, and Eve has no keymap. `eve /hotkeys` describes line-session
-   responses — submit, leave, complete, recall, and answer a pending
-   approval or import — but there is no rebindable-action map. *Cost:*
-   a named-action table, a `keybindings.json` in the agent directory,
-   a printable inventory of the actions, and the dispatch that reads
-   them — pi's `keybindings.json` is the reference, and an empty list
-   disables an action there.
-3. **No images or picker for `@` mentions.** Eve
-   expands `@path` on submit and names what it included, but has no
-   picker for paths under `@` and no image input. Transcript search is
+1. **The composer is a line editor (nearly closed).** Word-wise
+   motion, word kill, the kill ring, and undo ship on both surfaces
+   now; the external editor is still line-CLI-only
+   (`$VISUAL`/`$EDITOR`), and pastes arrive unmarked on the
+   fullscreen surface. Pi has all of these and documents them;
+   Claude Code has the whole emacs set (`ctrl+a/e/k/u/w/y`,
+   `alt+b/f/d`, `ctrl+_`); Codex has the external editor and a vim
+   mode; Goose has the external editor. *Remainder:* the fullscreen
+   composer's editor escape and paste markers.
+2. **Rebindable keys (landed).** One `keybindings.json` beside the
+   config file now names 23 `line.*` actions and 27 `tui.*` actions
+   with Pi's conventions — `[]` disables, `/reload` re-reads,
+   conflicts refuse loudly — and `/hotkeys` prints both resolved
+   maps. The fixed set is Enter, Ctrl-C, Ctrl-D and Esc.
+3. **No images.** Eve
+   expands `@path` on submit, names what it included, and offers a
+   picker for paths under `@` on both surfaces; image input is still
+   missing. Transcript search is
    no longer missing: `/find` searches the journal in the line CLI and
    `Ctrl+Shift+F` searches the fullscreen transcript.
    Input typed while a turn runs is held by the terminal line discipline
@@ -233,7 +234,7 @@ coding session, weighted by how cheap the fix is.
    offline-first thesis and a deliberate non-goal, but it costs reach:
    Claude Code's users work from a phone and a browser, and Codex's
    users work from an IDE.
-5. **A new provider is a code change.** Eve names twenty
+5. **A new provider is a code change.** Eve names twenty-two
    providers, and a custom OpenAI-compatible endpoint is a login
    argument (`eve login <provider> [base-url]`), but a provider that
    needs its own request shape — Anthropic's and Gemini's are code —
@@ -246,11 +247,11 @@ coding session, weighted by how cheap the fix is.
 
 ## The ranked next moves
 
-1. **A richer text editor** — word-wise motion and kill, a kill ring,
-   undo, multiline insert, and an external editor.
-2. **Rebindable keys** — a `keybindings.json` in the agent directory,
-   with `eve /hotkeys` printing the effective map.
-3. **Images and an `@`-path picker.**
+1. **Editor depth, fullscreen half** — word-wise motion and kill, a
+   kill ring, undo, and multiline insert ship on both surfaces; what
+   remains is the external editor outside the line CLI and marked
+   pastes.
+2. **Images.**
 
 The old fullscreen-only masked-key prompt and visible mid-turn queue
 are not current gaps: the supported line CLI masks login input, and

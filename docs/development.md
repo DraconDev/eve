@@ -48,12 +48,23 @@ root, independent of the caller's working directory.
 
 ## Installed binary
 
+Run `cargo r --locked --offline` from the checkout to start Eve's local browser companion. It prints a unique loopback URL with a private token and opens it via
+`xdg-open` on Linux or `open` on macOS in an interactive terminal.
+Use `EVE_NO_OPEN=1 cargo r --locked --offline` to print the link only. Use `cargo r --locked --offline -- tui` when you explicitly want the terminal surface. When
+the coding loadout starts from this checkout's `target/debug` or
+`target/release`, Eve builds missing `eve-fs`, `eve-bash`, and `eve-git`
+companions with locked, offline Cargo in the matching profile. Existing
+companions are reused. After editing their sources, rebuild them with
+`cargo build --locked --offline -p eve-fs -p eve-bash -p eve-git`.
+Packaged installs and custom target directories need the companions
+beside the executable before launch.
+
 `~/.local/bin/eve` is a symlink to `target/debug/eve`, so source
 changes reach the shell only after a rebuild — a stale binary shows
 stale behavior with no error. Rebuild after every source change:
 
 ```sh
-cargo build -p eve-cli --offline   # refreshes target/debug/eve in place
+cargo build -p eve-cli --locked --offline   # refreshes target/debug/eve in place
 ```
 
 `verify.sh` defaults to all
@@ -107,6 +118,13 @@ or absent timeout tooling fails closed. MSRV checks compilation, not full tests.
   vendoring.
 
 ## Retired and restored fullscreen surface
+
+The local browser companion is an active product direction documented in
+`docs/design/web-companion-v0.md`. The older workbench removal records in
+`docs/design/web-retirement.md` and `docs/design/web-depth-v0.md` are
+historical and must not be used as a reason to reject the new local web
+surface. Hosted web operation remains out of scope until it has separate
+auth, authority and plugin-trust contracts.
 
 The fullscreen renderer was retired on 2026-10-29 and restored on
 2026-11-12 under `docs/design/tui-return-v0.md`. Its earlier source, CLI

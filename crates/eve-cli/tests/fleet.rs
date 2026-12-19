@@ -56,11 +56,107 @@ fn fleet_run_renders_one_row_per_session_and_status_replays_them() {
     assert_eq!(status_out, stdout, "status replays the run rows");
 }
 
+#[cfg(unix)]
+#[test]
+fn sigint_settles_active_and_queued_workers_in_the_final_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = eve_test_support::scratch::scratch("eve-fleet-sigint");
+    let root = dir.as_path();
+    let repo = root.join("project");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    ] {
+        let output = Command::new("git")
+            .args(args)
+            .env("HOME", root)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    // Trigger SIGINT at a known setup boundary, before the worker can
+    // poll its provider and while the other briefs are still queued.
+    let git = root.join("interrupting-git");
+    std::fs::write(
+        &git,
+        "#!/bin/sh\nif [ \"$2:$3\" = worktree:add ]; then kill -s INT \"$PPID\" || exit 1; fi\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let fleet = root.join("fleet");
+    let output = Command::new(eve())
+        .args(["fleet", "run", "--dir"])
+        .arg(&fleet)
+        .args(["--sessions", "3", "--concurrency", "1", "--project"])
+        .arg(&repo)
+        .env("HOME", root)
+        .env("EVE_GIT_BINARY", git)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let opened: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| {
+            line.split_once(" opened outcome=Cancelled state=verifying turns=0 settled=0")
+                .map(|(session, _)| session)
+        })
+        .collect();
+    assert_eq!(opened.len(), 1, "{stdout}");
+    assert_eq!(
+        stdout
+            .matches("NOT-OPENED outcome=Cancelled state=cancelled")
+            .count(),
+        2,
+        "{stdout}"
+    );
+    for session in ["s-0", "s-1", "s-2"] {
+        assert_eq!(
+            fleet.join(session).join("segments").is_dir(),
+            opened[0] == session
+        );
+    }
+
+    let (ok, status, stderr) = run(
+        &[
+            "fleet",
+            "status",
+            "--dir",
+            fleet.to_str().unwrap(),
+            "--follow",
+        ],
+        &fleet,
+    );
+    assert!(ok, "{stderr}");
+    assert_eq!(status, stdout);
+    let snapshot = std::fs::read_to_string(fleet.join("fleet-status.tsv")).unwrap();
+    assert!(
+        snapshot.ends_with("# eve fleet status: done\n"),
+        "{snapshot}"
+    );
+}
+
 #[test]
 fn fleet_run_refuses_bad_counts_before_writing_anything() {
     let dir = scratch("refusals").join("fleet");
     let dir_arg = dir.display().to_string();
-    for count in ["0", "65"] {
+    for count in ["0", "101"] {
         let (ok, stdout, stderr) = run(
             &["fleet", "run", "--dir", &dir_arg, "--sessions", count],
             &dir,
@@ -78,6 +174,40 @@ fn fleet_run_refuses_bad_counts_before_writing_anything() {
     assert!(
         !dir.exists() || !dir.join("fleet-status.tsv").exists(),
         "a refused run writes nothing"
+    );
+}
+
+#[test]
+fn a_shared_process_fleet_accepts_one_hundred_sessions() {
+    let scratch = eve_test_support::scratch::scratch("eve-fleet-100");
+    let dir = scratch.as_path().join("fleet");
+    let (ok, stdout, stderr) = run(
+        &[
+            "fleet",
+            "run",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--sessions",
+            "100",
+            "--concurrency",
+            "8",
+            "--turns",
+            "8",
+        ],
+        &dir,
+    );
+    assert!(ok, "{stdout} {stderr}");
+    assert!(
+        stdout.contains("fleet: 100/100 opened, 100 completed"),
+        "{stdout}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("fleet-status.tsv"))
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .count(),
+        100
     );
 }
 

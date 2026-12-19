@@ -9,12 +9,16 @@
 //! owner-only line file beside the credential store; it is never
 //! journaled and never fed back to a provider.
 
+use eve_frontend::search::{fuzzy_match, transpositions, Match};
 use std::path::PathBuf;
 
 /// Cap on candidates handed to the editor for one Tab press. A
 /// directory with thousands of entries must not turn one keystroke
 /// into an unbounded allocation or a screen-filling list.
 pub(crate) const MAX_CANDIDATES: usize = 64;
+
+/// Directory entries inspected for one completion, before ranking.
+const MAX_DIRECTORY_ENTRIES: usize = 8192;
 
 /// The longest token the completer will work on.
 ///
@@ -217,81 +221,6 @@ pub(crate) struct Completion {
 
 /// How well a candidate matches what was typed. Lower sorts first.
 ///
-/// The score is a distance, not a count of matches: a match that
-/// lands on a word boundary and runs consecutively is close, one that
-/// skips over characters is far, and an exact hit is closest of all.
-/// The same shape the reference implementation's fuzzy filter uses,
-/// so a candidate that starts with what was typed always beats one
-/// that merely contains it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Match {
-    score: i64,
-}
-
-/// The score a word-boundary match earns. Ten times the reference's
-/// own figure, because every other term here is scaled the same way.
-const BOUNDARY_BONUS: i64 = -100;
-/// The score a run of consecutive matches earns, and the extra it
-/// earns for each further character in the run.
-const CONSECUTIVE_BONUS: i64 = -50;
-/// The cost of each character skipped between two matches.
-const GAP_COST: i64 = 20;
-/// The cost of a match's position: a match late in the candidate is
-/// further from what was typed than one at its start.
-const POSITION_COST: i64 = 1;
-/// The score an exact match earns.
-const EXACT_BONUS: i64 = -1000;
-
-/// The characters that start a word inside a name: a match right
-/// after one of them is close to the start of the word it names.
-const BOUNDARY: [char; 6] = [' ', '-', '_', '.', '/', ':'];
-
-/// Match `token` against `candidate`, ignoring case.
-///
-/// `None` when the candidate does not contain the token's characters
-/// in order, or when the token is longer than the candidate: a
-/// one-character query matches nearly everything, and a longer token
-/// than the candidate cannot be a closer fit than the candidate is.
-fn fuzzy_match(candidate: &str, token: &str) -> Option<Match> {
-    if token.is_empty() {
-        return Some(Match { score: 0 });
-    }
-    let haystack: Vec<char> = candidate.to_lowercase().chars().collect();
-    let needle: Vec<char> = token.to_lowercase().chars().collect();
-    if needle.len() > haystack.len() {
-        return None;
-    }
-    let mut score = 0i64;
-    let mut at = 0usize;
-    let mut previous: Option<usize> = None;
-    let mut consecutive = 0i64;
-    for wanted in &needle {
-        let offset = haystack[at..].iter().position(|ch| *ch == *wanted)?;
-        let position = at + offset;
-        match previous {
-            Some(previous) if position == previous + 1 => {
-                consecutive += 1;
-                score += CONSECUTIVE_BONUS * consecutive;
-            }
-            Some(previous) => {
-                consecutive = 0;
-                score += GAP_COST * (position - previous - 1) as i64;
-            }
-            None => consecutive = 0,
-        }
-        if position == 0 || BOUNDARY.contains(&haystack[position - 1]) {
-            score += BOUNDARY_BONUS;
-        }
-        score += POSITION_COST * position as i64;
-        previous = Some(position);
-        at = position + 1;
-    }
-    if needle.len() == haystack.len() {
-        score += EXACT_BONUS;
-    }
-    Some(Match { score })
-}
-
 /// The candidates that match `token`, best first.
 ///
 /// Ordering: prefix matches outrank subsequence matches, and within a
@@ -306,13 +235,26 @@ fn fuzzy_match(candidate: &str, token: &str) -> Option<Match> {
 /// subsequence match inside `import` — while argument menus keep the
 /// fuzzy fallback (`/styles so` shows `solar` first, `show` below).
 fn rank<'a>(
-    values: impl Iterator<Item = &'a Candidate>,
+    values: impl Iterator<Item = &'a Candidate> + Clone,
     token: &str,
     prefix_only: bool,
 ) -> Vec<Candidate> {
     let mut matched: Vec<(Match, &Candidate)> = values
+        .clone()
         .filter_map(|value| fuzzy_match(&value.text, token).map(|score| (score, value)))
         .collect();
+    if matched.is_empty() {
+        let variants = transpositions(token);
+        if !variants.is_empty() {
+            matched.extend(values.filter_map(|value| {
+                let score = variants
+                    .iter()
+                    .filter_map(|variant| fuzzy_match(&value.text, variant))
+                    .min()?;
+                Some((score, value))
+            }));
+        }
+    }
     if prefix_only {
         let lower = token.to_lowercase();
         let prefix = |candidate: &str| candidate.to_lowercase().starts_with(&lower);
@@ -415,6 +357,26 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
     // completes it.
     let source = match command {
         "model" => Source::new(model_candidates(ctx, arg_index, &prior_args, token)).menu("models"),
+        "recover" if arg_index == 0 => {
+            Source::fixed(&["preview", "apply"], token, "edit recovery").menu("recovery")
+        }
+        "changes" if arg_index == 0 => Source::fixed(
+            &["status", "staged", "unstaged"],
+            token,
+            "working tree view",
+        )
+        .menu("changes"),
+        "changes" if arg_index >= 1 => Source::new(path_candidates(ctx, token)),
+        "settings" if arg_index == 0 => {
+            Source::fixed(&["theme", "welcome", "policy", "trust"], token, "section")
+                .menu("settings")
+        }
+        "settings" if prior_args == ["welcome"] => {
+            Source::fixed(&["classic", "dusk"], token, "welcome artwork").menu("welcome")
+        }
+        "settings" if prior_args == ["theme"] => {
+            Source::new(rank(ctx.styles.iter(), token, false)).menu("themes")
+        }
         "policy" if arg_index == 0 => {
             Source::fixed(&["allow", "ask", "deny"], token, "approval policy").menu("policies")
         }
@@ -562,11 +524,8 @@ fn finish(start: usize, candidates: Vec<Candidate>) -> Completion {
 /// The same, for a token that named something: an empty result here
 /// is a failed match, not an absent source.
 ///
-/// Only the command position says so. An argument with no candidates
-/// — a `/model` with no models, a `/mcp` with no servers — is a
-/// position with nothing in it, and telling the operator "no matching
-/// commands" about their argument would be a sentence about the wrong
-/// thing.
+/// Only named menus report an empty result. Free-form arguments and
+/// optional path suggestions can leave the composer unobstructed.
 fn finish_named(
     start: usize,
     candidates: Vec<Candidate>,
@@ -590,7 +549,7 @@ fn finish_named(
         label,
         in_menu,
     };
-    completion.no_match = completion.candidates.is_empty();
+    completion.no_match = in_menu && completion.candidates.is_empty();
     completion
 }
 
@@ -720,37 +679,74 @@ fn mention_candidates(ctx: &CompletionContext, token: &str) -> Vec<Candidate> {
     // The candidates are listed from the directory that was just
     // validated, so the walk itself cannot leave the project.
     let mut found: Vec<Candidate> = Vec::new();
-    let Ok(entries) = std::fs::read_dir(&base) else {
-        return Vec::new();
-    };
-    let file_prefix = match rest.rfind('/') {
-        Some(at) => &rest[at + 1..],
-        None => rest,
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(file_prefix) {
-            continue;
-        }
-        if name.starts_with('.') && !file_prefix.starts_with('.') {
-            continue;
-        }
+    let file_token = rest.rsplit('/').next().unwrap_or(rest);
+    for (name, path) in matching_file_names(&base, file_token) {
         let relative = format!("{dir_part}{name}");
-        let is_dir = entry.path().is_dir();
-        // A directory is offered with its trailing slash so the
-        // operator can walk into it, and it is not submit-able on its
-        // own. A file has to survive the resolver's own rules.
-        if is_dir {
-            found.push(Candidate::described(format!("@{relative}/"), "directory"));
-        } else if mention_survives_submit(&root, &relative) {
+        // Check that directory suggestions can actually be walked.
+        if path.is_dir() {
+            if path
+                .canonicalize()
+                .is_ok_and(|target| target.starts_with(&root))
+            {
+                found.push(Candidate::described(format!("@{relative}/"), "directory"));
+            }
+        } else if crate::session::image_media_type(&relative).is_some() {
+            // An image rides the turn as parts, never as text — so
+            // the binary refusal below does not apply to it. It has
+            // its own survival rules, the resolver's image rules.
+            if !is_ignored_path(&root, &relative) && image_survives_submit(&root, &relative) {
+                found.push(Candidate::described(format!("@{relative}"), "image"));
+            }
+        } else if !is_ignored_path(&root, &relative) && mention_survives_submit(&root, &relative) {
             found.push(Candidate::described(format!("@{relative}"), "file"));
         }
         if found.len() >= MAX_CANDIDATES {
             break;
         }
     }
-    found.sort_by(|left, right| left.text.cmp(&right.text));
     found
+}
+
+fn is_ignored_path(root: &std::path::Path, relative: &str) -> bool {
+    if !root.join(".git").exists() {
+        return false;
+    }
+    std::process::Command::new("git")
+        .current_dir(root)
+        .stderr(std::process::Stdio::null())
+        .args(["check-ignore", "--quiet", "--no-index", "--"])
+        .arg(relative)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Whether an image candidate would survive `expand_mentions`.
+///
+/// The same job as the text check below, against the resolver's
+/// image rules: in-root regular file, not secret-shaped, within
+/// the per-image byte cap. Shape and size only — nothing is
+/// opened, so a FIFO never freezes the keystroke, and the turn's
+/// aggregate is the submit's to refuse, like the text path's.
+fn image_survives_submit(root: &std::path::Path, relative: &str) -> bool {
+    let Ok(target) = std::fs::canonicalize(root.join(relative)) else {
+        return false;
+    };
+    if !target.starts_with(root) {
+        return false;
+    }
+    let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if crate::session::is_secret_file_name(name) {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(&target) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    meta.len() as usize <= crate::session::MAX_IMAGE_BYTES
 }
 
 /// Whether a mention candidate would survive `expand_mentions`.
@@ -833,34 +829,68 @@ fn path_candidates(ctx: &CompletionContext, token: &str) -> Vec<Candidate> {
     } else {
         ctx.cwd.join(dir_part)
     };
-    let Ok(entries) = std::fs::read_dir(&base) else {
+    matching_file_names(&base, file_prefix)
+        .into_iter()
+        .take(MAX_CANDIDATES)
+        .map(|(name, path)| {
+            let is_dir = path.is_dir();
+            let suffix = if is_dir { "/" } else { "" };
+            Candidate::described(
+                format!("{dir_part}{name}{suffix}"),
+                if is_dir { "directory" } else { "file" },
+            )
+        })
+        .collect()
+}
+
+/// Rank the leaf inside the directory the operator typed. Exact names
+/// and prefixes lead, then use the shared fuzzy score for shorthand.
+fn matching_file_names(base: &std::path::Path, token: &str) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(base) else {
         return Vec::new();
     };
-    let mut found: Vec<Candidate> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(file_prefix) {
+    let lower = token.to_lowercase();
+    let mut matches = Vec::new();
+    let variants = transpositions(&lower);
+    let mut unmatched = Vec::new();
+    for entry in entries.take(MAX_DIRECTORY_ENTRIES).flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') && !token.starts_with('.') {
             continue;
         }
-        if name.starts_with('.') && !file_prefix.starts_with('.') {
+        let folded = name.to_lowercase();
+        let rank = if name == token {
+            (0, 0)
+        } else if name.starts_with(token) {
+            (1, 0)
+        } else if folded.starts_with(&lower) {
+            (2, 0)
+        } else if let Some(matched) = fuzzy_match(&folded, &lower) {
+            (3, matched.score)
+        } else {
+            if matches.is_empty() && !variants.is_empty() {
+                unmatched.push((name, entry.path()));
+            }
             continue;
-        }
-        let is_dir = entry.path().is_dir();
-        let suffix = if is_dir { "/" } else { "" };
-        found.push(Candidate::described(
-            format!("{dir_part}{name}{suffix}"),
-            if is_dir { "directory" } else { "file" },
-        ));
-        if found.len() >= MAX_CANDIDATES {
-            break;
-        }
+        };
+        matches.push((rank, name, entry.path()));
     }
-    // A path is matched literally, so the order is the name order:
-    // the filesystem hands them back in whatever order the disk
-    // feels like, and a list that reorders between two keystrokes
-    // is a list the operator cannot read.
-    found.sort_by(|left, right| left.text.cmp(&right.text));
-    found
+    if matches.is_empty() {
+        matches.extend(unmatched.into_iter().filter_map(|(name, path)| {
+            let matched = variants
+                .iter()
+                .filter_map(|variant| fuzzy_match(&name, variant))
+                .min()?;
+            Some(((3, matched.score), name, path))
+        }));
+    }
+    matches.sort_unstable_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+    matches
+        .into_iter()
+        .map(|(_, name, path)| (name, path))
+        .collect()
 }
 
 /// Where the token ending at the cursor starts.
@@ -1262,6 +1292,7 @@ mod tests {
     fn a_finite_argument_set_opens_its_own_menu() {
         let ctx = ctx();
         for (line, label, first) in [
+            ("/settings welcome ", "welcome", "classic"),
             ("/policy ", "policies", "allow"),
             ("/trust ", "trust", "always"),
             ("/loadout ", "loadouts", "coding"),
@@ -1476,6 +1507,113 @@ mod tests {
         );
     }
 
+    /// The mention picker offers images that submit.
+    ///
+    /// An `@pic.png` mention rides the turn as image parts, but the
+    /// picker used to offer only text: its survival check refused
+    /// every binary file, and every image is binary — so the
+    /// operator had to type the name blind. Images are offered now
+    /// under the resolver's own image rules (in-root regular file,
+    /// not secret-shaped, within the per-image byte cap), carrying
+    /// the `image` detail so the row says what the pick is.
+    #[test]
+    fn the_mention_picker_offers_images_that_submit() {
+        let root = eve_test_support::scratch::scratch("eve-mention-image");
+        let path = root.as_path().to_path_buf();
+        // A minimal PNG: signature plus enough bytes to read as
+        // binary. The picker never parses it — only the extension,
+        // the shape, and the size decide.
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend(std::iter::repeat_n(0, 100));
+        std::fs::write(path.join("pic.png"), &png).expect("scratch png");
+        std::fs::write(path.join("note.txt"), "ordinary\n").expect("scratch file");
+        // Over the per-image cap without writing megabytes: the
+        // length is what the picker reads.
+        let big = std::fs::File::create(path.join("huge.png")).expect("scratch big");
+        big.set_len(crate::session::MAX_IMAGE_BYTES as u64 + 1)
+            .expect("sparse over-cap file");
+        drop(big);
+        let ctx = CompletionContext {
+            cwd: path,
+            ..CompletionContext::default()
+        };
+        let completion = candidates(&ctx, "@p", 2).expect("a mention source");
+        let texts: Vec<&str> = completion
+            .candidates
+            .iter()
+            .map(|candidate| candidate.text.as_str())
+            .collect();
+        assert!(
+            texts.contains(&"@pic.png"),
+            "the image is offered: {texts:?}"
+        );
+        let detail = completion
+            .candidates
+            .iter()
+            .find(|candidate| candidate.text == "@pic.png")
+            .map(|candidate| candidate.detail.as_str());
+        assert_eq!(detail, Some("image"), "the row says it is an image");
+        let completion = candidates(&ctx, "@h", 2).expect("a mention source");
+        let texts: Vec<&str> = completion
+            .candidates
+            .iter()
+            .map(|candidate| candidate.text.as_str())
+            .collect();
+        assert!(
+            !texts.contains(&"@huge.png"),
+            "an over-cap image is refused on submit and must not be offered: {texts:?}"
+        );
+    }
+
+    /// The image picker never opens a FIFO and never leaves the root.
+    ///
+    /// The image rules inspect shape and size without reading a
+    /// byte: opening a named pipe would freeze the keystroke in the
+    /// kernel, and a symlink can point anywhere — so a FIFO is
+    /// never offered and a link out of the project resolves
+    /// against the root like every other escape.
+    #[test]
+    #[cfg(unix)]
+    fn the_image_picker_never_opens_a_pipe_or_leaves_the_root() {
+        let root = eve_test_support::scratch::scratch("eve-mention-image-unix");
+        let path = root.as_path().to_path_buf();
+        let made = std::process::Command::new("mkfifo")
+            .arg(path.join("pipe.png"))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success(), "the fixture creates a named pipe");
+        let outside = path
+            .parent()
+            .expect("a parent directory")
+            .join("eve-image-outside.png");
+        std::fs::write(&outside, [0x89, b'P', b'N', b'G', 0, 0]).expect("outside file");
+        std::os::unix::fs::symlink(&outside, path.join("link.png")).expect("symlink fixture");
+        let ctx = CompletionContext {
+            cwd: path,
+            ..CompletionContext::default()
+        };
+        // Either shape hanging or escaping fails here: the FIFO by
+        // freezing this call, the symlink by appearing in the list.
+        let offered: Vec<String> = candidates(&ctx, "@", 1)
+            .map(|completion| {
+                completion
+                    .candidates
+                    .into_iter()
+                    .map(|candidate| candidate.text)
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            !offered.iter().any(|text| text == "@pipe.png"),
+            "the named pipe is not offered: {offered:?}"
+        );
+        assert!(
+            !offered.iter().any(|text| text == "@link.png"),
+            "the escaping symlink is not offered: {offered:?}"
+        );
+        let _ = std::fs::remove_file(&outside);
+    }
+
     /// The `@` in an email address is not a mention.
     ///
     /// The resolver reads a mention at the start of a line or after
@@ -1625,6 +1763,10 @@ mod tests {
         );
         // A token longer than every candidate matches nothing.
         assert!(complete(&ctx, "/models-and-then-some").is_empty());
+        assert_eq!(
+            complete(&ctx, "/moedl").first().map(String::as_str),
+            Some("/model")
+        );
     }
 
     /// Every candidate says what it is.
@@ -1680,13 +1822,75 @@ mod tests {
         ctx.cwd = dir.clone();
         assert_eq!(
             complete(&ctx, "/edit he"),
-            vec!["heapdir/", "hello.py", "help.md"]
+            vec!["heapdir/", "hello.py", "help.md", "other.txt"]
         );
         assert_eq!(complete(&ctx, "/edit .h"), vec![".hidden"]);
         assert_eq!(complete(&ctx, "/edit heapdir/"), Vec::<String>::new());
         // A bare prompt word is not a path until it looks like one.
         assert!(candidates(&ctx, "hel", 3).is_none());
         assert!(complete(&ctx, "./he").contains(&"./hello.py".to_string()));
+    }
+
+    #[test]
+    fn filename_shorthand_ranks_literal_matches_and_preserves_the_typed_directory() {
+        let dir = eve_test_support::scratch::scratch("eve-fuzzy-files");
+        std::fs::create_dir(dir.join("src")).unwrap();
+        for name in [
+            "app",
+            "application.rs",
+            "Apple.rs",
+            "an-app.rs",
+            "api-pipeline.rs",
+            ".app",
+        ] {
+            std::fs::write(dir.join("src").join(name), "fixture").unwrap();
+        }
+        std::fs::write(dir.join("app"), "different directory").unwrap();
+        let mut ctx = ctx();
+        ctx.cwd = dir.to_path_buf();
+        let expected = [
+            "app",
+            "application.rs",
+            "Apple.rs",
+            "an-app.rs",
+            "api-pipeline.rs",
+        ];
+        assert_eq!(
+            complete(&ctx, "/edit src/app"),
+            expected.map(|name| format!("src/{name}"))
+        );
+        assert_eq!(
+            complete(&ctx, "see @src/app"),
+            expected.map(|name| format!("@src/{name}"))
+        );
+        assert_eq!(
+            complete(&ctx, "see @src/AplRS"),
+            [
+                "@src/Apple.rs",
+                "@src/application.rs",
+                "@src/api-pipeline.rs"
+            ]
+        );
+        assert!(complete(&ctx, "see @missing/app").is_empty());
+        assert_eq!(complete(&ctx, "see @src/aplpic"), ["@src/application.rs"]);
+    }
+
+    #[test]
+    fn filename_results_rank_the_whole_bounded_scan_before_applying_the_display_cap() {
+        let dir = eve_test_support::scratch::scratch("eve-fuzzy-files-cap");
+        for index in 0..(MAX_CANDIDATES * 2) {
+            std::fs::write(dir.join(format!("app-{index:03}.txt")), "fixture").unwrap();
+        }
+        std::fs::write(dir.join("app"), "exact").unwrap();
+        let mut ctx = ctx();
+        ctx.cwd = dir.to_path_buf();
+        for (query, prefix) in [("/edit app", ""), ("@app", "@")] {
+            let results = complete(&ctx, query);
+            assert_eq!(results.len(), MAX_CANDIDATES);
+            assert_eq!(results[0], format!("{prefix}app"));
+            assert_eq!(results[1], format!("{prefix}app-000.txt"));
+            assert_eq!(results[MAX_CANDIDATES - 1], format!("{prefix}app-062.txt"));
+        }
     }
 
     #[test]

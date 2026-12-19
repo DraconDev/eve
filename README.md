@@ -1,19 +1,43 @@
 # Eve
 
-A Rust coding-agent harness with a fullscreen terminal surface, a line-oriented CLI for pipes and automation, extensive community-oriented runtime plugin support, and a tiny trusted core. The
-local web workbench was retired (per `docs/design/web-retirement.md`);
-there is no browser UI. The fullscreen terminal surface returned on
-2026-11-12 (per `docs/design/tui-return-v0.md`); its earlier source and
-captures remain under `archive/tui/retirement-20261029/` with pre-cut
-provenance.
+A Rust coding-agent harness with a local browser companion, a
+line-oriented CLI for pipes and automation, and an explicit terminal surface
+for operators who want it. The web direction is documented in
+[`docs/design/web-companion-v0.md`](docs/design/web-companion-v0.md). The
+fullscreen terminal surface returned on 2026-11-12 (per
+`docs/design/tui-return-v0.md`); its earlier source and captures remain under
+`archive/tui/retirement-20261029/` with pre-cut provenance.
 
-A bare `eve` on a terminal (stdin and stdout both tty) opens the
-fullscreen surface; `eve tui` opens
-it by name. `eve chat`, a pipe, a redirect, and a script run the
-line-oriented prompt loop, which prints one settled result per submitted
+A bare `eve` on a terminal (stdin and stdout both tty) starts the local
+browser companion and opens its private loopback URL in your default browser.
+Keep Eve running while using the page. If no tab appears, copy the entire
+printed URL including the fragment into your browser. Set `EVE_NO_OPEN=1`
+to skip automatic opening for both `eve` and `eve web`. `eve tui` opens the fullscreen
+terminal surface explicitly. `eve chat`, a pipe, a redirect, and a script run
+the line-oriented prompt loop, which prints one settled result per submitted
 line, sends necessary questions and actionable errors to stderr, and never
-emits an escape sequence, token animation, or live transcript. `eve exec`
-runs one pipe-safe one-shot turn.
+emits an escape sequence, token animation, or live transcript. `eve exec` runs
+one pipe-safe one-shot turn.
+For live prompts, `eve exec` requires a selected provider. An explicit
+`eve exec --demo "hello"` runs a local echo.
+
+`eve web [workspace-root] [--port <port>]` starts the local browser
+companion on `127.0.0.1` (port 4173 by default). It discovers immediate
+project directories that contain an Eve `segments/` journal, lists their
+sessions, and replays the selected session's durable events. An HTTP prompt
+submission starts the same `eve exec` runtime for the selected `chat`
+session. The web contract is in
+[`docs/design/web-companion-v0.md`](docs/design/web-companion-v0.md).
+
+In the fullscreen interface, type `/` to open the command menu. Search with
+the command name, move with the arrow keys, and press Enter to choose. The
+same menu drives `/settings`, where welcome artwork, themes, approval policy,
+and project trust are grouped into browsable screens.
+
+In the fullscreen interface, use `/settings welcome dusk` to preview
+and save the pixel-art portrait. Use `/settings welcome classic` to
+restore the default EVE logo. Dusk uses Unicode half blocks and terminal
+colors, works offline, and falls back to Classic in small windows.
 
 Eve ships no built-in tool deny list: cataloged tools run without a
 prompt unless the operator's own `policy.deny_tools` names them. Subprocess
@@ -29,6 +53,21 @@ with the dependency roadmap in
 compares what Eve can do against pi, Claude Code, Codex CLI, Aider,
 OpenCode and Goose, from their own documentation, and says where the
 gap is.
+
+## Local install
+
+From this checkout on Linux, install Eve and its coding tools together.
+Keep Git on `PATH`.
+
+```sh
+bash dist/install-local.sh "$HOME/.local/eve"
+export PATH="$HOME/.local/eve/bin:$PATH"
+```
+
+Run `eve` from your project and use `/login` to connect a provider.
+If startup fails, `eve doctor` checks the installation and configuration offline.
+See [local packaging and smoke tests](dist/README.md) for the offline
+archive and the supported platform scope.
 
 ## Workspace layout
 
@@ -54,10 +93,10 @@ The workspace has thirty-six members; the full list is the member
 list in `Cargo.toml`.
 
 Dependency rule: `eve-core` and `eve-plugin-api` never depend on providers,
-UI libraries or each other; `eve-cli` is the composition point. The
-view model lives in `eve-frontend::view` (see
-`docs/design/web-retirement.md`); `eve-cli` drives it through the
-plain prompt/result adapter.
+UI libraries or each other; `eve-cli` is the composition point. The view
+model lives in `eve-frontend::view`; the browser companion and terminal
+surfaces project the same state, while `eve-cli` drives it through the plain
+prompt/result adapter.
 The dependency graph is checked on every change to these manifests.
 
 ## Toolchain policy

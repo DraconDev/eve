@@ -386,5 +386,14 @@ if [[ $status != 1 ]] || ! grep -Fq "is not above the ${gate_budget}s gate budge
 fi
 negatives=$((negatives + 1))
 echo 'PASS negative outer-bound gate: a bound below the gate budget is refused'
+# Use the real local HTTP fixtures; a renamed or filtered-out case must fail.
+(cd "$root" && "$timer" --kill-after=5s 600s cargo test --locked --offline -p eve-cli --test web web_board_ -- --test-threads=1) > "$work/board.log" 2>&1 || {
+    cat "$work/board.log"; exit 1;
+}
+for case_name in denied_call_refuses_review failed_call_refuses_review cancelled_approval_refuses_review_and_resumes_child incomplete_evidence_refuses_review; do
+    grep -Fxq "test web_board_${case_name} ... ok" "$work/board.log" || { cat "$work/board.log"; exit 1; }
+    echo "PASS negative board: $case_name"
+    negatives=$((negatives + 1))
+done
 # Derived from the counter, so it cannot drift from the cases actually run.
 echo "PASS: $negatives negative cases; temporary fixture removed on exit"
