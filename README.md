@@ -57,10 +57,9 @@ gap is.
 ## What it looks like
 
 A bare `eve` opens this in your browser — a local companion, not a hosted
-service. The left rail is projects and chats; the pane is one chat's
-journal.
+service. First run says the one thing to do, and where the key goes:
 
-![The browser companion: new chat](docs/art/web-welcome.png)
+![First run: connect a provider](docs/art/web-first-run.png)
 
 Every prompt is a turn with its own controls, and the reply carries the
 runs that produced it — tool calls, approvals, edits — instead of a wall

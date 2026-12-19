@@ -613,6 +613,42 @@ async function runCodingSmoke(browser) {
   }
 }
 
+
+// A brand-new install: no key anywhere. The first screen has to say the
+// one thing to do, and must not offer four starter prompts that cannot
+// run — that was the old first run, a composer that silently did nothing.
+async function runFirstRunSmoke(browser){
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'eve-firstrun-'));
+  const proj=path.join(home,'proj');
+  fs.mkdirSync(proj);
+  const creds=path.join(home,'credentials.env');
+  fs.writeFileSync(creds,'',{mode:0o600});
+  const env={...process.env,HOME:home,EVE_NO_OPEN:'1',EVE_CONFIG_FILE:path.join(home,'config'),
+    EVE_PROJECT_CONFIG_FILE:path.join(home,'project-config'),EVE_CREDENTIALS_FILE:creds,
+    EVE_WEB_STATE_DIR:path.join(home,'web-state')};
+  const srv=spawn(eveBin,['web',proj,'--port','0'],{env,stdio:['ignore','pipe','inherit']});
+  try {
+    const [line]=await once(srv.stdout,'data');
+    const page=await browser.newPage({viewport:{width:1440,height:900}});
+    page.setDefaultTimeout(15000);
+    await page.goto(line.toString().match(/http:\/\/\S+/)[0]);
+    await page.waitForSelector('#first-run:not([hidden])');
+    const card=await page.locator('#first-run').innerText();
+    assert.match(card,/Connect a provider to start/);
+    assert.match(card,/leaves this machine/);
+    assert.match(card,/credentials\.env/);
+    // One voice, not two: the pill stays out of the card's way.
+    assert.equal(await page.locator('#welcome-pill').isVisible(),false);
+    // And no starter prompts that would fail on send.
+    assert.equal(await page.locator('#suggestions').isVisible(),false);
+    await page.locator('#first-run button:has-text("Choose a provider")').click();
+    await page.waitForSelector('#panel .provider-title');
+    await page.click('#close');
+    if(process.env.EVE_SCREENSHOTS) await page.screenshot({path:path.join(process.env.EVE_SCREENSHOTS,'first-run.png')});
+    await page.close();
+  } finally { srv.kill(); fs.rmSync(home,{recursive:true,force:true}); }
+}
+
 async function main(){
   const [line]=await once(server.stdout,'data');
   const [origin,token]=line.toString().match(/http:\/\/\S+/)[0].split('/#');
@@ -978,6 +1014,7 @@ async function main(){
     await page.waitForSelector('#projects .row:has-text("Sample") .dot');
 
     assert.deepEqual(errors,[]);
+    await runFirstRunSmoke(browser);
     await runApprovalSmoke(browser);
     await runCodingSmoke(browser);
     await runMultiProviderGeminiSmoke(browser);

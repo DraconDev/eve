@@ -2784,3 +2784,22 @@ dialog.settings-page[open] {
   color: var(--teal-soft); font-size: 12.5px; text-decoration: none;
 }
 #panel .about-link:hover { border-color: var(--teal); background: var(--teal-dim); }
+
+/* First run: one card, one action, before the composer can disappoint. */
+#first-run {
+  display: grid; gap: 8px; max-width: 46ch;
+  margin: 18px 0 0; padding: 14px 16px;
+  border: 1px solid var(--line-strong); border-left: 2px solid var(--teal);
+  background: linear-gradient(180deg, #0d141c, #0a1016);
+}
+#first-run[hidden] { display: none; }
+#first-run b { font-size: 14px; color: var(--ink); }
+#first-run p { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--ink-2); }
+#first-run .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+#first-run .actions button {
+  font-size: 12.5px; padding: 7px 11px; border-radius: 0;
+  border: 1px solid var(--line-strong); background: transparent; color: var(--ink);
+}
+#first-run .actions button:first-child { border-color: var(--teal); color: #061318; background: var(--teal-soft); font-weight: 600; }
+#first-run .actions button:hover { border-color: var(--teal); }
+#panel .provider-error .actions { display: flex; gap: 8px; margin-top: 8px; }

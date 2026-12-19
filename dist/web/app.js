@@ -336,10 +336,42 @@ function renderModelUI() {
   const wp = $('welcome-pill');
   wp.replaceChildren();
   wp.onclick = () => openModelPicker();
-  wp.hidden = active.configured && !workspace.demo;
+  // The card and the pill say the same thing; only one may speak.
+  wp.hidden = (active.configured && !workspace.demo) || !$('first-run').hidden;
   wp.title = active.pill;
   wp.append(eveAvatar(16), element('span', workspace.demo ? active.pill :
     modelsData?.providers?.some(pr => pr.configured) ? 'Choose a model to start →' : 'Connect a provider →'));
+  firstRun(active);
+}
+
+/**
+ * The one screen a new install sees, so it says the one thing to do.
+ *
+ * A chat needs a model before it needs anything else, and the failure
+ * mode of a first run is silence: a composer that does nothing with no
+ * explanation. The card names the single next action, says what leaves
+ * the machine, and points at the file the key is written to — so the
+ * first click is informed rather than hopeful.
+ */
+function firstRun(active) {
+  const box = $('first-run');
+  if (!box) return;
+  const showIt = !active.configured && !workspace.demo && view?.s.key === 'new';
+  box.replaceChildren();
+  box.hidden = !showIt;
+  if (!showIt) return;
+  const anyProvider = Boolean(modelsData?.providers?.length);
+  box.append(
+    element('b', anyProvider ? 'Connect a provider to start' : 'No provider configured yet'),
+    element('p', anyProvider
+      ? 'Eve runs locally; the model call is the only thing that leaves this machine, and the key is stored at ~/.config/eve/credentials.env (mode 0600).'
+      : 'Eve ships the client, not the model. Add a provider key or point one at a local server — nothing else in the app needs the network.', 'meta')
+  );
+  const actions = element('div', null, 'actions');
+  actions.append(button('Choose a provider', () => openModelPicker(), 'Open the model and provider picker'));
+  actions.append(button('What runs locally?', () => openAbout()));
+  box.append(actions);
+  controls();
 }
 
 async function refreshModels(v = view) {
@@ -352,6 +384,7 @@ async function refreshModels(v = view) {
     if (view !== v) return;
     modelsData = data;
     renderModelUI();
+    maybeOfferSetup();
   } catch {
     if (view === v) renderModelUI();
   }
@@ -793,6 +826,29 @@ async function mutateProfiles(payload, {applyDraftDefaults = true, applyOpenSess
 }
 
 const offeredSetup = new Set();
+
+/**
+ * Offer the tool-mode wizard — once, and only when it can matter.
+ *
+ * A tool mode is a decision about a working chat; a provider is what
+ * makes a chat work at all. So with no model configured the first-run
+ * card owns the screen, and the wizard waits for the model list to
+ * arrive (this runs again from the model refresh) rather than asking
+ * how to gate tools for a chat that cannot run.
+ */
+function maybeOfferSetup() {
+  const profile = activeProfile();
+  if (!view || workspace.demo || !profile) return;
+  if (profile.setup_complete || offeredSetup.has(profile.id)) return;
+  if (!resolvedActiveModel(view).configured) return;
+  // An explicit policy is a decision already made; the wizard exists to
+  // ask for one, so it must not interrupt a chat that has one.
+  if (sessionPolicy(view) !== 'allow-explicit') return;
+  // Never steal the screen from a running turn or an open dialog.
+  if (dialog.open || isRunning(view)) return;
+  offeredSetup.add(profile.id);
+  openSetupWizard();
+}
 function openSetupWizard() {
   const profile = activeProfile();
   if (!profile) return;
@@ -2107,8 +2163,12 @@ function inspect(tools, selectedTurn = null) {
   if (selectedTurn && !scopedItems.length) panel.append(element('p', 'No recorded activity for this turn yet.'));
   if (!selectedTurn && (composerState(view) === 'failed' || view.phase === 'FAILED')) {
     const failure = element('div', failureMessage(view.run), 'card provider-error');
+    const acts = element('div', null, 'actions');
     const last = sessionStorage.getItem(keyFor('last', view.p.id, view.s.key));
-    if (last && !input.value) failure.append(button('Restore prompt', () => insert(last)));
+    if (last && !input.value) acts.append(button('Restore prompt', () => insert(last)));
+    acts.append(button(view.run.category === 'policy_save' ? 'Open policy' : 'Open models',
+      () => (view.run.category === 'policy_save' ? openSettings('tools', 'Tools & approvals') : openModelPicker())));
+    failure.append(acts);
     panel.append(failure);
   }
   if (!view.items.length) panel.append(element('p', 'No activity yet.'));
@@ -2766,22 +2826,32 @@ function controls() {
     disabled || !v.ready || !input.value.trim() || bytes(input.value) > 8192);
   $('new-session').disabled = direct(v.p) || sending;
   if ($('more')) $('more').disabled = false;
-  $('suggestions').hidden = disabled || !!input.value;
+  // Starter prompts without a provider are four dead ends; the first-run
+  // card is the only useful thing on the screen until a model exists.
+  $('suggestions').hidden = disabled || !!input.value || !$('first-run').hidden;
   updateByteMeter();
   updateSettingsPolicy(v);
   renderLiveTurn(v);
   updateJumpBottom();
 }
 
+/**
+ * Every dead end in one voice: what happened, what it cost, what to do.
+ *
+ * Written as one table because they were written at different times and
+ * had drifted into three registers — an apology, a shrug, and a
+ * command. A failure the operator cannot act on is a bug report waiting
+ * to happen, so each line ends in the action that resolves it.
+ */
 function failureMessage(run) {
   return ({
-    session_locked: 'Session is busy. Close the other writer and retry.',
-    provider: 'Provider unavailable. Check login and model settings.',
-    startup: 'Could not open the session. Check the project and session directory.',
-    execution: 'Run failed. Review tool activity before retrying.',
-    policy_save: 'Policy was not saved. Check the policy before sending again.',
-    output_limit: 'Partial reply · output limit reached. Review changes before continuing.'
-  })[run.category] || 'Run failed. Check provider configuration and Activity.';
+    session_locked: 'Another Eve process is writing this journal · nothing was sent · close the other window, then retry.',
+    provider: 'The provider refused the turn · the prompt was kept, not spent · check the key and model under Models.',
+    startup: 'This journal could not be opened · nothing was sent · check the folder still exists, then reopen the chat.',
+    execution: 'A tool call failed and the run stopped there · earlier calls stand · review Activity before rerunning.',
+    policy_save: 'The approval policy did not save · the previous policy is still in force · set it again before sending.',
+    output_limit: 'The reply hit the output limit · it is partial, not complete · review the changes, then continue.'
+  })[run.category] || 'The run failed · see Activity for the last event · check provider settings if it repeats.';
 }
 
 function showState(v) {
@@ -2903,12 +2973,11 @@ function select(p, key, method = 'pushState', focusSeq = 0) {
   notice(view.ready ? '' : 'Loading conversation…');
   refreshContribStrip(view);
   refreshModels(view);
-  const profile = activeProfile();
   if (!view.ready) follow(view);
-  else if (!workspace.demo && profile && !profile.setup_complete && !offeredSetup.has(profile.id)) {
-    offeredSetup.add(profile.id);
-    openSetupWizard();
-  } else if (!mobile.matches) input.focus();
+  else {
+    maybeOfferSetup();
+    if (!mobile.matches) input.focus();
+  }
 }
 
 $('new-session').onclick = () => { select(view.p, 'new'); if (!dialog.open) input.focus(); };
