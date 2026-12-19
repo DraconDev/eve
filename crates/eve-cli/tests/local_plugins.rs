@@ -1,6 +1,7 @@
 //! Production-path evidence for inert discovery and transactional
 //! activation of explicitly enabled, user-allowlisted local plugins.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -483,14 +484,25 @@ const CONTRIB_FIXTURE: &str = include_str!("fixtures/contrib.json");
 /// Panel and status-item are granted; the prompt widget is the
 /// deliberate ungranted kind (its content must stay inert, with a
 /// reason naming the missing capability), and an unknown tag must be
-/// refused rather than rendered.
+/// refused rather than rendered. The rows are owned by the id the
+/// fixture itself declares — the host derives owner validity from the
+/// contribution set it projects, so no plugin has to be installed for
+/// this surface.
 #[test]
 fn fixture_frontend_projects_panel_status_item_and_prompt_widget_inertly() {
-    let _serial = STORE_FIXTURES.lock().unwrap_or_else(|err| err.into_inner());
+    // The guard reads the fixture as JSON, so a formatting change is not
+    // a coverage change: only a kind that is really absent fails here.
+    let declared: BTreeSet<String> = match parse_json(CONTRIB_FIXTURE.as_bytes()) {
+        Ok(JVal::Arr(items)) => items
+            .iter()
+            .filter_map(|item| item.get("kind").and_then(JVal::as_str).map(str::to_owned))
+            .collect(),
+        other => panic!("the fixture must be a JSON array of contributions: {other:?}"),
+    };
     for kind in ["panel", "status-item", "prompt-widget", "custom-html"] {
         assert!(
-            CONTRIB_FIXTURE.contains(&format!("\"kind\":\"{kind}\"")),
-            "the fixture declares every kind this test asserts on: missing {kind}"
+            declared.contains(kind),
+            "the fixture declares every kind this test asserts on: missing {kind} (declared: {declared:?})"
         );
     }
 
@@ -503,12 +515,6 @@ fn fixture_frontend_projects_panel_status_item_and_prompt_widget_inertly() {
     fs::create_dir_all(&home).expect("home");
     let fixture_path = temp.path().join("contrib.json");
     fs::write(&fixture_path, CONTRIB_FIXTURE).expect("write fixture");
-
-    // The rows are owned by a plugin the store actually holds, so the
-    // projection runs against the same fixture plugin the other tests
-    // install rather than an invented owner.
-    let store = temp.path().join("store");
-    install_abi_plugin(&store, temp.path(), "echo-tool", "tool/echo", "ok", true);
 
     let credentials = home.join("no-creds.env");
     write_private(&credentials, b"");
@@ -538,7 +544,7 @@ fn fixture_frontend_projects_panel_status_item_and_prompt_widget_inertly() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = command.spawn().expect("spawn eve web");
-    let mut web = WebChild(child);
+    let mut web = WebChild::spawn(child);
     let (origin, token) = web.listening_url(&home);
     let addr = origin.strip_prefix("http://").expect("http origin");
 
@@ -1017,23 +1023,11 @@ fn assert_success(label: &str, output: &Output) {
 fn http_get(addr: &str, path_query: &str, token: &str) -> (u16, String) {
     let request =
         format!("GET {path_query} HTTP/1.1\r\nHost: {addr}\r\nX-Eve-Token: {token}\r\n\r\n");
-    // The link is printed when the listener binds, which can be a beat
-    // before the accept loop serves: a connect that lands in that window
-    // is reset. Retry only transport failures — a served response with a
-    // wrong status or body still fails the caller's assertions.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match http_exchange(addr, &request) {
-            Ok(reply) => return reply,
-            Err(error) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "the web companion never answered {path_query}: {error}"
-                );
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
-    }
+    // The listener is bound before the link is printed, so a connection
+    // queues behind accept() rather than racing it: one attempt, and a
+    // transport failure fails the test instead of being retried over a
+    // dead child.
+    http_exchange(addr, &request).unwrap_or_else(|error| panic!("GET {path_query} failed: {error}"))
 }
 
 fn http_exchange(addr: &str, request: &str) -> Result<(u16, String), String> {
@@ -1060,14 +1054,28 @@ fn http_exchange(addr: &str, request: &str) -> Result<(u16, String), String> {
 }
 
 /// A spawned `eve web` child that never outlives its test.
-struct WebChild(std::process::Child);
+///
+/// The stdout pipe stays owned here for the child's lifetime. The
+/// companion keeps printing after its link line (`Workspace root: …`),
+/// so dropping the read end early turns that `println!` into
+/// `Broken pipe`, which panics the server (rc=101) just before the
+/// request the test is about to make — an intermittent ECONNREFUSED
+/// that no client-side retry can recover.
+struct WebChild {
+    child: std::process::Child,
+    stdout: Option<BufReader<std::process::ChildStdout>>,
+}
 
 impl WebChild {
+    fn spawn(mut child: std::process::Child) -> Self {
+        let stdout = child.stdout.take().map(BufReader::new);
+        Self { child, stdout }
+    }
+
     /// Reads the private link the server prints first, failing with the
     /// child's stderr rather than hanging when startup dies.
     fn listening_url(&mut self, home: &Path) -> (String, String) {
-        let stdout = self.0.stdout.take().expect("stdout pipe");
-        let mut reader = BufReader::new(stdout);
+        let reader = self.stdout.as_mut().expect("stdout pipe");
         let deadline = Instant::now() + SERVER_DEADLINE;
         let mut line = String::new();
         loop {
@@ -1075,7 +1083,7 @@ impl WebChild {
             let read = reader.read_line(&mut line).expect("read listening line");
             if read == 0 {
                 let mut stderr = String::new();
-                if let Some(mut err) = self.0.stderr.take() {
+                if let Some(mut err) = self.child.stderr.take() {
                     let _ = err.read_to_string(&mut stderr);
                 }
                 panic!("eve web exited before printing its link (home {home:?}): {stderr}");
@@ -1095,8 +1103,8 @@ impl WebChild {
 
 impl Drop for WebChild {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

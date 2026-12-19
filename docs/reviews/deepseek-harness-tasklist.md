@@ -131,13 +131,14 @@ a partial build is still open work.
   `scripts/web-smoke.cjs:995` asserts the global is undefined and `:996` that
   exactly one `<script>` element exists after render — the payload stayed
   text.
-  `crates/eve-cli/tests/local_plugins.rs:488` installs the fixture plugin and
-  asserts the projection end to end over `GET /api/v0/extensions`: panel
-  available with its body as text (`:577`), status-item available, prompt
-  widget (the editor surface) unavailable with a reason naming
-  `ui.prompt-widget` and an empty body (`:591`), unsupported `custom-html`
-  refused (`:600`) — and `:493` fails if
-  the fixture stops declaring a kind the test asserts on.
+  `crates/eve-cli/tests/local_plugins.rs:492` starts the web companion with
+  that fixture and asserts the projection end to end over
+  `GET /api/v0/extensions`: panel available with its body as text (`:583`),
+  status-item available, prompt widget (the editor surface) unavailable with a
+  reason naming `ui.prompt-widget` and an empty body (`:597`), unsupported
+  `custom-html` refused (`:606`) — and `:495` parses the fixture as JSON and
+  fails only if a declared kind is really absent, so a reformat is not a
+  coverage change.
   `crates/eve-cli/tests/web.rs:366` repeats the fixture over HTTP and `:567`
   asserts availability true/true/false/false;
   `crates/eve-cli/src/web_state.rs:2457` ungranted widget unavailable · `:2458`
