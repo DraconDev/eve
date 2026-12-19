@@ -10,12 +10,10 @@ const eveBin=path.resolve('target/debug/eve');
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'eve-web-'));
 const stateRoot=fs.mkdtempSync(path.join(os.tmpdir(),'eve-web-state-'));
 const fixturePath=path.join(stateRoot,'contrib.json');
-fs.writeFileSync(fixturePath,JSON.stringify([
-  {owner:'lint',name:'summary',kind:'panel',title:'Lint Panel',body:'<script>window.__eveXss=1</script>0 warnings'},
-  {owner:'lint',name:'badge',kind:'status-item',title:'Lint: OK',body:'clean'},
-  {owner:'lint',name:'ask',kind:'prompt-widget',title:'Prompt Widget',body:'ungranted'},
-  {owner:'lint',name:'future',kind:'custom-html',title:'Future Widget',body:'<b>bad</b>'}
-]));
+// One fixture, two consumers: the Rust production-path test and this
+// browser pass assert on the same declared kinds, so a drift in either
+// one cannot quietly shrink the other's coverage.
+fs.copyFileSync(path.resolve('crates/eve-cli/tests/fixtures/contrib.json'),fixturePath);
 const demoEnv={
   ...process.env,
   HOME:stateRoot,

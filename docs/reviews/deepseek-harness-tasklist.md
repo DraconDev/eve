@@ -123,11 +123,23 @@ a partial build is still open work.
 - [x] **DSH-011 Plugin contribution tests** — Extend the fixture with a panel,
   status item, prompt widget and unsupported contribution. Check: ungranted
   content stays inert and custom HTML is never executed.
-  Evidence: `scripts/web-smoke.cjs:12` fixture declares all four kinds, the
-  panel body being `<script>window.__eveXss=1</script>`; `:869` asserts the
-  global is undefined and exactly one `<script>` element exists after render —
-  the payload stayed text. `crates/eve-cli/tests/web.rs:366` repeats the fixture
-  over HTTP and `:567` asserts availability true/true/false/false;
+  Evidence: `crates/eve-cli/tests/fixtures/contrib.json` declares all four
+  kinds once, and both consumers read that file — `scripts/web-smoke.cjs:16`
+  copies it in, `crates/eve-cli/tests/local_plugins.rs:481` embeds it — so the
+  browser pass and the production-path test cannot drift onto different
+  fixtures. The panel body is `<script>window.__eveXss=1</script>`;
+  `scripts/web-smoke.cjs:995` asserts the global is undefined and `:996` that
+  exactly one `<script>` element exists after render — the payload stayed
+  text.
+  `crates/eve-cli/tests/local_plugins.rs:488` installs the fixture plugin and
+  asserts the projection end to end over `GET /api/v0/extensions`: panel
+  available with its body as text (`:577`), status-item available, prompt
+  widget (the editor surface) unavailable with a reason naming
+  `ui.prompt-widget` and an empty body (`:591`), unsupported `custom-html`
+  refused (`:600`) — and `:493` fails if
+  the fixture stops declaring a kind the test asserts on.
+  `crates/eve-cli/tests/web.rs:366` repeats the fixture over HTTP and `:567`
+  asserts availability true/true/false/false;
   `crates/eve-cli/src/web_state.rs:2457` ungranted widget unavailable · `:2458`
   reason names `ui.prompt-widget` · `:2459` body empty. `dist/web/app.js` has
   zero `innerHTML`.

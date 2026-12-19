@@ -2,7 +2,7 @@
 //! activation of explicitly enabled, user-allowlisted local plugins.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -14,6 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eve_install::{InstallOpts, Installer, PluginInspector};
+use eve_provider::{parse_json, JVal};
 
 const EVE_BIN: &str = env!("CARGO_BIN_EXE_eve");
 const FIXTURE: &str = include_str!("fixtures/abi-echo.sh");
@@ -474,6 +475,136 @@ fn models_lists_a_contributed_providers_declared_catalog() {
     );
 }
 
+/// The four declared kinds the extension projection is asserted on,
+/// shared with `scripts/web-smoke.cjs` so the browser check and this
+/// production-path check cannot drift onto different fixtures.
+const CONTRIB_FIXTURE: &str = include_str!("fixtures/contrib.json");
+
+/// Panel and status-item are granted; the prompt widget is the
+/// deliberate ungranted kind (its content must stay inert, with a
+/// reason naming the missing capability), and an unknown tag must be
+/// refused rather than rendered.
+#[test]
+fn fixture_frontend_projects_panel_status_item_and_prompt_widget_inertly() {
+    let _serial = STORE_FIXTURES.lock().unwrap_or_else(|err| err.into_inner());
+    for kind in ["panel", "status-item", "prompt-widget", "custom-html"] {
+        assert!(
+            CONTRIB_FIXTURE.contains(&format!("\"kind\":\"{kind}\"")),
+            "the fixture declares every kind this test asserts on: missing {kind}"
+        );
+    }
+
+    let temp = TempDir::new("contrib-kinds");
+    let workspace = temp.path().join("workspace");
+    // `discover` treats a child with `.eve-chat` as a project.
+    let project = workspace.join("alpha");
+    fs::create_dir_all(project.join(".eve-chat")).expect("project marker");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    let fixture_path = temp.path().join("contrib.json");
+    fs::write(&fixture_path, CONTRIB_FIXTURE).expect("write fixture");
+
+    // The rows are owned by a plugin the store actually holds, so the
+    // projection runs against the same fixture plugin the other tests
+    // install rather than an invented owner.
+    let store = temp.path().join("store");
+    install_abi_plugin(&store, temp.path(), "echo-tool", "tool/echo", "ok", true);
+
+    let credentials = home.join("no-creds.env");
+    write_private(&credentials, b"");
+    let mut command = Command::new(EVE_BIN);
+    command
+        .current_dir(&workspace)
+        .args([
+            "web",
+            workspace.to_str().expect("workspace path"),
+            "--port",
+            "0",
+            "--demo",
+        ])
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+        )
+        .env("HOME", &home)
+        .env("EVE_CONFIG_FILE", home.join("config"))
+        .env("EVE_PROJECT_CONFIG_FILE", home.join("project-config"))
+        .env("EVE_CREDENTIALS_FILE", &credentials)
+        .env("EVE_WEB_STATE_DIR", home.join("web-state"))
+        .env("EVE_WEB_CONTRIB_FIXTURE", &fixture_path)
+        .env("EVE_NO_OPEN", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = command.spawn().expect("spawn eve web");
+    let mut web = WebChild(child);
+    let (origin, token) = web.listening_url(&home);
+    let addr = origin.strip_prefix("http://").expect("http origin");
+
+    let (status, raw) = http_get(addr, "/api/v0/extensions?project=alpha", &token);
+    assert_eq!(status, 200, "extensions route: {raw}");
+    let doc = parse_json(raw.as_bytes()).expect("extensions json");
+    assert_eq!(
+        doc.get("schema").and_then(JVal::as_str),
+        Some("eve/web-extensions-v0")
+    );
+    let items = match doc.get("items") {
+        Some(JVal::Arr(arr)) => arr.clone(),
+        other => panic!("expected items: {other:?}"),
+    };
+    let item = |id: &str| {
+        items
+            .iter()
+            .find(|it| it.get("id").and_then(JVal::as_str) == Some(id))
+            .unwrap_or_else(|| panic!("missing item {id}"))
+    };
+    let text = |it: &JVal, field: &str| {
+        it.get(field)
+            .and_then(JVal::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    let panel = item("echo-tool/summary");
+    assert_eq!(text(panel, "kind"), "panel");
+    assert_eq!(text(panel, "capability"), "ui.panel");
+    assert_eq!(text(panel, "owner"), "echo-tool");
+    assert_eq!(panel.get("available"), Some(&JVal::Bool(true)));
+    assert_eq!(
+        text(panel, "body"),
+        "<script>window.__eveXss=1</script>0 warnings",
+        "the panel body is text, never rendered markup"
+    );
+
+    let badge = item("echo-tool/badge");
+    assert_eq!(text(badge, "kind"), "status-item");
+    assert_eq!(text(badge, "capability"), "ui.status-item");
+    assert_eq!(badge.get("available"), Some(&JVal::Bool(true)));
+    assert_eq!(text(badge, "body"), "clean");
+
+    let widget = item("echo-tool/ask");
+    assert_eq!(text(widget, "kind"), "prompt-widget");
+    assert_eq!(text(widget, "capability"), "ui.prompt-widget");
+    assert_eq!(widget.get("available"), Some(&JVal::Bool(false)));
+    assert!(
+        text(widget, "reason").contains("ui.prompt-widget"),
+        "the refusal names the missing capability: {}",
+        text(widget, "reason")
+    );
+    assert_eq!(text(widget, "body"), "", "ungranted content stays inert");
+
+    let unknown = item("echo-tool/future");
+    assert_eq!(unknown.get("available"), Some(&JVal::Bool(false)));
+    assert!(
+        text(unknown, "reason").contains("Unknown contribution kind"),
+        "an unsupported kind is refused, not rendered: {}",
+        text(unknown, "reason")
+    );
+    assert_eq!(text(unknown, "body"), "");
+    assert_eq!(items.len(), 4, "no contribution is projected twice");
+}
+
 fn install_abi_plugin(
     store: &Path,
     source_root: &Path,
@@ -878,6 +1009,95 @@ fn assert_success(label: &str, output: &Output) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// One JSON GET against the web companion's own origin, using the same
+/// header the browser carries. The server closes each connection, so
+/// reading to EOF is the response.
+fn http_get(addr: &str, path_query: &str, token: &str) -> (u16, String) {
+    let request =
+        format!("GET {path_query} HTTP/1.1\r\nHost: {addr}\r\nX-Eve-Token: {token}\r\n\r\n");
+    // The link is printed when the listener binds, which can be a beat
+    // before the accept loop serves: a connect that lands in that window
+    // is reset. Retry only transport failures — a served response with a
+    // wrong status or body still fails the caller's assertions.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match http_exchange(addr, &request) {
+            Ok(reply) => return reply,
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the web companion never answered {path_query}: {error}"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+fn http_exchange(addr: &str, request: &str) -> Result<(u16, String), String> {
+    let mut stream = TcpStream::connect(addr).map_err(|error| error.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|error| error.to_string())?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|error| error.to_string())?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").ok_or("no header terminator")?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or("no status code")?;
+    Ok((status, body.to_owned()))
+}
+
+/// A spawned `eve web` child that never outlives its test.
+struct WebChild(std::process::Child);
+
+impl WebChild {
+    /// Reads the private link the server prints first, failing with the
+    /// child's stderr rather than hanging when startup dies.
+    fn listening_url(&mut self, home: &Path) -> (String, String) {
+        let stdout = self.0.stdout.take().expect("stdout pipe");
+        let mut reader = BufReader::new(stdout);
+        let deadline = Instant::now() + SERVER_DEADLINE;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = reader.read_line(&mut line).expect("read listening line");
+            if read == 0 {
+                let mut stderr = String::new();
+                if let Some(mut err) = self.0.stderr.take() {
+                    let _ = err.read_to_string(&mut stderr);
+                }
+                panic!("eve web exited before printing its link (home {home:?}): {stderr}");
+            }
+            let Some(url) = line.trim().strip_prefix("Eve web companion listening at ") else {
+                assert!(
+                    Instant::now() < deadline,
+                    "eve web printed no link before {SERVER_DEADLINE:?}: {line:?}"
+                );
+                continue;
+            };
+            let (origin, token) = url.split_once("/#").expect("token fragment");
+            return (origin.to_owned(), token.to_owned());
+        }
+    }
+}
+
+impl Drop for WebChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 struct TempDir {
