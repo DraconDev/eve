@@ -20,14 +20,14 @@ Compaction rewrites old turns into a summary so the next one fits — a
 lossy account of what actually happened, and you never see what it
 dropped.
 
-EVE makes memory a setting you name per question. @subquadratic
+EVE makes context a setting you name per question. @subquadratic
 #BuiltWithSavant #contest
 ```
 
 **2/4** (279 chars)
 
 ```
---memory whole sends the entire session in ONE request.
+--context whole sends the entire session in ONE request.
 
 On a 240-frame, 3.6 MB journal:
 
@@ -69,7 +69,7 @@ days.
 
 ```
 Every coding agent summarises your old turns and never says what it
-dropped. EVE makes memory a setting: --memory whole sends the entire
+dropped. EVE makes context a setting: --context whole sends the entire
 3.6 MB session in ONE request, --baseline shows what compression costs.
 
 github.com/DraconDev/eve @subquadratic #BuiltWithSavant #contest
@@ -105,7 +105,7 @@ is still in the text.
 **3/3**
 
 ```
-The same command with --memory summary is the ordinary relay, labelled
+The same command with --context summary is the ordinary relay, labelled
 and measured: "kept 1.4% of the session". You pick. The harness never
 picks silently.
 
@@ -151,16 +151,16 @@ link the public repo, be true. Post first, then fill the entry form.
 > repo: https://github.com/DraconDev/eve
 > @subquadratic #BuiltWithSavant #contest
 
-## A2 — memory is a setting (the sharpest version of the angle)
+## A2 — context is a setting (the sharpest version of the angle)
 
-> Every coding agent ships a memory machine: compact, summarise, retrieve.
+> Every coding agent ships a context machine: compact, summarise, retrieve.
 > It runs without telling you what it dropped — and every answer comes back
 > in the same confident shape.
 >
 > Eve makes it a setting you name per question:
 >
-> `--memory whole` → the entire session, one request (3.5 MB, 240 frames)
-> `--memory summary` → compress first, receipt says "kept 1.4%"
+> `--context whole` → the entire session, one request (3.5 MB, 240 frames)
+> `--context summary` → compress first, receipt says "kept 1.4%"
 > `--baseline summary` → both, side by side, same session
 >
 > Over budget, `whole` refuses instead of silently becoming `summary`. The

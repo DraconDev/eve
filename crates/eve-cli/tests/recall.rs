@@ -442,7 +442,7 @@ fn a_baseline_with_no_value_is_refused() {
 }
 
 #[test]
-fn the_memory_policy_is_chosen_per_question() {
+fn the_context_policy_is_chosen_per_question() {
     // Two runs, one journal, one question: the harness answers from the
     // whole journal by default and from a compression when asked — and it
     // says which it did. Nothing is chosen silently.
@@ -462,7 +462,7 @@ fn the_memory_policy_is_chosen_per_question() {
         .args(["recall", "--session-root"])
         .arg(&root)
         .args(["--provider", "openai", "--model", "gpt-4o-mini"])
-        .args(["--memory", "summary"])
+        .args(["--context", "summary"])
         .arg("--")
         .arg("when was the guard added?")
         .output()
@@ -487,7 +487,7 @@ fn the_memory_policy_is_chosen_per_question() {
         "the answer comes from the compression, not the journal"
     );
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("memory: summary"), "{err}");
+    assert!(err.contains("context: summary"), "{err}");
     assert!(err.contains("2 requests"), "{err}");
     assert!(
         !err.contains("no chunking"),
@@ -496,7 +496,7 @@ fn the_memory_policy_is_chosen_per_question() {
 }
 
 #[test]
-fn a_memory_policy_that_is_not_a_policy_is_refused() {
+fn a_context_policy_that_is_not_a_policy_is_refused() {
     let scratch = Scratch::new("memory-bad");
     let dir = scratch.path();
     let proj = dir.join("proj");
@@ -508,13 +508,13 @@ fn a_memory_policy_that_is_not_a_policy_is_refused() {
     let out = isolated_cmd(&proj, &creds)
         .args(["recall", "--session-root"])
         .arg(&root)
-        .args(["--memory", "rag"])
+        .args(["--context", "rag"])
         .arg("--")
         .arg("q")
         .output()
         .expect("run recall");
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--memory takes whole or summary"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--context takes whole or summary"));
 }
 
 #[test]

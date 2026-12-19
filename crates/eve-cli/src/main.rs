@@ -201,10 +201,12 @@ fn main() {
             let mut model = None;
             let mut dry_run = false;
             let mut baseline = false;
-            // The memory policy, named per question rather than chosen
+            // The context policy, named per question rather than chosen
             // silently by the harness: whole journal, or a compression of
             // it. Same session, same question, two answers on purpose.
-            let mut memory = "whole";
+            // (`memory` already means remembered facts — `/memory` — so
+            // this knob is named for what it decides: the context.)
+            let mut context_mode = "whole";
             // Include the board's worker journals: a coordinator reading
             // its whole team, not a summary of each worker.
             let mut with_children = false;
@@ -216,20 +218,20 @@ fn main() {
                         println!(
                             "usage: eve recall [--session-root <dir>] [--budget-kb <n>] \
                              [--provider <p>] [--model <m>] [--dry-run] \\
-                             [--children] [--memory whole|summary] \\
+                             [--children] [--context whole|summary] \\
                              [--baseline summary] <question>"
                         );
                         return;
                     }
                     "--dry-run" => dry_run = true,
                     "--children" => with_children = true,
-                    "--memory" => {
+                    "--context" => {
                         index += 1;
                         match rest.get(index).map(String::as_str) {
-                            Some("whole") => memory = "whole",
-                            Some("summary") => memory = "summary",
+                            Some("whole") => context_mode = "whole",
+                            Some("summary") => context_mode = "summary",
                             _ => {
-                                eprintln!("eve recall: --memory takes whole or summary");
+                                eprintln!("eve recall: --context takes whole or summary");
                                 std::process::exit(2);
                             }
                         }
@@ -342,13 +344,13 @@ fn main() {
                 text
             };
             let mut summary_len = 0u64;
-            let answer = if memory == "summary" && !baseline {
+            let answer = if context_mode == "summary" && !baseline {
                 // The ordinary harness, chosen out loud: compress, then
                 // answer from the compression. The receipt says how much of
                 // the session survived, because that is the trade the
                 // operator just made.
                 eprintln!(
-                    "memory: summary · compressing {} first (request 1 of 2)…",
+                    "context: summary · compressing {} first (request 1 of 2)…",
                     recall::human(plan.transcript_bytes)
                 );
                 let summary = ask(&recall::summary_request(&plan, &model), false);
@@ -358,7 +360,7 @@ fn main() {
                     std::process::exit(1);
                 }
                 eprintln!(
-                    "memory: summary kept {:.1}% of the session ({} → {})",
+                    "context: summary kept {:.1}% of the session ({} → {})",
                     recall::kept_percent(plan.transcript_bytes, summary.len() as u64),
                     recall::human(plan.transcript_bytes),
                     recall::human(summary.len() as u64)
@@ -398,9 +400,9 @@ fn main() {
             if !answer.ends_with('\n') {
                 println!();
             }
-            if memory == "summary" && !baseline {
+            if context_mode == "summary" && !baseline {
                 eprintln!(
-                    "memory: summary · 2 requests · answered from {:.1}% of the session · \
+                    "context: summary · 2 requests · answered from {:.1}% of the session · \
                      {provider}/{model}",
                     recall::kept_percent(plan.transcript_bytes, summary_len)
                 );

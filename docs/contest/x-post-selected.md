@@ -1,30 +1,30 @@
 # SELECTED — the WIP / customizable post (paste this)
 
 Angle: EVE is a work-in-progress harness you configure like Pi or dsh, and
-memory is one of the knobs — the one worth showing off. Honest about the
+context is one of the knobs — the one worth showing off. Honest about the
 WIP, which is also the usefulness argument.
 
 **Status: NOT POSTED.** Posting is the account action; this file is the copy.
 
-## Main post (256 chars)
+## Main post (268 chars)
 
 ```
 EVE is a WIP Rust harness in the Pi/dsh tradition: loadouts, subprocess plugins, skills, MCP, 22 providers, approval policy, keybindings, themes — all yours to configure.
 
-The knob I spent the most time on is memory. @subquadratic #BuiltWithSavant #contest
+The knob I spent the most time on is the context window. @subquadratic #BuiltWithSavant #contest
 ```
 
 Attach: terminal still of `would send 240 frame(s), 3.5 MB, in one request`.
 
-## Reply 1 — the knob (242 chars)
+## Reply 1 — the knob (255 chars)
 
 ```
-Most harnesses hardcode one memory policy: compact, retrieve, hope.
+Most harnesses hardcode one answer to a long session: compact, retrieve, hope.
 
 EVE has three, per question:
 
---memory whole → whole journal, 1 request
---memory summary → compress; receipt says 1.4% survived
+--context whole → whole journal, 1 request
+--context summary → compress; receipt says 1.4% survived
 --baseline → both, same session, side by side
 ```
 
@@ -39,7 +39,7 @@ would send 240 frame(s), 3.5 MB, in one request
 Over budget the whole mode refuses. The fallback is your call, never a silent one. That part isn't WIP.
 ```
 
-## Reply 3 — the repo (232 chars)
+## Reply 3 — the repo (240 chars)
 
 ```
 MIT, local, no telemetry. The journal is append-only, so replay, fork and branch are all the same file.
@@ -49,12 +49,12 @@ github.com/DraconDev/eve
 WIP means issues and PRs are welcome — especially from people who use Pi or dsh and know where the edges are.
 ```
 
-## Single-post version (277 chars, if you want one shot)
+## Single-post version (278 chars, if you want one shot)
 
 ```
 EVE is a WIP Rust harness in the Pi/dsh tradition: loadouts, plugins, 22 providers, approval policy, themes.
 
-One knob I got right — memory: whole session in one request, or compress on purpose, cost shown.
+One knob I got right — context: whole session in one request, or compress on purpose, cost shown.
 
 3.6 MB · 1 request
 github.com/DraconDev/eve
@@ -75,6 +75,6 @@ github.com/DraconDev/eve
 - **Customizable is the actual product.** Loadouts, plugins, skills, MCP,
   approval policy, keybindings, themes, three surfaces — that is what makes
   it a harness rather than a demo.
-- **Memory is the knob that fits the contest.** It is the one place where
+- **Context is the knob that fits the contest.** It is the one place where
   "configure it your way" and "Savant sees everything in one request" are
   the same sentence.

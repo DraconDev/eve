@@ -34,9 +34,9 @@ recall · 1 request · 240 frame(s) #2-#598 · 3599 KB · no chunking, no retrie
 
 3.6 MB of session, one request, no retrieval, no summary, no chunking.
 
-## The angle: memory is a setting, not a secret
+## The angle: context is a setting, not a secret
 
-Every coding harness ships a memory machine — compact, summarise, embed,
+Every coding harness ships a context machine — compact, summarise, embed,
 retrieve, re-rank. None of it is a feature anyone asked for. It exists
 because windows were small, and it runs **without telling you what it
 did**: the summary is a model's account of the turns it replaced, the
@@ -48,8 +48,8 @@ Eve's position is not "throw it away". It is that the policy should be
 second reading and makes the choice explicit, per question:
 
 ```sh
-eve recall --memory whole   "which file is implicated in the most failures?"   # default
-eve recall --memory summary "which file is implicated in the most failures?"   # the ordinary way
+eve recall --context whole   "which file is implicated in the most failures?"   # default
+eve recall --context summary "which file is implicated in the most failures?"   # the ordinary way
 eve recall --baseline summary "…"     # both, side by side, on the same session
 ```
 

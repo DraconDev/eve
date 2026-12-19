@@ -2191,7 +2191,7 @@ function openAbout() {
     ['Journal', v.s.key === 'new' ? 'not created until the first message' : v.s.key],
     ['Model', resolvedActiveModel(v).label],
     ['Runs', workspace.demo ? 'demo mode (local echo, no provider called)' : 'local · your provider, your key'],
-    ['Memory', '/recall reads the whole session · --memory summary compresses · --baseline compares'],
+    ['Context', '/recall reads the whole session · --context summary compresses · --baseline compares'],
     ['Storage', 'every journal, artifact and profile stays on this machine'],
     ['License', 'MIT']
   ];

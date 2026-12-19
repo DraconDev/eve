@@ -62,8 +62,8 @@ operator note, assistant reply and tool output, in sequence order — to the
 model in exactly one request, and answers one cross-cutting question about
 all of it, citing the sequence numbers `/find` and `eve replay` print.
 
-Memory is a setting you name per question, not a policy the harness applies
-behind your back: `--memory whole` (default) reads everything, `--memory
+Context policy is a setting you name per question, not a policy the harness applies
+behind your back: `--context whole` (default) reads everything, `--context
 summary` compresses first and reports how much of the session survived, and
 `--baseline summary` runs both so the difference is visible. The transcript is
 measured before anything is sent; over budget (`--budget-kb`, default 8 MiB)

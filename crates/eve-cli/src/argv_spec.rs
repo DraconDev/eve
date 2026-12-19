@@ -531,7 +531,7 @@ pub const ARGV_SPEC: &[ArgvCommand] = &[
             "--model",
             "--dry-run",
             "--children",
-            "--memory",
+            "--context",
             "--baseline",
         ],
         positionals: &[],
