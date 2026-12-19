@@ -2191,6 +2191,7 @@ function openAbout() {
     ['Journal', v.s.key === 'new' ? 'not created until the first message' : v.s.key],
     ['Model', resolvedActiveModel(v).label],
     ['Runs', workspace.demo ? 'demo mode (local echo, no provider called)' : 'local · your provider, your key'],
+    ['Memory', '/recall reads the whole session · --memory summary compresses · --baseline compares'],
     ['Storage', 'every journal, artifact and profile stays on this machine'],
     ['License', 'AGPL-3.0-only']
   ];
@@ -2199,7 +2200,7 @@ function openAbout() {
     list.append(element('dt', term), element('dd', value));
   }
   panel.append(
-    element('p', 'Eve is a local coding harness: a durable journal per chat, tools that ask before they act, and a browser companion that ships in the binary. When a session grows long, Eve does not get vaguer — it reads the whole thing, or says it cannot.', 'about-lede'),
+    element('p', 'Eve is a local coding harness: a durable journal per chat, tools that ask before they act, and a browser companion that ships in the binary. When a session grows long, the memory policy is yours to name — read all of it, compress it on purpose, or compare the two.', 'about-lede'),
     list,
     element('p', 'Tools run with your own authority in the folder above. There is no sandbox and no telemetry: nothing leaves this machine except the model calls you configure.', 'meta')
   );

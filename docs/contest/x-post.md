@@ -18,21 +18,23 @@ link the public repo, be true. Post first, then fill the entry form.
 > repo: https://github.com/DraconDev/eve
 > @subquadratic #BuiltWithSavant #contest
 
-## A2 — delete the layer (the sharpest version of the angle)
+## A2 — memory is a setting (the sharpest version of the angle)
 
 > Every coding agent ships a memory machine: compact, summarise, retrieve.
-> It exists because windows were small. It is lossy by construction.
+> It runs without telling you what it dropped — and every answer comes back
+> in the same confident shape.
 >
-> With Savant I deleted it. `eve recall` sends the whole session — 3.6 MB,
-> 240 frames, every tool output — in ONE request. Over budget it refuses;
-> it never silently falls back to the lossy machine.
+> Eve makes it a setting you name per question:
 >
-> So I built the comparison into the harness: `--baseline summary` compresses
-> the same session, answers from the compression, then answers from the whole
-> thing. Baseline kept 1.4%. The recall answer cites `#412`; the compressed one
-> cites nothing it can't see.
+> `--memory whole` → the entire session, one request (3.5 MB, 240 frames)
+> `--memory summary` → compress first, receipt says "kept 1.4%"
+> `--baseline summary` → both, side by side, same session
 >
-> 3 requests, both answers side by side, one command
+> Over budget, `whole` refuses instead of silently becoming `summary`. The
+> fallback is the operator's call, never a quiet one.
+>
+> The tell: the recall answer cites `#412`. The compressed one cites what
+> it can still see.
 > repo: https://github.com/DraconDev/eve
 > @subquadratic #BuiltWithSavant #contest
 

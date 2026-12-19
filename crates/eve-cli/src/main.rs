@@ -201,6 +201,10 @@ fn main() {
             let mut model = None;
             let mut dry_run = false;
             let mut baseline = false;
+            // The memory policy, named per question rather than chosen
+            // silently by the harness: whole journal, or a compression of
+            // it. Same session, same question, two answers on purpose.
+            let mut memory = "whole";
             let mut question: Vec<String> = Vec::new();
             let mut index = 0;
             while index < rest.len() {
@@ -209,11 +213,22 @@ fn main() {
                         println!(
                             "usage: eve recall [--session-root <dir>] [--budget-kb <n>] \
                              [--provider <p>] [--model <m>] [--dry-run] \\
-                             [--baseline summary] <question>"
+                             [--memory whole|summary] [--baseline summary] <question>"
                         );
                         return;
                     }
                     "--dry-run" => dry_run = true,
+                    "--memory" => {
+                        index += 1;
+                        match rest.get(index).map(String::as_str) {
+                            Some("whole") => memory = "whole",
+                            Some("summary") => memory = "summary",
+                            _ => {
+                                eprintln!("eve recall: --memory takes whole or summary");
+                                std::process::exit(2);
+                            }
+                        }
+                    }
                     "--baseline" => {
                         index += 1;
                         match rest.get(index).map(String::as_str) {
@@ -307,7 +322,29 @@ fn main() {
                 text
             };
             let mut summary_len = 0u64;
-            let answer = if baseline {
+            let answer = if memory == "summary" && !baseline {
+                // The ordinary harness, chosen out loud: compress, then
+                // answer from the compression. The receipt says how much of
+                // the session survived, because that is the trade the
+                // operator just made.
+                eprintln!(
+                    "memory: summary · compressing {} first (request 1 of 2)…",
+                    recall::human(plan.transcript_bytes)
+                );
+                let summary = ask(&recall::summary_request(&plan, &model), false);
+                summary_len = summary.len() as u64;
+                if summary.trim().is_empty() {
+                    eprintln!("eve recall: the model wrote no summary; nothing to answer from");
+                    std::process::exit(1);
+                }
+                eprintln!(
+                    "memory: summary kept {:.1}% of the session ({} → {})",
+                    recall::kept_percent(plan.transcript_bytes, summary.len() as u64),
+                    recall::human(plan.transcript_bytes),
+                    recall::human(summary.len() as u64)
+                );
+                ask(&recall::baseline_request(&summary, &question, &model), true)
+            } else if baseline {
                 // The comparison the angle rests on: the same session, the
                 // same question, once from a compression of it and once
                 // from all of it. Three requests, and each one is named.
@@ -341,7 +378,15 @@ fn main() {
             if !answer.ends_with('\n') {
                 println!();
             }
-            eprintln!("{}", plan.receipt(&provider, &model));
+            if memory == "summary" && !baseline {
+                eprintln!(
+                    "memory: summary · 2 requests · answered from {:.1}% of the session · \
+                     {provider}/{model}",
+                    recall::kept_percent(plan.transcript_bytes, summary_len)
+                );
+            } else {
+                eprintln!("{}", plan.receipt(&provider, &model));
+            }
             if baseline {
                 // Three requests were made, so a bare "1 request" receipt
                 // would be true of one leg and misleading about the run.

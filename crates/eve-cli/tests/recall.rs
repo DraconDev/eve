@@ -414,3 +414,79 @@ fn a_baseline_with_no_value_is_refused() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--baseline takes one value: summary"));
 }
+
+#[test]
+fn the_memory_policy_is_chosen_per_question() {
+    // Two runs, one journal, one question: the harness answers from the
+    // whole journal by default and from a compression when asked — and it
+    // says which it did. Nothing is chosen silently.
+    let scratch = Scratch::new("memory");
+    let dir = scratch.path();
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).expect("proj");
+    let creds = dir.join("credentials.env");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    write_creds(&creds, &format!("http://127.0.0.1:{port}"));
+    let root = proj.join(".eve-chat");
+    seed(&root, &creds, "the guard was added on day three");
+
+    let server = std::thread::spawn(move || serve_once(&listener, "an answer"));
+    let out = isolated_cmd(&proj, &creds)
+        .args(["recall", "--session-root"])
+        .arg(&root)
+        .args(["--provider", "openai", "--model", "gpt-4o-mini"])
+        .args(["--memory", "summary"])
+        .arg("--")
+        .arg("when was the guard added?")
+        .output()
+        .expect("run recall");
+    let (bodies, requests) = server.join().expect("server");
+
+    assert!(
+        out.status.success(),
+        "summary memory failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        requests, 2,
+        "summary memory is two requests: compress, answer"
+    );
+    assert!(
+        bodies[0].contains("the guard was added on day three"),
+        "the compression reads the journal"
+    );
+    assert!(
+        bodies[1].contains("Session summary (compressed)"),
+        "the answer comes from the compression, not the journal"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("memory: summary"), "{err}");
+    assert!(err.contains("2 requests"), "{err}");
+    assert!(
+        !err.contains("no chunking"),
+        "a compressed answer must not carry the whole-session receipt: {err}"
+    );
+}
+
+#[test]
+fn a_memory_policy_that_is_not_a_policy_is_refused() {
+    let scratch = Scratch::new("memory-bad");
+    let dir = scratch.path();
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).expect("proj");
+    let creds = dir.join("credentials.env");
+    write_creds(&creds, "http://127.0.0.1:9");
+    let root = proj.join(".eve-chat");
+    seed(&root, &creds, "anything");
+    let out = isolated_cmd(&proj, &creds)
+        .args(["recall", "--session-root"])
+        .arg(&root)
+        .args(["--memory", "rag"])
+        .arg("--")
+        .arg("q")
+        .output()
+        .expect("run recall");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--memory takes whole or summary"));
+}

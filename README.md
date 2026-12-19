@@ -62,11 +62,12 @@ operator note, assistant reply and tool output, in sequence order — to the
 model in exactly one request, and answers one cross-cutting question about
 all of it, citing the sequence numbers `/find` and `eve replay` print.
 
-The transcript is measured before anything is sent. Over budget, recall
-**refuses** (`--budget-kb`, default 8 MiB) rather than silently summarising,
-chunking or retrieving: a harness that degraded quietly would answer with the
-same confidence having read less, and the operator could not tell which they
-got.
+Memory is a setting you name per question, not a policy the harness applies
+behind your back: `--memory whole` (default) reads everything, `--memory
+summary` compresses first and reports how much of the session survived, and
+`--baseline summary` runs both so the difference is visible. The transcript is
+measured before anything is sent; over budget (`--budget-kb`, default 8 MiB)
+`whole` **refuses** rather than silently becoming `summary`.
 
 `scripts/recall-demo.sh` builds a multi-megabyte session from this repository's
 own history and prints what recall would send; `--live` asks the configured

@@ -34,36 +34,49 @@ recall · 1 request · 240 frame(s) #2-#598 · 3599 KB · no chunking, no retrie
 
 3.6 MB of session, one request, no retrieval, no summary, no chunking.
 
-## The angle: delete the context-management layer
+## The angle: memory is a setting, not a secret
 
 Every coding harness ships a memory machine — compact, summarise, embed,
 retrieve, re-rank. None of it is a feature anyone asked for. It exists
-because windows were small, and it is **lossy by construction**: the
-summary is a model's account of the turns it replaced, and the retrieval
-never knows what it did not surface.
+because windows were small, and it runs **without telling you what it
+did**: the summary is a model's account of the turns it replaced, the
+retrieval never reports what it did not surface, and every answer comes
+back in the same confident shape either way.
 
-Eve's bet is that this layer is a *choice*, not a law:
-
-- the journal is append-only, so the whole session still exists;
-- `/recall` sends that entire session in **one request**;
-- and when it does not fit, it **refuses** — it never switches, silently,
-  to the lossy machine.
-
-So the honest claim is not "we handle big context". It is: **with Savant
-you can delete the layer, and you can tell the difference.** The tell is
-in the answer — a citation like `#412` in a session 240 frames deep means
-the reader was there, not near.
-
-Read the failure the other way: a harness that compacts, then answers,
-produces an answer of exactly the same shape and confidence as one that
-read everything. The operator cannot tell which they got. That is the
-thing this entry refuses to do, and the refusal is a line of code:
+Eve's position is not "throw it away". It is that the policy should be
+**yours, and named** — the same way approvals are. So the harness grows a
+second reading and makes the choice explicit, per question:
 
 ```sh
-$ eve recall --session-root .eve-chat --budget-kb 1 "what changed?"
+eve recall --memory whole   "which file is implicated in the most failures?"   # default
+eve recall --memory summary "which file is implicated in the most failures?"   # the ordinary way
+eve recall --baseline summary "…"     # both, side by side, on the same session
+```
+
+- `whole` sends the entire journal in one request (3.5 MB on the demo
+  session) and cites the frames it read.
+- `summary` compresses first, then answers from the compression — the
+  ordinary practice, kept first-class rather than forbidden, with a
+  receipt that says how much of the session survived (`kept 1.4%`).
+- `baseline` runs both, prints both answers, and never lets the
+  difference hide behind a single confident paragraph.
+
+Neither mode is the "right" one everywhere: `summary` is cheap and fine
+for "what are we doing"; `whole` is what a three-day debugging question
+needs. What is not acceptable is the harness deciding that for you and
+not saying so. Over budget, `whole` **refuses** rather than quietly
+becoming `summary`:
+
+```sh
+$ eve recall --budget-kb 1 "what changed?"
 eve recall: refused: the whole transcript is 79 KB and the budget is 1 KB —
 recall reads everything or sends nothing
 ```
+
+That is the whole argument in one line: **the fallback is the operator's
+call, never a silent one.** With Savant the default is expensive-but-exact
+and the cheap mode is opt-in; on a small model the same command tells you
+the exact mode does not fit instead of pretending it did.
 
 ### Show the loss, don't assert it
 
