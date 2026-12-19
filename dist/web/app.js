@@ -60,7 +60,11 @@ async function api(path, query = {}, body) {
     redirect: 'error'
   });
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error || 'Request failed');
+  if (!response.ok) {
+    const error = new Error(data.error || 'Request failed');
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 
@@ -3082,9 +3086,160 @@ input.oninput = () => {
   sessionStorage.setItem(draft(view), input.value);
   controls();
   showState(view);
+  if (mentionToken()) {
+    clearTimeout(mentionState.timer);
+    mentionState.timer = setTimeout(loadMentions, 120);
+  } else {
+    closeMentions();
+  }
 };
 
+// DSH-015: `@` in the composer offers project files and recent chats.
+//
+// The picker only offers what the host will accept. Files come from
+// /api/v0/mentions, which answers with names the resolver can inline
+// (in root, not secret-shaped, not ignored by the project's own
+// gitignore); chats come from the same answer, as the sibling sessions
+// that resolver turns into a `<chat>` pointer rather than a transcript.
+// Anything else is refused at submit with a message, so a candidate
+// here is never a name that fails after the fact.
+const mentionState = {node: null, items: [], index: 0, span: null, seq: 0, timer: 0, query: ''};
+
+function mentionToken() {
+  const caret = input.selectionStart;
+  if (caret == null || caret !== input.selectionEnd) return null;
+  const before = input.value.slice(0, caret);
+  const at = before.lastIndexOf('@');
+  if (at < 0) return null;
+  if (at > 0 && !/\s/.test(before[at - 1])) return null;
+  const fragment = before.slice(at + 1);
+  // A space ends the token: the operator moved on to writing prose.
+  if (/[\s]/.test(fragment)) return null;
+  return {start: at, end: caret, query: fragment};
+}
+
+function closeMentions() {
+  clearTimeout(mentionState.timer);
+  mentionState.timer = 0;
+  mentionState.seq++;
+  mentionState.items = [];
+  mentionState.index = 0;
+  mentionState.span = null;
+  mentionState.query = '';
+  mentionState.node?.remove();
+  mentionState.node = null;
+}
+
+function mentionOption(item) {
+  const row = element('button', null, 'mention-option');
+  row.type = 'button';
+  row.setAttribute('role', 'option');
+  row.setAttribute('aria-selected', String(mentionState.items.indexOf(item) === mentionState.index));
+  row.append(
+    element('span', item.kind === 'chat' ? 'Chat' : 'File', 'mention-kind'),
+    element('span', item.label, 'mention-label')
+  );
+  if (item.detail) row.append(element('span', item.detail, 'mention-detail'));
+  // mousedown, not click: the textarea would blur and take the caret
+  // with it before a click could land on the row.
+  row.onmousedown = e => { e.preventDefault(); pickMention(item); };
+  return row;
+}
+
+function renderMentions() {
+  closeMentions();
+  const token = mentionToken();
+  if (!token || !view?.p || !view?.s || input.disabled) return;
+  mentionState.span = token;
+  mentionState.query = token.query;
+  mentionState.node = element('div', null, 'mention-picker');
+  mentionState.node.id = 'mentions';
+  mentionState.node.setAttribute('role', 'listbox');
+  mentionState.node.setAttribute('aria-label', 'Mention a file or chat');
+  mentionState.node.append(element('div', 'Searching…', 'mention-empty'));
+  $('composer').append(mentionState.node);
+}
+
+async function loadMentions() {
+  const token = mentionToken();
+  if (!token) return closeMentions();
+  if (!mentionState.span || mentionState.span.start !== token.start) renderMentions();
+  mentionState.span = token;
+  const seq = ++mentionState.seq;
+  const v = view;
+  let data;
+  try {
+    data = await api('mentions', {project: v.p.id, key: v.s.key, session: v.s.id, q: token.query});
+  } catch {
+    // A picker that cannot answer says nothing rather than offering a
+    // guess: the operator can still type the whole reference by hand.
+    if (seq === mentionState.seq) closeMentions();
+    return;
+  }
+  if (seq !== mentionState.seq) return;
+  const items = [
+    ...data.files.map(file => ({kind: 'file', label: '@' + file.path, insert: '@' + file.path, detail: ''})),
+    ...data.chats.map(chat => ({
+      kind: 'chat',
+      label: '@' + chat.key,
+      insert: '@' + chat.key,
+      detail: `${Math.max(1, Math.round(chat.bytes / 1024))} KiB on disk`
+    }))
+  ];
+  mentionState.items = items;
+  mentionState.index = 0;
+  const node = mentionState.node;
+  if (!node) return;
+  node.replaceChildren();
+  if (!items.length) {
+    const scope = token.query ? `No file or chat matches “${token.query}”.` : 'No file or chat to mention here.';
+    node.append(element('div', scope, 'mention-empty'));
+    return;
+  }
+  for (const group of ['file', 'chat']) {
+    const rows = items.filter(item => item.kind === group);
+    if (!rows.length) continue;
+    node.append(element('div', group === 'file' ? 'Files' : 'Chats', 'mention-group'));
+    for (const row of rows) node.append(mentionOption(row));
+  }
+}
+
+function pickMention(item) {
+  const span = mentionState.span;
+  if (!span) return;
+  input.setRangeText(item.insert + ' ', span.start, span.end, 'end');
+  input.dispatchEvent(new Event('input'));
+  closeMentions();
+  input.focus();
+}
+
+function moveMention(step) {
+  if (!mentionState.node || !mentionState.items.length) return;
+  const count = mentionState.items.length;
+  mentionState.index = (mentionState.index + step + count) % count;
+  const rows = [...mentionState.node.querySelectorAll('.mention-option')];
+  rows.forEach((row, index) => row.setAttribute('aria-selected', String(index === mentionState.index)));
+  rows[mentionState.index]?.scrollIntoView({block: 'nearest'});
+}
+
 input.onkeydown = e => {
+  if (mentionState.node) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      moveMention(e.key === 'ArrowDown' ? 1 : -1);
+      return;
+    }
+    if ((e.key === 'Enter' || e.key === 'Tab') && !e.isComposing && mentionState.items.length) {
+      e.preventDefault();
+      pickMention(mentionState.items[mentionState.index]);
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeMentions();
+      return;
+    }
+  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     if (!isRunning(view) && !$('send').disabled) $('composer').requestSubmit();
@@ -3115,6 +3270,7 @@ $('composer').addEventListener('click', e => {
 $('composer').onsubmit = async e => {
   e.preventDefault();
   if ($('send').disabled) return;
+  closeMentions();
   const v = view, text = input.value, stop = isRunning(v);
   v.flash = '';
   const query = {project: v.p.id, key: v.s.key, session: v.s.id};
@@ -3165,7 +3321,11 @@ $('composer').onsubmit = async e => {
     if (v !== view && view.ready) showState(view);
     if (v === view) {
       if (error) {
-        notice(error.message + ' Check activity before resending.', () => { input.focus(); follow(v); });
+        // A refused reference is the whole message: the prompt was never
+        // sent, so there is no activity to check and nothing to resend
+        // until the mention itself changes.
+        const said = error.status === 422 ? error.message : error.message + ' Check activity before resending.';
+        notice(said, () => { input.focus(); follow(v); });
         if (v.s.key !== 'new') schedule(v, 4000);
       } else {
         follow(v);

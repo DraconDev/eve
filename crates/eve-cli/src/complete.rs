@@ -707,7 +707,7 @@ fn mention_candidates(ctx: &CompletionContext, token: &str) -> Vec<Candidate> {
     found
 }
 
-fn is_ignored_path(root: &std::path::Path, relative: &str) -> bool {
+pub(crate) fn is_ignored_path(root: &std::path::Path, relative: &str) -> bool {
     if !root.join(".git").exists() {
         return false;
     }
@@ -755,7 +755,7 @@ fn image_survives_submit(root: &std::path::Path, relative: &str) -> bool {
 /// resolver applies is checked here rather than discovered by the
 /// operator after picking. The named candidate is a path relative to
 /// the project root (or an absolute one already inside it).
-fn mention_survives_submit(root: &std::path::Path, relative: &str) -> bool {
+pub(crate) fn mention_survives_submit(root: &std::path::Path, relative: &str) -> bool {
     let Ok(target) = std::fs::canonicalize(root.join(relative)) else {
         return false;
     };

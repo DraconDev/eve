@@ -8818,6 +8818,12 @@ impl ChatSession {
                 if mention.truncated { ", truncated" } else { "" }
             ));
         }
+        for chat in &expanded.chats {
+            self.view.push_system(&format!(
+                "referenced @{} as a chat ({} byte(s) on disk, read on demand)",
+                chat.key, chat.bytes
+            ));
+        }
         // The provider-bound context is two things: the operator's
         // request, and the project docs Eve injects above it. They are
         // not the same kind of thing, and the echo has to tell them
@@ -19044,10 +19050,70 @@ struct ImageMention {
 
 /// Expansion of a submitted line: the provider-bound text plus the
 /// mentions that produced it.
-struct Expanded {
+pub(crate) struct Expanded {
     text: String,
     mentions: Vec<Mention>,
+    chats: Vec<ChatRef>,
     images: Vec<ImageMention>,
+}
+
+/// One expanded chat reference: a sibling session directory the line
+/// named, kept as a pointer rather than a transcript.
+///
+/// A chat is another conversation, not a file: inlining it would bill
+/// its whole history to this turn and read as if the operator had
+/// pasted it. The block names the chat and where its journal lives, so
+/// the model can read the detail with the tools it already has and
+/// the operator can see which chat was referenced.
+pub(crate) struct ChatRef {
+    pub(crate) key: String,
+    pub(crate) bytes: u64,
+    /// The provider-bound block, built where the chat was resolved so
+    /// the byte it charges and the text it contributes cannot drift.
+    block: String,
+}
+
+/// A directory that is a session journal: exactly one session id and
+/// nothing but segment files beside it, which is the same shape the web
+/// host calls a chat. `None` for any other directory, including the
+/// project root itself, so an ordinary `@dir` keeps its refusal.
+pub(crate) fn chat_reference(root: &std::path::Path, target: &std::path::Path) -> Option<ChatRef> {
+    let key = target.file_name()?.to_str()?.to_string();
+    // Sessions live in dot directories (`.eve-chat`, `.eve-chat-2`).
+    // Without this, `@src` would become a "chat" the moment a stray
+    // `segments` directory appeared inside it.
+    if !key.starts_with('.') {
+        return None;
+    }
+    let segments = target.join("segments");
+    let mut bytes = 0u64;
+    for entry in std::fs::read_dir(&segments).ok()? {
+        let entry = entry.ok()?;
+        let meta = entry.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        bytes += meta.len();
+    }
+    let (ids, _) = eve_core::segments::sessions_in_dir(&segments);
+    if ids.len() != 1 {
+        return None;
+    }
+    // The journal is named from the project root, the directory every
+    // tool call starts in: a path relative to the chat's own parent
+    // reads correctly only while the chat sits at the top level.
+    let journal = target
+        .strip_prefix(root)
+        .unwrap_or(target)
+        .join("segments")
+        .to_string_lossy()
+        .to_string();
+    let block = format!(
+        "\n<chat key=\"{key}\" journal=\"{journal}\" bytes=\"{bytes}\">\n\
+         Another chat in this project. Read its journal when the \
+         conversation itself matters.\n</chat>"
+    );
+    Some(ChatRef { key, bytes, block })
 }
 
 /// Expands `@path` mentions (start-of-line or after whitespace) by
@@ -19069,7 +19135,7 @@ struct Expanded {
 /// credentials file, `.env` variants, private keys, netrc) refuse in
 /// or out of the root: mention content ships to the provider with no
 /// approval prompt, so bearer-shaped files are never inlined.
-fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, String> {
+pub(crate) fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, String> {
     /// Reads at most `cap + 1` bytes from `path`: the cap bounds
     /// the read itself, not just the kept prefix. A same-name
     /// file that grew between a size check and a whole-file read
@@ -19090,12 +19156,14 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
         return Ok(Expanded {
             text: line.to_string(),
             mentions: Vec::new(),
+            chats: Vec::new(),
             images: Vec::new(),
         });
     }
     let root = std::fs::canonicalize(root)
         .map_err(|error| format!("mentions: project root unavailable: {error}"))?;
     let mut mentions: Vec<Mention> = Vec::new();
+    let mut chats: Vec<ChatRef> = Vec::new();
     let mut images: Vec<ImageMention> = Vec::new();
     let mut total: usize = 0;
     let mut image_total: usize = 0;
@@ -19114,6 +19182,23 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
             std::fs::canonicalize(&candidate).map_err(|_| format!("@{token}: cannot read file"))?;
         if !target.starts_with(&root) {
             return Err(format!("@{token}: escapes the project root"));
+        }
+        // A directory that is another chat in this project is a
+        // reference, not content: the picker offers chats beside files,
+        // so the same `@name` syntax has to mean the one the operator
+        // picked. Every other directory keeps its refusal below.
+        if std::fs::metadata(&target).is_ok_and(|meta| meta.is_dir()) {
+            if let Some(chat) = chat_reference(&root, &target) {
+                total += chat.block.len();
+                if total > MAX_MENTION_TOTAL_BYTES {
+                    return Err(format!(
+                        "mentions exceed {MAX_MENTION_TOTAL_BYTES} bytes: @{token} refused"
+                    ));
+                }
+                seen.insert(token.clone(), mentions.len());
+                chats.push(chat);
+                continue;
+            }
         }
         let secret = target
             .file_name()
@@ -19224,6 +19309,11 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
     // session root, written by the submit path) outlives the turn
     // for re-reads. The model sees the marker beside the parts, so
     // with several images it can tell which is which.
+    // Chat references come after the file blocks: the operator's words
+    // first, then the content they asked for, then the pointers.
+    for chat in &chats {
+        text.push_str(&chat.block);
+    }
     for image in &images {
         text.push_str(&format!(
             "\n<image path=\"@{}\" media=\"{}\">",
@@ -19233,6 +19323,7 @@ fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, Strin
     Ok(Expanded {
         text,
         mentions,
+        chats,
         images,
     })
 }

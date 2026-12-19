@@ -1,4 +1,5 @@
 mod board;
+mod mentions;
 mod trace;
 
 use crate::repo::changes as repo_changes;
@@ -604,6 +605,7 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
         ("GET", "/api/v0/workspace") => workspace(host),
         ("GET", "/api/v0/models") => models_route(host, &params).map_err(into_api_err)?,
         ("GET", "/api/v0/trace") => trace::read(host, &params).map_err(into_api_err)?,
+        ("GET", "/api/v0/mentions") => mentions::candidates(host, &params).map_err(into_api_err)?,
         ("GET", "/api/v0/events") => events(host, &params).map_err(into_api_err)?,
         ("GET", "/api/v0/run") => run_status(host, &params, false).map_err(into_api_err)?,
         ("GET", "/api/v0/sources") => {
@@ -692,7 +694,10 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
                 }
                 "/api/v0/board" => board::action(host, &params, text).map_err(into_api_err)?,
                 "/api/v0/project" => create_project(host, text).map_err(into_api_err)?,
-                "/api/v0/prompt" => submit(host, &params, text).map_err(into_api_err)?,
+                "/api/v0/prompt" => {
+                    preflight_mentions(host, &params, text)?;
+                    submit(host, &params, text).map_err(into_api_err)?
+                }
                 "/api/v0/approval" => submit_approval(host, &params, text).map_err(into_api_err)?,
                 "/api/v0/branch" if text.is_empty() => {
                     branch_session(host, &params).map_err(into_api_err)?
@@ -914,6 +919,7 @@ fn respond(stream: &mut TcpStream, status: u16, mime: &str, body: &[u8]) {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        422 => "Unprocessable Content",
         _ => "Error",
     };
     let _=write!(stream,"HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nContent-Type: {mime}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\r\n",body.len()).and_then(|()|stream.write_all(body));
@@ -1467,6 +1473,28 @@ fn resolve_prompt_model_args(
         .default_model
         .as_deref()
         .and_then(parse_project_default_model)
+}
+
+/// Refuse a prompt whose `@` references would fail mid-run.
+///
+/// The child resolves mentions itself — `session::expand_mentions`
+/// backs the terminal and `exec` alike — so this is not a second
+/// implementation of the rules, it is the same function run before a
+/// process exists. What it buys is the refusal's shape: a message
+/// beside the composer naming the reference, and a turn that was never
+/// started, instead of a run that fails afterwards under a generic
+/// category.
+fn preflight_mentions(host: &Host, params: &Params, prompt: &str) -> Result<(), (u16, String)> {
+    let prompt = prompt.trim();
+    // Slash lines and `!escapes` are not prompts; `launch` refuses
+    // them for their own reason and their `@` is not a mention.
+    if prompt.is_empty() || prompt.starts_with(['!', '/']) {
+        return Ok(());
+    }
+    let project = selected(host, params).map_err(into_api_err)?;
+    crate::session::expand_mentions(&project.dir, prompt)
+        .map(|_| ())
+        .map_err(|error| (422, error))
 }
 
 fn submit(host: &Host, params: &Params, prompt: &str) -> Result<String, Failure> {

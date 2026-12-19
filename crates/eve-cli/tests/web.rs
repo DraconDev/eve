@@ -2095,6 +2095,179 @@ fn web_trace_filter_narrows_kind_and_text_within_the_turn() {
     );
 }
 
+/// The composer's `@` picker, end to end: both sources are offered from
+/// the resolver's own rules, a picked reference resolves in the turn,
+/// and an unknown one is refused with a message instead of being sent
+/// as a guess.
+///
+/// The refusal is asserted at the HTTP boundary because that is where
+/// it has to happen for the operator to see it: `launch` pre-flights
+/// the same `expand_mentions` the child would run, so a bad reference
+/// returns 422 with the token named and no run is ever created. The
+/// acceptance side is asserted through the journal: the demo provider
+/// echoes the provider-bound text, so `<file …>` and `<chat …>` in a
+/// journaled reply is the reference having actually resolved.
+#[test]
+fn web_mentions_list_both_sources_and_refuse_unknown_references() {
+    let scratch = Scratch::new("mentions");
+    let dir = scratch.path();
+    let creds = dir.join("creds");
+    let state = dir.join("state");
+    let root = dir.join("alpha");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("notes.txt"), "hello notes\n").unwrap();
+    std::fs::write(root.join("src").join("lib.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(root.join("noise.bin"), [0u8, 1, 2, 3]).unwrap();
+    for key in [".eve-chat", ".eve-chat-2"] {
+        let seeded = isolated_cmd(&root, &creds, &state)
+            .args([
+                "exec",
+                "--demo",
+                "--session-root",
+                root.join(key).to_str().unwrap(),
+                "--",
+                "seed this chat",
+            ])
+            .output()
+            .unwrap();
+        assert!(seeded.status.success(), "{seeded:?}");
+    }
+    let web = BoardWeb::open(dir, true);
+    let base = "/api/v0/mentions?project=alpha&key=.eve-chat&session=chat";
+
+    let names = |doc: &JVal, key: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut index = 0;
+        while let Some(item) = doc.get(key).and_then(|value| value.nth(index)) {
+            out.push(field(&item, if key == "files" { "path" } else { "key" }).to_string());
+            index += 1;
+        }
+        out
+    };
+
+    // Both sources, unfiltered.
+    let all = web.request(base, None, 200);
+    let files = names(&all, "files");
+    assert!(files.contains(&"notes.txt".to_string()), "{files:?}");
+    assert!(files.contains(&"src/lib.rs".to_string()), "{files:?}");
+    assert!(
+        !files.iter().any(|path| path == "noise.bin"),
+        "the picker offers only names the resolver inlines, and a NUL-bearing file is refused: {files:?}"
+    );
+    assert_eq!(
+        names(&all, "chats"),
+        vec![".eve-chat-2".to_string()],
+        "the chat being written in is not offered as a mention of itself"
+    );
+    // The chat candidate names its size, so picking it is informed.
+    assert!(num(all.get("chats").unwrap().nth(0).unwrap(), "bytes") > 0);
+
+    // One query narrows both sources.
+    let narrowed = web.request(&format!("{base}&q=notes"), None, 200);
+    assert_eq!(names(&narrowed, "files"), vec!["notes.txt".to_string()]);
+    assert!(names(&narrowed, "chats").is_empty(), "{narrowed:?}");
+
+    // An unknown reference is refused here, not after a spawn.
+    let (status, body) = http_call(
+        &web.addr,
+        "POST",
+        "/api/v0/prompt?project=alpha&key=.eve-chat&session=chat",
+        &web.token,
+        Some("recap @missing.txt"),
+    );
+    assert_eq!(status, 422, "{body}");
+    assert!(body.contains("@missing.txt"), "{body}");
+    let (status, body) = http_call(
+        &web.addr,
+        "POST",
+        "/api/v0/prompt?project=alpha&key=.eve-chat&session=chat",
+        &web.token,
+        Some("recap @.eve-chat-nope"),
+    );
+    assert_eq!(status, 422, "{body}");
+    assert!(body.contains("@.eve-chat-nope"), "{body}");
+
+    // A picked file resolves: the demo echo carries the fenced block.
+    let accepted = web.request(
+        "/api/v0/prompt?project=alpha&key=.eve-chat&session=chat",
+        Some("summarize @notes.txt"),
+        202,
+    );
+    let run = num(&accepted, "run");
+    settle(&web.addr, &web.token, run);
+    let journal = journal_text(&web.addr, &web.token);
+    assert!(
+        journal.contains("<file path=\"notes.txt\">"),
+        "the file reference reached the provider-bound text: {journal}"
+    );
+    assert!(journal.contains("hello notes"), "{journal}");
+
+    // A picked chat resolves as a pointer, not a transcript.
+    let accepted = web.request(
+        "/api/v0/prompt?project=alpha&key=.eve-chat&session=chat",
+        Some("recap @.eve-chat-2"),
+        202,
+    );
+    let run = num(&accepted, "run");
+    settle(&web.addr, &web.token, run);
+    let journal = journal_text(&web.addr, &web.token);
+    assert!(
+        journal.contains("<chat key=\".eve-chat-2\" journal=\".eve-chat-2/segments\""),
+        "the chat reference names the journal it points at: {journal}"
+    );
+    assert!(
+        !journal.contains("seed this chat\\n<chat"),
+        "a chat reference does not inline the other chat's transcript: {journal}"
+    );
+}
+
+/// Wait for a run to settle, bounded: the demo provider answers at once,
+/// so silence here means the run died rather than that it is thinking.
+fn settle(addr: &str, token: &str, run: u64) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let (_, body) = http_call(
+            addr,
+            "GET",
+            &format!("/api/v0/run?project=alpha&key=.eve-chat&session=chat&run={run}"),
+            token,
+            None,
+        );
+        let doc = parse_json(body.as_bytes()).expect("run json");
+        match doc.get("state").and_then(JVal::as_str) {
+            Some("completed") => return,
+            Some("failed") => panic!("run {run} failed: {body}"),
+            _ => std::thread::sleep(Duration::from_millis(40)),
+        }
+    }
+    panic!("run {run} never settled");
+}
+
+/// Every journaled event payload, decoded, as one string.
+fn journal_text(addr: &str, token: &str) -> String {
+    let (status, body) = http_call(
+        addr,
+        "GET",
+        "/api/v0/events?project=alpha&key=.eve-chat&session=chat",
+        token,
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let doc = parse_json(body.as_bytes()).expect("events json");
+    let mut text = String::new();
+    let mut index = 0;
+    while let Some(event) = doc.get("events").and_then(|value| value.nth(index)) {
+        if let Some(payload) = event.get("payload").and_then(JVal::as_str) {
+            if let Some(bytes) = eve_core::envelope::b64_decode(payload) {
+                text.push_str(&String::from_utf8_lossy(&bytes));
+                text.push('\n');
+            }
+        }
+        index += 1;
+    }
+    text
+}
+
 fn board_seed(dir: &Path, policy: &str) {
     let project = dir.join("alpha");
     std::fs::create_dir_all(&project).unwrap();

@@ -648,6 +648,83 @@ async function runCodingSmoke(browser) {
 // A brand-new install: no key anywhere. The first screen has to say the
 // one thing to do, and must not offer four starter prompts that cannot
 // run — that was the old first run, a composer that silently did nothing.
+// DSH-015: the composer's `@` picker offers project files and recent chats,
+// inserts an explicit reference, and a reference the host cannot resolve is
+// refused beside the composer instead of being sent as a guess.
+async function runMentionSmoke(browser){
+  const capture=async(page,name)=>{if(process.env.EVE_SCREENSHOTS) await page.screenshot({path:path.join(process.env.EVE_SCREENSHOTS,name+'.png')});};
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'eve-mention-web-'));
+  const repo=path.join(home,'repo');
+  fs.mkdirSync(path.join(repo,'src'),{recursive:true});
+  fs.writeFileSync(path.join(repo,'notes.txt'),'hello notes\n');
+  fs.writeFileSync(path.join(repo,'src','lib.rs'),'fn main() {}\n');
+  const env={...process.env,HOME:home,EVE_NO_OPEN:'1',EVE_CREDENTIALS_FILE:path.join(home,'credentials.env'),
+    EVE_CONFIG_FILE:path.join(home,'config'),EVE_PROJECT_CONFIG_FILE:path.join(home,'project-config'),
+    EVE_WEB_STATE_DIR:path.join(home,'web-state'),GIT_CONFIG_NOSYSTEM:'1'};
+  // Two chats, seeded through the same binary: the picker offers the one
+  // that is not being written in.
+  for(const key of ['.eve-chat','.eve-chat-2']){
+    execFileSync(eveBin,['exec','--demo','--session-root',path.join(repo,key),'--','seed this chat'],{cwd:repo,env});
+  }
+  let web;
+  try {
+    web=spawn(eveBin,['web',repo,'--port','0','--demo'],{env,cwd:repo,stdio:['ignore','pipe','inherit']});
+    const [line]=await once(web.stdout,'data');
+    const page=await browser.newPage({viewport:{width:1280,height:900}});
+    const errors=[];
+    page.on('pageerror',e=>errors.push(e.message));
+    await page.goto(line.toString().match(/http:\/\/\S+/)[0]);
+    // The workspace has to be the one with the chats on disk, so let the
+    // picker answer for the project the page selected.
+    await page.waitForSelector('#prompt:enabled');
+
+    // 1. Both sources are offered, named by kind.
+    await page.click('#prompt');
+    await page.type('#prompt','@');
+    await page.waitForSelector('#mentions');
+    await page.waitForSelector('#mentions .mention-group:has-text("Files")');
+    await page.waitForSelector('#mentions .mention-group:has-text("Chats")');
+    await page.waitForSelector('#mentions .mention-option:has-text("@notes.txt")');
+    await page.waitForSelector('#mentions .mention-option:has-text("@.eve-chat-2")');
+    await capture(page,'mentions-open');
+
+    // 2. Typing narrows it, and picking inserts an explicit reference.
+    await page.type('#prompt','not');
+    // The list is fetched while typing, so wait for the narrowed answer
+    // rather than for the previous one to disappear.
+    await page.waitForFunction(()=>document.querySelectorAll('#mentions .mention-option').length===1);
+    assert.equal(await page.locator('#mentions .mention-option:has-text("@notes.txt")').count(),1,'one file matches "not"');
+    assert.equal(await page.locator('#mentions .mention-group').count(),1,'a filtered list names only the source it found');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('#mentions',{state:'detached'});
+    assert.equal(await page.inputValue('#prompt'),'@notes.txt ','picking inserts the reference and a separator');
+    await capture(page,'mentions-picked');
+
+    // 3. Submitting resolves it: the demo echo carries the fenced block,
+    // so the transcript shows the reference having become content.
+    await page.type('#prompt','summarize');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('#events :has-text("demo: echo")',{timeout:20000});
+    await page.waitForSelector('#events :has-text("@notes.txt summarize")');
+    await capture(page,'mentions-resolved');
+
+    // 4. A reference the host cannot resolve is refused with its own name,
+    // and the prompt is kept: nothing was sent, so nothing is lost.
+    // Wait for the previous run to leave the composer first: Enter during
+    // a live run is a stop request, not a new prompt.
+    await page.waitForFunction(()=>document.querySelector('#composer')?.dataset.state!=='running');
+    await page.fill('#prompt','recap @missing.txt');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('#status:has-text("@missing.txt: cannot read file")');
+    assert.equal(await page.inputValue('#prompt'),'recap @missing.txt','a refused reference keeps the prompt');
+    await capture(page,'mentions-refused');
+    assert.deepEqual(errors,[]);
+  } finally {
+    if(web){web.kill('SIGKILL');await once(web,'exit').catch(()=>{});}
+    fs.rmSync(home,{recursive:true,force:true});
+  }
+}
+
 async function runFirstRunSmoke(browser){
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'eve-firstrun-'));
   const proj=path.join(home,'proj');
@@ -1048,6 +1125,7 @@ async function main(){
     await runFirstRunSmoke(browser);
     await runApprovalSmoke(browser);
     await runCodingSmoke(browser);
+    await runMentionSmoke(browser);
     await runMultiProviderGeminiSmoke(browser);
     await runSubqAndPiBridgeSmoke(browser);
     console.log('Eve browser smoke passed');
