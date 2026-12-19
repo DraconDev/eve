@@ -1977,15 +1977,29 @@ fn web_trace_filter_narrows_kind_and_text_within_the_turn() {
         .spawn()
         .unwrap();
     let stdout = child.stdout.take().unwrap();
-    let _guard = ChildGuard(Some(child));
+    // Declared before the guard so the guard drops first: a reader that
+    // outlives the process cannot close stdout under a live `println!`.
+    let mut reader = BufReader::new(stdout);
+    let mut guard = ChildGuard(Some(child));
     let mut line = String::new();
-    BufReader::new(stdout).read_line(&mut line).unwrap();
+    reader.read_line(&mut line).unwrap();
     let (addr, token) = line
         .trim()
         .strip_prefix("Eve web companion listening at http://")
         .unwrap()
         .split_once("/#")
         .unwrap();
+    // The host says which root it serves on a second startup line. Wait for
+    // it instead of letting the pipe close: an unread second line panicked
+    // the child with `Broken pipe` and killed the server this test measures.
+    let mut root_line = String::new();
+    reader.read_line(&mut root_line).unwrap();
+    assert!(
+        root_line
+            .trim_end()
+            .ends_with(&*dir.file_name().unwrap().to_string_lossy()),
+        "the second startup line names the served workspace root: {root_line:?}"
+    );
     let base = "/api/v0/trace?project=alpha&key=.eve-chat&session=chat";
     let call = |query: &str| {
         let route = format!("{base}{query}");
@@ -2072,6 +2086,13 @@ fn web_trace_filter_narrows_kind_and_text_within_the_turn() {
     assert_eq!(call("&kind=tool&session=other").0, 400);
     assert_eq!(call("&kind=everything").0, 400);
     assert_eq!(call(&format!("&text={}", "x".repeat(121))).0, 400);
+
+    // Every call above answered, so the host survived its own startup: a
+    // broken stdout pipe would have killed it before the first response.
+    assert!(
+        guard.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+        "the host under test is still serving"
+    );
 }
 
 fn board_seed(dir: &Path, policy: &str) {
