@@ -75,6 +75,17 @@ pushed range found none.
    operator's account. Post first, then the form. Drafts:
    `docs/contest/x-post.md` (repo link: https://github.com/DraconDev/eve).
 
+
+## Ready to submit (not submitted)
+
+- **Post**: `docs/contest/x-post.md` → "FINAL — ready to post". 4-post thread,
+  every post under 280 characters, plus a single-post version. **Not posted:**
+  the account action is the operator's.
+- **Live beat**: `eve login subq` then `scripts/recall-demo.sh --live`; add the
+  answer to post 2/4 if a key lands before the deadline.
+- **Form**: https://subq.ai/contextmax — project EVE, repo
+  https://github.com/DraconDev/eve, plus the X post URL.
+
 ## Category
 
 Best Coding Application is the honest lane (a harness that answers

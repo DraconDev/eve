@@ -1,5 +1,99 @@
 # X post drafts
 
+**NOT POSTED.** Nothing here has been sent: the account action is yours.
+The ready-to-paste set is at the bottom; the older angles are kept below it.
+
+Rules: tag `@subquadratic`, include `#BuiltWithSavant` and `#contest`,
+link the public repo, be true. Post first, then fill the entry form
+(https://subq.ai/contextmax). Deadline: Fri 2026-12-18, 11:59pm PT.
+
+---
+
+## FINAL — ready to post (thread, 4 posts, all under 280)
+
+**1/4** (270 chars)
+
+```
+Coding agents forget on purpose.
+
+Compaction rewrites old turns into a summary so the next one fits — a
+lossy account of what actually happened, and you never see what it
+dropped.
+
+EVE makes memory a setting you name per question. @subquadratic
+#BuiltWithSavant #contest
+```
+
+**2/4** (279 chars)
+
+```
+--memory whole sends the entire session in ONE request.
+
+On a 240-frame, 3.6 MB journal:
+
+would send 240 frame(s), 3.5 MB, in one request
+1 request · no chunking · no retrieval · no summary
+
+On Savant that fits. On a small model it refuses rather than quietly
+becoming a summary.
+```
+
+**3/4** (~275 chars)
+
+```
+--baseline summary puts the ordinary harness beside it: same session,
+same question.
+
+compress -> answer from the compression -> answer from all of it
+
+baseline kept 1.4% of the session (3.5 MB -> 49 KB)
+
+The compressed answer cites what it can still see. The whole-session one
+cites #412.
+```
+
+**4/4** (278 chars)
+
+```
+MIT. Local Rust harness: durable journal, approval gates, task board.
+No sandbox claims, no telemetry.
+
+github.com/DraconDev/eve
+
+scripts/recall-demo.sh rebuilds the 3.6 MB session from the repo's own
+history — offline, zero tokens — then ask it something that spans three
+days.
+```
+
+### Single-post version (if you prefer one shot, 268 chars)
+
+```
+Every coding agent summarises your old turns and never says what it
+dropped. EVE makes memory a setting: --memory whole sends the entire
+3.6 MB session in ONE request, --baseline shows what compression costs.
+
+github.com/DraconDev/eve @subquadratic #BuiltWithSavant #contest
+```
+
+### Media (post 2 carries it)
+
+- terminal still of the measured line:
+  `would send 240 frame(s), 3.5 MB, in one request`
+- optional: `--budget-kb 1` refusal, which is the whole argument in two lines
+- only if a SubQ key is live: the real answer + receipt from
+  `scripts/recall-demo.sh --live` (then add "and here is the answer" to 2/4)
+
+### Entry form fields
+
+- Project name: EVE
+- Repo: https://github.com/DraconDev/eve
+- X post: (your post URL)
+- Short description (up to 500 chars): see `docs/contest/entry-readme.md`
+  opening section — trim to the first paragraph plus the measured line.
+
+---
+
+
 Rules: tag `@subquadratic`, include `#BuiltWithSavant` and `#contest`,
 link the public repo, be true. Post first, then fill the entry form.
 
