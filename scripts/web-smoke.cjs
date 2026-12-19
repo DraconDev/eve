@@ -658,6 +658,11 @@ async function runMentionSmoke(browser){
   fs.mkdirSync(path.join(repo,'src'),{recursive:true});
   fs.writeFileSync(path.join(repo,'notes.txt'),'hello notes\n');
   fs.writeFileSync(path.join(repo,'src','lib.rs'),'fn main() {}\n');
+  // A spaced directory, as a docs tree or a screenshot folder has: the
+  // bare mention token stops at the gap, so the picker has to insert the
+  // quoted spelling and the submit has to accept exactly that text.
+  fs.mkdirSync(path.join(repo,'docs dir'),{recursive:true});
+  fs.writeFileSync(path.join(repo,'docs dir','guide.md'),'quoted mentions work\n');
   const env={...process.env,HOME:home,EVE_NO_OPEN:'1',EVE_CREDENTIALS_FILE:path.join(home,'credentials.env'),
     EVE_CONFIG_FILE:path.join(home,'config'),EVE_PROJECT_CONFIG_FILE:path.join(home,'project-config'),
     EVE_WEB_STATE_DIR:path.join(home,'web-state'),GIT_CONFIG_NOSYSTEM:'1'};
@@ -707,6 +712,21 @@ async function runMentionSmoke(browser){
     await page.waitForSelector('#events :has-text("demo: echo")',{timeout:20000});
     await page.waitForSelector('#events :has-text("@notes.txt summarize")');
     await capture(page,'mentions-resolved');
+
+    // 3b. A spaced path is offered and its picked text submits: the
+    // insert is the grammar's own quoted spelling, not the display path.
+    await page.fill('#prompt','');
+    await page.type('#prompt','@docs');
+    await page.waitForSelector('#mentions .mention-option:has-text("@docs dir/guide.md")');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('#mentions',{state:'detached'});
+    assert.equal(await page.inputValue('#prompt'),'@"docs dir/guide.md" ','the spaced pick inserts the quoted form');
+    await capture(page,'mentions-spaced-picked');
+    await page.type('#prompt','summarize');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('#events :has-text("quoted mentions work")',{timeout:20000});
+    await page.waitForFunction(()=>document.querySelector('#composer')?.dataset.state!=='running');
+    await capture(page,'mentions-spaced-resolved');
 
     // 4. A reference the host cannot resolve is refused with its own name,
     // and the prompt is kept: nothing was sent, so nothing is lost.

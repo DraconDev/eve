@@ -57,14 +57,21 @@ pub(super) fn candidates(host: &Host, params: &Params) -> Result<String, Failure
         r#"{{"files":[{}],"chats":[{}]}}"#,
         files
             .iter()
-            .map(|path| format!(r#"{{"path":{}}}"#, json_string(path)))
+            .map(|(path, spelling)| {
+                format!(
+                    r#"{{"path":{},"mention":{}}}"#,
+                    json_string(path),
+                    json_string(spelling)
+                )
+            })
             .collect::<Vec<_>>()
             .join(","),
         chats
             .iter()
             .map(|chat| format!(
-                r#"{{"key":{},"bytes":{},"modified":{}}}"#,
+                r#"{{"key":{},"mention":{},"bytes":{},"modified":{}}}"#,
                 json_string(&chat.key),
+                json_string(&chat.mention),
                 chat.bytes,
                 chat.modified
             ))
@@ -94,18 +101,22 @@ fn modified_millis(chat: &Path) -> u64 {
 /// One chat candidate on the wire.
 struct ChatCandidate {
     key: String,
+    /// The spelling the grammar accepts, as for a file: a chat
+    /// directory name is a path too, so the same rule applies rather
+    /// than a second, weaker one.
+    mention: String,
     bytes: u64,
-    /// Seconds since the epoch of the newest segment write: the
+    /// Milliseconds since the epoch of the newest segment write: the
     /// picker's "recent" is measured, not guessed from the name.
     modified: u64,
 }
 
-fn project_files(root: &Path, query: &str) -> Vec<String> {
+fn project_files(root: &Path, query: &str) -> Vec<(String, String)> {
     let Ok(root) = std::fs::canonicalize(root) else {
         return Vec::new();
     };
     let needle = query.to_lowercase();
-    let mut matches: Vec<(u8, String)> = Vec::new();
+    let mut matches: Vec<(u8, String, String)> = Vec::new();
     let mut visited = 0usize;
     let mut queue: Vec<(PathBuf, String, usize)> = vec![(root.clone(), String::new(), 0)];
     while let Some((dir, prefix, depth)) = queue.pop() {
@@ -149,12 +160,22 @@ fn project_files(root: &Path, query: &str) -> Vec<String> {
             } else {
                 2
             };
-            matches.push((rank, relative));
+            // The picker inserts the spelling the grammar accepts, not
+            // the path it happens to be displayed as: a name holding a
+            // space is quoted, and a name no form can express is not
+            // offered at all (`session::mention_form`).
+            let Some(spelling) = crate::session::mention_form(&relative) else {
+                continue;
+            };
+            matches.push((rank, relative, spelling));
         }
     }
     matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     matches.truncate(MAX_FILES);
-    matches.into_iter().map(|(_, path)| path).collect()
+    matches
+        .into_iter()
+        .map(|(_, path, spelling)| (path, spelling))
+        .collect()
 }
 
 fn project_chats(
@@ -182,7 +203,11 @@ fn project_chats(
         if !needle.is_empty() && !chat.key.to_lowercase().contains(&needle) {
             continue;
         }
+        let Some(mention) = crate::session::mention_form(&chat.key) else {
+            continue;
+        };
         chats.push(ChatCandidate {
+            mention,
             key: chat.key,
             bytes: chat.bytes,
             modified: modified_millis(&target),

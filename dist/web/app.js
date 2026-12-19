@@ -3112,6 +3112,14 @@ function mentionToken() {
   const at = before.lastIndexOf('@');
   if (at < 0) return null;
   if (at > 0 && !/\s/.test(before[at - 1])) return null;
+  // A quoted reference may hold spaces, so it reads to its closing
+  // quote instead of to the first gap: typing @"docs dir completes the
+  // same way a picked name does.
+  if (before[at + 1] === '"') {
+    const quoted = before.slice(at + 2);
+    if (quoted.includes('"')) return null;
+    return {start: at, end: caret, query: quoted};
+  }
   const fragment = before.slice(at + 1);
   // A space ends the token: the operator moved on to writing prose.
   if (/[\s]/.test(fragment)) return null;
@@ -3178,11 +3186,14 @@ async function loadMentions() {
   }
   if (seq !== mentionState.seq) return;
   const items = [
-    ...data.files.map(file => ({kind: 'file', label: '@' + file.path, insert: '@' + file.path, detail: ''})),
+    // `mention` is the spelling the grammar accepts, which for a spaced
+    // path is the quoted form: the label stays readable, the insert
+    // resolves.
+    ...data.files.map(file => ({kind: 'file', label: '@' + file.path, insert: '@' + file.mention, detail: ''})),
     ...data.chats.map(chat => ({
       kind: 'chat',
       label: '@' + chat.key,
-      insert: '@' + chat.key,
+      insert: '@' + chat.mention,
       detail: `${Math.max(1, Math.round(chat.bytes / 1024))} KiB on disk`
     }))
   ];

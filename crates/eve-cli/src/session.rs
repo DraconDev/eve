@@ -19367,12 +19367,38 @@ pub(crate) fn is_secret_file_name(name: &str) -> bool {
 /// to whitespace or closing punctuation. A bare `@` (email-sized
 /// accidents like `user@host` never match: the `@` must lead) with
 /// nothing after it is literal text, not a mention.
+///
+/// `@"a path with spaces.txt"` is the same mention spelled literally:
+/// everything up to the closing quote is the path, so the terminator
+/// set and the trailing-strip rule stay outside it. Project trees hold
+/// spaced names — `docs dir/guide.md`, a screenshot's default name — and
+/// without this spelling they are unmentionable no matter how a picker
+/// offers them (`mention_tokens_reads_a_quoted_token_literally`). The
+/// spelling is additive: a quoted token used to read as a bare one that
+/// stopped at the quote, which is not a path any project could hold.
 fn mention_tokens(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let bytes = line.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'@' && (index == 0 || bytes[index - 1].is_ascii_whitespace()) {
+            if bytes.get(index + 1) == Some(&b'"') {
+                let rest = &line[index + 2..];
+                let end_of_line = rest.find(['\n', '\r']).unwrap_or(rest.len());
+                let head = &rest[..end_of_line];
+                // Unterminated, the reference still names something: read
+                // to the end of the line rather than dropping the mention
+                // and reporting nothing at all.
+                let (token, used) = match head.find('"') {
+                    Some(close) => (&head[..close], close + 1),
+                    None => (head, end_of_line),
+                };
+                if !token.is_empty() {
+                    tokens.push(token.to_string());
+                }
+                index += 2 + used;
+                continue;
+            }
             let mut end = index + 1;
             while end < bytes.len()
                 && !bytes[end].is_ascii_whitespace()
@@ -19393,6 +19419,21 @@ fn mention_tokens(line: &str) -> Vec<String> {
         }
     }
     tokens
+}
+
+/// The text after `@` that names `path` in the mention grammar.
+///
+/// The grammar decides, not a list of forbidden characters: each
+/// spelling is round-tripped through `mention_tokens`, so a picker
+/// cannot insert a form the resolver then refuses. Plain names stay
+/// bare, anything the bare form cannot carry (a space, a bracket, a
+/// colon, a trailing full stop) is quoted, and `None` means no form
+/// can express the name at all — a `"` inside it — which a picker
+/// drops rather than offers.
+pub(crate) fn mention_form(path: &str) -> Option<String> {
+    [path.to_string(), format!("\"{path}\"")]
+        .into_iter()
+        .find(|form| mention_tokens(&format!("@{form}")) == [path])
 }
 
 /// First 120 chars of a divergent line, lossy-flattened.
@@ -19568,6 +19609,77 @@ pub(crate) mod tests {
     /// the wrong file, or nothing at all while the view reports an
     /// inclusion the user never got.
     ///
+    /// The quoted spelling is the grammar's own answer for a name the
+    /// bare token cannot carry: everything to the closing quote is the
+    /// path, so the terminator set and trailing-strip stay outside it.
+    #[test]
+    fn mention_tokens_reads_a_quoted_token_literally() {
+        let tokens = |line: &str| mention_tokens(line);
+
+        assert_eq!(tokens("@\"docs dir/guide.md\""), vec!["docs dir/guide.md"]);
+        assert_eq!(tokens("@\"a(b).txt\""), vec!["a(b).txt"], "brackets inside");
+        assert_eq!(
+            tokens("@\"we:ird.txt\""),
+            vec!["we:ird.txt"],
+            "colons inside"
+        );
+        assert_eq!(
+            tokens("@\"pre.cies.txt.\""),
+            vec!["pre.cies.txt."],
+            "trailing punctuation is literal inside quotes"
+        );
+        // The quote is the only boundary: ordinary text after it is not
+        // eaten, so a second mention on the line still resolves.
+        assert_eq!(
+            tokens("@\"a b.txt\" and @notes.txt"),
+            vec!["a b.txt", "notes.txt"]
+        );
+        // Unterminated, the reference still names something rather than
+        // being dropped silently.
+        assert_eq!(tokens("@\"half typed"), vec!["half typed"]);
+        // A quoted token never spans lines.
+        assert_eq!(tokens("@\"one\ntwo\""), vec!["one"]);
+        // And the bare rule is untouched: the `@` must lead the token.
+        assert_eq!(tokens("user@\"x\""), Vec::<String>::new());
+        assert_eq!(tokens("@notes.txt."), vec!["notes.txt"]);
+    }
+
+    /// One spelling helper, two surfaces: the picker and the terminal
+    /// completer both ask the grammar what to insert, and a name no form
+    /// can express is dropped instead of offered.
+    #[test]
+    fn mention_form_answers_with_a_spelling_the_grammar_round_trips() {
+        assert_eq!(mention_form("notes.txt").as_deref(), Some("notes.txt"));
+        assert_eq!(
+            mention_form("src/lib.rs").as_deref(),
+            Some("src/lib.rs"),
+            "a slash is not a terminator"
+        );
+        for plain in ["notes.txt", "src/lib.rs", ".hidden", ".eve-chat-2"] {
+            let form = mention_form(plain).expect("plain names need no quoting");
+            assert_eq!(form, plain, "{plain} stays bare");
+        }
+        for spaced in [
+            "docs dir/guide.md",
+            "my notes.txt",
+            "a(b).txt",
+            "we:ird.txt",
+            "trailing.txt.",
+        ] {
+            let form = mention_form(spaced).expect("quoting carries it");
+            assert_eq!(
+                mention_tokens(&format!("@{form}")),
+                vec![spaced.to_string()],
+                "{spaced} round-trips through the quoted form"
+            );
+        }
+        assert_eq!(
+            mention_form("say \"hi\".txt"),
+            None,
+            "a quote in the name has no spelling, so no surface offers it"
+        );
+    }
+
     /// A token that is nothing but punctuation yields nothing and is not
     /// a mention, so `@...` stays literal rather than becoming a mention
     /// with an empty path.
@@ -35087,6 +35199,63 @@ pub(crate) mod tests {
             systems.iter().any(|line| line.contains("included @")),
             "view names the inclusion: {systems:?}"
         );
+    }
+
+    /// A spaced path is mentionable when quoted: the grammar's bare form
+    /// stops at the gap, so the picker's insert quotes it. Without the
+    /// quoted spelling, `docs dir/guide.md` is a file the operator can
+    /// see, pick, and never actually reference.
+    #[test]
+    fn mention_inlines_a_quoted_path_with_spaces() {
+        let dir = scratch();
+        let files = scratch();
+        let mut session = session(&dir, None);
+        session.project_dir = files.to_path_buf();
+        let nested = files.join("docs dir");
+        std::fs::create_dir(&nested).expect("fixture dir");
+        std::fs::write(nested.join("guide.md"), "quoted mentions work").expect("fixture writes");
+        type_line(&mut session, "read @\"docs dir/guide.md\" please");
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant
+                .iter()
+                .any(|text| text.contains("quoted mentions work")),
+            "the spaced file was inlined: {assistant:?}"
+        );
+        assert!(
+            assistant
+                .iter()
+                .any(|text| text.contains("<file path=\"docs dir/guide.md\">")),
+            "the block names the path it read: {assistant:?}"
+        );
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("included @docs dir/guide.md")),
+            "the view names the inclusion, spaces and all"
+        );
+    }
+
+    /// The bare form still stops at the gap, so the quoting is what
+    /// carries the name rather than a loosened tokenizer.
+    #[test]
+    fn an_unquoted_spaced_path_does_not_resolve_to_the_file() {
+        // Only the first word is a token at all: the rest of the path is
+        // ordinary prose, which is exactly why the bare form cannot name
+        // this file and why the picker quotes it.
+        let tokens = mention_tokens("read @docs dir/guide.md please");
+        assert_eq!(tokens, vec!["docs"]);
+        assert_eq!(
+            mention_form("docs dir/guide.md").as_deref(),
+            Some("\"docs dir/guide.md\"")
+        );
+        assert_eq!(mention_form("notes.txt").as_deref(), Some("notes.txt"));
     }
 
     /// Missing mention files refuse the turn before any journaling:

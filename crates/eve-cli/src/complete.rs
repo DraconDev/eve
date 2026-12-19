@@ -695,10 +695,17 @@ fn mention_candidates(ctx: &CompletionContext, token: &str) -> Vec<Candidate> {
             // the binary refusal below does not apply to it. It has
             // its own survival rules, the resolver's image rules.
             if !is_ignored_path(&root, &relative) && image_survives_submit(&root, &relative) {
-                found.push(Candidate::described(format!("@{relative}"), "image"));
+                // The insert is the spelling the grammar accepts, so a
+                // spaced name is quoted rather than suggested in a form
+                // the resolver stops reading at the first gap.
+                if let Some(form) = crate::session::mention_form(&relative) {
+                    found.push(Candidate::described(format!("@{form}"), "image"));
+                }
             }
         } else if !is_ignored_path(&root, &relative) && mention_survives_submit(&root, &relative) {
-            found.push(Candidate::described(format!("@{relative}"), "file"));
+            if let Some(form) = crate::session::mention_form(&relative) {
+                found.push(Candidate::described(format!("@{form}"), "file"));
+            }
         }
         if found.len() >= MAX_CANDIDATES {
             break;

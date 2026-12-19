@@ -2118,6 +2118,17 @@ fn web_mentions_list_both_sources_and_refuse_unknown_references() {
     std::fs::write(root.join("notes.txt"), "hello notes\n").unwrap();
     std::fs::write(root.join("src").join("lib.rs"), "fn main() {}\n").unwrap();
     std::fs::write(root.join("noise.bin"), [0u8, 1, 2, 3]).unwrap();
+    // A spaced directory and a spaced name: ordinary in a docs tree or a
+    // screenshot folder, and the case the bare mention grammar cannot
+    // spell. The picker must offer them *and* the text it inserts must
+    // submit, which is only true if the insert is the quoted form.
+    std::fs::create_dir_all(root.join("docs dir")).unwrap();
+    std::fs::write(
+        root.join("docs dir").join("guide.md"),
+        "quoted mentions work\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("my notes.txt"), "spaced notes\n").unwrap();
     // Seeded oldest first, so the picker's "recent" has an order to
     // get right: `.eve-chat-3` is the newest and must come first.
     for key in [".eve-chat", ".eve-chat-2", ".eve-chat-3"] {
@@ -2154,6 +2165,10 @@ fn web_mentions_list_both_sources_and_refuse_unknown_references() {
     // Both sources, unfiltered.
     let all = web.request(base, None, 200);
     let files = names(&all, "files");
+    assert!(
+        files.contains(&"docs dir/guide.md".to_string()),
+        "a spaced path is offered: {files:?}"
+    );
     assert!(files.contains(&"notes.txt".to_string()), "{files:?}");
     assert!(files.contains(&"src/lib.rs".to_string()), "{files:?}");
     assert!(
@@ -2170,10 +2185,19 @@ fn web_mentions_list_both_sources_and_refuse_unknown_references() {
     let chat = all.get("chats").unwrap().nth(0).unwrap();
     assert!(num(&chat, "bytes") > 0);
     assert!(num(&chat, "modified") > 0);
+    assert_eq!(
+        field(&chat, "mention"),
+        ".eve-chat-3",
+        "a chat carries the same spelling rule as a file"
+    );
 
     // One query narrows both sources.
     let narrowed = web.request(&format!("{base}&q=notes"), None, 200);
-    assert_eq!(names(&narrowed, "files"), vec!["notes.txt".to_string()]);
+    assert_eq!(
+        names(&narrowed, "files"),
+        vec!["notes.txt".to_string(), "my notes.txt".to_string()],
+        "a substring of the path matches, spaces included"
+    );
     assert!(names(&narrowed, "chats").is_empty(), "{narrowed:?}");
 
     // An unknown reference is refused here, not after a spawn.
@@ -2210,6 +2234,45 @@ fn web_mentions_list_both_sources_and_refuse_unknown_references() {
         "the file reference reached the provider-bound text: {journal}"
     );
     assert!(journal.contains("hello notes"), "{journal}");
+
+    // The spaced candidate carries the spelling the grammar accepts, and
+    // submitting exactly that text resolves the file it names. The shape
+    // of the promise: what the picker inserts is what the submit takes.
+    let spaced = web.request(&format!("{base}&q=docs"), None, 200);
+    let guide = spaced.get("files").unwrap().nth(0).unwrap();
+    assert_eq!(field(&guide, "path"), "docs dir/guide.md");
+    assert_eq!(
+        field(&guide, "mention"),
+        "\"docs dir/guide.md\"",
+        "a name the bare token cannot carry is offered quoted"
+    );
+    let picked = format!("summarize @{}", field(&guide, "mention"));
+    let accepted = web.request(
+        "/api/v0/prompt?project=alpha&key=.eve-chat&session=chat",
+        Some(&picked),
+        202,
+    );
+    let run = num(&accepted, "run");
+    settle(&web.addr, &web.token, run);
+    let journal = journal_text(&web.addr, &web.token);
+    assert!(
+        journal.contains("<file path=\"docs dir/guide.md\">"),
+        "the picked spaced reference resolves: {journal}"
+    );
+    assert!(journal.contains("quoted mentions work"), "{journal}");
+
+    // ... and the bare spelling is still the bare rule: it stops at the
+    // gap, so quoting is what carries the name rather than a loosened
+    // tokenizer that would also swallow prose.
+    let (status, body) = http_call(
+        &web.addr,
+        "POST",
+        "/api/v0/prompt?project=alpha&key=.eve-chat&session=chat",
+        &web.token,
+        Some("recap @docs dir/guide.md"),
+    );
+    assert_eq!(status, 422, "{body}");
+    assert!(body.contains("@docs"), "{body}");
 
     // A picked chat resolves as a pointer, not a transcript.
     let accepted = web.request(
