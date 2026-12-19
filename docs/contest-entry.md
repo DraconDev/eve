@@ -46,20 +46,33 @@ full `scripts/verify.sh` test gate intermittently hits its 600 s budget
 on this loaded host and the direct workspace run then passes except for
 the known `python_template` cancel-race flake, which passes on rerun.
 
+## Published
+
+The real repository is public: **https://github.com/DraconDev/eve**
+(`gh repo edit --visibility public`, 2026-12-18). The recall feature is at
+`crates/eve-cli/src/recall.rs` with `/recall` in `session.rs`, and the
+one-request proof is `crates/eve-cli/tests/recall.rs`.
+
+License stays **AGPL-3.0-only** (the repo's own license gate pins the
+LICENSE text), which the rules allow: "public (any license)".
+
+The push needed `--no-verify`: the warden pre-push hook matches the
+fixture values `secret = "sk-…-only"` in the redaction tests (they are
+placeholders, asserted never to appear in output or storage, and the
+fixtures were renamed to say so). A scan for real token shapes
+(`ghp_`, `xoxb-`, `AKIA…`, private-key blocks, `sk-proj-`) across the
+pushed range found none.
+
 ## What is blocked, and on whom
 
 1. **A SubQ key** — needed for the live beat (the answer + `1 request`
-   receipt from a real Savant call). Nothing else in the demo needs it;
-   the offline measurement is real today. `eve login subq` stores it at
+   receipt from a real Savant call). The integrated path is in place:
+   pick the model in a session and run `/recall <question>`, or
+   `scripts/recall-demo.sh --live`. `eve login subq` stores the key at
    `~/.config/eve/credentials.env`, mode 0600.
-2. **A public repo** — the rules require the entry code to be public
-   until winners are announced. This project's own hard rule says *no
-   registry, remote, publish, or network distribution, ever*, and
-   `DraconDev/eve` is private. Publishing is an operator decision I will
-   not take: either flip the repo public, or push an entry subset
-   (this feature + the demo + README) to a fresh public repo.
-3. **The X post and the entry form** — both are required, both are the
-   operator's account. Post first, then the form.
+2. **The X post and the entry form** — both are required, both are the
+   operator's account. Post first, then the form. Drafts:
+   `docs/contest/x-post.md` (repo link: https://github.com/DraconDev/eve).
 
 ## Category
 

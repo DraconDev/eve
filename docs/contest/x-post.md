@@ -15,7 +15,7 @@ link the public repo, be true. Post first, then fill the entry form.
 >
 > 3.6 MB · 1 request
 >
-> repo: https://github.com/<owner>/eve
+> repo: https://github.com/DraconDev/eve
 > @subquadratic #BuiltWithSavant #contest
 
 ## B — the refusal angle (shorter, sharper)
@@ -29,7 +29,7 @@ link the public repo, be true. Post first, then fill the entry form.
 > That refusal is why I trust the answer.
 >
 > 1 request · no retrieval · no summary
-> repo: https://github.com/<owner>/eve
+> repo: https://github.com/DraconDev/eve
 > @subquadratic #BuiltWithSavant #contest
 
 ## C — the harness angle (thread-starter)
@@ -41,7 +41,7 @@ link the public repo, be true. Post first, then fill the entry form.
 > EVE keeps the journal append-only, so with Savant the whole session can go
 > back in: 3.6 MB, one request, 240 frames, cited by sequence number.
 >
-> repo: https://github.com/<owner>/eve
+> repo: https://github.com/DraconDev/eve
 > @subquadratic #BuiltWithSavant #contest
 
 ## Reply to your own post (pin it)

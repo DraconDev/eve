@@ -54,6 +54,25 @@ compares what Eve can do against pi, Claude Code, Codex CLI, Aider,
 OpenCode and Goose, from their own documentation, and says where the
 gap is.
 
+## Recall: ask the whole session in one request
+
+`/recall <question>` inside a session (or `eve recall --session-root <dir>
+"<question>"` at a shell) sends the **entire** journal transcript — every
+operator note, assistant reply and tool output, in sequence order — to the
+model in exactly one request, and answers one cross-cutting question about
+all of it, citing the sequence numbers `/find` and `eve replay` print.
+
+The transcript is measured before anything is sent. Over budget, recall
+**refuses** (`--budget-kb`, default 8 MiB) rather than silently summarising,
+chunking or retrieving: a harness that degraded quietly would answer with the
+same confidence having read less, and the operator could not tell which they
+got.
+
+`scripts/recall-demo.sh` builds a multi-megabyte session from this repository's
+own history and prints what recall would send; `--live` asks the configured
+model (e.g. `eve login subq` for SubQ Savant). Background and the contest
+write-up: [`docs/contest/entry-readme.md`](docs/contest/entry-readme.md).
+
 ## Local install
 
 From this checkout on Linux, install Eve and its coding tools together.
