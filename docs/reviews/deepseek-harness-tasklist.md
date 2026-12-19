@@ -7,12 +7,12 @@ offline-capable contract. It does not copy the Cordis runtime or weaken Eve’s
 authority model. Work proceeds in order.
 
 **Status:** reconciled 2026-12-19 against `f032a784`
-(`web: a first run that says what to do`), then advanced by DSH-003. Every box
-below was checked against the tree, not against this document’s memory. Seven
-boxes are satisfied and ticked with the `path:line` that satisfies them; twelve
-remain open, each with the specific gap and the code that already exists around
-it. `OPEN` means the ticket’s own check sentence is not yet met — a partial
-build is still open work.
+(`web: a first run that says what to do`), then advanced by DSH-003 and DSH-015.
+Every box below was checked against the tree, not against this document’s
+memory. Eight boxes are satisfied and ticked with the `path:line` that satisfies
+them; eleven remain open, each with the specific gap and the code that already
+exists around it. `OPEN` means the ticket’s own check sentence is not yet met —
+a partial build is still open work.
 
 ## P0 — inspectable runs
 
@@ -168,17 +168,30 @@ build is still open work.
   `dist/web/app.js:2215` controls · no task-pause action in board, web_state,
   queue or goals — the sole `pause` in the web layer is a comment about a
   paused approval (`crates/eve-cli/src/web/trace.rs:134`).
-- [ ] **DSH-015 Session and file mentions** — Support explicit `@` references
-  to sessions and bounded project files in the composer. Check: references
-  resolve within the selected project and appear in the journal receipt.
-  *OPEN for the web composer.* The terminal has file mentions end to end
-  (picker, submit-time expansion, tests); the browser composer has no `@`
-  handling at all, and nothing anywhere resolves a *session* reference.
-  Evidence: CLI `crates/eve-cli/src/complete.rs:610` picker ·
-  `crates/eve-cli/src/session.rs:19072` `expand_mentions` ·
-  `docs/design/mentions-escapes-v0.md` · web `dist/web/index.html:112` is a bare
-  textarea with zero `mention` occurrences in `dist/web/` or
-  `crates/eve-cli/tests/web.rs`.
+- [x] **DSH-015 Session and file mentions** — `@` in the web composer offers
+  project files and the project's other chats, inserts an explicit reference
+  on pick, and refuses a reference it cannot resolve. Check: references
+  resolve within the selected project, a picked file reaches the turn, and an
+  unknown one is a message rather than a guess.
+  Evidence: `crates/eve-cli/src/web/mentions.rs:81` offers only names
+  `complete::mention_survives_submit` accepts (in root, not secret-shaped, a
+  regular file, not gitignored), `:138` offers the project's other chats by
+  the resolver's own shape · `crates/eve-cli/src/session.rs:19080`
+  `chat_reference` turns a session directory into a `<chat>` pointer rather
+  than a transcript, so `@dir` still refuses an ordinary directory · the
+  composer opens the picker on `@`, narrows as you type, and inserts
+  `@notes.txt` / `@.eve-chat-2` (`dist/web/app.js:3106`, `:3207`), and a
+  refused reference shows the host's message alone instead of the generic
+  resend hint (`:3327`) · `crates/eve-cli/src/web.rs:1487` pre-flights the
+  same resolver, so an unknown token is a 422 naming it with no run started ·
+  `crates/eve-cli/tests/web.rs:2111` asserts both sources, query narrowing,
+  the current chat not offered to itself, 422 for `@missing.txt` and
+  `@.eve-chat-nope`, the file block in the journaled reply, and the chat
+  pointer · `scripts/web-smoke.cjs:654` drives the picker end to end: `@` →
+  both groups → narrow → pick → send → resolved block, then a refused
+  reference that keeps the prompt.
+  Still terminal-only: images (`@shot.png`) ride the terminal's part path;
+  the web composer has no attachment route for them.
 
 ## Meta-harness direction
 

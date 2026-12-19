@@ -104,6 +104,42 @@ refusal reports that literal name rather than a rewritten path, so the
 half-expanded state (expand, fail, report the expanded path) is caught
 too.
 
+## The web composer's picker (DSH-015)
+
+Typing `@` in the browser composer opens a picker with two sources:
+the project's files, and the project's other chats. Picking one
+inserts an explicit reference into the text — `@notes.txt` for a file,
+`@.eve-chat-2` for a chat, the session directory's own name — so the
+line the operator sends says what it referred to.
+
+The picker is a promise, not a suggestion. Everything it offers is
+resolved by the same rules the submit applies: candidacy is
+`complete::mention_survives_submit` (inside the project root, not
+secret-shaped, a regular file) plus the project's own gitignore, and a
+chat is `session::chat_reference`'s shape (a dot directory whose
+`segments` hold exactly one session). A name the resolver would refuse
+is never offered, because the operator picking a recommended candidate
+and then getting an error for it is worse than an empty list
+(`crates/eve-cli/src/web/mentions.rs:81`, `:138`).
+
+Two resolutions, deliberately different:
+
+- A **file** inlines, exactly as a terminal mention does, under the
+  same 32 KiB per file and 64 KiB per turn budgets.
+- A **chat** is a pointer, not a transcript. Its directory is another
+  conversation, so inlining it would bill this turn for someone else's
+  history and read as if the operator had pasted it. The block names
+  the chat, its journal from the project root, and its size on disk;
+  the model reads the detail with the tools it already has
+  (`crates/eve-cli/src/session.rs:19080`).
+
+The web host pre-flights the same resolver before spawning anything
+(`crates/eve-cli/src/web.rs:1487`): an unknown reference is a `422`
+whose message names the token, delivered beside the composer, with no
+run started and nothing journaled. It is the resolver called twice by
+the same binary, not a second implementation — the child re-resolves
+the text it is given, which is what keeps one policy in one place.
+
 ## !command escapes
 
 A line starting with `!` never touches the model. It dispatches
