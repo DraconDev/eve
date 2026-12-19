@@ -116,7 +116,9 @@ operation**: there is no `eve plugin rollback`, so an operator who wants
 the previous copy back re-runs `add --replace` with the older source, and
 the retained backup exists for recovery and for the library caller. **Enable
 is not activation**: it writes a gate, and a session that starts afterwards
-is the first thing that can act on it.
+is the first thing that can act on it — "the next session" is the next `eve`
+invocation or chat, so nothing needs restarting by hand, but a session already
+running keeps the set it started with.
 
 Store layout, for the operator who has to repair one by hand:
 `<plugins-dir>/<name>/` per plugin, `enabled` (one name per line),
