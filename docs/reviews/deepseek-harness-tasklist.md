@@ -173,10 +173,10 @@ a partial build is still open work.
   on pick, and refuses a reference it cannot resolve. Check: references
   resolve within the selected project, a picked file reaches the turn, and an
   unknown one is a message rather than a guess.
-  Evidence: `crates/eve-cli/src/web/mentions.rs:81` offers only names
+  Evidence: `crates/eve-cli/src/web/mentions.rs:103` offers only names
   `complete::mention_survives_submit` accepts (in root, not secret-shaped, a
-  regular file, not gitignored), `:138` offers the project's other chats by
-  the resolver's own shape · `crates/eve-cli/src/session.rs:19080`
+  regular file, not gitignored), `:160` offers the project's other chats by
+  the resolver's own shape, most recently written first (`:82`) · `crates/eve-cli/src/session.rs:19080`
   `chat_reference` turns a session directory into a `<chat>` pointer rather
   than a transcript, so `@dir` still refuses an ordinary directory · the
   composer opens the picker on `@`, narrows as you type, and inserts

@@ -107,10 +107,13 @@ too.
 ## The web composer's picker (DSH-015)
 
 Typing `@` in the browser composer opens a picker with two sources:
-the project's files, and the project's other chats. Picking one
-inserts an explicit reference into the text — `@notes.txt` for a file,
-`@.eve-chat-2` for a chat, the session directory's own name — so the
-line the operator sends says what it referred to.
+the project's files, and the project's other chats — most recently
+written first, because a chat is usually wanted because the operator
+was in it a moment ago, and alphabetical order puts the interesting one
+wherever its name happens to fall. Picking one inserts an explicit
+reference into the text — `@notes.txt` for a file, `@.eve-chat-2` for a
+chat, the session directory's own name — so the line the operator sends
+says what it referred to.
 
 The picker is a promise, not a suggestion. Everything it offers is
 resolved by the same rules the submit applies: candidacy is
@@ -120,7 +123,7 @@ chat is `session::chat_reference`'s shape (a dot directory whose
 `segments` hold exactly one session). A name the resolver would refuse
 is never offered, because the operator picking a recommended candidate
 and then getting an error for it is worse than an empty list
-(`crates/eve-cli/src/web/mentions.rs:81`, `:138`).
+(`crates/eve-cli/src/web/mentions.rs:103`, `:160`).
 
 Two resolutions, deliberately different:
 
