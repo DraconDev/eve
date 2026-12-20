@@ -304,7 +304,7 @@ fn an_unaligned_or_oversized_recovery_sidecar_refuses_every_open_path() {
         bytes.truncate(64 * 1024 + 1);
         bytes
     };
-    let cases: [(&str, Vec<u8>); 5] = [
+    let cases: [(&str, Vec<u8>); 6] = [
         ("half a record", aligned[..16].to_vec()),
         (
             "a record plus a fragment",
@@ -316,6 +316,10 @@ fn an_unaligned_or_oversized_recovery_sidecar_refuses_every_open_path() {
             bad
         }),
         ("ordering reversed", intent(200, 100)),
+        // The gap is what `notice()` reports as a `u32`. A record whose gap is
+        // past `u32::MAX` used to pass every structural check and then panic in
+        // `notice()`'s `expect`, so the open path aborted instead of refusing.
+        ("gap beyond u32::MAX", intent(0, 1 << 40)),
         ("over the 64 KiB cap", oversized),
     ];
     for (label, sidecar) in cases {

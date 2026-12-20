@@ -320,6 +320,13 @@ fn parse_evidence(bytes: &[u8]) -> Result<Vec<RepairEvidence>, JournalError> {
             if original < retained {
                 return Err(JournalError::Corrupt("recovery evidence ordering"));
             }
+            // `notice()` reports the gap as a `u32` and its `expect` relies on
+            // this check: an evidence record that passes here must always have
+            // a representable gap, or a damaged or peer-written sidecar turns
+            // every replay path into a panic instead of a named refusal.
+            if original - retained > u64::from(u32::MAX) {
+                return Err(JournalError::Corrupt("recovery evidence arithmetic"));
+            }
             Ok(RepairEvidence {
                 retained_bytes: retained,
                 original_bytes: original,
