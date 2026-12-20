@@ -126,8 +126,9 @@ typed into the composer at submit time, which is what the page remembers per
 tab: for a prompt carrying `@file` mentions the journal holds the expanded
 text, so the panel restores the unexpanded original, and in a new tab it has
 nothing to restore and offers no button. Both require an editable, idle chat
-and a prompt within the composer limit. Branch here creates a sibling through the selected terminal phase
-where sibling journals are supported. Earlier file changes remain in place.
+and a prompt within the composer limit. Branch here creates a sibling through
+the selected terminal phase where sibling journals are supported. Earlier
+file changes remain in place.
 The latest partial reply is labelled using the run receipt's sequence range.
 
 Approval cards show the working directory. During a run, changing to Ask or Deny interrupts
