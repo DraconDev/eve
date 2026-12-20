@@ -118,10 +118,15 @@ Call IDs link admission, output, settlement and timing. Approval receipts
 retain their own sequence because they have no call ID. Provider errors show
 the recorded category and human detail.
 
-On a failed turn, Restore prompt loads the full journal prompt into an empty
-composer. Retry prompt sends it immediately as a new turn under the current
-policy. Both require an editable, idle chat and a prompt within the composer
-limit. Branch here creates a sibling through the selected terminal phase
+On a failed turn there are two restore affordances, and they restore different
+things. The failed-turn card in the transcript loads the full journal prompt
+into an empty composer; Retry prompt sends that same text immediately as a new
+turn under the current policy. The failed-run panel restores the text that was
+typed into the composer at submit time, which is what the page remembers per
+tab: for a prompt carrying `@file` mentions the journal holds the expanded
+text, so the panel restores the unexpanded original, and in a new tab it has
+nothing to restore and offers no button. Both require an editable, idle chat
+and a prompt within the composer limit. Branch here creates a sibling through the selected terminal phase
 where sibling journals are supported. Earlier file changes remain in place.
 The latest partial reply is labelled using the run receipt's sequence range.
 

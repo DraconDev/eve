@@ -134,12 +134,15 @@ performance ranking or a shared Draft default.
   bundled tool with an explicit local conformance fixture, repeat H05, then
   roll back. A broken optional plugin leaves the base workflow usable.
 - [x] **H14 · Resolve the agent inventory contract.** The
-  [inventory](../design/agent-control-plane-v0.md) describes PATH discovery,
+  [inventory](../design/agent-control-plane-v0.md) describes PATH discovery and
   [the adapter contract](../design/web-external-cli-adapters-v0.md) requires
-  opt-in, and [the implementation](../../crates/eve-cli/src/web_state.rs)
-  checks only file existence. **Check** Separate discovery, executable
-  validation, registration and launch permission. Test a non-executable file,
-  a missing binary and a disabled profile. Inventory never runs a candidate.
+  opt-in. [The implementation](../../crates/eve-cli/src/web_state.rs) used to
+  answer with file existence alone, so a detected candidate read as launchable;
+  it now separates discovery from executable validation and says which it has
+  ("File found without executable permission", "Detected only. No launch
+  permission."). **Check** Separate discovery, executable validation,
+  registration and launch permission. Test a non-executable file, a missing
+  binary and a disabled profile. Inventory never runs a candidate.
 - [ ] **H15 · Supervise one external adapter.** Start with the inert fixture
   adapter (not a real provider CLI) behind one explicitly registered manifest.
   Display profile, working tree, native permissions and supported controls.
