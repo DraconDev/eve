@@ -1,14 +1,16 @@
+mod adapter;
 mod board;
+mod harness;
 mod mentions;
 mod trace;
 
 use crate::repo::changes as repo_changes;
 use crate::web_state::{
-    configure_provider, extensions_json, json_string, load_project_data, models_json,
-    mutate_profiles, mutate_sources, parse_project_default_model, parse_session_policy,
-    profiles_json, project_files_json, project_prefs_json, project_sources_json, project_trust,
-    read_project_file, save_session_policy, search_workspace, session_prefs_json,
-    set_session_model, settle_turn_boundary, update_prefs, validate_model_id, SearchProject,
+    agents_json, configure_provider, extensions_json, json_string, load_project_data, models_json,
+    mutate_profiles, mutate_sources, parse_session_policy, profiles_json, project_files_json,
+    project_prefs_json, project_sources_json, project_trust, prompt_model, read_project_file,
+    save_session_policy, search_workspace, session_prefs_json, set_session_model,
+    settle_turn_boundary, update_prefs, validate_model_id, SearchProject,
 };
 use eve_core::inbox::{self, InboxMessage, UI_ANSWER_FILE, UI_FILE};
 use eve_core::{Sequence, SessionId};
@@ -34,6 +36,7 @@ struct Run {
     child: Option<Child>,
     state: &'static str,
     outbox_offset: u64,
+    answered: Answered,
     session_dir: PathBuf,
     active_policy: &'static str,
     desired_policy: Option<&'static str>,
@@ -241,25 +244,62 @@ fn parse_confirm_body(qid: &str, body: &str) -> PendingApproval {
     }
 }
 
-fn answered_qids(path: &Path, session_id: &str) -> BTreeSet<String> {
-    let mut answered = BTreeSet::new();
-    let Ok((answers, _)) = inbox::read_ui_answers_from(&path.join(UI_ANSWER_FILE), 0) else {
-        return answered;
-    };
-    for answer in answers {
-        if answer.session == session_id && crate::plain::answer_words(answer.text.trim()).is_some()
-        {
-            answered.insert(answer.token);
-        }
-    }
-    answered
+/// The answers this run has already seen, read from where the last poll
+/// stopped.
+///
+/// The answers file is append-only and grows for the life of the session, so
+/// re-reading it from offset zero on every poll made each `GET /api/v0/run`
+/// cost the whole history. The client polls while a run is active, four times
+/// a second, from every open tab: the cost was paid on the threads that serve
+/// every other route, and it grew with every approval the session ever
+/// recorded. The offset and the set it produced belong to the run, exactly as
+/// the request side's `outbox_offset` does.
+#[derive(Default)]
+struct Answered {
+    offset: u64,
+    tokens: BTreeSet<String>,
 }
 
-fn pending_approvals_in_outbox(path: &Path, session_id: &str, offset: u64) -> Vec<PendingApproval> {
+impl Answered {
+    /// Reads only the answers appended since the last call.
+    fn absorb(&mut self, path: &Path, session_id: &str) {
+        let Ok((answers, offset)) =
+            inbox::read_ui_answers_from(&path.join(UI_ANSWER_FILE), self.offset)
+        else {
+            return;
+        };
+        if offset < self.offset {
+            // The file was replaced or truncated, so the offset names a byte
+            // that no longer starts a record this set describes. Re-read it
+            // whole on the next poll rather than trust a stale tail.
+            self.offset = 0;
+            self.tokens.clear();
+            return;
+        }
+        self.offset = offset;
+        for answer in answers {
+            if answer.session == session_id
+                && crate::plain::answer_words(answer.text.trim()).is_some()
+            {
+                self.tokens.insert(answer.token);
+            }
+        }
+    }
+
+    fn contains(&self, token: &str) -> bool {
+        self.tokens.contains(token)
+    }
+}
+
+fn pending_approvals_in_outbox(
+    path: &Path,
+    session_id: &str,
+    offset: u64,
+    answered: &Answered,
+) -> Vec<PendingApproval> {
     let Ok((requests, _)) = inbox::read_ui_from(&path.join(UI_FILE), offset) else {
         return Vec::new();
     };
-    let answered = answered_qids(path, session_id);
     requests
         .into_iter()
         .filter(|req| req.session == session_id && !answered.contains(&req.token))
@@ -293,11 +333,19 @@ fn run_status(host: &Host, params: &Params, stop: bool) -> Result<String, Failur
     let pending = if run.state == "running" {
         let expected = run.id;
         let offset = run.outbox_offset;
+        // The answers state travels with the call instead of sitting under the
+        // lock while the file is read: the lock is dropped before the read and
+        // restored after it, so a slow disk cannot stall the other routes.
+        let mut answered = std::mem::take(&mut run.answered);
         drop(runs);
         let (path, id) = poll_session(host, params)?;
-        let mut pending_list = pending_approvals_in_outbox(&path, id.as_str(), offset);
+        answered.absorb(&path, id.as_str());
+        let mut pending_list = pending_approvals_in_outbox(&path, id.as_str(), offset, &answered);
         let latest = pending_list.pop();
-        let runs = host.runs.lock().expect("run table");
+        let mut runs = host.runs.lock().expect("run table");
+        if let Some(r) = runs.entries.get_mut(&key) {
+            r.answered = answered;
+        }
         return Ok(runs
             .entries
             .get(&key)
@@ -359,6 +407,47 @@ fn hex_value(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::{json_string, parse_confirm_body, percent_decode, query_params};
+
+    /// The answered set is built by reading forward, so a poll only pays for
+    /// what arrived since the last one. A tail-only read would lose every
+    /// earlier answer the moment a later one arrived, and the page would
+    /// re-offer an approval the operator had already answered.
+    #[test]
+    fn answered_state_accumulates_across_polls_without_rereading_from_zero() {
+        let root = std::env::temp_dir().join(format!("eve-web-answered-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        let answers = root.join(eve_core::inbox::UI_ANSWER_FILE);
+        let answer = |token: &str, session: &str| eve_core::inbox::InboxMessage {
+            token: token.to_string(),
+            session: session.to_string(),
+            text: "y".to_string(),
+        };
+        eve_core::inbox::append_ui_answer(&answers, &answer("q1", "chat")).expect("first answer");
+        let mut answered = super::Answered::default();
+        answered.absorb(&root, "chat");
+        assert!(answered.contains("q1"), "the first answer is seen");
+        let after_first = answered.offset;
+
+        eve_core::inbox::append_ui_answer(&answers, &answer("q2", "chat")).expect("second answer");
+        eve_core::inbox::append_ui_answer(&answers, &answer("q3", "other")).expect("other chat");
+        answered.absorb(&root, "chat");
+        assert!(
+            answered.contains("q1"),
+            "the earlier answer stays known: it is not re-read, so it must not be forgotten"
+        );
+        assert!(answered.contains("q2"), "and the new one is added");
+        assert!(
+            !answered.contains("q3"),
+            "another chat's answer is not this run's"
+        );
+        assert!(
+            answered.offset > after_first,
+            "the offset advanced by the bytes that were read"
+        );
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
     #[test]
     fn result_metadata_is_bounded_and_excludes_private_errors() {
         let failure = super::read_result(br#"{"schema":"eve/final-result-v0","outcome":"failed","error":"session kernel lock held: private details"}"#.as_slice());
@@ -661,11 +750,16 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
             let p = selected(host, &params).map_err(into_api_err)?;
             extensions_json(&p.dir)
         }
+        ("GET", "/api/v0/agents") => {
+            let p = selected(host, &params).map_err(into_api_err)?;
+            agents_json(&p.dir)
+        }
         (
             "POST",
-            "/api/v0/board" | "/api/v0/prompt" | "/api/v0/stop" | "/api/v0/project"
-            | "/api/v0/approval" | "/api/v0/branch" | "/api/v0/sources" | "/api/v0/prefs"
-            | "/api/v0/model" | "/api/v0/provider" | "/api/v0/policy" | "/api/v0/profiles",
+            "/api/v0/harness" | "/api/v0/board" | "/api/v0/prompt" | "/api/v0/stop"
+            | "/api/v0/project" | "/api/v0/approval" | "/api/v0/branch" | "/api/v0/sources"
+            | "/api/v0/prefs" | "/api/v0/model" | "/api/v0/provider" | "/api/v0/policy"
+            | "/api/v0/profiles",
         ) => {
             if headers.get("origin").copied() != Some(format!("http://{}", host.address).as_str()) {
                 return Err(denied);
@@ -692,6 +786,7 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
                 "/api/v0/stop" if text.is_empty() => {
                     run_status(host, &params, true).map_err(into_api_err)?
                 }
+                "/api/v0/harness" => harness::action(host, &params, text).map_err(into_api_err)?,
                 "/api/v0/board" => board::action(host, &params, text).map_err(into_api_err)?,
                 "/api/v0/project" => create_project(host, text).map_err(into_api_err)?,
                 "/api/v0/prompt" => {
@@ -854,11 +949,23 @@ fn set_policy_route(host: &Host, params: &Params, body: &str) -> Result<String, 
     // Serialize with submit, poll and stop so the signal and any answer
     // refer to exactly the same owned child.
     let mut runs = host.runs.lock().expect("run table");
+    let expected = params.get("expected_policy");
+    if let Some(previous) = expected {
+        if session_dir.as_deref().map(stored_policy) != Some(previous.as_str()) {
+            return Err((409, "Policy changed. Reopen Tools to review it.".into()));
+        }
+    }
     let mut active = policy;
     let mut deferred = false;
     if let Some(run) = runs.entries.get_mut(&(p.id, key.clone())) {
         run.poll();
         if run.child.is_some() {
+            if expected.is_some() {
+                return Err((
+                    409,
+                    "Wait for the run to finish before applying profile policy".into(),
+                ));
+            }
             if run.state == "stopping" {
                 return Err((
                     409,
@@ -873,8 +980,14 @@ fn set_policy_route(host: &Host, params: &Params, body: &str) -> Result<String, 
                 }
                 run.desired_policy = Some(policy);
                 if let (Some(path), Some(id)) = (&session_dir, session_id) {
-                    if let Some(item) =
-                        pending_approvals_in_outbox(path, id.as_str(), run.outbox_offset).pop()
+                    run.answered.absorb(path, id.as_str());
+                    if let Some(item) = pending_approvals_in_outbox(
+                        path,
+                        id.as_str(),
+                        run.outbox_offset,
+                        &run.answered,
+                    )
+                    .pop()
                     {
                         let message = InboxMessage {
                             token: item.qid,
@@ -1333,7 +1446,8 @@ fn submit_approval(host: &Host, params: &Params, body: &str) -> Result<String, F
     if run.state != "running" {
         return Err((409, "Run is no longer accepting approvals"));
     }
-    let pending = pending_approvals_in_outbox(&path, id.as_str(), run.outbox_offset);
+    run.answered.absorb(&path, id.as_str());
+    let pending = pending_approvals_in_outbox(&path, id.as_str(), run.outbox_offset, &run.answered);
     if !pending.iter().any(|item| item.qid == qid) {
         return Err((409, "Approval request is no longer pending"));
     }
@@ -1430,51 +1544,6 @@ fn parse_prompt_model_override(
     }
 }
 
-fn resolve_prompt_model_args(
-    host: &Host,
-    project_dir: &Path,
-    session_dir: Option<&Path>,
-    explicit_model: Option<(String, String)>,
-) -> Option<(String, String)> {
-    if host.demo {
-        return None;
-    }
-    if explicit_model.is_some() {
-        return explicit_model;
-    }
-    if let Some(sdir) = session_dir {
-        if let Ok(Some(state)) = eve_core::session_state::load(sdir) {
-            if let (Some(p), Some(m)) = (state.provider, state.model) {
-                let p_trimmed = p.trim();
-                if !p_trimmed.is_empty() && !p_trimmed.starts_with('-') {
-                    if let (Some(provider), Some(model)) = (
-                        eve_config::credentials::normalize_provider(p_trimmed),
-                        validate_model_id(&m),
-                    ) {
-                        return Some((provider, model));
-                    }
-                }
-            }
-        }
-        if let Some((p, m)) = crate::session::recall_model(sdir) {
-            let p_trimmed = p.trim();
-            if !p_trimmed.is_empty() && !p_trimmed.starts_with('-') {
-                if let (Some(provider), Some(model)) = (
-                    eve_config::credentials::normalize_provider(p_trimmed),
-                    validate_model_id(&m),
-                ) {
-                    return Some((provider, model));
-                }
-            }
-        }
-    }
-    let data = load_project_data(project_dir);
-    data.prefs
-        .default_model
-        .as_deref()
-        .and_then(parse_project_default_model)
-}
-
 /// Refuse a prompt whose `@` references would fail mid-run.
 ///
 /// The child resolves mentions itself — `session::expand_mentions`
@@ -1498,7 +1567,7 @@ fn preflight_mentions(host: &Host, params: &Params, prompt: &str) -> Result<(), 
 }
 
 fn submit(host: &Host, params: &Params, prompt: &str) -> Result<String, Failure> {
-    launch(host, params, prompt, None)
+    launch(host, params, prompt, None, false)
 }
 
 fn launch(
@@ -1506,9 +1575,10 @@ fn launch(
     params: &Params,
     prompt: &str,
     board: Option<Arc<board::Binding>>,
+    recovery: bool,
 ) -> Result<String, Failure> {
     let prompt = prompt.trim();
-    if prompt.is_empty() || prompt.starts_with(['!', '/']) || prompt.contains('\0') {
+    if prompt.is_empty() || (!recovery && prompt.starts_with(['!', '/'])) || prompt.contains('\0') {
         return Err((400, "Enter a text prompt. Use the CLI for commands."));
     }
     let explicit_model = parse_prompt_model_override(host.demo, params)?;
@@ -1517,7 +1587,14 @@ fn launch(
     if runs.entries.values().filter(|r| r.child.is_some()).count() >= 8 {
         return Err((409, "Eight runs active. Wait for a run to finish."));
     }
-    let (key, path) = if let Some(binding) = &board {
+    let resolve = |session: Option<&Path>| {
+        if host.demo {
+            Ok(None)
+        } else {
+            prompt_model(&p.dir, session, explicit_model).map(Some)
+        }
+    };
+    let (key, path, model_override) = if let Some(binding) = &board {
         if runs
             .entries
             .iter()
@@ -1525,7 +1602,11 @@ fn launch(
         {
             return Err((409, "Project busy"));
         }
-        (binding.key.clone(), p.dir.join(&binding.key))
+        (
+            binding.key.clone(),
+            p.dir.join(&binding.key),
+            resolve(Some(&binding.parent))?,
+        )
     } else if params.get("key").is_some_and(|s| s == "new") {
         if params.get("session").map(String::as_str) != Some("new") {
             return Err((400, "Invalid new session"));
@@ -1536,6 +1617,7 @@ fn launch(
                 "This project uses a direct journal and cannot add a sibling session",
             ));
         }
+        let model = resolve(None)?;
         let mut fresh = None;
         for i in 0..1000 {
             let name = if i == 0 {
@@ -1553,7 +1635,8 @@ fn launch(
                 Err(_) => return Err((500, "Cannot create session")),
             }
         }
-        fresh.ok_or((409, "No free session name"))?
+        let (key, path) = fresh.ok_or((409, "No free session name"))?;
+        (key, path, model)
     } else {
         let (path, id) = session(&p, params)?;
         if id.as_str() != "chat" {
@@ -1562,7 +1645,8 @@ fn launch(
         if params["key"].starts_with(".eve-chat-board-") {
             return Err((409, "Use board controls"));
         }
-        (params["key"].clone(), path)
+        let model = resolve(Some(&path))?;
+        (params["key"].clone(), path, model)
     };
     if board.is_none()
         && runs
@@ -1601,16 +1685,13 @@ fn launch(
             }
         }
     }
-    let existing_session =
-        (key != "new" && params.get("key").is_some_and(|s| s != "new")).then_some(path.as_path());
-    let model_session = board
-        .as_ref()
-        .map(|b| b.parent.as_path())
-        .or(existing_session);
-    let model_override = resolve_prompt_model_args(host, &p.dir, model_session, explicit_model);
     let mut cmd = Command::new(std::env::current_exe().map_err(|_| (500, "Cannot locate Eve"))?);
     cmd.current_dir(&p.dir)
         .env("EVE_WEB_UI_APPROVAL", "1")
+        .env(
+            "EVE_WEB_PROFILE_ID",
+            crate::web_state::load_profiles_data().active_id,
+        )
         .env("EVE_UI_ANSWER_WAIT_SECS", "300")
         .args(["exec", "--format", "final-json", "--session-root"])
         .arg(&path);
@@ -1643,6 +1724,7 @@ fn launch(
             child: Some(child),
             state: "running",
             outbox_offset,
+            answered: Answered::default(),
             session_dir: path,
             desired_policy: None,
             active_policy,
