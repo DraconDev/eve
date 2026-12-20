@@ -122,6 +122,12 @@ fn no_dupes(value: &eve_provider::JVal) -> Result<(), CatalogError> {
     }
 }
 
+/// A raw path segment that `Path::components` would normalize away, or one
+/// the installer's reader refuses outright.
+fn refused_segment(segment: &str) -> bool {
+    segment.is_empty() || segment == "." || segment == ".."
+}
+
 fn printable_capped(text: &str, cap: usize) -> bool {
     !text.is_empty() && text.len() <= cap && text.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
@@ -133,6 +139,14 @@ fn relative_normal(path: &str) -> Result<(), String> {
     }
     if std::path::Path::new(path).is_absolute() {
         return Err("path must be relative".to_string());
+    }
+    // `Path::components` silently drops interior `.` segments and collapses
+    // `//`, so `bin/./tool`, `bin//tool` and `bin/tool/` all walk as one
+    // normal path. The installer's reader refuses every one of them (its
+    // `clean_relpath` pre-checks the raw segments), so without this a catalog
+    // that validates here can name a source `eve plugin add` refuses.
+    if path.split('/').any(refused_segment) {
+        return Err("empty or current-dir segment in path".to_string());
     }
     let mut normal = 0usize;
     for component in std::path::Path::new(path).components() {
@@ -153,6 +167,12 @@ fn absolute_normal(path: &str) -> Result<(), String> {
     }
     if !std::path::Path::new(path).is_absolute() {
         return Err("path must be absolute".to_string());
+    }
+    // The same raw-segment check as the relative form, minus the leading
+    // separator, which is the root rather than a segment: `/opt/./plugins/`
+    // and `/opt//plugins` are refused for the reason `clean_relpath` gives.
+    if path.split('/').skip(1).any(refused_segment) {
+        return Err("empty or current-dir segment in path".to_string());
     }
     for component in std::path::Path::new(path).components() {
         match component {

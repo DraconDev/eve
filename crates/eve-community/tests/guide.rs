@@ -227,4 +227,38 @@ fn catalog_refuses_known_bad_shapes() {
         "\"entry\": \"/bin/echo-tool\"",
     );
     assert!(validate_catalog(bad_abs.as_bytes()).is_err());
+
+    // Shapes `Path::components` normalizes away. The documented rule is
+    // "`Component::Normal` segments only (no `..`, no embedded empty or
+    // current-dir segments)", and the installer's `clean_relpath` refuses all
+    // of these, so a catalog that accepted one would validate a source
+    // `eve plugin add` then rejects.
+    for (label, path) in [
+        ("current-dir entry", "bin/./echo-tool"),
+        ("doubled separator entry", "bin//echo-tool"),
+        ("trailing separator entry", "bin/echo-tool/"),
+    ] {
+        let bad = base.replace(
+            "\"entry\": \"bin/echo-tool\"",
+            &format!("\"entry\": \"{path}\""),
+        );
+        assert!(
+            validate_catalog(bad.as_bytes()).is_err(),
+            "{label}: {path} must be refused"
+        );
+    }
+    for (label, path) in [
+        ("current-dir source", "/opt/./plugins/echo-bundle"),
+        ("doubled separator source", "/opt//plugins/echo-bundle"),
+        ("trailing separator source", "/opt/plugins/echo-bundle/"),
+    ] {
+        let bad = base.replace(
+            "\"path\": \"/opt/plugins/echo-bundle\"",
+            &format!("\"path\": \"{path}\""),
+        );
+        assert!(
+            validate_catalog(bad.as_bytes()).is_err(),
+            "{label}: {path} must be refused"
+        );
+    }
 }
