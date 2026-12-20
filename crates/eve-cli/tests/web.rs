@@ -1461,9 +1461,13 @@ fn web_policy_route_switches_to_yolo_and_unblocks_pending_approval() {
         token,
         Some(r#"{"policy":"ask"}"#),
     );
+    assert_eq!(
+        st, 202,
+        "an expectation about a chat that does not exist cannot have changed: {body}"
+    );
     assert!(
-        !(st == 409 && body.contains("Policy changed")),
-        "an expectation about a chat that does not exist cannot have changed: {st} {body}"
+        body.contains(r#""saved":true"#) && body.contains(r#""policy":"ask""#),
+        "the route must still save the submitted policy: {body}"
     );
 
     // Turn 1 pauses in Ask mode, then switching policy to allow-explicit both saves YOLO & unblocks.

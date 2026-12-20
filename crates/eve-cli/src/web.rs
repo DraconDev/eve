@@ -955,11 +955,6 @@ fn set_policy_route(host: &Host, params: &Params, body: &str) -> Result<String, 
         // session yet" as "the policy changed" answered 409 to a request that
         // could never pass, on a route whose contract says the host re-checks
         // the expected policy before accepting the action.
-        // A chat that does not exist yet has no stored policy to have changed,
-        // so the expectation is vacuous rather than violated. Reading "no
-        // session yet" as "the policy changed" answered 409 to a request that
-        // could never pass, on a route whose contract says the host re-checks
-        // the expected policy before accepting the action.
         if let Some(dir) = session_dir.as_deref() {
             if stored_policy(dir) != previous.as_str() {
                 return Err((409, "Policy changed. Reopen Tools to review it.".into()));
