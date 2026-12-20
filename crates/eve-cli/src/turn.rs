@@ -648,7 +648,7 @@ fn run_turn(
                     chunks,
                     attempts: attempt,
                     usage,
-                    usage_reported: attempt_usage_reported,
+                    usage_reported: usage_reported || attempt_usage_reported,
                     elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                 });
             }
@@ -1821,6 +1821,66 @@ mod tests {
                 }),
             },
             "usage delivered before the refusal error remains attached to it"
+        );
+    }
+
+    /// A turn that retried is billed for every attempt, so the reported
+    /// flag has to cover every attempt too.
+    ///
+    /// `TurnOutcome.usage` sums all attempts because a failed attempt still
+    /// consumed tokens; `usage_reported` was taken from the successful
+    /// attempt alone. When the first attempt reported usage and the retry
+    /// closed without a usage chunk, the caller saw billed counters beside
+    /// `usage_reported: false`, `settle_estimated_attempt` refused to settle
+    /// the estimated request, and every later capped call was refused with
+    /// "an earlier estimated request has unsettled usage" until restart.
+    #[test]
+    fn a_retried_turn_that_succeeds_silently_still_reports_billed_usage() {
+        struct RetryThenSilent {
+            attempts: usize,
+        }
+
+        impl TurnSource for RetryThenSilent {
+            fn stream(
+                &mut self,
+                _request: &ChatRequest,
+                _cancel: &CancelFlag,
+                on_event: &mut dyn FnMut(ProviderEvent),
+            ) -> Result<FinishReason, ProviderError> {
+                self.attempts += 1;
+                if self.attempts == 1 {
+                    on_event(ProviderEvent::Chunk(Chunk::Usage(eve_provider::Usage {
+                        prompt_tokens: 11,
+                        completion_tokens: 2,
+                        total_tokens: 0,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    })));
+                    return Err(ProviderError::Transport("connection reset".to_string()));
+                }
+                on_event(ProviderEvent::Chunk(Chunk::Text("ok".to_string())));
+                Ok(FinishReason::Stop)
+            }
+        }
+
+        let outcome = stream_turn(
+            &mut RetryThenSilent { attempts: 0 },
+            "mock",
+            "hi",
+            1 << 20,
+            ThinkingLevel::Off,
+            &mut |_| {},
+        )
+        .expect("the retry succeeds");
+        assert_eq!(outcome.attempts, 2, "the first attempt was retried");
+        assert_eq!(
+            outcome.usage.prompt_tokens, 11,
+            "and its usage is billed into the turn total"
+        );
+        assert!(
+            outcome.usage_reported,
+            "so the flag covers it too; otherwise settlement refuses the \
+             billed turn and every later capped call is refused"
         );
     }
 }
