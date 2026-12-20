@@ -1397,6 +1397,24 @@ fn web_policy_route_switches_to_yolo_and_unblocks_pending_approval() {
     );
     assert_eq!(st, 400);
 
+    // The legacy word `allow` predates `allow-explicit`, and the session reads
+    // a stored one as "ask first, and tell the operator". Accepting it here as
+    // YOLO made this the only surface where the older, softer-sounding word
+    // turned unattended tools on, while the receipt for the same token read
+    // "ask". It is refused, and the Ask-mode turn below is the proof that no
+    // policy was switched: it must still pause for approval.
+    let (st, _) = http_call(
+        addr,
+        "POST",
+        "/api/v0/policy?project=alpha&key=.eve-chat&session=chat",
+        token,
+        Some(r#"{"policy":"allow"}"#),
+    );
+    assert_eq!(
+        st, 400,
+        "the legacy policy word must not enable YOLO from a request"
+    );
+
     // Turn 1 pauses in Ask mode, then switching policy to allow-explicit both saves YOLO & unblocks.
     let (st, _) = http_call(
         addr,

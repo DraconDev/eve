@@ -99,7 +99,7 @@ fn state_dir() -> Result<PathBuf, (u16, &'static str)> {
     Ok(parent.join("web-state"))
 }
 
-fn project_state_path(project_dir: &Path) -> Result<PathBuf, (u16, &'static str)> {
+pub(crate) fn project_state_path(project_dir: &Path) -> Result<PathBuf, (u16, &'static str)> {
     let canonical =
         std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
     let key = fnv1a_hex(canonical.to_string_lossy().as_bytes());
@@ -837,7 +837,13 @@ pub(crate) fn settle_turn_boundary(
         if event.sequence == upto {
             saw_target = true;
             bound = event.sequence;
-            return true;
+            // A trace can select the terminal phase itself. Do not advance
+            // through the next turn's RUNNING marker into an unfinished run.
+            return !(event.kind == EventKind::Custom
+                && matches!(
+                    eve_loop::SessionPhase::parse_payload(&event.payload),
+                    Some(eve_loop::SessionPhase::Done | eve_loop::SessionPhase::Failed)
+                ));
         }
         match event.kind {
             EventKind::Usage => {
@@ -1062,6 +1068,66 @@ pub(crate) fn extensions_json(project_dir: &Path) -> String {
     format!(
         r#"{{"schema":"eve/web-extensions-v0","version":{UI_SCHEMA_VERSION},"trust":{},"items":[{rendered}]}}"#,
         json_string(trust)
+    )
+}
+
+/// Inventory the local agent surfaces without launching them. This is a
+/// read-only control-plane view. A profile can select one later, while this
+/// endpoint only reports what the current machine and project make visible.
+pub(crate) fn agents_json(project_dir: &Path) -> String {
+    let named = crate::agents::AgentIndex::from_directory(&project_dir.join(".eve-chat/agents"));
+    let mut rows = Vec::new();
+    for agent in named.list() {
+        let valid = crate::agents::AgentIndex::validate(agent);
+        rows.push(format!(
+            r#"{{"id":{},"name":{},"kind":"named","available":{},"scope":"project","reason":{}}}"#,
+            json_string(&format!("named/{}", agent.name)),
+            json_string(&agent.name),
+            valid.is_ok(),
+            json_string(match &valid {
+                Ok(()) => "",
+                Err(reason) => reason,
+            }),
+        ));
+    }
+    for (id, label) in [
+        ("codex", "Codex CLI"),
+        ("claude", "Claude CLI"),
+        ("pi", "Pi CLI"),
+        ("vibe", "Vibe CLI"),
+        ("gemini", "Gemini CLI"),
+    ] {
+        let discovery = std::env::var_os("EVE_DISCOVER_CLIS").is_some_and(|v| v == "1");
+        let candidates = std::env::var_os("PATH")
+            .map(|path| {
+                std::env::split_paths(&path)
+                    .filter(|dir| discovery && dir.is_absolute())
+                    .map(|dir| dir.join(id))
+                    .filter(|file| file.is_file())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let found = !candidates.is_empty();
+        let available = candidates
+            .iter()
+            .any(|file| crate::loadout::is_executable(file));
+        let reason = if !discovery {
+            "Discovery off. Set EVE_DISCOVER_CLIS=1 to check PATH."
+        } else if !found {
+            "Not found on PATH"
+        } else if !available {
+            "File found without executable permission"
+        } else {
+            "Detected only. No launch permission."
+        };
+        rows.push(format!(
+            r#"{{"id":"cli/{id}","name":{label},"kind":"cli","available":{available},"discovery":{discovery},"found":{found},"executable":{available},"registered":false,"launch":false,"scope":"global","reason":{}}}"#,
+            json_string(reason), label=json_string(label),
+        ));
+    }
+    format!(
+        r#"{{"schema":"eve/web-agents-v0","profile_scope":"global+project","agents":[{}]}}"#,
+        rows.join(",")
     )
 }
 
@@ -1625,6 +1691,25 @@ fn resolve_active_model(
         }
     }
 
+    if session_dir.is_none() && project_dir.is_some() {
+        let profiles = load_profiles_data();
+        if let Some((provider, model)) = profiles
+            .items
+            .iter()
+            .find(|profile| profile.id == profiles.active_id)
+            .and_then(|profile| profile.default_model.as_deref())
+            .and_then(parse_project_default_model)
+        {
+            return ActiveModelView {
+                source: "profile_default",
+                configured: is_provider_configured(&provider),
+                provider: Some(provider),
+                model: Some(model),
+                note: "Profile default model".to_string(),
+            };
+        }
+    }
+
     let configured_providers: Vec<&ProviderEntryView> =
         providers.iter().filter(|p| p.configured).collect();
     if configured_providers.len() == 1 {
@@ -1672,6 +1757,47 @@ fn resolve_active_model(
             note: "Multiple providers configured; select a model".to_string(),
         }
     }
+}
+
+pub(crate) fn prompt_model(
+    project: &Path,
+    session: Option<&Path>,
+    explicit: Option<(String, String)>,
+) -> Result<(String, String), (u16, &'static str)> {
+    let unavailable = (
+        422,
+        "Model unavailable. Open Models to connect the provider or select another model.",
+    );
+    let (entries, error) = load_credentials_offline();
+    if let Some((provider, model)) = explicit {
+        return inspect_provider_auth_offline(&provider, &entries, error.as_deref())
+            .configured
+            .then_some((provider, model))
+            .ok_or(unavailable);
+    }
+    let providers = build_provider_entries(&entries, error.as_deref());
+    let active = resolve_active_model(
+        false,
+        Some(project),
+        session,
+        &providers,
+        &entries,
+        error.as_deref(),
+    );
+    if !active.configured {
+        return Err(unavailable);
+    }
+    let provider = active
+        .provider
+        .as_deref()
+        .and_then(eve_config::credentials::normalize_provider)
+        .ok_or(unavailable)?;
+    let model = active
+        .model
+        .as_deref()
+        .and_then(validate_model_id)
+        .ok_or(unavailable)?;
+    Ok((provider, model))
 }
 
 pub(crate) fn models_json(
@@ -1878,10 +2004,23 @@ pub(crate) fn parse_session_policy(body: &str) -> Result<&'static str, (u16, Str
         .get("policy")
         .and_then(JVal::as_str)
         .ok_or_else(|| (400, "Policy is required".to_string()))?;
+    // `allow` is the pre-`allow-explicit` word, and the session reads a stored
+    // one as "ask, and tell the operator" (session.rs `apply_ui_state`), so a
+    // request that sends it must not be the one path that turns unattended
+    // tools on. It is refused rather than silently downgraded, so the caller
+    // learns which word to send.
     let canonical = match raw_policy.trim().to_ascii_lowercase().as_str() {
-        "allow-explicit" | "yolo" | "allow" => "allow-explicit",
+        "allow-explicit" | "yolo" => "allow-explicit",
         "ask" => "ask",
         "deny" => "deny",
+        "allow" => {
+            return Err((
+                400,
+                "Policy \"allow\" is the legacy word and now asks first; send \
+                 \"ask\" or \"allow-explicit\""
+                    .to_string(),
+            ));
+        }
         _ => {
             return Err((
                 400,
@@ -1913,6 +2052,7 @@ pub(crate) struct StoredProfile {
     pub(crate) theme: String,
     pub(crate) approval_policy: String,
     pub(crate) default_model: Option<String>,
+    favorites: BTreeSet<String>,
     pub(crate) setup_complete: bool,
 }
 
@@ -1933,6 +2073,7 @@ fn default_profiles() -> StoredProfilesData {
                 theme: "prism".to_string(),
                 approval_policy: "allow-explicit".to_string(),
                 default_model: None,
+                favorites: BTreeSet::new(),
                 setup_complete: false,
             },
             StoredProfile {
@@ -1942,6 +2083,7 @@ fn default_profiles() -> StoredProfilesData {
                 theme: "quiet".to_string(),
                 approval_policy: "ask".to_string(),
                 default_model: None,
+                favorites: BTreeSet::new(),
                 setup_complete: false,
             },
         ],
@@ -1973,7 +2115,12 @@ fn profiles_state_path() -> Result<PathBuf, (u16, &'static str)> {
     Ok(state_dir()?.join("profiles.json"))
 }
 
-fn load_profiles_data() -> StoredProfilesData {
+fn favorite_key(raw: &str) -> Option<String> {
+    let (provider, model) = parse_project_default_model(raw)?;
+    Some(format!("{provider}/{model}"))
+}
+
+pub(crate) fn load_profiles_data() -> StoredProfilesData {
     let Ok(path) = profiles_state_path() else {
         return default_profiles();
     };
@@ -2032,7 +2179,16 @@ fn load_profiles_data() -> StoredProfilesData {
                 .and_then(|raw| parse_project_default_model(raw).map(|(p, m)| format!("{p}/{m}")));
             // Profiles saved before setup was introduced already have a chosen policy.
             let setup_complete = !matches!(item.get("setup_complete"), Some(JVal::Bool(false)));
+            let favorites = match item.get("favorites") {
+                Some(JVal::Arr(models)) => models
+                    .iter()
+                    .filter_map(JVal::as_str)
+                    .filter_map(favorite_key)
+                    .collect(),
+                _ => BTreeSet::new(),
+            };
             items.push(StoredProfile {
+                favorites,
                 id: id.to_string(),
                 name,
                 accent,
@@ -2061,14 +2217,15 @@ fn serialize_profiles_data(data: &StoredProfilesData) -> String {
         .iter()
         .map(|p| {
             format!(
-                r#"{{"id":{},"name":{},"accent":{},"theme":{},"approval_policy":{},"default_model":{},"setup_complete":{}}}"#,
+                r#"{{"id":{},"name":{},"accent":{},"theme":{},"approval_policy":{},"default_model":{},"setup_complete":{},"favorites":[{}]}}"#,
                 json_string(&p.id),
                 json_string(&p.name),
                 json_string(&p.accent),
                 json_string(&p.theme),
                 json_string(&p.approval_policy),
                 opt_json(&p.default_model),
-                p.setup_complete
+                p.setup_complete,
+                p.favorites.iter().map(|s| json_string(s)).collect::<Vec<_>>().join(",")
             )
         })
         .collect::<Vec<_>>()
@@ -2138,6 +2295,31 @@ pub(crate) fn mutate_profiles(body: &str) -> Result<String, (u16, String)> {
     let mut data = load_profiles_data();
 
     match op {
+        "favorite" => {
+            let id = doc
+                .get("id")
+                .and_then(JVal::as_str)
+                .ok_or_else(|| (400, "Profile id is required".to_string()))?;
+            let key = doc
+                .get("model")
+                .and_then(JVal::as_str)
+                .and_then(favorite_key)
+                .ok_or_else(|| (400, "Invalid favorite model".to_string()))?;
+            let profile = data
+                .items
+                .iter_mut()
+                .find(|p| p.id == id)
+                .ok_or_else(|| (404, "Profile not found".to_string()))?;
+            match doc.get("enabled") {
+                Some(JVal::Bool(true)) => {
+                    profile.favorites.insert(key);
+                }
+                Some(JVal::Bool(false)) => {
+                    profile.favorites.remove(&key);
+                }
+                _ => return Err((400, "Expected a favorite setting".to_string())),
+            }
+        }
         "select" => {
             let id = doc
                 .get("id")
@@ -2197,6 +2379,7 @@ pub(crate) fn mutate_profiles(body: &str) -> Result<String, (u16, String)> {
                 theme,
                 approval_policy,
                 default_model,
+                favorites: BTreeSet::new(),
                 setup_complete: doc.get("approval_policy").is_some(),
             });
             data.active_id = id;
