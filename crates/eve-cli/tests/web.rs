@@ -1450,6 +1450,22 @@ fn web_policy_route_switches_to_yolo_and_unblocks_pending_approval() {
         "the legacy policy word must not enable YOLO from a request"
     );
 
+    // `key=new` names a chat that does not exist yet, so there is no stored
+    // policy for an expectation to disagree with. The presence check read that
+    // absence as "the policy changed" and answered 409 to a request that could
+    // never pass; only the client's own `canApply()` guard kept it unreachable.
+    let (st, body) = http_call(
+        addr,
+        "POST",
+        "/api/v0/policy?project=alpha&key=new&session=new&expected_policy=ask",
+        token,
+        Some(r#"{"policy":"ask"}"#),
+    );
+    assert!(
+        !(st == 409 && body.contains("Policy changed")),
+        "an expectation about a chat that does not exist cannot have changed: {st} {body}"
+    );
+
     // Turn 1 pauses in Ask mode, then switching policy to allow-explicit both saves YOLO & unblocks.
     let (st, _) = http_call(
         addr,
