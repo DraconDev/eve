@@ -2356,6 +2356,16 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         Ok(())
     }
 
+    /// Host metadata stays in a custom frame, outside the plugin ABI.
+    pub fn append_harness_fact(&mut self, payload: &[u8]) -> Result<(), WriterError> {
+        if payload.len() > 32 * 1024 {
+            return Err(WriterError::InvalidMetadata);
+        }
+        self.append_custom("eve/harness-v0", payload.to_vec())?;
+        self.writer.commit()?;
+        Ok(())
+    }
+
     /// Records an edit receipt after the tool outcome is durable.
     pub fn append_edit_receipt(&mut self, payload: &[u8]) -> Result<(), WriterError> {
         if payload.len() > 64 * 1024 {

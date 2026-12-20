@@ -578,7 +578,7 @@ fn start(
         id: t.id,
         _lease: project_lock,
     };
-    if let Err(e) = launch(host, params, &t.prompt(), Some(Arc::new(binding))) {
+    if let Err(e) = launch(host, params, &t.prompt(), Some(Arc::new(binding)), false) {
         t.state = "failed".into();
         t.reason = e.1.into();
         t.save(parent)?;

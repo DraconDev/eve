@@ -13,13 +13,6 @@ function button(text, action, label) {
   if (label) node.setAttribute('aria-label', label);
   return node;
 }
-function actionButton(text, path, action, hint) {
-  const node = button(text, action, hint || text);
-  node.classList.add('icon-action');
-  node.title = hint || text;
-  node.prepend(svgEl('0 0 20 20', 14, 14, [{d:path, fill:'none', stroke:'currentColor', 'stroke-width':1.55, 'stroke-linecap':'round', 'stroke-linejoin':'round'}]));
-  return node;
-}
 function svgEl(viewBox, width, height, paths) {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
@@ -91,13 +84,19 @@ function persistPref(p, s, change) {
     p.prefs = merged;
   }
   const query = s ? {project: p.id, key: s.key} : {project: p.id};
-  api('prefs', query, JSON.stringify(change)).catch(() => {});
+  const refresh = !s && p === view?.p && 'default_model' in change;
+  if (refresh) modelsData = null;
+  api('prefs', query, JSON.stringify(change)).catch(err => {
+    if (refresh && p === view?.p) notice(err.message);
+  }).finally(() => {
+    if (refresh && p === view?.p) refreshModels(view);
+  });
 }
 
 const label = (p, s) => prefs(p, s).name || s?.title || p.name;
 const draft = v => keyFor('draft', v.p.id, v.s.key);
-const pendingModelKey = p => keyFor('selectedModel', p.id, 'new');
-const pendingPolicyKey = p => keyFor('selectedPolicy', p.id, 'new');
+const pendingModelKey = p => keyFor('selectedModel', p.id, 'new', activeProfile()?.id);
+const pendingPolicyKey = p => keyFor('selectedPolicy', p.id, 'new', activeProfile()?.id);
 const direct = p => p.sessions.some(s => s.key === '.');
 const isRunning = v => ['running', 'stopping'].includes(v.run.state);
 
@@ -187,18 +186,6 @@ function setPendingModel(p, selection) {
   else sessionStorage.setItem(pendingModelKey(p), JSON.stringify(selection));
 }
 
-function parseProviderModel(raw) {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  const slash = trimmed.indexOf('/');
-  if (slash <= 0 || slash === trimmed.length - 1) return null;
-  const providerRaw = trimmed.slice(0, slash).trim().toLowerCase().replaceAll('-', '_');
-  const provider = providerRaw === 'google' ? 'gemini' : providerRaw;
-  const modelId = trimmed.slice(slash + 1).trim();
-  if (!provider || !modelId || modelId.length > 160 || /\s/.test(modelId) || modelId.startsWith('-')) return null;
-  return {provider, model: modelId};
-}
-
 function providerShort(id) {
   if (!id) return '';
   if (id === 'openai') return 'ChatGPT';
@@ -249,7 +236,7 @@ function resolvedActiveModel(v = view) {
         model: pending.model,
         label: providerShort(pending.provider) + ' · ' + pending.model,
         pill: providerShort(pending.provider) + ' · ' + pending.model,
-        configured: true,
+        configured: Boolean(modelsData?.providers?.some(pr => pr.id === pending.provider && pr.configured)),
         info
       };
     }
@@ -262,21 +249,7 @@ function resolvedActiveModel(v = view) {
       model: s.model,
       label: providerShort(s.provider) + ' · ' + s.model,
       pill: providerShort(s.provider) + ' · ' + s.model,
-      configured: true,
-      info
-    };
-  }
-  const parsedDefault = parseProviderModel(p?.prefs?.default_model) ||
-    parseProviderModel(activeProfile()?.default_model);
-  if (parsedDefault) {
-    const info = findModelInfo(parsedDefault.provider, parsedDefault.model);
-    return {
-      mode: 'project_default',
-      provider: parsedDefault.provider,
-      model: parsedDefault.model,
-      label: providerShort(parsedDefault.provider) + ' · ' + parsedDefault.model,
-      pill: providerShort(parsedDefault.provider) + ' · ' + parsedDefault.model,
-      configured: true,
+      configured: Boolean(modelsData?.providers?.some(pr => pr.id === s.provider && pr.configured)),
       info
     };
   }
@@ -380,12 +353,13 @@ function firstRun(active) {
 
 async function refreshModels(v = view) {
   if (!v) return;
+  const request = v.modelsRequest = Symbol();
   try {
     const query = v.discovering
       ? {project: v.p.id}
       : {project: v.p.id, key: v.s.key, session: v.s.id};
     const data = await api('models', query);
-    if (view !== v) return;
+    if (view !== v || request !== v.modelsRequest) return;
     modelsData = data;
     renderModelUI();
     maybeOfferSetup();
@@ -395,8 +369,10 @@ async function refreshModels(v = view) {
 }
 
 function notice(message = '', retry) {
+  const wrap = $('status-wrap');
+  wrap.classList.toggle('error', Boolean(retry) && view?.run.state !== 'partial');
+  wrap.hidden = !message && !retry;
   $('status').textContent = message;
-  $('status').parentElement.parentElement.classList.toggle('error', Boolean(retry) && view?.run.state !== 'partial');
   $('retry').hidden = !retry;
   $('retry').onclick = retry || null;
 }
@@ -561,6 +537,13 @@ function openHub() {
     if (p === current.p) item.setAttribute('aria-current', 'true');
     item.append(element('span', label(p)), element('small', p.sessions.length + (p.sessions.length === 1 ? ' chat' : ' chats')));
     projects.append(item);
+    if (!direct(p)) {
+      const start = button('New chat here', () => select(p, 'new'));
+      start.title = 'New chat in ' + p.root;
+      start.disabled = sending;
+      start.className = 'project-start';
+      projects.append(start);
+    }
   }
   chats.append(element('h3', 'Recent chats'));
   if (!recent.length) chats.append(element('p', 'Your first chat will appear here.', 'meta'));
@@ -599,7 +582,7 @@ function rail() {
   $('subtitle').setAttribute('aria-label', 'Folder: ' + p.root);
   renderModelUI();
   $('new-session').disabled = direct(p) || sending;
-  $('new-session').title = direct(p) ? 'Single journal project' : 'Start a new chat';
+  $('new-session').title = direct(p) ? 'Single journal project' : 'Start a new chat in ' + p.root;
   $('add').disabled = direct(p) && p.id === '.';
   $('heading').textContent = query ? 'Matches' : archived ? 'Archived chats' : 'Recent chats';
   $('archive').textContent = archived ? 'Recent' : 'Archived';
@@ -797,35 +780,16 @@ function theme(value) {
 }
 theme(sessionStorage.getItem('eve.theme') || 'prism');
 
-async function applyActiveProfile(applyDraftDefaults = false, applyOpenSession = false) {
-  const prof = activeProfile();
-  if (!prof) return;
-  theme(prof.theme || 'eclipse');
-  if (applyDraftDefaults && view?.p) {
-    setPendingPolicy(view.p, prof.approval_policy || 'allow-explicit');
-    if (!workspace.demo) {
-      const parsed = prof.default_model ? parseProviderModel(prof.default_model) : null;
-      setPendingModel(view.p, parsed);
-    }
-  }
-  rail();
-  controls();
-  if (
-    applyOpenSession &&
-    view?.s &&
-    view.s.key !== 'new' &&
-    ['new', 'chat'].includes(view.s.id) &&
-    !isRunning(view) &&
-    !view.run?.pending_approval
-  ) {
-    await applySessionPolicy(view, prof.approval_policy || 'allow-explicit');
-  }
-}
-
-async function mutateProfiles(payload, {applyDraftDefaults = true, applyOpenSession = false} = {}) {
+async function mutateProfiles(payload) {
   const updated = await api('profiles', {}, JSON.stringify(payload));
-  if (workspace) workspace.profiles = updated;
-  await applyActiveProfile(applyDraftDefaults, applyOpenSession);
+  workspace.profiles = updated;
+  theme(activeProfile()?.theme || 'eclipse');
+  if (view) {
+    if (view.s.key === 'new') modelsData = null;
+    rail();
+    controls();
+    if (view.s.key === 'new') await refreshModels(view);
+  }
   return updated;
 }
 
@@ -842,7 +806,7 @@ const offeredSetup = new Set();
  */
 function maybeOfferSetup() {
   const profile = activeProfile();
-  if (!view || workspace.demo || !profile) return;
+  if (view?.s.key !== 'new' || workspace.demo || !profile) return;
   if (profile.setup_complete || offeredSetup.has(profile.id)) return;
   if (!resolvedActiveModel(view).configured) return;
   // An explicit policy is a decision already made; the wizard exists to
@@ -881,7 +845,7 @@ function openSetupWizard() {
     for (const radio of cards.querySelectorAll('input')) radio.disabled = true;
     result.textContent = 'Saving…';
     try {
-      await mutateProfiles({op:'update', id:profile.id, approval_policy:value}, {applyDraftDefaults:false});
+      await mutateProfiles({op:'update', id:profile.id, approval_policy:value});
       if (activeProfile()?.id === profile.id) {
         for (const project of workspace.projects) sessionStorage.removeItem(pendingPolicyKey(project));
         controls();
@@ -921,7 +885,7 @@ $('choose-art').onclick = () => {
       if (!profile) return;
       for (const item of choices.children) item.disabled = true;
       try {
-        await mutateProfiles({op:'update', id:profile.id, theme:name}, {applyDraftDefaults:false});
+        await mutateProfiles({op:'update', id:profile.id, theme:name});
         if (choices.isConnected) dialog.close();
       } catch (err) {
         message.textContent = err.message;
@@ -964,7 +928,7 @@ function openProfilesAndSettings() {
       if (isActive) return;
       action.disabled = true;
       try {
-        await mutateProfiles({op: 'select', id: item.id}, {applyDraftDefaults: true, applyOpenSession: true});
+        await mutateProfiles({op: 'select', id: item.id});
         openProfilesAndSettings();
       } catch (err) {
         statusLine.textContent = err.message;
@@ -992,7 +956,7 @@ function openProfilesAndSettings() {
     }
     createBtn.disabled = true;
     try {
-      await mutateProfiles({op: 'create', name}, {applyDraftDefaults: true, applyOpenSession: true});
+      await mutateProfiles({op: 'create', name});
       openProfilesAndSettings();
     } catch (err) {
       statusLine.textContent = err.message;
@@ -1076,8 +1040,7 @@ function openProfilesAndSettings() {
             theme: artSelect.value,
             approval_policy: policySelect.value,
             default_model: modelInput.value.trim()
-          },
-          {applyDraftDefaults: true, applyOpenSession: true}
+          }
         );
         openProfilesAndSettings();
       } catch (err) {
@@ -1091,7 +1054,7 @@ function openProfilesAndSettings() {
       const delBtn = button('Delete profile', async () => {
         delBtn.disabled = true;
         try {
-          await mutateProfiles({op: 'delete', id: prof.id}, {applyDraftDefaults: true, applyOpenSession: true});
+          await mutateProfiles({op: 'delete', id: prof.id});
           openProfilesAndSettings();
         } catch (err) {
           formMsg.textContent = err.message;
@@ -1320,7 +1283,7 @@ async function openModelPicker(initialOptions) {
   const searchRow = element('div', null, 'picker-search-row');
   const filterInput = element('input', null, 'model-filter');
   filterInput.type = 'search';
-  filterInput.placeholder = 'Search ChatGPT, Gemini, Claude, SubQ or Pi models…';
+  filterInput.placeholder = 'Search providers and models…';
   filterInput.setAttribute('aria-label', 'Filter providers or models');
   const activePill = element('span', null, 'picker-active-pill');
   searchRow.append(filterInput, activePill);
@@ -1340,6 +1303,62 @@ async function openModelPicker(initialOptions) {
   saveDefaultCheck.type = 'checkbox';
   saveDefaultRow.append(saveDefaultCheck, element('span', 'Also save as project default'));
   const expandedProviders = new Set();
+  const favoritesOnly = Symbol('favorites');
+  const profile = activeProfile();
+  const favorites = new Set(profile?.favorites);
+  const saving = new Set();
+  const modelKey = (provider, model) => provider.id + '/' + model.id;
+  const favoriteCount = element('span', '', 'picker-rail-count');
+  const favoriteTab = button('', () => {
+    selectedProvider = favoritesOnly;
+    editingAuthProvider = null;
+    renderPickerBody();
+    favoriteTab.focus();
+  });
+  favoriteTab.append(element('span', '★  Favorites', 'favorite-label'), favoriteCount);
+
+  function starButton(provider, model) {
+    const key = modelKey(provider, model);
+    const star = button('', async () => {
+      if (saving.has(key)) return;
+      const enabled = !favorites.has(key);
+      saving.add(key);
+      star.disabled = true;
+      try {
+        const updated = await api('profiles', {}, JSON.stringify({
+          op:'favorite', id:profile.id, model:key, enabled
+        }));
+        const saved = updated.items.find(p => p.id === profile.id);
+        profile.favorites = saved.favorites;
+        if (enabled) favorites.add(key);
+        else favorites.delete(key);
+        favoriteCount.textContent = favorites.size;
+        if (selectedProvider === favoritesOnly && !enabled) {
+          renderPickerBody();
+          (mainPane.querySelector('.model-star') || favoriteTab).focus({preventScroll:true});
+        }
+      } catch (err) {
+        showPickerNotice(err.message);
+      } finally {
+        saving.delete(key);
+        for (const btn of mainPane.querySelectorAll('.model-star')) {
+          if (btn.dataset.key === key) updateStar(btn);
+        }
+      }
+    });
+    function updateStar(btn) {
+      const on = favorites.has(key);
+      btn.disabled = saving.has(key);
+      btn.textContent = on ? '★' : '☆';
+      btn.title = (on ? 'Remove from favorites' : 'Add to favorites') + ' · ' + key;
+      btn.setAttribute('aria-label', 'Favorite ' + key);
+      btn.setAttribute('aria-pressed', String(on));
+    }
+    star.className = 'model-star';
+    star.dataset.key = key;
+    updateStar(star);
+    return star;
+  }
   let selectedProvider = typeof pickerOpts.provider === 'string' && pickerOpts.provider ? pickerOpts.provider : 'all';
   let editingAuthProvider = pickerOpts.editAuth && selectedProvider !== 'all' ? selectedProvider : null;
 
@@ -1469,7 +1488,11 @@ async function openModelPicker(initialOptions) {
     allLeft.append(element('span', null, 'state-dot done'), element('span', 'All providers', 'provider-title'));
     const totalCount = providers.reduce((sum, p) => sum + (p.models?.length || 0), 0);
     allBtn.append(allLeft, element('span', String(totalCount), 'picker-rail-count'));
-    railPane.append(allBtn);
+    const onlyStars = selectedProvider === favoritesOnly;
+    favoriteTab.className = 'picker-rail-btn favorite-tab' + (onlyStars ? ' selected' : '');
+    favoriteTab.setAttribute('aria-pressed', String(onlyStars));
+    favoriteCount.textContent = favorites.size;
+    railPane.append(allBtn, favoriteTab);
 
     const readyProviders = providers.filter(p => p.configured);
     const setupProviders = providers.filter(p => !p.configured);
@@ -1495,13 +1518,15 @@ async function openModelPicker(initialOptions) {
     appendRailSection('Ready', readyProviders);
     appendRailSection('Setup required', setupProviders);
 
-    const shownProviders = selectedProvider === 'all'
+    const shownProviders = onlyStars || selectedProvider === 'all'
       ? providers
       : providers.filter(p => p.id === selectedProvider);
 
     let renderedGroups = 0;
     for (const pInfo of shownProviders) {
-      const matchingModels = matchesFor(pInfo);
+      const matches = matchesFor(pInfo);
+      const matchingModels = onlyStars ? matches.filter(m => favorites.has(modelKey(pInfo, m))) : matches;
+      if (onlyStars && !matchingModels.length) continue;
       const providerMatches = (pInfo.display_name || '').toLowerCase().includes(filterQuery) ||
         (pInfo.id || '').toLowerCase().includes(filterQuery);
       if (filterQuery && matchingModels.length === 0 && !providerMatches) {
@@ -1693,7 +1718,9 @@ async function openModelPicker(initialOptions) {
           if (isCurrent) capRow.append(element('span', 'Active', 'cap-pill teal'));
           chip.append(mainLeft, capRow);
           chip.onclick = () => selectModel(pInfo, m.id);
-          list.append(chip);
+          const tile = element('div', null, 'model-tile');
+          tile.append(chip, starButton(pInfo, m));
+          list.append(tile);
         }
         group.append(list);
         if (selectedProvider === 'all' && !filterQuery && matchingModels.length > 6) {
@@ -1716,7 +1743,12 @@ async function openModelPicker(initialOptions) {
       mainPane.append(group);
     }
 
-    if (renderedGroups === 0) {
+    if (!renderedGroups && onlyStars && !filterQuery) {
+      mainPane.append(element('h3', 'Favorites · ' + profile.name),
+        element('p', favorites.size ? 'Your saved models are unavailable in the current catalog.' :
+          'Select the star beside a model to save it here.', 'picker-group-sub'),
+        button('Browse all models', () => allBtn.click()));
+    } else if (renderedGroups === 0) {
       mainPane.append(element('p', 'No models matched "' + filterInput.value.trim() + '". Clear the filter or select a provider on the left to enter a custom model id.', 'picker-group-sub'));
     }
   }
@@ -1961,13 +1993,15 @@ function activity(item, raw = false) {
   return details;
 }
 
-async function applySessionPolicy(v, nextPolicy) {
+async function applySessionPolicy(v, nextPolicy, expected) {
   if (!v || !['new', 'chat'].includes(v.s.id)) return;
   const canonical = normalizePolicy(nextPolicy);
   if (approvalBusy) return;
   approvalBusy = true;
   try {
-    const change = await api('policy', {project: v.p.id, key: v.s.key, session: v.s.id}, JSON.stringify({policy: canonical}));
+    const query = {project: v.p.id, key: v.s.key, session: v.s.id};
+    if (expected) query.expected_policy = expected;
+    const change = await api('policy', query, JSON.stringify({policy: canonical}));
     if (v.s.key === 'new') {
       setPendingPolicy(v.p, canonical);
     } else {
@@ -2071,6 +2105,88 @@ function renderApprovalDock(v) {
 
 // Only the host's verified edit receipts establish authorship. Never
 // reconstruct a historical patch from the current index or tool arguments.
+function harness(v, op, text = '', extra = {}) {
+  return api('harness', {project:v.p.id,key:v.s.key,session:v.s.id,op,...extra}, text);
+}
+
+function turnSettings(items) {
+  const readTag = tag => {
+    try { return JSON.parse(items.find(i=>i.tag===tag)?.text); } catch { return {}; }
+  };
+  const start = readTag('eve/harness-v0');
+  const provider = readTag('eve/turn-provider-v0');
+  const info = element('details',null,'turn-settings');
+  const values = [start.agent,start.profile,provider.model,start.policy,start.mode].map(s=>s||'unknown');
+  info.append(element('summary',values.join(' · ')),
+    element('p', (start.project || 'Unknown project') + ' · ' + (provider.provider || 'Unknown provider')),
+    element('p','Journal #' + items[0]?.event.sequence + '–' + items.at(-1)?.event.sequence),
+    element('p','Offered tools · ' + (start.tools ?? 'unknown')));
+  for (const {fact} of items) {
+    if (fact?.kind==='call' && ['bash/run','tool/shell'].includes(fact.tool))
+      info.append(element('p',[fact.status,fact.arguments,fact.reason].filter(Boolean).join(' · ')));
+  }
+  return info;
+}
+
+const queueKey=v=>keyFor('queued',v.p.id,v.s.key);
+function queued(v) {return JSON.parse(sessionStorage.getItem(queueKey(v)) || '[]');}
+function saveQueue(v,list) {
+  sessionStorage.setItem(queueKey(v),JSON.stringify(list));
+  if(v===view) renderQueue(v);
+}
+function renderQueue(v) {
+  const box=$('queued'),list=queued(v);
+  box.replaceChildren();
+  box.hidden=!list.length;
+  for(const [index,item] of list.entries()){
+    const row=element('div',null,'line');
+    row.append(element('span',(item.state || 'Next')+' · '+item.text,'meta'));
+    const remove=()=>saveQueue(v,list.filter((_,i)=>i!==index));
+    row.append(button('Recall',()=>{
+      if(input.value) {notice('Clear your composer before recalling a message.');return;}
+      input.value=item.text;
+      input.dispatchEvent(new Event('input'));
+      remove();input.focus();
+    }),button('Remove',remove));
+    box.append(row);
+  }
+}
+function enqueue(){
+  const v=view, text=input.value, list=queued(v);
+  if(!text.trim() || bytes(text)>8192 || list.length>=8 || !isRunning(v)) return;
+  list.push({text});
+  saveQueue(v,list);
+  input.value='';input.dispatchEvent(new Event('input'));
+}
+async function drainQueue(v) {
+  if(v!==view || sending || !v.ready || v.run.state!=='completed' || dialog.open) return;
+  const list=queued(v), item=list[0];
+  if(!item || item.state) return;
+  item.state='Check journal before retry';
+  saveQueue(v,list);
+  sending=true; controls();
+  try {
+    const result=await api('prompt',{project:v.p.id,key:v.s.key,session:v.s.id},item.text);
+    saveQueue(v,list.slice(1));
+    v.run={run:result.run,state:'running'};
+  } catch(err) {notice(err.message);}
+  finally {sending=false;controls();}
+}
+$('steer-now').onclick=async()=>{
+  const v=view,text=input.value;
+  if(!text.trim() || !isRunning(v)) return;
+  $('steer-now').disabled=true;
+  try {
+    await harness(v,'steer',text,{run:v.run.run,token:crypto.randomUUID()});
+    if(view===v && input.value===text){
+      input.value='';input.dispatchEvent(new Event('input'));
+      notice('Steering queued for the next model round. Check the journal for delivery.');
+    }
+  } catch(err){notice(err.message);}
+  finally {$('steer-now').disabled=false;}
+};
+$('queue-next').onclick=enqueue;
+
 function renderEdits(card, items) {
   const paths = new Set();
   for (const {tag, text, event} of items) {
@@ -2086,6 +2202,18 @@ function renderEdits(card, items) {
     block.append(element('summary', `${path} · +${newLines.length} −${oldLines.length} · #${event.sequence}`),
       element('div', `Verified replacement · ${call} · excerpt, not whole file`, 'meta'),
       element('pre', [...oldLines.map(s => '- ' + s), ...newLines.map(s => '+ ' + s)].join('\n')));
+    const owner=view;
+    if (!isRunning(owner) && owner.s.id==='chat' && !owner.s.key.startsWith('.eve-chat-board-')) {
+      const undo=button('Undo this applied edit',async()=>{
+        if(owner!==view || isRunning(owner)) return;
+        undo.disabled=true;
+        try {
+          const result=await harness(owner,'reverse',call);
+          if(owner===view){dialog.close();owner.run={run:result.run,state:'running'};controls();follow(owner);}
+        } catch(err){block.append(element('p',err.message));}
+      });
+      block.append(undo);
+    }
     card.append(block);
   }
   card.append(element('div', (paths.size ? `Verified files: ${paths.size}` : 'No verified edits recorded') + ' · Other effects unknown', 'meta'));
@@ -2103,17 +2231,25 @@ const traceLens = {kind: '', text: ''};
 const TRACE_KINDS = [
   ['', 'All kinds'],
   ['tool', 'Tools'],
+  ['output', 'Tool output'],
+  ['call', 'Call details'],
   ['settled', 'Results'],
   ['approval', 'Approvals'],
   ['edit', 'Edits'],
-  ['provider', 'Providers']
+  ['provider', 'Providers'],
+  ['harness', 'Harness']
 ];
 
 function traceDetail(fact) {
   if (fact.kind === 'edit') return `${fact.path} · ${fact.call}`;
-  if (fact.kind === 'tool') return `${fact.tool} · ${fact.arguments || '{}'}`;
+  if (fact.kind === 'tool') return `${fact.tool} · admitted · ${fact.call} · ${fact.arguments || '{}'}`;
+  if (fact.kind === 'output') return `${fact.call} · ${fact.output}`;
+  if (fact.kind === 'settled') return `${fact.call} · ${fact.outcome}`;
+  if (fact.kind === 'call') return [fact.tool, fact.call, fact.status, fact.took_ms + ' ms', fact.arguments, fact.reason].filter(Boolean).join(' · ');
+  if (fact.kind === 'provider' && fact.category) return `${fact.provider} · ${fact.category} · ${fact.detail}`;
   if (fact.kind === 'provider') return `${fact.provider} · ${fact.model}`;
-  if (fact.kind === 'approval') return `${fact.decision} · ${fact.tool}`;
+  if (fact.kind === 'harness') return [fact.event, fact.detail, fact.agent, fact.profile, fact.mode, fact.policy].filter(Boolean).join(' · ');
+  if (fact.kind === 'approval') return [fact.decision, fact.tool, fact.scope, fact.detail].filter(Boolean).join(' · ');
   return fact.outcome || '';
 }
 
@@ -2202,6 +2338,54 @@ function tracePanel(card, turn) {
   load();
 }
 
+// Keep a held approval live without rebuilding the trace or moving focus.
+function refreshActivityApproval(v) {
+  const slot = panel.querySelector('.activity-approval');
+  if (!dialog.open || !slot) return;
+  const last = v.turns.at(-1);
+  const pending = v.run.pending_approval;
+  const show = pending && (!slot.dataset.sequence ||
+    (last?.sequence === Number(slot.dataset.sequence) && last.state === 'waiting'));
+  const key = show ? JSON.stringify([pending, v.run.state, sessionPolicy(v), approvalBusy]) : '';
+  if (slot.dataset.key === key) return;
+  slot.dataset.key = key;
+  slot.replaceChildren();
+  if (show) renderApprovalCard(slot, v, false);
+}
+
+function turnRecovery(card, v, items) {
+  const failed = items.find(item => item.fact?.phase === 'FAILED');
+  if (!failed) return;
+  const prompt = items[0];
+  const actions = element('div', null, 'actions');
+  const partial = v.run.state === 'partial' && prompt.event.sequence > (v.run.event_start ?? 0)
+    && failed.event.sequence <= v.run.event_end;
+  card.append(element('div', partial ? failureMessage(v.run) : 'Failed turn', 'meta'));
+  if (prompt.tag === 'eve/chat-user-v0' && prompt.text && !input.disabled && bytes(prompt.text) <= 8192) {
+    const restore = retry => {
+      if (view !== v || sending || isRunning(v) || !v.ready || input.value) return;
+      insert(prompt.text);
+      if (retry && !$('send').disabled) $('composer').requestSubmit();
+    };
+    const load = button('Restore prompt', () => restore(false));
+    const retry = button('Retry prompt', () => restore(true));
+    load.disabled = retry.disabled = Boolean(input.value) || isRunning(v) || !v.ready;
+    actions.append(load, retry);
+    card.append(element('div', input.value ? 'Save or clear your draft before restoring or retrying.' :
+      'Retry sends this prompt as a new turn. Earlier changes remain.', 'meta'));
+  }
+  if (!direct(v.p)) {
+    const branch = button('Branch here', () => {
+      if (view !== v || sending || isRunning(v)) return;
+      dialog.close();
+      branchAt(v, failed.event.sequence);
+    });
+    branch.disabled = sending || isRunning(v);
+    actions.append(branch);
+  }
+  card.append(actions);
+}
+
 function inspect(tools, selectedTurn = null) {
   openSettings(tools ? 'tools' : 'journal', selectedTurn ? 'Activity · You #' + selectedTurn.number : tools ? 'Tools & approvals' : 'Activity');
   if (tools) {
@@ -2229,6 +2413,15 @@ function inspect(tools, selectedTurn = null) {
       policyCard.append(opts);
     }
     policyCard.append(element('div', 'Profile default: ' + policyMeta(profilePolicy()).shortLabel + ' · Current session: ' + policyMeta(sessionPolicy(view)).shortLabel, 'meta policy-context'));
+    const target = view, next = profilePolicy();
+    const canApply = () => view === target && target.ready && target.s.id === 'chat' &&
+      target.s.key !== 'new' && !isRunning(target) && !target.run.pending_approval &&
+      !sending && !approvalBusy && curPolicy !== next &&
+      sessionPolicy(target) === curPolicy && profilePolicy() === next;
+    if (canApply()) {
+      policyCard.append(button('Apply policy to this chat · ' + meta.shortLabel + ' → ' + policyMeta(next).shortLabel,
+        () => { if (canApply()) applySessionPolicy(target, next, curPolicy); }));
+    }
     policyCard.append(element('div', 'Tools run with your account permissions and may change files outside this project.', 'meta'));
     panel.append(policyCard);
 
@@ -2236,6 +2429,10 @@ function inspect(tools, selectedTurn = null) {
     panel.append(button('View activity →', () => inspect(false)));
     return;
   }
+  const approval = element('div', null, 'activity-approval');
+  if (selectedTurn) approval.dataset.sequence = selectedTurn.sequence;
+  panel.append(approval);
+  refreshActivityApproval(view);
   const selectedIndex = selectedTurn ? view.turns.indexOf(selectedTurn) : -1;
   const startSequence = selectedTurn?.sequence || 0;
   const nextSequence = selectedIndex >= 0 ? (view.turns[selectedIndex + 1]?.sequence || Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
@@ -2246,6 +2443,8 @@ function inspect(tools, selectedTurn = null) {
     turnCard.append(element('p', selectedTurn.text || 'Prompt text unavailable', 'meta'));
     turnCard.append(element('div', scopedItems.length + ' journal records · ' + (scopedItems.filter(item => item.event.call).length || 0) + ' tool records', 'meta'));
     turnCard.append(button('Workers & tasks', () => openBoard(selectedTurn)));
+    turnRecovery(turnCard, view, scopedItems);
+    turnCard.append(turnSettings(scopedItems));
     renderEdits(turnCard, scopedItems);
     // Prefer the journal-backed trace projection for historical attribution;
     // the live Activity stream remains a bounded display fallback.
@@ -2313,7 +2512,16 @@ function boardTask(task, writable, request) {
   const apply = (action, extra) => request({action, id, revision, attempt, ...extra});
   if (state === 'queued') actions.append(button('Start', () => apply('start')));
   if (state === 'running') actions.append(button('Stop', () => apply('stop')));
-  if (state === 'interrupted') actions.append(button('Resume', () => apply('resume')));
+  if (state === 'interrupted') {
+    card.append(element('p','Effects unknown. Check the worker journal and current files before resuming.'));
+    const review=button('Inspect current changes',async()=>{
+      try {
+        const diff=await api('changes',{project:view.p.id,view:'unstaged'});
+        card.append(element('pre',diff.text || 'No unstaged diff. Check untracked and staged files separately.'));
+      } catch(err){card.append(element('p',err.message));}
+    });
+    actions.append(review,button('Resume', () => apply('resume')));
+  }
   if (['failed', 'interrupted', 'blocked', 'rejected', 'partial'].includes(state)) {
     actions.append(button('Retry', () => apply('retry')));
   }
@@ -2472,9 +2680,21 @@ async function openExtensions() {
   content.append(element('p', 'Loading declared contributions…'));
   try {
     const data = await api('extensions', {project: p.id, key: s.key, session: s.id});
+    const agents = await api('agents', {project: p.id, key: s.key, session: s.id});
     content.replaceChildren(
       element('p', 'Schema ' + data.schema + ' v' + data.version + ' · trust ' + data.trust + ' · host renders validated text only (no custom HTML or scripts).')
     );
+    content.append(element('h3', 'Agent command center'));
+    content.append(element('p', 'Inventory only. Eve has not launched or authorized any external CLI. Profiles will select an agent in a later control-plane step.', 'meta'));
+    for (const agent of agents.agents || []) {
+      const card = element('div', null, 'card agent-card');
+      const top = element('div', null, 'line');
+      top.append(element('b', agent.name));
+      top.append(element('span', agent.available ? 'Detected' : 'Unavailable', agent.available ? 'pill ok' : 'pill off'));
+      card.append(top, element('div', `Scope: ${agent.scope} · Kind: ${agent.kind}`, 'meta'));
+      if (agent.reason) card.append(element('p', agent.reason));
+      content.append(card);
+    }
     if (!data.items.length) {
       content.append(element('p', 'No contributions registered for this project.'));
       return;
@@ -2535,6 +2755,84 @@ async function branchAt(v, seq) {
   }
 }
 
+let openMessageMenu = null;
+function closeMessageMenu() {
+  if (!openMessageMenu) return;
+  openMessageMenu.menu.hidden = true;
+  openMessageMenu.trigger.setAttribute('aria-expanded', 'false');
+  openMessageMenu = null;
+}
+document.addEventListener('click', closeMessageMenu);
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') closeMessageMenu();
+});
+
+/**
+ * One ⋯ per message, holding every action that used to be its own row.
+ *
+ * The control rides the marker row the message already has, so adding an
+ * action never adds a line above the conversation.
+ */
+function messageMenu(entries, label) {
+  const wrap = element('span', null, 'msg-more');
+  const trigger = button('', null, label || 'Message actions');
+  trigger.classList.add('msg-more-trigger');
+  trigger.setAttribute('aria-haspopup', 'menu');
+  trigger.setAttribute('aria-expanded', 'false');
+  trigger.append(svgEl('0 0 20 20', 15, 15, [
+    {d: 'M10 4v.01M10 10v.01M10 16v.01', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.4, 'stroke-linecap': 'round'}
+  ]));
+  const menu = element('div', null, 'msg-menu');
+  menu.setAttribute('role', 'menu');
+  menu.hidden = true;
+  for (const [text, run, disabled] of entries) {
+    const item = button(text, () => { closeMessageMenu(); run(); });
+    item.setAttribute('role', 'menuitem');
+    item.type = 'button';
+    item.disabled = Boolean(disabled);
+    menu.append(item);
+  }
+  trigger.onclick = event => {
+    event.stopPropagation();
+    const wasOpen = openMessageMenu?.trigger === trigger;
+    closeMessageMenu();
+    if (wasOpen) return;
+    menu.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    openMessageMenu = {trigger, menu};
+    menu.querySelector('button:enabled')?.focus({preventScroll: true});
+  };
+  wrap.append(trigger, menu);
+  return wrap;
+}
+
+/** Load a past prompt, optionally sending it. Never silently overwrites a draft. */
+function resendPrompt(v, text, submit) {
+  if (view !== v || sending || !text || isRunning(v)) return;
+  if (!['new', 'chat'].includes(v.s.id)) return;
+  if (input.value && input.value !== text) {
+    notice('Save or clear your draft before retrying.');
+    return;
+  }
+  input.value = text;
+  input.dispatchEvent(new Event('input'));
+  input.focus();
+  if (submit && !$('send').disabled) $('composer').requestSubmit();
+  else notice('Prompt loaded into composer · press Enter to resend');
+}
+
+/** Walk up the turn tree to the prompt a reply answers. */
+function flashPrompt(v, beforeSeq) {
+  const marker = [...v.turns].reverse().find(turn => turn.sequence && turn.sequence < beforeSeq);
+  if (!marker?.node?.isConnected) {
+    notice('No earlier prompt in this chat.');
+    return;
+  }
+  marker.node.classList.add('hit');
+  marker.node.scrollIntoView({block: 'center'});
+  setTimeout(() => marker.node.classList.remove('hit'), 1600);
+}
+
 function precedingUserPrompt(v, beforeSeq) {
   let latest = '';
   for (const item of v.items) {
@@ -2563,6 +2861,13 @@ function appendEvent(v, event) {
     }
     return;
   }
+  if (tag==='eve/harness-v0') {
+    try {
+      const fact=JSON.parse(text);
+      if(fact.kind==='refused') $('events').append(element('p','Draft refused · '+fact.detail,'meta'));
+    } catch {}
+    return;
+  }
   if (tag === 'eve/loop-turn-v0' || event.kind === 'usage') return;
   const user = tag === 'eve/chat-user-v0' || tag === 'eve/chat-steer-v0';
   if (user || (event.kind === 'message' && !event.call)) {
@@ -2578,20 +2883,21 @@ function appendEvent(v, event) {
     if (user) {
       const meta = element('div', null, 'turn-meta');
       v.turns.push({node:meta, sequence:event.sequence || 0, text:body.replace(/\s+/g,' ').trim().slice(0,100), state:'prompt', number:v.turns.length + 1});
+      // Colour is the identity: the square carries the speaker, the number
+      // is what the timeline needs. A second word repeating "You" is noise.
       const who = element('span', null, 'turn-who user');
-      who.append(element('span', null, 'turn-sq'), element('span', 'You'), element('span', '#' + v.turns.length, 'prompt-number'));
+      who.append(element('span', null, 'turn-sq'), element('span', '#' + v.turns.length, 'prompt-number'));
       const metaBtns = element('span', null, 'turn-meta-actions');
-      // The prompt's own actions match the reply's: an icon and a word,
-      // so the two rows read as the same control strip instead of one
-      // toolbar and one line of links.
-      metaBtns.append(
-        actionButton('Copy', 'M3 5.5h10v11H3zM7 3.5h10v11', () => copy(body).click(), 'Copy prompt'),
-        actionButton('Edit in draft', 'M3 16.5 4 13l8.5-8.5 3 3L7 16l-4 .5z', () => {
+      metaBtns.append(messageMenu([
+        ['Copy', () => copy(body).click()],
+        ['Edit in composer', () => {
           input.value = body;
           input.dispatchEvent(new Event('input'));
           input.focus();
-        }, 'Edit this prompt in the composer')
-      );
+        }],
+        ['Retry as a new turn', () => resendPrompt(v, body, true),
+          Boolean(input.value) || isRunning(v) || !v.ready]
+      ], 'Prompt actions'));
       meta.append(who, metaBtns);
       $('events').append(meta);
       // Preserve exact article.user.textContent contract.
@@ -2603,9 +2909,10 @@ function appendEvent(v, event) {
     } else {
       const head = element('div', null, 'turn-head');
       const headLeft = element('span', null, 'turn-head-left');
-      const eveName = element('span', null, 'turn-who assistant');
-      eveName.append(element('span', null, 'turn-sq'), element('span', 'Eve'));
-      headLeft.append(eveName);
+      // The square is the whole label: teal for a prompt, blue for a reply.
+      const eveMark = element('span', null, 'turn-who assistant');
+      eveMark.append(element('span', null, 'turn-sq'));
+      headLeft.append(eveMark);
       const modelBadge = workspace.demo ? 'Demo echo' :
         [v.s.provider ? providerShort(v.s.provider) : '', v.s.model].filter(Boolean).join(' · ');
       if (modelBadge) headLeft.append(element('span', modelBadge, 'turn-model'));
@@ -2616,9 +2923,7 @@ function appendEvent(v, event) {
       markdown(article, body, true);
 
       const source = label(v.p, v.s) + ' · #' + event.sequence;
-      const saveBtn = button('Save excerpt', async e => {
-        const btn = e.currentTarget;
-        btn.disabled = true;
+      const saveExcerpt = async () => {
         try {
           await api('sources', {project: v.p.id}, JSON.stringify({
             op: 'save',
@@ -2627,43 +2932,26 @@ function appendEvent(v, event) {
             sequence: event.sequence,
             text: body.slice(0, 4000)
           }));
-          btn.textContent = body.length > 4000 ? 'Saved first 4,000 characters' : 'Saved to project';
+          notice(body.length > 4000 ? 'Saved the first 4,000 characters' : 'Saved to project sources');
         } catch (err) {
-          btn.textContent = 'Save failed';
           notice(err.message);
-        } finally {
-          btn.disabled = false;
         }
-      });
-
-      const actions = element('div', null, 'turn-actions');
-      actions.append(
-        actionButton('Copy', 'M3 5.5h10v11H3zM7 3.5h10v11', () => copy(body).click(), 'Copy reply'),
-        actionButton('Preview', 'M2.5 4.5h15v11h-15zM6 8l2.5 2.5L6 13M10.5 13h4', () => artifact(body, 'markdown', source), 'Preview reply'),
-        (() => { saveBtn.classList.add('icon-action'); saveBtn.prepend(svgEl('0 0 20 20', 14, 14, [{d:'M4 3.5h9l3 3v10H4zM7 3.5v5h6v-5M7 13h6',fill:'none',stroke:'currentColor','stroke-width':1.5,'stroke-linejoin':'round'}])); saveBtn.setAttribute('aria-label','Save excerpt'); saveBtn.title='Save excerpt'; return saveBtn; })()
-      );
-      if (!direct(v.p)) {
-        actions.append(actionButton('New chat from reply', 'M10 2v16M2 10h16', () => {
+      };
+      const prevPrompt = precedingUserPrompt(v, event.sequence);
+      head.append(messageMenu([
+        ['Copy', () => copy(body).click()],
+        ['Preview', () => artifact(body, 'markdown', source)],
+        ['Save excerpt', saveExcerpt],
+        ['New chat from reply', () => {
           if (sending) return;
           select(v.p, 'new');
           try { insert('Context from ' + source + '\n' + body.slice(0, 1800) + '\n\n'); }
           catch (err) { notice(err.message, () => input.focus()); }
-        }, 'New chat from reply'));
-        if (event.sequence > 0) {
-          actions.append(actionButton('Branch here', 'M4 4h7v7H4zM9 11l7 7M12 18h4v-4', () => branchAt(v, event.sequence), 'Branch from this turn'));
-        }
-      }
-      const prevPrompt = precedingUserPrompt(v, event.sequence);
-      if (prevPrompt) {
-        actions.append(actionButton('Retry prompt', 'M3 4v5h5M4.1 14.5A7 7 0 1 0 4 9', () => {
-          if (isRunning(v) || sending || !['new', 'chat'].includes(v.s.id)) return;
-          input.value = prevPrompt;
-          input.dispatchEvent(new Event('input'));
-          input.focus();
-          notice('Prompt loaded into composer · press Enter to resend');
-        }, 'Retry prompt'));
-      }
-      article.append(actions);
+        }, direct(v.p)],
+        ['Branch here', () => branchAt(v, event.sequence), direct(v.p) || !(event.sequence > 0)],
+        ['Retry prompt', () => resendPrompt(v, prevPrompt, false), !prevPrompt || direct(v.p)],
+        ['Tree · go back', () => flashPrompt(v, event.sequence), !(event.sequence > 0)]
+      ], 'Reply actions'));
       $('events').append(article);
     }
 
@@ -2892,7 +3180,7 @@ function renderLiveTurn(v) {
   const head = element('div', null, 'turn-head');
   const headLeft = element('span', null, 'turn-head-left');
   const who = element('span', null, 'turn-who assistant live');
-  who.append(element('span', null, 'turn-sq'), element('span', 'Eve'));
+  who.append(element('span', null, 'turn-sq'));
   headLeft.append(who);
   if (active.label) headLeft.append(element('span', active.label, 'turn-model'));
   head.append(headLeft, element('span', v.run.state === 'stopping' ? 'Stopping…' : 'Thinking…', 'turn-seq'));
@@ -2913,6 +3201,9 @@ function controls() {
   const v = view, running = isRunning(v), readonly = !['new', 'chat'].includes(v.s.id);
   const disabled = readonly || sending || v.discovering;
   $('composer').dataset.state = composerState(v);
+  $('queue-next').hidden=!running;
+  $('steer-now').hidden=!running || workspace.demo;
+  $('queue-next').disabled=disabled || !input.value.trim() || queued(v).length>=8;
   input.disabled = disabled;
   $('attach').disabled = disabled;
   const sendBtn = $('send');
@@ -2993,6 +3284,8 @@ async function follow(v) {
     v.run = run;
     if (run.active_policy) v.s.approval = run.active_policy;
     renderApprovalDock(v);
+    // Publish a held approval and the waiting state in the same paint.
+    if (run.pending_approval) controls();
     if (v.discovering) {
       const fresh = await api('workspace');
       if (stale()) return;
@@ -3024,13 +3317,17 @@ async function follow(v) {
       rail();
     }
     v.ready = !data.truncated;
+    refreshActivityApproval(v);
     controls(); showState(v);
+    await drainQueue(v);
+    if(stale()) return;
     scrollToBottom(v);
     updateJumpBottom();
     schedule(v, data.truncated ? 20 : isRunning(v) ? 250 : 2200);
   } catch (err) {
     if (stale()) return;
     v.ready = false; controls();
+    if (err.status === 404 && err.message === 'Project unavailable') return load(history.state);
     notice(err.message, () => follow(v));
     schedule(v, 4000);
   }
@@ -3038,6 +3335,9 @@ async function follow(v) {
 
 function select(p, key, method = 'pushState', focusSeq = 0) {
   generation++;
+  modelsData = null;
+  $('close').disabled = false;
+  dialog.oncancel = null;
   if (view) { clearTimeout(view.timer); view.epoch++; }
   toggleMoreMenu(false);
   if (dialog.open) dialog.close();
@@ -3057,16 +3357,20 @@ function select(p, key, method = 'pushState', focusSeq = 0) {
     focusSeq
   };
   persistPref(p, null, {last: s.key, visited: Date.now()});
-  history[method]({project: p.id, session: s.key}, '', location.pathname);
+  history[method]({project: p.id, session: s.key, folder: p.root}, '', location.pathname);
   $('events').replaceChildren();
   $('timeline').replaceChildren();
   $('timeline').hidden = true;
   $('approval').hidden = true;
   $('approval').replaceChildren();
   $('stage').classList.toggle('empty', s.key === 'new');
+  $('menu-folder-name').textContent = p.root;
+  $('menu-folder').title = 'Open projects · ' + p.root;
+  $('menu-folder').disabled = false;
   $('search').value = '';
   archived = !!prefs(p, s).archived;
   input.value = sessionStorage.getItem(draft(view)) || '';
+  renderQueue(view);
   rail();
   controls();
   notice(view.ready ? '' : 'Loading conversation…');
@@ -3079,6 +3383,7 @@ function select(p, key, method = 'pushState', focusSeq = 0) {
   }
 }
 
+$('menu-folder').onclick = () => { toggleMoreMenu(false); openHub(); };
 $('new-session').onclick = () => { select(view.p, 'new'); if (!dialog.open) input.focus(); };
 
 input.oninput = () => {
@@ -3253,7 +3558,8 @@ input.onkeydown = e => {
   }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
-    if (!isRunning(view) && !$('send').disabled) $('composer').requestSubmit();
+    if (isRunning(view)) enqueue();
+    else if (!$('send').disabled) $('composer').requestSubmit();
   }
 };
 
@@ -3285,7 +3591,11 @@ $('composer').onsubmit = async e => {
   const v = view, text = input.value, stop = isRunning(v);
   v.flash = '';
   const query = {project: v.p.id, key: v.s.key, session: v.s.id};
-  const pendingModel = (!stop && v.s.key === 'new' && !workspace.demo) ? getPendingModel(v.p) : null;
+  const pendingModel = (!stop && v.s.key === 'new' && !workspace.demo) ? resolvedActiveModel(v) : null;
+  if (pendingModel && (!pendingModel.configured || !pendingModel.provider || !pendingModel.model)) {
+    await openModelPicker();
+    return;
+  }
   if (pendingModel) {
     query.provider = pendingModel.provider;
     query.model = pendingModel.model;
@@ -3329,14 +3639,21 @@ $('composer').onsubmit = async e => {
     error = err;
   } finally {
     sending = false; controls();
-    if (v !== view && view.ready) showState(view);
+    if (v !== view && view?.ready) showState(view);
     if (v === view) {
       if (error) {
         // A refused reference is the whole message: the prompt was never
         // sent, so there is no activity to check and nothing to resend
         // until the mention itself changes.
         const said = error.status === 422 ? error.message : error.message + ' Check activity before resending.';
-        notice(said, () => { input.focus(); follow(v); });
+        if (error.status === 404 && error.message === 'Project unavailable') {
+          v.ready = false;
+          controls();
+          await load(history.state);
+        } else if (error.status === 422 && error.message.includes('Open Models')) {
+          notice(said);
+          await openModelPicker();
+        } else notice(said, () => { input.focus(); follow(v); });
         if (v.s.key !== 'new') schedule(v, 4000);
       } else {
         follow(v);
@@ -3352,17 +3669,37 @@ async function load(route, method = 'replaceState') {
   try {
     const data = await api('workspace');
     if (id !== generation) return;
-    const project = data.projects.find(p => p.id === route?.project) || data.projects[0];
-    if (!project) throw new Error('Workspace has no available projects');
+    const project = route?.project
+      ? data.projects.find(p => p.id === route.project)
+      : data.projects[0];
     workspace = data;
+    if (!project) {
+      unavailable(route, method, 'The selected project folder is unavailable.', data.projects);
+      return;
+    }
     theme(activeProfile()?.theme || 'eclipse');
     select(project, route?.project === project.id ? route.session : undefined, method);
   } catch (err) {
     if (id !== generation) return;
-    dialog.close();
-    $('subtitle').textContent = 'Workspace unavailable';
-    notice(err.message, () => load(route, method));
+    unavailable(route, method, err.message, []);
   }
+}
+
+function unavailable(route, method, reason, projects) {
+  if (view) { clearTimeout(view.timer); view.epoch++; }
+  view = null;
+  modelsData = null;
+  input.value = '';
+  input.disabled = $('send').disabled = $('new-session').disabled = true;
+  $('menu-folder').disabled = true;
+  $('subtitle').textContent = 'Workspace unavailable';
+  openPanel('Folder unavailable');
+  $('close').disabled = true;
+  dialog.oncancel = e => e.preventDefault();
+  panel.append(element('p', reason), element('p', route?.folder || route?.project || '', 'meta'),
+    button('Retry', () => load(route, method)));
+  if (projects.length) panel.append(element('h3', 'Choose project'));
+  for (const p of projects) panel.append(button(p.root, () => select(p, prefs(p).last)));
 }
 
 window.onpopstate = e => load(e.state);

@@ -106,18 +106,22 @@
             <span>Latest</span>
           </button>
           <div id="approval" hidden aria-live="polite"></div>
-          <div class="line notice">
-            <span class="status-wrap"><span class="state-indicator" aria-hidden="true"></span><span role="status" id="status"></span><button hidden id="retry" type="button">Retry</button></span>
-          </div>
+          <div id="queued" hidden></div>
           <form id="composer" data-state="idle">
             <div id="more-menu" class="more-menu" hidden role="menu" aria-label="Chat and project tools">
               <div class="more-menu-head">
                 <b id="title">Eve</b>
               </div>
+              <button id="menu-folder" type="button" role="menuitem" title="Switch the active folder" disabled>
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h6l2 2h8v9H2z"/></svg>
+                <bdi id="menu-folder-name" dir="ltr">Folder</bdi>
+              </button>
               <button id="attach" type="button" role="menuitem" title="Insert a UTF-8 text file">
                 <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M16 9l-7 7a4 4 0 0 1-6-6l8-8a3 3 0 0 1 4 4l-8 8a1.5 1.5 0 0 1-2-2l7-7"/></svg>
                 Attach text file
               </button>
+              <button id="steer-now" type="button" role="menuitem" hidden>Steer this run</button>
+              <button id="queue-next" type="button" role="menuitem" hidden>Queue next ↵</button>
               <button id="open-settings" type="button" role="menuitem">
                 <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 6H6M10 6H18M2 14H11M15 14H18M6 4H10V8H6ZM11 12H15V16H11Z"/></svg>
                 Settings
@@ -125,13 +129,14 @@
               <div id="contrib-strip" class="line" hidden></div>
             </div>
             <div class="line composer-bar">
-              <button id="more" type="button" title="Attach a file or open settings" aria-label="Attachments and settings" aria-controls="more-menu" aria-expanded="false">
+              <button id="more" type="button" title="Folder, attachments and settings" aria-label="Folder, attachments and settings" aria-controls="more-menu" aria-expanded="false">
                 <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
                   <path d="M10 3v14M3 10h14" stroke="currentColor" stroke-width="1.6"/>
                 </svg>
               </button>
               <textarea id="prompt" rows="1" aria-label="Message Eve" disabled></textarea>
               <input type="file" id="file" hidden>
+              <span id="status-wrap" class="status-wrap" hidden><span class="state-indicator" aria-hidden="true"></span><span role="status" id="status"></span><button hidden id="retry" type="button">Retry</button></span>
               <span id="byte-meter" class="byte-meter" hidden></span>
               <button id="model" type="button" title="Select model &amp; provider">Local</button>
               <button id="send" type="submit" aria-label="Send message" disabled>

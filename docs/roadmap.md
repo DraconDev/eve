@@ -24,6 +24,9 @@ order for install, first run, and daily coding workflows.
 The browser parity audit and implementation order live in
 [`reviews/web-competitive-audit-2026-12-14.md`](reviews/web-competitive-audit-2026-12-14.md).
 
+The proposed [coding harness tasklist](reviews/coding-harness-tasklist.md)
+connects run ownership, Draft, verification and optional agent adapters.
+
 ## Coding-harness vertical slice (shipped seam)
 
 The first Pi-like coding slice is documented in

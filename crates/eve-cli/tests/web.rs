@@ -569,6 +569,30 @@ fn web_companion_routes_cover_approvals_sources_search_branch_prefs_and_extensio
     assert_eq!(items[2].get("available"), Some(&JVal::Bool(false)));
     assert_eq!(items[3].get("available"), Some(&JVal::Bool(false)));
 
+    // The command center inventory is read-only. It reports the project
+    // agents and the well-known external CLIs without starting any process.
+    let (st, agents_json) = http_call(
+        addr,
+        "GET",
+        "/api/v0/agents?project=alpha&key=.eve-chat&session=chat",
+        token,
+        None,
+    );
+    assert_eq!(st, 200, "{agents_json}");
+    let agents_doc = parse_json(agents_json.as_bytes()).unwrap();
+    assert_eq!(
+        agents_doc.get("schema").and_then(JVal::as_str),
+        Some("eve/web-agents-v0")
+    );
+    let Some(JVal::Arr(agents)) = agents_doc.get("agents") else {
+        panic!("agent inventory is not an array: {agents_json}");
+    };
+    assert!(agents.len() >= 5, "well-known CLI inventory: {agents_json}");
+    assert!(agents.iter().any(|agent| {
+        agent.get("id").and_then(JVal::as_str) == Some("cli/codex")
+            && agent.get("scope").and_then(JVal::as_str) == Some("global")
+    }));
+
     // 5. Browser-owned approval center over HTTP (WEB-013)
     let (st, _) = http_call(
         addr,
@@ -878,6 +902,17 @@ fn web_models_route_selection_and_multi_provider_gemini_routing() {
         Some(r#"{"clear":true,"save_project_default":true}"#),
     );
     assert_eq!(st, 202);
+
+    let (st, reason) = http_call(
+        addr,
+        "POST",
+        "/api/v0/prompt?project=alpha&key=new&session=new&provider=anthropic&model=missing",
+        token,
+        Some("never launch"),
+    );
+    assert_eq!(st, 422, "{reason}");
+    assert!(reason.contains("Open Models"));
+    assert!(!root.join("alpha/.eve-chat-1").exists());
 
     // 4. POST /api/v0/prompt forwards explicit provider=gemini&model=gemini-2.5-flash and completes.
     let (st, accepted) = http_call(
@@ -1445,6 +1480,16 @@ fn web_policy_route_switches_to_yolo_and_unblocks_pending_approval() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    // A stale idle profile action must never approve a newly held tool.
+    let (st, _) = http_call(
+        addr,
+        "POST",
+        "/api/v0/policy?project=alpha&key=.eve-chat&session=chat&expected_policy=ask",
+        token,
+        Some(r#"{"policy":"allow-explicit"}"#),
+    );
+    assert_eq!(st, 409);
+
     let (st, pol_body) = http_call(
         addr,
         "POST",
@@ -1475,6 +1520,38 @@ fn web_policy_route_switches_to_yolo_and_unblocks_pending_approval() {
             _ => std::thread::sleep(Duration::from_millis(40)),
         }
     }
+
+    let (status, body) = http_call(
+        addr,
+        "GET",
+        "/api/v0/trace?project=alpha&key=.eve-chat&session=chat",
+        token,
+        None,
+    );
+    assert_eq!(status, 200);
+    let trace = parse_json(body.as_bytes()).unwrap();
+    let Some(JVal::Arr(facts)) = trace.get("turns").unwrap().nth(0).unwrap().get("facts") else {
+        panic!("{body}")
+    };
+    let fact = |kind: &str| {
+        facts
+            .iter()
+            .find(|f| field(f, "kind") == kind)
+            .unwrap_or_else(|| panic!("{kind}: {body}"))
+    };
+    let call = field(fact("tool"), "call");
+    assert!(field(fact("tool"), "arguments").contains("yolo_ok"));
+    for kind in ["output", "settled", "call"] {
+        assert_eq!(field(fact(kind), "call"), call);
+    }
+    assert!(
+        field(fact("output"), "output").contains("yolo_ok"),
+        "{body}"
+    );
+    assert_eq!(field(fact("settled"), "outcome"), "done");
+    assert_eq!(field(fact("call"), "status"), "done");
+    assert!(fact("call").get("took_ms").and_then(JVal::as_u64).is_some());
+    assert_eq!(field(fact("approval"), "tool"), "tool/shell");
 
     // Turn 2 runs tool/shell completely unattended under saved allow-explicit YOLO policy.
     let (st, _) = http_call(
@@ -1586,6 +1663,18 @@ fn web_profiles_persist_and_switch_settings_across_restarts() {
     );
     assert_eq!(st, 202);
 
+    for (key, expected) in [
+        ("invalid", 400),
+        ("openai/vendor/model", 202),
+        ("openai/vendor/model", 202),
+    ] {
+        let body = format!(r#"{{"op":"favorite","id":"default","model":"{key}","enabled":true}}"#);
+        assert_eq!(
+            http_call(&addr1, "POST", "/api/v0/profiles", &tok1, Some(&body)).0,
+            expected
+        );
+    }
+
     // Reject invalid profile model format.
     let (st, _) = http_call(
         &addr1,
@@ -1651,6 +1740,11 @@ fn web_profiles_persist_and_switch_settings_across_restarts() {
         items[1].get("setup_complete"),
         Some(JVal::Bool(false))
     ));
+    assert_eq!(
+        items[0].get("favorites"),
+        Some(&JVal::Arr(vec![JVal::Str("openai/vendor/model".into())]))
+    );
+    assert_eq!(items[1].get("favorites"), Some(&JVal::Arr(vec![])));
     let active_item = match profiles2.get("items") {
         Some(JVal::Arr(arr)) => arr
             .iter()
@@ -1848,6 +1942,56 @@ fn web_tightening_interrupts_before_dispatch_and_preserves_the_next_policy() {
 }
 
 #[test]
+fn web_trace_preserves_failed_provider_turn_across_retry_and_branch() {
+    let scratch = Scratch::new("trace-retry");
+    let dir = scratch.path();
+    board_seed(dir, "deny");
+    let (url, server) = start_mock_openai(vec![
+        "data: {invalid-upstream-body}\n\ndata: [DONE]\n\n".into(),
+        sse_reply("Recovered"),
+    ]);
+    write_creds(&dir.join("creds"), &url);
+    let web = BoardWeb::open(dir, false);
+    let route = |name: &str| format!("/api/v0/{name}?project=alpha&key=.eve-chat&session=chat");
+    let send = || {
+        web.request(&route("prompt"), Some("same prompt"), 202);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let run = web.request(&route("run"), None, 200);
+            if field(&run, "state") != "running" {
+                break run;
+            }
+            assert!(Instant::now() < deadline, "{run:?}");
+            std::thread::yield_now();
+        }
+    };
+    let failed = send();
+    assert_eq!(field(&failed, "state"), "failed", "{failed:?}");
+    assert_eq!(field(&failed, "category"), "provider");
+    let before = web.request(&route("trace"), None, 200);
+    let original = before.get("turns").unwrap().nth(1).unwrap();
+    assert_eq!(field(original, "outcome"), "FAILED");
+    let Some(JVal::Arr(facts)) = original.get("facts") else {
+        panic!("{before:?}")
+    };
+    let error = facts.iter().find(|f| f.get("category").is_some()).unwrap();
+    assert_eq!(field(error, "category"), "failing");
+    assert!(error.get("raw").is_none());
+    assert_eq!(field(&send(), "state"), "completed");
+    server.join().unwrap();
+    let after = web.request(&route("trace"), None, 200);
+    let turns = after.get("turns").unwrap();
+    assert_eq!(turns.nth(1), Some(original));
+    let retry = turns.nth(2).unwrap();
+    assert_eq!(field(retry, "prompt"), field(original, "prompt"));
+    assert_eq!(field(retry, "outcome"), "DONE");
+    let end = num(&failed, "event_end");
+    assert!(num(retry, "sequence") > end);
+    let branch = web.request(&format!("{}&upto={end}", route("branch")), Some(""), 202);
+    assert_eq!(num(&branch, "upto"), end);
+}
+
+#[test]
 fn web_turn_trace_replays_verified_edit_without_unrelated_changes() {
     let scratch = Scratch::new("trace");
     let dir = scratch.path();
@@ -1971,7 +2115,6 @@ fn web_trace_filter_narrows_kind_and_text_within_the_turn() {
     let (url, mock) = start_mock_openai(vec![
         sse_tool_call("c1", "tool/edit", args),
         sse_reply("edited"),
-        sse_reply("no edits"),
     ]);
     write_creds(&creds, &url);
     for text in ["/policy allow", "edit my note"] {
@@ -2738,4 +2881,249 @@ fn web_board_tests_gate_requires_success_and_human_verdict() {
     assert!(num(&t, "evidence") > 0);
     assert_eq!(field(&web.action(&t, "review", 202), "state"), "accepted");
     mock.join().unwrap();
+}
+
+#[test]
+fn harness_review_survives_restart_and_claim_is_single_use() {
+    let scratch = Scratch::new("review");
+    let dir = scratch.path();
+    board_seed(dir, "deny");
+    let url = "/api/v0/harness?project=alpha&key=.eve-chat&session=chat";
+    let web = BoardWeb::open(dir, true);
+    let saved = web.request(
+        &format!("{url}&op=save&revision=0"),
+        Some("Check both files"),
+        202,
+    );
+    assert_eq!(field(&saved, "revision"), "1");
+    drop(web);
+    let web = BoardWeb::open(dir, true);
+    let read = web.request(url, Some(""), 202);
+    assert_eq!(field(&read, "text"), "Check both files");
+    web.request(&format!("{url}&op=run&revision=1"), Some("changed"), 409);
+    web.request(&format!("{url}&op=save&revision=0"), Some("stale"), 409);
+    web.request(
+        &format!("{url}&op=run&revision=1"),
+        Some("Check both files"),
+        202,
+    );
+    web.request(
+        &format!("{url}&op=run&revision=1"),
+        Some("Check both files"),
+        409,
+    );
+    let end = Instant::now() + Duration::from_secs(12);
+    loop {
+        let run = web.request(
+            "/api/v0/run?project=alpha&key=.eve-chat&session=chat",
+            None,
+            200,
+        );
+        if field(&run, "state") == "completed" {
+            break;
+        }
+        assert!(Instant::now() < end, "{run:?}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let text = journal_text(&web.addr, &web.token);
+    assert!(
+        text.contains("eve/harness-v0") && text.contains("deny"),
+        "{text}"
+    );
+}
+
+#[test]
+fn harness_draft_refuses_mutation_even_under_yolo() {
+    let scratch = Scratch::new("draft");
+    let dir = scratch.path();
+    board_seed(dir, "allow-explicit");
+    let repo = dir.join("alpha");
+    std::fs::write(repo.join("left"), "old").unwrap();
+    let (base, mock) = start_mock_openai(vec![
+        sse_tool_call("badwrite", "fs/write", r#"{"path":"left","content":"bad"}"#),
+        sse_tool_call("badshell", "bash/run", r#"{"command":"touch BAD"}"#),
+        sse_tool_call("badworker", "worker/start", "{}"),
+        sse_tool_call("badplugin", "unknown/write", "{}"),
+        sse_reply("Goal: inspect"),
+    ]);
+    write_creds(&dir.join("creds"), &base);
+    let result = isolated_cmd(&repo, &dir.join("creds"), &dir.join("state"))
+        .args([
+            "exec",
+            "--session-root",
+            ".eve-chat",
+            "--",
+            "Draft: inspect",
+        ])
+        .output()
+        .unwrap();
+    let web = BoardWeb::open(dir, false);
+    let journal = journal_text(&web.addr, &web.token);
+    assert_eq!(std::fs::read_to_string(repo.join("left")).unwrap(), "old");
+    assert!(!repo.join("BAD").exists());
+    for name in ["fs/write", "bash/run", "worker/start", "unknown/write"] {
+        assert!(
+            journal.contains(&format!(r#""kind":"refused","detail":"{name}""#)),
+            "{result:?} {journal}"
+        );
+    }
+    mock.join().unwrap();
+}
+
+#[test]
+fn harness_terminal_corrects_failed_check_after_restart() {
+    let scratch = Scratch::new("terminal");
+    let dir = scratch.path();
+    let repo = dir.join("alpha");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success())
+    };
+    git(&["init", "-q"]);
+    for name in ["left", "right", "operator"] {
+        std::fs::write(repo.join(name), "old\n").unwrap();
+    }
+    git(&["add", "operator"]);
+    std::fs::write(repo.join("operator"), "operator\n").unwrap();
+    let index = std::fs::read(repo.join(".git/index")).unwrap();
+    let check = r#"{"command":"grep -qx new left && grep -qx new right && printf verified_pair"}"#;
+    let (base, mock) = start_mock_openai(vec![
+        sse_tool_call("readleft", "fs/read", r#"{"path":"left"}"#),
+        sse_tool_call("readright", "fs/read", r#"{"path":"right"}"#),
+        sse_tool_call(
+            "editleft",
+            "fs/edit",
+            r#"{"path":"left","expected":"old","replacement":"new"}"#,
+        ),
+        sse_tool_call("checkone", "bash/run", check),
+        sse_reply("Needs correction"),
+        sse_tool_call(
+            "writeright",
+            "fs/write",
+            r#"{"path":"right","content":"new\n"}"#,
+        ),
+        sse_tool_call("checktwo", "bash/run", check),
+        sse_reply("Verified"),
+    ]);
+    write_creds(&dir.join("creds"), &base);
+    for (prompt, ok) in [("Fix both files", false), ("Correct right", true)] {
+        let result = isolated_cmd(&repo, &dir.join("creds"), &dir.join("state"))
+            .args(["exec", "--session-root", ".eve-chat", "--", prompt])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{result:?}");
+        assert_eq!(std::fs::read_to_string(repo.join("left")).unwrap(), "new\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("right")).unwrap(),
+            if ok { "new\n" } else { "old\n" }
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("operator")).unwrap(),
+            "operator\n"
+        );
+        assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
+    }
+    mock.join().unwrap();
+    let web = BoardWeb::open(dir, false);
+    let text = journal_text(&web.addr, &web.token);
+    for expected in [
+        "readleft",
+        "readright",
+        "exit-status(1)",
+        "verified_pair",
+        "writeright",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    assert!(text.matches("eve/edit-receipt-v0").count() >= 2, "{text}");
+    std::fs::write(repo.join("right"), "external").unwrap();
+    web.request(
+        "/api/v0/harness?project=alpha&key=.eve-chat&session=chat&op=reverse",
+        Some("writeright"),
+        409,
+    );
+}
+
+/// The composer is one row and the message actions live in one menu.
+///
+/// The browser smoke owns the interactive half of this contract; this is the
+/// half that must hold even where no browser can run: the shipped bytes have
+/// no folder band, no policy badge, no draft select and no per-message action
+/// row. A regression that quietly re-adds one is caught here by name.
+#[test]
+fn web_composer_is_one_row_and_message_actions_share_one_menu() {
+    let scratch = Scratch::new("composer");
+    let dir = scratch.path();
+    let creds = dir.join("creds.env");
+    let state_dir = dir.join("state");
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    std::fs::create_dir_all(&workspace).expect("ws dir");
+
+    let mut child = isolated_cmd(&workspace, &creds, &state_dir)
+        .args(["web", "--demo", workspace.to_str().unwrap(), "--port", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn web");
+    let mut reader = BufReader::new(child.stdout.as_mut().expect("stdout"));
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("url");
+    let (origin, token) = line
+        .trim()
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .expect("url")
+        .trim_end_matches('.')
+        .split_once("/#")
+        .expect("token");
+    let addr = origin.strip_prefix("http://").expect("addr").to_string();
+    let _guard = ChildGuard(Some(child));
+
+    let (st, index) = http_call(&addr, "GET", "/", &token, None);
+    assert_eq!(st, 200);
+    for gone in [
+        "working-folder",
+        "working-policy",
+        "working-path",
+        "work-mode",
+        "harness-actions",
+        "class=\"line notice\"",
+    ] {
+        assert!(
+            !index.contains(gone),
+            "the composer has no {gone} band: {index}"
+        );
+    }
+    let composer = index
+        .split("id=\"composer\"")
+        .nth(1)
+        .expect("composer form is present");
+    assert!(
+        composer.contains("id=\"status-wrap\""),
+        "status rides the composer row"
+    );
+    assert!(
+        composer.contains("id=\"menu-folder\""),
+        "the active folder is flipped from the composer menu"
+    );
+
+    let (st, js) = http_call(&addr, "GET", "/app.js", &token, None);
+    assert_eq!(st, 200);
+    assert!(js.contains("function messageMenu("), "one message menu");
+    for gone in ["turn-actions", "work-mode", "reviewProposal"] {
+        assert!(!js.contains(gone), "app.js no longer renders {gone}");
+    }
+
+    let (st, css) = http_call(&addr, "GET", "/style.css", &token, None);
+    assert_eq!(st, 200);
+    assert!(css.contains(".msg-menu"), "the menu has its own surface");
+    for gone in ["#working-policy", ".harness-actions", ".turn-actions"] {
+        assert!(!css.contains(gone), "style.css no longer styles {gone}");
+    }
 }

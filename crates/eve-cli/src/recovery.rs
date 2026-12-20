@@ -20,6 +20,34 @@ pub(crate) struct EditProbe {
 }
 
 impl EditProbe {
+    /// A bounded overwrite can be reversed with a conditional fs/edit.
+    /// A creation has no prior text image and must never be undone by
+    /// replacing a file with an empty file.
+    pub(crate) fn capture_write(root: &Path, call: &str, args: &[u8]) -> Option<Self> {
+        let fields = eve_provider::parse_json(args).ok()?;
+        let root = root.canonicalize().ok()?;
+        let path = local_file(&root, fields.get("path")?.as_str()?).ok()?;
+        let before = read_text(&root, &path).ok()?;
+        let after = fields.get("content")?.as_str()?;
+        if before.len() > MAX_CONTEXT
+            || after.is_empty()
+            || after.len() > MAX_CONTEXT
+            || before == after
+        {
+            return None;
+        }
+        Some(Self {
+            receipt: EditReceipt {
+                call: call.into(),
+                root: root.to_str()?.into(),
+                path,
+                before,
+                after: after.into(),
+            },
+            predicted: after.into(),
+        })
+    }
+
     pub(crate) fn capture(root: &Path, call: &str, args: &[u8]) -> Option<Self> {
         let fields = eve_provider::parse_json(args).ok()?;
         let path = fields.get("path")?.as_str()?;

@@ -22,7 +22,28 @@ power-user YOLO mode is selected initially for fast local work. Ask and Deny
 remain explicit choices, and the wizard states that these modes control
 approval only. They do not sandbox subprocesses or reduce the account
 authority available to an approved tool. The choice is stored with the
-profile, while existing sessions retain their own policy.
+profile. Creating, switching, editing or deleting a profile leaves existing
+chats and pending approvals alone. Tools & approvals offers **Apply policy
+to this chat** when the chat is idle and its policy differs. The host checks
+the expected policy and running state again before accepting that action.
+
+For a new web chat, an explicit model choice in this tab takes precedence
+over the project default, then the profile preference, then the first model
+of the sole configured provider. Multiple providers without a selection
+require a choice. Eve checks local provider configuration before allocating
+a new journal. The check cannot guarantee that a remote service will accept
+the credentials or model. Existing chats use their saved or remembered
+selection ahead of the project default and skip the profile preference.
+Board workers inherit model resolution from their parent chat.
+
+The composer is one row: plus menu, prompt, model and send. The active folder
+is switched from that menu, which shows the absolute path, and the tool policy
+is stated in Settings rather than repeated beside every message. The project hub offers
+**New chat here** for projects that support sibling sessions. If a saved
+route names a missing project, Eve blocks sending until the operator retries
+or chooses another project. Draft text stays in tab storage by workspace,
+project and chat. Explicit new-chat model and policy choices also include
+the profile ID.
 
 ## v0 workspace
 
@@ -46,7 +67,16 @@ progress, amber flags pending approval or partial output, and red signals
 failure. Each marker also names its state and previews the prompt.
 
 The composer keeps the plus menu, model picker and send or stop button
-visible. The plus menu offers text attachments and a shortcut to Settings.
+visible, and nothing else sits above the conversation: a status line appears
+inside that row only when there is something to say, and a held approval or a
+queued message appears as its own card. The plus menu switches the active
+folder, offers text attachments, carries Steer and Queue next during a run,
+and shortcuts to Settings.
+
+Speaker identity is colour, not a repeated name: a teal edge and square mark a
+prompt, a blue one marks a reply. Each message exposes its actions through a
+single `⋯` menu — Copy, Preview, Save excerpt, New chat from reply, Branch
+here, Retry prompt and Tree to go back — so no reply costs an action row.
 The full-page Settings view groups profiles, tools and approvals, project
 context, extensions and activity. The transcript scrollbar stays teal across
 run states. Status colors belong to the numbered prompt markers.
@@ -80,9 +110,22 @@ fail closed. Raw errors and replies stay out of run receipts. A browser
 reload can recover these receipts while the companion is still running.
 Restarting the server leaves only the durable journal.
 
-Settings shows the project, trust and active tool policy. Activity shows
-failed run details and can restore the last prompt into an empty draft. Approval cards
-show the working directory. During a run, changing to Ask or Deny interrupts
+Settings shows the project, trust and active tool policy. Selecting a timeline
+marker opens Activity for that turn. The recorded trace covers the latest 16
+prompts, with at most 128 facts and 48 KiB of fact data per turn. Tool input
+and output excerpts use up to 2,048 bytes per field plus a truncation marker.
+Call IDs link admission, output, settlement and timing. Approval receipts
+retain their own sequence because they have no call ID. Provider errors show
+the recorded category and human detail.
+
+On a failed turn, Restore prompt loads the full journal prompt into an empty
+composer. Retry prompt sends it immediately as a new turn under the current
+policy. Both require an editable, idle chat and a prompt within the composer
+limit. Branch here creates a sibling through the selected terminal phase
+where sibling journals are supported. Earlier file changes remain in place.
+The latest partial reply is labelled using the run receipt's sequence range.
+
+Approval cards show the working directory. During a run, changing to Ask or Deny interrupts
 the owned child. The current policy remains visible until that child exits
 and the server saves the next policy. Stopping cannot reverse prior effects.
 Selecting YOLO at an approval answers the current request and queues YOLO
@@ -95,6 +138,12 @@ sessions. A complete replay without recovery notices can populate a bounded
 cache of file metadata for the last cursor. A changed segment, different
 cursor or unstable scan requires replay. Workspace discovery still enumerates
 all projects and sessions.
+
+The selected project root is the working folder for a new chat. The browser
+names its absolute path in the plus menu and uses it as the launch
+`current_dir`. If a project named in the browser URL disappears, reload refuses
+with a project-unavailable message instead of silently moving the draft to a
+different folder.
 
 The browser uses `FrontendKind::Rpc` at v0. The kind is a transport contract,
 not a renderer name, so adding a `Web` tag would create needless compatibility

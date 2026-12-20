@@ -66,13 +66,18 @@ fn write_creds(path: &Path, base_url: &str) {
     }
 }
 
-/// Reads one HTTP request, answering it with a single SSE chat reply.
+/// Answers every request until the client exits, including unexpected calls.
 ///
 /// The body is returned so the test can read exactly what the model
 /// was shown; `requests` counts the calls, which is the claim.
-fn serve_once(listener: &TcpListener, reply: &str) -> (Vec<String>, u32) {
+fn serve_until_exit(
+    listener: &TcpListener,
+    reply: &str,
+    done: std::sync::mpsc::Receiver<()>,
+) -> (Vec<String>, u32) {
     let mut bodies: Vec<String> = Vec::new();
     let mut requests = 0;
+    let mut exited = false;
     listener.set_nonblocking(true).expect("nonblocking");
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
@@ -85,7 +90,15 @@ fn serve_once(listener: &TcpListener, reply: &str) -> (Vec<String>, u32) {
                 respond(stream, reply);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
+                // Stop only after the client has exited and the accept queue
+                // is empty. The deadline still bounds an unresponsive client.
+                if exited {
+                    break;
+                }
+                exited = !matches!(
+                    done.recv_timeout(Duration::from_millis(20)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                );
             }
             Err(_) => break,
         }
@@ -190,7 +203,9 @@ fn the_whole_journal_goes_in_one_request() {
     seed(&root, &creds, "plant the first marker");
     seed(&root, &creds, "plant the second marker");
 
-    let server = std::thread::spawn(move || serve_once(&listener, "both markers were planted"));
+    let (finished, done) = std::sync::mpsc::channel();
+    let server =
+        std::thread::spawn(move || serve_until_exit(&listener, "both markers were planted", done));
     // The seed writes `last-model`, so the recall asks with the model the
     // session used; the mock accepts any id.
     let out = isolated_cmd(&proj, &creds)
@@ -201,6 +216,7 @@ fn the_whole_journal_goes_in_one_request() {
         .arg("which markers were planted?")
         .output()
         .expect("run recall");
+    drop(finished);
     let (bodies, requests) = server.join().expect("server");
     let body = bodies.last().cloned().unwrap_or_default();
 
@@ -258,7 +274,9 @@ fn the_subq_provider_path_carries_the_whole_transcript() {
     let root = proj.join(".eve-chat");
     seed(&root, &creds, "the savant path marker");
 
-    let server = std::thread::spawn(move || serve_once(&listener, "savant read it all"));
+    let (finished, done) = std::sync::mpsc::channel();
+    let server =
+        std::thread::spawn(move || serve_until_exit(&listener, "savant read it all", done));
     let out = isolated_cmd(&proj, &creds)
         .args(["recall", "--session-root"])
         .arg(&root)
@@ -267,6 +285,7 @@ fn the_subq_provider_path_carries_the_whole_transcript() {
         .arg("what marker is in the journal?")
         .output()
         .expect("run recall");
+    drop(finished);
     let (bodies, requests) = server.join().expect("server");
     let body = bodies.last().cloned().unwrap_or_default();
 
@@ -368,7 +387,8 @@ fn the_baseline_shows_what_compression_dropped() {
         "day two the migrations ran in the wrong order",
     );
 
-    let server = std::thread::spawn(move || serve_once(&listener, "an answer"));
+    let (finished, done) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || serve_until_exit(&listener, "an answer", done));
     let out = isolated_cmd(&proj, &creds)
         .args(["recall", "--session-root"])
         .arg(&root)
@@ -378,6 +398,7 @@ fn the_baseline_shows_what_compression_dropped() {
         .arg("what did the two days share?")
         .output()
         .expect("run recall");
+    drop(finished);
     let (bodies, requests) = server.join().expect("server");
 
     assert!(
@@ -457,7 +478,8 @@ fn the_context_policy_is_chosen_per_question() {
     let root = proj.join(".eve-chat");
     seed(&root, &creds, "the guard was added on day three");
 
-    let server = std::thread::spawn(move || serve_once(&listener, "an answer"));
+    let (finished, done) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || serve_until_exit(&listener, "an answer", done));
     let out = isolated_cmd(&proj, &creds)
         .args(["recall", "--session-root"])
         .arg(&root)
@@ -467,6 +489,7 @@ fn the_context_policy_is_chosen_per_question() {
         .arg("when was the guard added?")
         .output()
         .expect("run recall");
+    drop(finished);
     let (bodies, requests) = server.join().expect("server");
 
     assert!(
@@ -545,7 +568,8 @@ fn a_coordinator_reads_its_whole_team_in_one_request() {
 
     assert_eq!(crate::team_children(&proj.join(".eve-chat")).len(), 2);
 
-    let server = std::thread::spawn(move || serve_once(&listener, "an answer"));
+    let (finished, done) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || serve_until_exit(&listener, "an answer", done));
     let out = isolated_cmd(&proj, &creds)
         .args(["recall", "--session-root"])
         .arg(&root)
@@ -555,6 +579,7 @@ fn a_coordinator_reads_its_whole_team_in_one_request() {
         .arg("what did the team find?")
         .output()
         .expect("run recall");
+    drop(finished);
     let (bodies, requests) = server.join().expect("server");
 
     assert!(

@@ -26,6 +26,13 @@ const demoEnv={
 };
 const server=spawn(eveBin,['web',root,'--port','0','--demo'],{stdio:['ignore','pipe','inherit'],env:demoEnv});
 
+// The dock is one composer row: the folder switcher and the run controls
+// live in the composer menu, so every test opens it by name.
+async function openComposerMenu(page){
+  if(await page.locator('#more-menu').isHidden()) await page.click('#more');
+  await page.waitForSelector('#more-menu:visible');
+}
+
 function startMockOpenAI(holdThird){
   let turn=0;
   const responses=[
@@ -48,7 +55,13 @@ function startMockOpenAI(holdThird){
       } else if(req.url.startsWith('/v1/chat/completions')){
         const index=turn++;
         if(index===2 && holdThird) await holdThird();
-        const sse=index===2 && holdThird
+        if(holdThird && index===3){
+          res.writeHead(400,{'Content-Type':'application/json'});
+          return res.end(JSON.stringify({error:{message:'Mock refusal'}}));
+        }
+        const sse=holdThird && index===4
+          ? responses[1].replace('Approved in Chromium!', 'Partial in Chromium').replace('"stop"', '"length"')
+          : index===2 && holdThird
           ? responses[0].replace('call-web-1','call-held').replace('printf chrome_ok','printf unexpected > held-marker')
           : responses[Math.min(index,responses.length-1)];
         res.writeHead(200,{'Content-Type':'text/event-stream'});
@@ -112,6 +125,54 @@ async function assertViewportGeometry(page,label){
   assert.deepEqual(check.badButtons,[],`${label}: clipped/zero buttons: ${JSON.stringify(check.badButtons)}`);
 }
 
+async function runFolderSmoke(browser){
+  const base=fs.mkdtempSync(path.join(os.tmpdir(),'eve-web-folders-'));
+  const alpha=path.join(base,'Alpha'), beta=path.join(base,'Beta');
+  for(const p of [alpha,beta]) fs.mkdirSync(path.join(p,'.git'),{recursive:true});
+  const web=spawn(eveBin,['web',base,'--port','0','--demo'],{stdio:['ignore','pipe','inherit'],env:demoEnv});
+  try {
+    const [line]=await once(web.stdout,'data');
+    const page=await browser.newPage();
+    const launches=[];
+    page.on('request',r=>{if(r.url().includes('/api/v0/prompt?')) launches.push(r.url());});
+    await page.goto(line.toString().match(/http:\/\/\S+/)[0]);
+    await page.waitForSelector('#prompt:enabled');
+    assert(await page.locator('#working-path, #working-policy, .notice, .destination, .harness-actions').count()===0,
+      'no rows above the composer');
+    await openComposerMenu(page);
+    await page.waitForSelector('#menu-folder-name:has-text("Alpha")');
+    assert(await page.locator('#work-mode, #proposal').count()===0,'draft controls are gone');
+    await page.click('#more');
+    await page.fill('#prompt','alpha draft');
+    await openComposerMenu(page);
+    await page.click('#menu-folder');
+    await page.click('.project-start[title$="Beta"]');
+    await page.fill('#prompt','beta draft');
+    fs.renameSync(beta,path.join(base,'.offline'));
+    await page.reload();
+    await page.waitForSelector('#panel:has-text("Choose project")');
+    assert(await page.isDisabled('#send'));
+    assert(await page.isDisabled('#prompt'));
+    fs.renameSync(path.join(base,'.offline'),beta);
+    await page.click('#panel button:has-text("Retry")');
+    await page.waitForSelector('#prompt:enabled');
+    await openComposerMenu(page);
+    assert.equal(await page.textContent('#menu-folder-name'),beta);
+    await page.click('#more');
+    assert.equal(await page.inputValue('#prompt'),'beta draft');
+    await openComposerMenu(page);
+    await page.click('#menu-folder');
+    await page.click('.project-start[title$="Alpha"]');
+    assert.equal(await page.inputValue('#prompt'),'alpha draft');
+    assert.deepEqual(launches,[]);
+    for(const p of [alpha,beta]) assert(!fs.readdirSync(p).some(n=>n.startsWith('.eve-chat')));
+    await page.close();
+  } finally {
+    web.kill();
+    fs.rmSync(base,{recursive:true,force:true});
+  }
+}
+
 async function runMultiProviderGeminiSmoke(browser){
   const oa=await startMockOpenAI();
   const gm=await startMockGemini();
@@ -162,6 +223,34 @@ async function runMultiProviderGeminiSmoke(browser){
     await page.waitForSelector('article.assistant:has-text("Gemini routed from Chromium!")');
     await page.waitForSelector('#composer[data-state="completed"]');
     assert(gm.seen.some(u=>u.includes('gemini-2.5-flash:streamGenerateContent')),`expected gemini route, saw ${gm.seen}`);
+    fs.mkdirSync(path.join(appDir,'second','.git'),{recursive:true});
+    await page.click('#settings');
+    await page.fill('input[placeholder^="provider/model"]','gemini/gemini-2.5-flash');
+    await page.click('button:has-text("Save profile")');
+    await page.waitForSelector('.profile-card.active:has-text("gemini-2.5-flash")');
+    await page.reload();
+    await openComposerMenu(page);
+    await page.click('#menu-folder');
+    await page.click('.project-start[title$="second"]');
+    await page.reload();
+    await page.waitForSelector('#model:has-text("gemini-2.5-flash") .done');
+    await page.click('#projects .row:has-text("second") button[aria-label^="Manage"]');
+    await page.fill('input[placeholder^="provider/model (e.g."]','openai/gpt-4o-mini');
+    await page.click('button:has-text("Save project settings")');
+    await page.waitForSelector('#model:has-text("gpt-4o-mini") .done');
+    await page.click('#projects .row:has-text("second") button[aria-label^="Manage"]');
+    await page.fill('input[placeholder^="provider/model (e.g."]','');
+    await page.click('button:has-text("Save project settings")');
+    await page.waitForSelector('#model:has-text("gemini-2.5-flash") .done');
+    const before=gm.seen.length;
+    await page.fill('#prompt','Profile route after project switch');
+    await page.press('#prompt','Enter');
+    await page.waitForSelector('#composer[data-state="completed"]');
+    assert(gm.seen.slice(before).some(u=>u.includes('gemini-2.5-flash:streamGenerateContent')));
+    await page.click('#timeline button:last-child');
+    await page.waitForSelector('.turn-settings:has-text("gemini-2.5-flash")');
+    await page.click('.trace-facts summary');
+    await page.waitForSelector('.trace-fact:has-text("gemini · gemini-2.5-flash")');
     await page.close();
   } finally {
     webSrv.kill();
@@ -365,6 +454,49 @@ async function runApprovalSmoke(browser){
     assert(overlap.scrollBottom<=overlap.dockTop+1,`scroll overlaps dock: ${JSON.stringify(overlap)}`);
     if(overlap.jbRect) assert(overlap.jbRect.bottom<=overlap.dockTop+1,`jump-bottom overlaps dock: ${JSON.stringify(overlap)}`);
     if(process.env.EVE_SCREENSHOTS) await page.screenshot({path:path.join(process.env.EVE_SCREENSHOTS,'approval.png')});
+    const writes=[];
+    page.on('request',r=>{
+      if(r.method()==='POST' && /\/api\/v0\/(policy|model)\?/.test(r.url())) writes.push(r.url());
+    });
+    const createProfile=async name=>{
+      await page.click('#settings');
+      await page.fill('input[placeholder^="New profile name"]',name);
+      await page.click('button:has-text("New profile")');
+      await page.waitForSelector('.profile-card.active:has-text("'+name+'")');
+    };
+    await createProfile('Held');
+    await page.click('#tools');
+    assert.equal(await page.locator('button:has-text("Apply policy to this chat")').count(),0);
+    await page.click('#close');
+    await page.reload();
+    await page.waitForSelector('#approval:visible');
+    assert.equal(await page.getAttribute('#settings','data-policy'),'ask');
+    assert.deepEqual(writes,[]);
+    await page.fill('#prompt','queue during approval');
+    await page.press('#prompt','Enter');
+    await page.waitForSelector('#queued:has-text("queue during approval")');
+    assert.equal(await page.getAttribute('#composer','data-state'),'waiting');
+    await page.reload();
+    await page.waitForSelector('#approval:visible');
+    await page.click('#queued button:has-text("Recall")');
+    assert.equal(await page.inputValue('#prompt'),'queue during approval');
+    await page.fill('#prompt','edited queue');
+    await openComposerMenu(page);
+    await page.click('#queue-next');
+    await page.click('#more');
+    await page.click('#queued button:has-text("Remove")');
+    await page.fill('#prompt','unsent while waiting');
+    await page.click('#timeline button:last-child');
+    const panelApproval=page.locator('#panel .activity-approval .approval-card');
+    await panelApproval.waitFor();
+    assert((await panelApproval.textContent()).includes('chrome_ok'));
+    const approve=await panelApproval.locator('.approve:not(.yolo)').elementHandle();
+    await approve.focus();
+    await page.waitForResponse(r=>r.url().includes('/api/v0/events?'));
+    assert(await approve.evaluate(b=>b.isConnected && b===document.activeElement));
+    assert.equal(await page.inputValue('#prompt'),'unsent while waiting');
+    await page.click('#close');
+    await page.fill('#prompt','');
     await page.locator('#approval button:has-text("Approve & enable YOLO")').click();
     await page.waitForSelector('article.assistant:has-text("Approved in Chromium!")');
     await page.waitForSelector('#composer[data-state="completed"]');
@@ -378,8 +510,19 @@ async function runApprovalSmoke(browser){
     const summaries=await page.locator('#events details summary').allTextContents();
     assert(summaries.some(s=>s.includes('tool/shell')),summaries.join('\n'));
 
+    await page.click('#timeline button:last-child');
+    await page.click('.trace-facts summary');
+    await page.waitForSelector('.trace-fact:has-text("chrome_ok")');
+    const details=await page.locator('.trace-rows').innerText();
+    assert.match(details,/tool\/shell · admitted/);
+    assert.match(details,/output · .*chrome_ok/);
+    assert.match(details,/call · tool\/shell · .*done · [0-9]+ ms/);
+    assert.match(details,/approval · .*tool\/shell/);
+    await page.click('#close');
+
     // Hold the provider before its first tool request in this turn.
     await page.fill('#prompt','hold until policy changes');
+    await page.waitForSelector('#send:enabled[aria-label="Send message"]');
     await page.press('#prompt','Enter');
     let deadline;
     try {
@@ -403,6 +546,74 @@ async function runApprovalSmoke(browser){
     await page.reload();
     await page.waitForSelector('#settings[data-policy="deny"]');
     await page.waitForSelector('#composer[data-state="interrupted"]');
+    writes.length=0;
+    const badge=await page.textContent('#model');
+    await page.fill('#prompt','private draft');
+    await createProfile('Idle');
+    await page.fill('input[placeholder^="provider/model"]','gemini/gemini-2.5-flash');
+    await page.click('button:has-text("Save profile")');
+    await page.waitForSelector('.profile-card.active:has-text("gemini-2.5-flash")');
+    await page.click('.profile-card:has-text("Held") button:has-text("Switch")');
+    await page.waitForSelector('.profile-card.active:has-text("Held")');
+    await page.click('button:has-text("Delete profile")');
+    await page.waitForSelector('.profile-card:has-text("Held")',{state:'detached'});
+    await page.reload();
+    await page.waitForSelector('#composer[data-state="interrupted"]');
+    assert.equal(await page.getAttribute('#settings','data-policy'),'deny');
+    assert.equal(await page.textContent('#model'),badge);
+    assert.equal(await page.inputValue('#prompt'),'private draft');
+    assert.deepEqual(writes,[]);
+    await page.click('#settings');
+    await page.click('#tools');
+    await page.click('button:has-text("Apply policy to this chat · Deny → YOLO")');
+    await page.waitForSelector('#settings[data-policy="allow-explicit"]');
+    assert.equal(writes.length,1);
+    const original='Historical failure '+ 'long prompt '.repeat(12)+'end';
+    await page.fill('#prompt',original);
+    await page.press('#prompt','Enter');
+    await page.waitForSelector('#composer[data-state="failed"]');
+    const failureIndex=await page.locator('#timeline button').count();
+    const failureMark='#timeline button:nth-child('+failureIndex+')';
+    await page.fill('#prompt','continue with partial reply');
+    await page.press('#prompt','Enter');
+    await page.waitForSelector('#composer[data-state="partial"]');
+    await page.reload();
+    await page.waitForSelector('#composer[data-state="partial"]');
+    await page.click('#timeline button:last-child');
+    const card=page.locator('.turn-trace-header');
+    await card.getByText(/reply hit the output limit/).waitFor();
+    await page.waitForSelector('article.assistant:has-text("Partial in Chromium")');
+    await page.click('#close');
+    await page.fill('#prompt','preserve this draft');
+    await page.click(failureMark);
+    const action=name=>card.getByRole('button',{name,exact:true});
+    assert(await action('Retry prompt').isDisabled());
+    assert(await action('Restore prompt').isDisabled());
+    await page.click('.trace-facts summary');
+    await page.waitForSelector('.trace-fact:has-text("provider"):has-text("failing")');
+    assert(!(await card.innerText()).includes('output limit'));
+    await page.click('#close');
+    assert.equal(await page.inputValue('#prompt'),'preserve this draft');
+    await page.fill('#prompt','');
+    await page.click(failureMark);
+    await action('Restore prompt').click();
+    assert.equal(await page.inputValue('#prompt'),original);
+    await page.fill('#prompt','');
+    await page.click(failureMark);
+    await action('Retry prompt').click();
+    await page.waitForSelector('#composer[data-state="completed"]');
+    await page.reload();
+    await page.waitForSelector('#timeline button:nth-child('+(failureIndex+2)+')');
+    const prompts=await page.locator('article.user').allTextContents();
+    assert.equal(prompts.filter(t=>t.includes(original)).length,2);
+    await page.click(failureMark);
+    const fork=page.waitForResponse(r=>r.url().includes('/api/v0/branch?'));
+    await action('Branch here').click();
+    const response=await fork;
+    assert.equal((await response.json()).upto,Number(new URL(response.url()).searchParams.get('upto')));
+    await page.waitForSelector('#timeline button:nth-child('+(failureIndex+1)+')',{state:'detached'});
+    await page.waitForSelector(failureMark);
+    assert.equal(await page.locator('#timeline button').count(),failureIndex);
     await page.close();
   } finally {
     release();
@@ -431,6 +642,8 @@ async function runCodingSmoke(browser) {
   let step=0, failure, workerStarted;
   const started=new Promise(resolve=>{workerStarted=resolve;});
   const plan=[
+    ()=>tool('fs/read',{path:'left.txt'}),
+    ()=>tool('fs/read',{path:'right.txt'}),
     ()=>edit('left.txt'),
     ()=>check(),
     messages=>{
@@ -522,7 +735,7 @@ async function runCodingSmoke(browser) {
       if(state==='failed'){
         await checkComposer(page);
         await checkTimelineColor(page,'failed','rgb(248, 113, 113)');
-        assert(await page.locator('.notice').isHidden());
+        assert(await page.locator('#status-wrap').isHidden());
         await page.click('#settings');
         await page.click('#journal');
         await page.waitForSelector('#panel .provider-error');
@@ -532,7 +745,15 @@ async function runCodingSmoke(browser) {
       assert.equal(read('right.txt'),state==='failed'?'before\n':'after\n');
       assert.equal(read('operator.txt'),'unstaged\n');
       assert.deepEqual(fs.readFileSync(file('.git/index')),index);
-      if(step===6) await page.reload();
+      if(state==='failed'){
+        const exited=once(web,'exit');
+        web.kill();
+        await exited;
+        web=spawn(eveBin,['web',repo,'--port','0'],{env,cwd:repo,stdio:['ignore','pipe','inherit']});
+        const [next]=await once(web.stdout,'data');
+        await page.goto(next.toString().match(/http:\/\/\S+/)[0]);
+        await page.waitForSelector('article.assistant:has-text("Right file still needs correction")');
+      } else if(step===8) await page.reload();
     }
     assert.equal(step,plan.length);
     write('operator.txt','concurrent change\n');
@@ -630,6 +851,10 @@ async function runCodingSmoke(browser) {
     assert.equal(await page.locator('#panel .about-link').count(),3);
     assert.equal(await page.getAttribute('#about','aria-current'),'page');
     await page.click('#close');
+    // Draft and Review proposal are not offered in the composer any more;
+    // the host-side contract stays covered by crates/eve-cli/tests/web.rs.
+    assert.equal(await page.locator('#proposal, #work-mode, [id="proposal-text"]').count(),0,
+      'draft controls stay out of the composer');
     await setup('deny');
     assert.equal(await page.getAttribute('#settings','data-policy'),'allow-explicit');
     await page.click('#new-session');
@@ -688,7 +913,10 @@ async function runMentionSmoke(browser){
     await page.waitForSelector('#mentions .mention-group:has-text("Files")');
     await page.waitForSelector('#mentions .mention-group:has-text("Chats")');
     await page.waitForSelector('#mentions .mention-option:has-text("@notes.txt")');
-    await page.waitForSelector('#mentions .mention-option:has-text("@.eve-chat-2")');
+    // Either seeded chat can be most recent. Only its sibling is offered.
+    const currentChat=await page.evaluate(()=>history.state.session);
+    const sibling=currentChat==='.eve-chat-2'?'.eve-chat':'.eve-chat-2';
+    assert((await page.locator('#mentions .mention-option').allTextContents()).some(t=>t.includes('@'+sibling)));
     await capture(page,'mentions-open');
 
     // 2. Typing narrows it, and picking inserts an explicit reference.
@@ -706,8 +934,12 @@ async function runMentionSmoke(browser){
     // 3. Submitting resolves it: the demo echo carries the fenced block,
     // so the transcript shows the reference having become content.
     await page.type('#prompt','summarize');
+    await page.waitForSelector('#send:enabled[aria-label="Send message"]');
     await page.keyboard.press('Enter');
-    await page.waitForSelector('#events :has-text("demo: echo")',{timeout:20000});
+    // Both seed turns already contain "demo: echo". Wait for this file
+    // and for Enter to mean Send again before starting the spaced pick.
+    await page.waitForSelector('article.assistant:has-text("hello notes")',{timeout:20000});
+    await page.waitForSelector('#composer[data-state="completed"]');
     await page.waitForSelector('#events :has-text("@notes.txt summarize")');
     await capture(page,'mentions-resolved');
 
@@ -721,6 +953,7 @@ async function runMentionSmoke(browser){
     assert.equal(await page.inputValue('#prompt'),'@"docs dir/guide.md" ','the spaced pick inserts the quoted form');
     await capture(page,'mentions-spaced-picked');
     await page.type('#prompt','summarize');
+    await page.waitForSelector('#send:enabled[aria-label="Send message"]');
     await page.keyboard.press('Enter');
     await page.waitForSelector('#events :has-text("quoted mentions work")',{timeout:20000});
     await page.waitForFunction(()=>document.querySelector('#composer')?.dataset.state!=='running');
@@ -866,15 +1099,48 @@ async function main(){
     await page.waitForSelector('#panel .provider-title:has-text("OpenAI")');
     await page.waitForSelector('#panel .provider-title:has-text("Gemini")');
     await page.waitForSelector('#panel .provider-title:has-text("Anthropic (Claude)")');
+    const pickerSize=await page.locator('dialog.palette').evaluate(el=>{
+      const r=el.getBoundingClientRect();
+      return {width:r.width,height:r.height,viewport:[window.innerWidth,window.innerHeight]};
+    });
+    assert(Math.abs(pickerSize.width-pickerSize.viewport[0])<=1,JSON.stringify(pickerSize));
+    assert(Math.abs(pickerSize.height-pickerSize.viewport[1])<=1,JSON.stringify(pickerSize));
+    const firstStar=page.locator('.model-star').first();
+    const favoriteKey=await firstStar.getAttribute('data-key');
+    await firstStar.click();
+    await page.waitForSelector('.model-star[aria-pressed="true"]');
+    await click('#close');
+    await click('#model');
+    await click('.favorite-tab');
+    await page.waitForSelector('.model-star[aria-pressed="true"]');
+    assert.equal(await firstStar.getAttribute('data-key'),favoriteKey);
+    assert.equal(await page.locator('.model-chip').count(),1);
+    await page.fill('.model-filter','no model exists with this name');
+    assert.equal(await page.locator('.model-chip').count(),0);
+    await page.fill('.model-filter','');
+    await page.setViewportSize({width:390,height:844});
+    assert(await page.locator('.picker-main').evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await firstStar.click();
+    await page.waitForSelector('button:has-text("Browse all models")');
+    await page.setViewportSize({width:1440,height:900});
+    await click('button:has-text("Browse all models")');
     await page.locator('#panel button.model-chip').first().click();
     await page.waitForSelector('#panel:has-text("Demo mode (--demo) runs local echo only")');
     await screenshot('model-picker');
     await click('#close');
 
     await click('#new-session');
+    const folder=page.locator('#menu-folder-name');
+    await openComposerMenu(page);
+    await folder.waitFor();
+    assert.equal(await folder.textContent(),fs.realpathSync(root));
+    await click('#menu-folder');
+    await page.waitForSelector('dialog.hub[open]');
+    await click('.hub-banner button');
     assert.deepEqual(fs.readdirSync(root),[]);
     const prompt='Explain this\n```js\nconst example = "<img src=x>";\n```\nDone';
     await page.fill('#prompt',prompt);
+    await page.waitForSelector('#send:enabled[aria-label="Send message"]');
     await page.press('#prompt','Enter');
     await page.waitForSelector('.assistant figure');
     await page.waitForSelector('#send[aria-label="Send message"]');
@@ -915,7 +1181,7 @@ async function main(){
     assert.equal(widthCheck.userRadii,'0px');
     assert.equal(widthCheck.asstRadii,'0px');
     await page.setViewportSize({width:1920,height:900});
-    for(const selector of ['article.user','#composer']){
+    for(const selector of ['article.user','article.assistant','#composer']){
       assert(await page.locator(selector).first().evaluate(el=>el.offsetWidth>=document.querySelector('#stage').clientWidth-80),selector);
     }
     assert(await page.evaluate(()=>{
@@ -926,6 +1192,7 @@ async function main(){
     }),'Chat should fill the dock and keep messages clear of the timeline');
     await page.locator('#composer').click({position:{x:3,y:3}});
     assert(await page.locator('#prompt').evaluate(el=>el===document.activeElement));
+    assert.equal(await folder.textContent(),fs.realpathSync(root));
     await screenshot('chat');
     await page.setViewportSize({width:1440,height:900});
     await page.fill('#prompt','keep this draft across the hub');
@@ -960,8 +1227,10 @@ async function main(){
     assert.equal(await page.inputValue('#prompt'),'keep this draft across canvas');
     await page.fill('#prompt','');
 
-    // Edit in draft populates prompt without mutating session events
-    await page.locator('#events button:has-text("Edit in draft")').first().click();
+    // The message menu's "Edit in composer" fills the prompt without
+    // mutating session events.
+    await page.locator('#events .msg-more-trigger').first().click();
+    await page.locator('#events .msg-menu button:has-text("Edit in composer")').first().click();
     assert.equal(await page.inputValue('#prompt'),prompt);
     await page.fill('#prompt','');
 
@@ -972,8 +1241,8 @@ async function main(){
     await page.setViewportSize({width:1440,height:900});
     const query='?project=.&key=.eve-chat&session=chat';
     const replay=async cursor=>(await fetch(origin+'/api/v0/events'+query+cursor,{headers})).json();
-    assert.equal((await replay('')).events.length,5);
-    assert.equal((await replay('&after=5')).events.length,0);
+    assert((await replay('')).events.length>=5);
+    assert((await replay('&after=5')).events.every(e=>e.kind==='custom'),'post-turn metadata is custom');
     assert.equal((await fetch(origin+'/api/v0/stop'+query+'&run=99',{method:'POST',headers:{...headers,Origin:origin},body:''})).status,409);
 
     // WEB-004: polling preserves unsent text and focus.
@@ -999,8 +1268,9 @@ async function main(){
     // WEB-015: save excerpt durably, remember fact, inspect instructions & source file.
     fs.writeFileSync(path.join(root,'AGENTS.md'),'Stay offline and concise\n');
     fs.writeFileSync(path.join(root,'readme.txt'),'Source preview text\n');
-    await page.locator('article.assistant button:has-text("Save excerpt")').first().click();
-    await page.waitForSelector('article.assistant button:has-text("Saved to project")');
+    await page.locator('article.assistant .msg-more-trigger').first().click();
+    await page.locator('article.assistant .msg-menu button:has-text("Save excerpt")').first().click();
+    await page.waitForSelector('#status:has-text("Saved to project")');
     await click('#more');
     await click('#open-settings');
     await click('#context');
@@ -1018,7 +1288,8 @@ async function main(){
 
     // WEB-016: branch from turn without mutating source, and search across journals.
     const beforeBranch=await replay('');
-    await page.locator('article.assistant button:has-text("Branch here")').first().click();
+    await page.locator('article.assistant .msg-more-trigger').first().click();
+    await page.locator('article.assistant .msg-menu button:has-text("Branch here")').first().click();
     await page.waitForSelector('#status:has-text("Branched through")');
     assert.equal((await replay('')).events.length,beforeBranch.events.length);
     await page.locator('#sessions .row:has-text("Explain this") button').first().click();
@@ -1083,7 +1354,7 @@ async function main(){
     await page.press('#prompt','Control+Enter');
     await page.waitForSelector('article.assistant:has-text("first draft")');
     await page.waitForSelector('#composer[data-state="completed"]');
-    assert.equal((await replay('&after=5')).events.length,5);
+    assert((await replay('&after=5')).events.length>=5);
     for(let i=1;i<=3;i++){
       await page.fill('#prompt','Waypoint '+i+'\n'+'Example line\n'.repeat(6));
       await page.waitForSelector('#send:enabled[aria-label="Send message"]');
@@ -1127,6 +1398,9 @@ async function main(){
     await click('#panel button');
     await page.waitForSelector('#subtitle:text("Sample")',{state:'attached'});
     assert(fs.existsSync(path.join(root,'Sample','.eve-chat')));
+    await folder.waitFor();
+    assert.equal(await folder.textContent(),fs.realpathSync(path.join(root,'Sample')));
+    assert(await folder.evaluate(el=>el.getBoundingClientRect().right<=innerWidth));
 
     // WEB-019: project color + settings persist across page reload.
     await click('#menu');
@@ -1140,6 +1414,7 @@ async function main(){
     await page.waitForSelector('#projects .row:has-text("Sample") .dot');
 
     assert.deepEqual(errors,[]);
+    await runFolderSmoke(browser);
     await runFirstRunSmoke(browser);
     await runApprovalSmoke(browser);
     await runCodingSmoke(browser);

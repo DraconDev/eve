@@ -1,6 +1,7 @@
 //! Recent prompt turns, reduced from journal facts only. Approval records
 //! have no call id, so retain sequence rather than guessing a join.
 use super::{json_string as quote, poll_session, Failure, Host, Params};
+use eve_core::segments::{terminal_outcome, CallOutcome};
 use eve_core::{journal::ReplayItem, EventEnvelope, EventKind};
 use eve_loop::{RunFact, SessionPhase};
 use std::collections::VecDeque;
@@ -9,7 +10,9 @@ const TURNS: usize = 16;
 const FACT_BYTES: usize = 48 * 1024;
 /// The kinds a caller may filter on. Anything else is a client bug, not an
 /// empty result, so it is refused rather than silently matching nothing.
-const KINDS: [&str; 5] = ["tool", "settled", "approval", "edit", "provider"];
+const KINDS: [&str; 7] = [
+    "tool", "output", "call", "settled", "approval", "edit", "provider",
+];
 const TEXT_LIMIT: usize = 120;
 
 /// What the caller asked to see inside each turn.
@@ -114,19 +117,41 @@ fn custom(event: &EventEnvelope) -> Option<(&str, &str)> {
     std::str::from_utf8(&event.payload).ok()?.split_once('\n')
 }
 
-fn fact(event: &EventEnvelope) -> Option<(&'static str, String)> {
-    if matches!(event.kind, EventKind::CallAdmitted | EventKind::CallSettled) {
+fn excerpt(text: &str) -> String {
+    if text.len() <= 2048 {
+        quote(text)
+    } else {
+        quote(&format!(
+            "{}… [truncated]",
+            &text[..text.floor_char_boundary(2048)]
+        ))
+    }
+}
+
+fn fact(event: &EventEnvelope, raw: &[u8]) -> Option<(&'static str, String)> {
+    if event.kind == EventKind::Message {
+        let call = quote(event.call.as_ref()?.as_str());
+        let output = excerpt(&String::from_utf8_lossy(&event.payload));
+        return Some((
+            "output",
+            format!(r#""kind":"output","call":{call},"output":{output}"#),
+        ));
+    }
+    if event.kind == EventKind::CallSettled {
+        let call = quote(event.call.as_ref()?.as_str());
+        let outcome = match terminal_outcome(raw).ok()? {
+            CallOutcome::Settled => "done",
+            CallOutcome::Failed => "failed",
+            CallOutcome::Unknown => "unknown",
+        };
+        return Some((
+            "settled",
+            format!(r#""kind":"settled","call":{call},"outcome":"{outcome}""#),
+        ));
+    }
+    if event.kind == EventKind::CallAdmitted {
         let call = quote(event.call.as_ref()?.as_str());
         let text = std::str::from_utf8(&event.payload).ok()?;
-        if event.kind == EventKind::CallSettled {
-            return Some((
-                "settled",
-                format!(
-                    r#""kind":"settled","call":{call},"outcome":{}"#,
-                    quote(text)
-                ),
-            ));
-        }
         let text = text.strip_prefix("tool=")?;
         let (tool, args) = text.split_once('\n').unwrap_or((text, ""));
         return Some((
@@ -134,12 +159,53 @@ fn fact(event: &EventEnvelope) -> Option<(&'static str, String)> {
             format!(
                 r#""kind":"tool","call":{call},"tool":{},"arguments":{}"#,
                 quote(tool),
-                quote(args)
+                excerpt(args)
             ),
         ));
     }
     let (schema, body) = custom(event)?;
     match schema {
+        "eve/harness-v0" => {
+            let data = eve_provider::parse_json(body.as_bytes()).ok()?;
+            let fields = format!(
+                r#""kind":"harness","event":{},"detail":{},"agent":{},"profile":{},"mode":{},"policy":{}"#,
+                quote(data.get("kind")?.as_str()?),
+                quote(data.get("detail").and_then(|v| v.as_str()).unwrap_or("")),
+                quote(
+                    data.get("agent")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                ),
+                quote(
+                    data.get("profile")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                ),
+                quote(
+                    data.get("mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                ),
+                quote(
+                    data.get("policy")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                ),
+            );
+            Some(("harness", fields))
+        }
+        eve_loop::PROVIDER_FAILURE_SCHEMA => {
+            let failure = eve_loop::ProviderFailure::parse(body)?;
+            Some((
+                "provider",
+                format!(
+                    r#""kind":"provider","provider":{},"category":{},"detail":{}"#,
+                    quote(&failure.provider),
+                    quote(&failure.class),
+                    excerpt(&failure.detail)
+                ),
+            ))
+        }
         eve_loop::TURN_PROVIDER_SCHEMA => {
             let data = eve_provider::parse_json(body.as_bytes()).ok()?;
             Some((
@@ -164,10 +230,28 @@ fn fact(event: &EventEnvelope) -> Option<(&'static str, String)> {
                     quote(&tool),
                     quote(&scope),
                     quote(&decision),
-                    quote(&detail)
+                    excerpt(&detail)
                 ),
             )),
-            RunFact::Call { .. } => None,
+            RunFact::Call {
+                call,
+                tool,
+                status,
+                took_ms,
+                reason,
+                arguments,
+                ..
+            } => Some((
+                "call",
+                format!(
+                    r#""kind":"call","call":{},"tool":{},"status":{},"took_ms":{took_ms},"reason":{},"arguments":{}"#,
+                    quote(&call),
+                    quote(&tool),
+                    quote(&status),
+                    excerpt(&reason),
+                    excerpt(&arguments)
+                ),
+            )),
         },
         eve_loop::EDIT_RECEIPT_SCHEMA => {
             let edit = crate::recovery::EditReceipt::decode(body.as_bytes())?;
@@ -247,7 +331,7 @@ pub(super) fn read(host: &Host, params: &Params) -> Result<String, Failure> {
         } else if let Some(turn) = turns.back_mut().filter(|_| active) {
             if event.payload.len() > 64 * 1024 && !matches!(event.kind, EventKind::Message) {
                 turn.truncated = true;
-            } else if let Some((kind, fields)) = fact(event) {
+            } else if let Some((kind, fields)) = fact(event, record.raw_bytes()) {
                 turn.push(sequence, kind, fields, &filter);
             }
         }

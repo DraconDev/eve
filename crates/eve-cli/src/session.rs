@@ -788,7 +788,11 @@ impl ChatExecutor {
                     "coding loadout subprocess is not active",
                 ));
             };
-            let probe = if name == "fs/edit" && plugin.as_str() == "eve-fs" {
+            let probe = if name == "fs/write" && plugin.as_str() == "eve-fs" {
+                ctx.call().and_then(|call| {
+                    crate::recovery::EditProbe::capture_write(&sandbox.root, call.as_str(), args)
+                })
+            } else if name == "fs/edit" && plugin.as_str() == "eve-fs" {
                 ctx.call().and_then(|call| {
                     crate::recovery::EditProbe::capture(&sandbox.root, call.as_str(), args)
                 })
@@ -4951,6 +4955,7 @@ pub(crate) struct ChatSession {
     find: Option<FindState>,
     /// Provider-facing schemas derived from the same merged catalog
     /// passed to the durable approval gate.
+    drafting: bool,
     tool_defs: Vec<eve_provider::ToolDef>,
     /// MCP servers connected this session, shared with the executor
     /// (see [`SharedMcp`]): `/mcp connect` stages them, every loop
@@ -4996,6 +5001,9 @@ pub(crate) struct ChatSession {
     /// that outlived its turn made the *next* turn start cancelled.
     turn_cancel: std::rc::Rc<eve_provider::CancelFlag>,
     exec_output_limited: bool,
+    // A provider error draws a system line, which would otherwise count
+    // as a successful headless reply. Keep only this turn's human detail.
+    exec_provider_failure: Option<String>,
     exec_provider: Option<(String, String)>,
     /// Stop signal for a fan-out in flight. The signal is installed
     /// by `cmd_fanout` before the worker thread starts and removed
@@ -5297,6 +5305,7 @@ impl ChatSession {
             route_counter: 0,
             routed: None,
             find: None,
+            drafting: false,
             tool_defs,
             mcp,
             share,
@@ -5305,6 +5314,7 @@ impl ChatSession {
             pending_messages: Vec::new(),
             turn_cancel: std::rc::Rc::new(eve_provider::CancelFlag::new()),
             exec_output_limited: false,
+            exec_provider_failure: None,
             exec_provider: None,
             fanout_stop: eve_fanout::StopFlag::new(),
             pending_fanout: None,
@@ -5832,6 +5842,56 @@ impl ChatSession {
 
     /// Loop replacements and policy changes reapply the selected tool scope
     /// before regenerating the offered schemas.
+    fn draft_tool(&self, name: &str) -> bool {
+        matches!(name, "fs/read" | "fs/list")
+            && self
+                .agent_loop
+                .executor()
+                .loadout_catalog
+                .get(name)
+                .is_some_and(|entry| entry.plugin.as_str() == "eve-fs")
+    }
+
+    fn record_harness(&mut self, kind: &str, detail: &str) -> bool {
+        use eve_provider::esc;
+        let profile = std::env::var("EVE_WEB_PROFILE_ID")
+            .ok()
+            .filter(|id| {
+                id.len() <= 40
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            })
+            .unwrap_or_else(|| "terminal".into());
+        let agent = self
+            .current_agent
+            .as_ref()
+            .map_or("eve", |a| a.name.as_str());
+        let tools = self
+            .tool_defs
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let payload = format!(
+            r#"{{"kind":{},"detail":{},"agent":{},"profile":{},"project":{},"policy":{},"mode":{},"tools":{}}}"#,
+            esc(kind),
+            esc(detail),
+            esc(agent),
+            esc(&profile),
+            esc(&self.project_dir.to_string_lossy()),
+            esc(Self::policy_state_word(self.policy_rule)),
+            esc(if self.drafting { "draft" } else { "work" }),
+            esc(&tools)
+        );
+        if let Err(error) = self.agent_loop.append_harness_fact(payload.as_bytes()) {
+            self.view
+                .show_error(&format!("Cannot journal harness settings: {error}"));
+            return false;
+        }
+        true
+    }
+
     fn sync_agent_profile(&mut self) {
         let agent = self.current_agent.as_ref();
         self.agent_loop.set_agent_profile(
@@ -5846,6 +5906,7 @@ impl ChatSession {
         );
         self.tool_defs = provider_tools(self.agent_loop.catalog(), &|name: &str| {
             self.agent_loop.approval_rule(name) == PolicyRule::Deny
+                || (self.drafting && !self.draft_tool(name))
         });
     }
 
@@ -6363,6 +6424,7 @@ impl ChatSession {
         wait_ui_secs: Option<u64>,
     ) -> Result<String, String> {
         self.exec_output_limited = false;
+        self.exec_provider_failure = None;
         self.exec_provider = None;
         let track_phase = !command_line(text).starts_with('/');
         if track_phase {
@@ -6661,6 +6723,9 @@ impl ChatSession {
             };
             return Err(detail);
         }
+        if let Some(error) = self.exec_provider_failure.take() {
+            return Err(error);
+        }
         self.check_spend_cap()?;
         // Turns answer via assistant lines; slash reads (`/docs`,
         // bare `/model`) report via system lines. Assistant wins
@@ -6774,6 +6839,10 @@ impl ChatSession {
             let human = provider_failure_line(&provider, liveness.class, &liveness.detail);
             self.view.push_provider_error(&human, &raw);
         }
+        self.exec_provider_failure = Some(format!(
+            "provider {provider} {} ({})",
+            liveness.class, liveness.detail
+        ));
         self.journal_provider_failure(&provider, liveness.class, &liveness.detail, &raw);
         self.live_failure = Some(liveness);
     }
@@ -8700,6 +8769,11 @@ impl ChatSession {
         if self.offline_mode != OfflineMode::Demo {
             self.poll_commands(draw, pump);
         }
+        let drafting = text.trim_start().starts_with("Draft: ");
+        if self.drafting != drafting {
+            self.drafting = drafting;
+            self.sync_agent_profile();
+        }
         self.begin_turn();
         if self.offline_mode != OfflineMode::Demo {
             self.poll_steer_inbox();
@@ -8796,6 +8870,11 @@ impl ChatSession {
         // live provider asks no model anything, so it reads nothing.
         let conversation = self.live.as_ref().map(|_| self.model_conversation());
         if !self.journal_turn_prompt(text) {
+            return false;
+        }
+        if (self.drafting || std::env::var_os("EVE_WEB_PROFILE_ID").is_some())
+            && !self.record_harness("start", "")
+        {
             return false;
         }
         self.refresh_project_docs();
@@ -8910,7 +8989,15 @@ impl ChatSession {
                 },
             );
         }
-        if self.live.is_some()
+        if self.drafting {
+            earlier.insert(0, eve_provider::ChatMessage {
+                role: eve_provider::ChatRole::System,
+                content: "Draft an editable proposal only. Use headings Goal, Assumptions, Likely files, Ordered steps, Verification commands. Only fs/read and fs/list may be used. Do not execute the plan.".into(),
+                tool_call_id: None, tool_calls: Vec::new(), images: Vec::new(),
+            });
+        }
+        if !self.drafting
+            && self.live.is_some()
             && self.view.start().is_some_and(|start| {
                 start
                     .facts
@@ -9407,6 +9494,23 @@ impl ChatSession {
         // model-originated calls too; the executor repeats the check,
         // but a prompt must never be shown for a call that is already
         // known to be forbidden.
+        if self.drafting && !self.draft_tool(&plan.name) {
+            let reason = "Draft allows only bundled filesystem inspection";
+            if !self.record_harness("refused", &plan.name) {
+                self.pending_model_calls.clear();
+                self.end_chain();
+                return false;
+            }
+            self.view
+                .push_system(&format!("{} refused: {reason}", plan.name));
+            self.push_tool_result(ToolResult {
+                call_id: plan.id,
+                name: plan.name,
+                success: false,
+                output: reason.into(),
+            });
+            return self.process_next_model_call(draw, pump);
+        }
         if let Err(reason) = self.check_tool_sandbox(&plan.name, &plan.args) {
             // A sandbox refusal is deliberately fail-before-billing:
             // no approval record or tool-call frame is journaled. It is
@@ -9915,6 +10019,10 @@ impl ChatSession {
         draw: &mut dyn FnMut(&ChatView),
         pump: &mut dyn TurnPump,
     ) -> bool {
+        if self.drafting && !self.draft_tool(name) {
+            self.record_harness("refused", name);
+            return false;
+        }
         // Approval records are session-global and have no call-id field;
         // snapshot the log so this dispatch can only attribute the
         // record it actually causes.  A cancelled/failed run must not

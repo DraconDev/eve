@@ -7,10 +7,11 @@ offline-capable contract. It does not copy the Cordis runtime or weaken Eve’s
 authority model. Work proceeds in order.
 
 **Status:** reconciled 2026-12-19 against `f032a784`
-(`web: a first run that says what to do`), then advanced by DSH-003 and DSH-015.
+(`web: a first run that says what to do`), then advanced through the P0 trace work,
+DSH-011, DSH-012 and DSH-015.
 Every box below was checked against the tree, not against this document’s
-memory. Eight boxes are satisfied and ticked with the `path:line` that satisfies
-them; eleven remain open, each with the specific gap and the code that already
+memory. Eleven boxes are satisfied and ticked with the `path:line` that satisfies
+them. Eight remain open, each with the specific gap and the code that already
 exists around it. `OPEN` means the ticket’s own check sentence is not yet met —
 a partial build is still open work.
 
@@ -21,53 +22,49 @@ a partial build is still open work.
   Check: selecting a failed, waiting and completed marker opens the matching
   activity records after reload. The numbered prompt marker now scopes Activity
   to that turn’s bounded journal sequence range.
-  Evidence: `dist/web/app.js:2127` sequence-range scoping ·
-  `scripts/web-smoke.cjs:980` marker→Activity after reload ·
-  `crates/eve-cli/tests/web.rs:1833` trace replay for a selected turn.
-- [ ] **DSH-002 Tool trace details** — Show tool name, start/end state, duration
+  Evidence: `dist/web/app.js:2300` sequence-range scoping ·
+  `scripts/web-smoke.cjs:1185` marker→Activity after reload ·
+  `crates/eve-cli/tests/web.rs:1915` trace replay for a selected turn.
+- [x] **DSH-002 Tool trace details** — Show tool name, start/end state, duration
   when recorded, bounded input, bounded output, approval receipt and failure
   category. Check: a held approval, successful shell call and provider failure
   remain distinguishable without reading raw JSON.
-  *OPEN (partial).* The projection carries tool name, bounded arguments, a
-  settlement outcome, the approval decision/detail and edit receipts — but it
-  drops call facts, so duration and start/end state exist only in the live
-  event stream, and `eve/provider-failure-v0` is never decoded, so a historical
-  failure has no category.
-  Evidence: `crates/eve-cli/src/web/trace.rs:52` tool+settled · `:80` approval ·
-  `:93` call facts dropped · `:95` edit receipts · `dist/web/app.js:1924`
-  duration rendered for live facts only.
+  Evidence: `crates/eve-cli/src/web/trace.rs:120` bounds excerpts, `:131`
+  projects call output and decodes settlement, `:168` reads the provider
+  category and `:207` preserves duration and status. `dist/web/app.js:2114`
+  renders the fields. `crates/eve-cli/tests/web.rs:1479` checks the shared
+  call ID and `:1865` checks provider failure replay.
 - [x] **DSH-003 Trace search and filtering** — Filter the selected turn’s
   trace by kind and by text. Check: a filter never crosses into another
   project, chat or session; hidden frames are counted on screen rather than
   silently dropped; an empty result names the turn it searched.
   Evidence: `crates/eve-cli/src/web/trace.rs:31` parses the lens and refuses an
-  unknown kind, `:47` matches the fact’s own fields (never the sequence
-  number), `:81` counts hidden frames per turn, `:269` echoes `filtered` ·
-  `dist/web/app.js:2118` `tracePanel` renders `#sequence · kind · detail` rows
-  with a kind select, a text field and the hidden count (`:2174`), plus a
-  `Clear filter` affordance when nothing matches (`:2166`) ·
-  `crates/eve-cli/tests/web.rs:1943` asserts filtered results, hidden counts,
+  unknown kind, `:50` matches the fact’s own fields (never the sequence
+  number), `:84` counts hidden frames per turn, `:324` echoes `filtered` ·
+  `dist/web/app.js:2128` `tracePanel` renders `#sequence · kind · detail` rows
+  with a kind select, a text field and the hidden count (`:2184`), plus a
+  `Clear filter` affordance when nothing matches (`:2176`) ·
+  `crates/eve-cli/tests/web.rs:2025` asserts filtered results, hidden counts,
   case-insensitive text, sequence visibility, 404 for another session or
   project and 400 for a kind the host cannot honour ·
-  `scripts/web-smoke.cjs:554` drives the panel: all → kind → no-match → clear.
-- [ ] **DSH-004 Recovery from trace** — Keep Restore prompt, Retry and branch
+  `scripts/web-smoke.cjs:626` drives the panel: all → kind → no-match → clear.
+- [x] **DSH-004 Recovery from trace** — Keep Restore prompt, Retry and branch
   actions attached to the selected failed turn. Check: retry preserves the
   original record and creates a new auditable turn.
-  *OPEN (partial).* Restore/Retry/Branch exist, but on the transcript article
-  and the whole-Activity failure banner — the selected-turn card has none of
-  them, so a historical failed turn cannot be retried from its trace.
-  Evidence: `dist/web/app.js:2164` restore gated on no selection · `:2554`
-  Branch here · `:2559` Retry prompt (loads the composer, keeps the original
-  record).
-- [ ] **DSH-005 Trace browser contract** — Add browser smoke coverage for
+  Evidence: `dist/web/app.js:2226` restores the full journal prompt or
+  resends it through the composer when the draft is empty. A branch ends
+  at the terminal phase (`crates/eve-cli/src/web_state.rs:838`).
+  `crates/eve-cli/tests/web.rs:1865` checks that retry preserves the failed
+  record and appends a new one. `scripts/web-smoke.cjs:434` exercises all
+  three actions after reload with a later turn present.
+- [x] **DSH-005 Trace browser contract** — Add browser smoke coverage for
   marker-to-Activity navigation, reload, pending approval, partial output and
   failed provider runs. Check: focus and unsent drafts survive polling.
-  *OPEN (partial).* Marker navigation, reload, failed provider and draft/focus
-  across polling are covered; the Activity panel’s own approval card and
-  partial output are not.
-  Evidence: `scripts/web-smoke.cjs:980` marker→Activity · `:537` reload · `:530`
-  failed provider · `:853` draft+focus across poll · no partial-output step
-  anywhere.
+  Evidence: `scripts/web-smoke.cjs:375` checks focus and draft retention
+  during an approval poll, `:399` inspects the settled shell call, and
+  `:434` covers provider failure and partial output across reload.
+  `crates/eve-cli/tests/web.rs:1339`, `:1837` and `:1865` cover the
+  approval, partial receipt and failed turn through the web API.
 
 ## P1 — reviewable changes
 
@@ -77,9 +74,9 @@ a partial build is still open work.
   *OPEN (partial).* Verified `tool/edit` receipts are bounded per turn and are
   provably separate from unrelated worktree edits; writes made by any other
   tool are not captured, and the card states that limit rather than hiding it.
-  Evidence: `crates/eve-cli/src/web/trace.rs:95` receipt fields · `:9` 48 KiB /
-  128-fact bound · `dist/web/app.js:2070` per-turn rows ·
-  `crates/eve-cli/tests/web.rs:1892` unrelated edits stay out.
+  Evidence: `crates/eve-cli/src/web/trace.rs:227` receipt fields · `:10` 48 KiB /
+  128-fact bound · `dist/web/app.js:2074` per-turn rows ·
+  `crates/eve-cli/tests/web.rs:1974` unrelated edits stay out.
 - [ ] **DSH-007 Diff review** — Show a per-turn diff in the existing canvas with
   copy, open and safe apply or reject actions where the authority contract
   permits them. Check: a changed file can be reviewed without scanning tool
@@ -95,18 +92,18 @@ a partial build is still open work.
   *OPEN (partial).* A user edit is never claimed as Eve’s — replay equality is
   asserted — but the vocabulary stops at “verified at replay” versus
   “all authors”, so a file written by both collapses into one bucket.
-  Evidence: `dist/web/app.js:2083` excerpt/whole-file caveat · `:2087` “Other
-  effects unknown” · `:2155` “all authors” · `crates/eve-cli/tests/web.rs:1892`
-  manual writes, `:1894` replay is identical.
+  Evidence: `dist/web/app.js:2087` excerpt/whole-file caveat · `:2091` “Other
+  effects unknown” · `:2313` “all authors” · `crates/eve-cli/tests/web.rs:1974`
+  manual writes, `:1976` replay is identical.
 - [x] **DSH-009 Reload and replay** — Reconstruct the same change set from the
   durable journal after a server restart. Check: missing or incomplete
   attribution is labeled explicitly.
   *DONE (bounded).* Replay across a real restart is asserted byte-equal, and
   incompleteness is labeled rather than guessed: truncation is flagged per
   turn and per response, and an empty turn says so.
-  Evidence: `crates/eve-cli/tests/web.rs:1894` restarts `eve web` and compares ·
-  `crates/eve-cli/src/web/trace.rs:123` recovery/truncation flags ·
-  `dist/web/app.js:2141` “ · truncated” · `:2163` no-recorded-activity line.
+  Evidence: `crates/eve-cli/tests/web.rs:1976` restarts `eve web` and compares ·
+  `crates/eve-cli/src/web/trace.rs:262` recovery/truncation flags ·
+  `dist/web/app.js:2172` “ · truncated” · `:2321` no-recorded-activity line.
   Bound: the newest 16 turns, verified receipts only.
 
 ## P1 — capability discovery
@@ -128,7 +125,7 @@ a partial build is still open work.
   copies it in, `crates/eve-cli/tests/local_plugins.rs:481` embeds it — so the
   browser pass and the production-path test cannot drift onto different
   fixtures. The panel body is `<script>window.__eveXss=1</script>`;
-  `scripts/web-smoke.cjs:995` asserts the global is undefined and `:996` that
+  `scripts/web-smoke.cjs:1075` asserts the global is undefined and `:1076` that
   exactly one `<script>` element exists after render — the payload stayed
   text.
   `crates/eve-cli/tests/local_plugins.rs:492` starts the web companion with
@@ -186,9 +183,9 @@ a partial build is still open work.
   not already queued.
   Evidence: `crates/eve-cli/src/web/board.rs:480` start · `:489` resume · `:201`
   “Lost worker supervision” · `:523` stale action refused ·
-  `dist/web/app.js:2215` controls · no task-pause action in board, web_state,
+  `dist/web/app.js:2373` controls · no task-pause action in board, web_state,
   queue or goals — the sole `pause` in the web layer is a comment about a
-  paused approval (`crates/eve-cli/src/web/trace.rs:134`).
+  paused approval (`crates/eve-cli/src/web/trace.rs:272`).
 - [x] **DSH-015 Session and file mentions** — `@` in the web composer offers
   project files and the project's other chats, inserts an explicit reference
   on pick, and refuses a reference it cannot resolve. Check: references
@@ -199,25 +196,25 @@ a partial build is still open work.
   regular file, not gitignored), `:181` offers the project's other chats by
   the resolver's own shape, most recently written first (`:219`) · every
   candidate carries the spelling the grammar accepts
-  (`crates/eve-cli/src/session.rs:19433` `mention_form` round-trips each form
+  (`crates/eve-cli/src/session.rs:19445` `mention_form` round-trips each form
   through `mention_tokens`, so a spaced path is quoted and a name no form can
-  express is dropped rather than offered) · `crates/eve-cli/src/session.rs:19379`
+  express is dropped rather than offered) · `crates/eve-cli/src/session.rs:19391`
   the tokenizer gained the quoted spelling `@"docs dir/guide.md"`, so the
-  spaced names a real tree holds are referenceable at all · `:19080`
+  spaced names a real tree holds are referenceable at all · `:19092`
   `chat_reference` turns a session directory into a `<chat>` pointer rather
   than a transcript, so `@dir` still refuses an ordinary directory · the
   composer opens the picker on `@`, narrows as you type, reads a quoted token
   to its closing quote, and inserts the server's spelling
-  (`dist/web/app.js:3118`, `:3192`), and a refused reference shows the
-  host's message alone instead of the generic resend hint (`:3338`) ·
+  (`dist/web/app.js:3168`, `:3278`), and a refused reference shows the
+  host's message alone instead of the generic resend hint (`:3398`) ·
   `crates/eve-cli/src/web.rs:1487` pre-flights the same resolver, so an
   unknown token is a 422 naming it with no run started ·
-  `crates/eve-cli/tests/web.rs:2111` asserts both sources, query narrowing,
+  `crates/eve-cli/tests/web.rs:2192` asserts both sources, query narrowing,
   the current chat not offered to itself, 422 for `@missing.txt` and
   `@.eve-chat-nope`, the file block in the journaled reply, the chat pointer,
   and the spaced case end to end (offered → its `mention` is the quoted form →
   that exact text is a 202 with `<file path="docs dir/guide.md">`) ·
-  `scripts/web-smoke.cjs:729` drives the same path in the browser: `@` → both
+  `scripts/web-smoke.cjs:773` drives the same path in the browser: `@` → both
   groups → narrow → pick → send → resolved block, a spaced pick that inserts
   `@"docs dir/guide.md"` and resolves, then a refused reference that keeps the
   prompt.
@@ -262,7 +259,7 @@ optional controls layered over the same journal, not competing chat modes.
   (`none|human|tests|diff`) · `:627` a `none` gate settles straight to accepted
   · `:510` approve requires the matching evidence sequence and a still-present
   parent turn · `crates/eve-cli/src/web_state.rs:1778` YOLO default unchanged ·
-  `crates/eve-cli/tests/web.rs:2074` and `scripts/web-smoke.cjs:555` cover the
+  `crates/eve-cli/tests/web.rs:2556` and `scripts/web-smoke.cjs:660` cover the
   gated path.
 - [x] **META-004 Default-mode wizard truthfulness** — New profiles start in YOLO;
   Ask and Deny are explicit setup choices. Existing sessions retain their own
