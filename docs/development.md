@@ -3,11 +3,13 @@
 ## Reproduce locally
 
 Prerequisites: Bash, GNU coreutils (`timeout`, or `gtimeout` on macOS), Rustup,
-the toolchains/components in `rust-toolchain.toml`, Rust 1.95, and Python 3 for
-the three gates that parse YAML and this ledger with it (`scripts/test-gates.sh`,
-`scripts/check-ledger-attribution.sh`, and the `lints` gate's
-`scripts/check-crate-lints.sh`). No provider credentials, running
-services, or external accounts are needed for gates.
+the toolchains/components in `rust-toolchain.toml`, Rust 1.95, Python 3, and
+`git` for the ledger attribution gate, which reads history. Python is used by
+`scripts/test-gates.sh` (it parses the CI workflow and the documented bounds),
+by `scripts/check-ledger-attribution.sh` (it parses the findings ledger), and
+by the `lints` gate's `scripts/check-crate-lints.sh` (it parses the workspace
+manifests). No provider credentials, running services, or external accounts
+are needed for gates.
 Provision toolchains explicitly before verification; the runner never installs them.
 The Rustup launcher may provision a missing pinned toolchain, so use an already
 provisioned machine for a strictly network-free run. Cargo gates use locked,
@@ -39,8 +41,14 @@ re-vendor commands do not cover it.
 # bound below that kills a run that is still progressing and then reports it
 # as a failure. `bash scripts/verify.sh budget` prints the number, and
 # `scripts/test-gates.sh` refuses any documented bound that is not above it.
+#
+# The fixture harness has a budget of its own for the same reason, and a much
+# larger one: it runs the whole clean verification under a 5100s bound, then
+# twenty-one 130s fixtures, two 120s builds and the 600s web suite, so
+# `bash scripts/test-gates.sh budget` reports 8670s. An outer bound under that
+# kills a passing harness and reports the kill as a harness failure.
 timeout --kill-after=5s 5100s bash scripts/verify.sh
-timeout --kill-after=5s 4200s bash scripts/test-gates.sh
+timeout --kill-after=5s 9000s bash scripts/test-gates.sh
 ```
 
 Use `gtimeout` for the outer command on macOS. Scripts resolve their own workspace

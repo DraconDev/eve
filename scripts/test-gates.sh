@@ -2,6 +2,25 @@
 # Standalone gate regression harness, deliberately NOT collected by cargo test.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+
+# The bounds this script enforces, named once so the documented and CI outer
+# bound is checked against the same numbers the script actually runs. The
+# clean run is a full six-gate pass, so it inherits verify.sh's own sum; the
+# other terms are this script's own fixtures, builds and web suite.
+#
+# The fixture count is a literal because the sum has to exist before the
+# fixtures run. The tail of the script asserts how many bounded fixture
+# invocations it actually performed, so a new case that forgets to raise the
+# count fails the harness instead of quietly leaving the outer bound short.
+CLEAN_BOUND=5100
+FIXTURE_BOUND=130
+FIXTURE_RUNS=21
+BUILD_BOUND=120
+WEB_BOUND=600
+if [[ ${1:-} == budget ]]; then
+    printf '%s\n' "$((CLEAN_BOUND + FIXTURE_BOUND * FIXTURE_RUNS + BUILD_BOUND * 2 + WEB_BOUND))"
+    exit 0
+fi
 if command -v timeout >/dev/null 2>&1; then timer=timeout; else timer=gtimeout; fi
 command -v "$timer" >/dev/null
 work=$(mktemp -d)
@@ -21,13 +40,13 @@ printf '#[test]\nfn baseline() {}\n' > "$work/src/lib.rs"
 # fails closed when it discovers no build.rs, so a fixture without
 # one can never pass the clean run it must pass first.
 printf 'fn main() {}\n' > "$work/build.rs"
-(cd "$work" && "$timer" --kill-after=5s 120s cargo +1.95 generate-lockfile --offline)
+(cd "$work" && "$timer" --kill-after=5s "${BUILD_BOUND}s" cargo +1.95 generate-lockfile --offline)
 # A clean fixture must pass first, so missing tools cannot masquerade as success.
 # Unset the override so this also pins the documented default deadline.
 # The clean run is a full six-gate pass, so its bound must exceed the sum
 # of the per-gate budgets (6 x 600s) for the same reason the outer bound in
 # docs/development.md and CI does.
-env -u EVE_GATE_TIMEOUT_SECONDS "$timer" --kill-after=5s 5100s bash "$work/scripts/verify.sh" >"$work/clean.log" 2>&1
+env -u EVE_GATE_TIMEOUT_SECONDS "$timer" --kill-after=5s "${CLEAN_BOUND}s" bash "$work/scripts/verify.sh" >"$work/clean.log" 2>&1
 grep -Fq 'GATE test (deadline 600s + 5s kill grace)' "$work/clean.log" || {
     cat "$work/clean.log"
     echo 'clean fixture did not use the 600-second default test deadline' >&2
@@ -35,9 +54,13 @@ grep -Fq 'GATE test (deadline 600s + 5s kill grace)' "$work/clean.log" || {
 }
 # Counts every negative case so the summary line below is derived, not typed.
 negatives=0
+# Counts every bounded fixture invocation, so the declared budget above is
+# checked against what ran rather than trusted.
+fixture_runs=0
 expect_failure() {
     local gate=$1 expected=$2 marker=$3 status=0
-    "$timer" --kill-after=5s 130s bash "$work/scripts/verify.sh" "$gate" > "$work/result.log" 2>&1 || status=$?
+    "$timer" --kill-after=5s "${FIXTURE_BOUND}s" bash "$work/scripts/verify.sh" "$gate" > "$work/result.log" 2>&1 || status=$?
+    fixture_runs=$((fixture_runs + 1))
     if [[ $status != "$expected" ]] || ! grep -Fq "$marker" "$work/result.log"; then
         cat "$work/result.log"
         echo "Unexpected $gate result: got $status expected $expected ($marker)" >&2
@@ -65,7 +88,7 @@ expect_failure clippy 101 clippy::unwrap_used
 rm "$work/build.rs"
 cp "$root/tests/fixtures/quality/timeout.rs" "$work/src/lib.rs"
 # Precompile so the short deadline measures the parked test, not compilation.
-(cd "$work" && "$timer" --kill-after=5s 120s cargo test --no-run --locked --offline)
+(cd "$work" && "$timer" --kill-after=5s "${BUILD_BOUND}s" cargo test --no-run --locked --offline)
 EVE_GATE_TIMEOUT_SECONDS=2 expect_failure test 124 'FAIL test status=124'
 EVE_GATE_TIMEOUT_SECONDS=0 expect_failure check 2 'must be an integer'
 cp "$root/tests/fixtures/quality/check.rs" "$work/src/lib.rs"
@@ -96,8 +119,9 @@ printf '[package]\nname="good"\nversion="0.0.0"\nedition="2021"\n\n[lints]\nwork
 printf '[package]\nname="bad"\nversion="0.0.0"\nedition="2021"\n\n[lints.rust]\nmissing_debug_implementations = "warn"\n' \
     > "$lints_fixture/crates/bad/Cargo.toml"
 status=0
-(cd "$lints_fixture" && "$timer" --kill-after=5s 130s bash scripts/check-crate-lints.sh) \
+(cd "$lints_fixture" && "$timer" --kill-after=5s "${FIXTURE_BOUND}s" bash scripts/check-crate-lints.sh) \
     > "$work/lints.log" 2>&1 || status=$?
+fixture_runs=$((fixture_runs + 1))
 if [[ $status != 1 ]] || ! grep -Fq 'drops workspace lint(s) unsafe_code' "$work/lints.log"; then
     cat "$work/lints.log"
     echo "Unexpected lints gate result: got $status expected 1 (drops workspace lint(s) unsafe_code)" >&2
@@ -105,6 +129,32 @@ if [[ $status != 1 ]] || ! grep -Fq 'drops workspace lint(s) unsafe_code' "$work
 fi
 negatives=$((negatives + 1))
 echo 'PASS negative lints: a member that drops a workspace lint level is refused'
+# The gate must also refuse to claim anything when it resolved no member at
+# all: `members = []`, or a glob that stopped matching after a rename, made
+# the declared set and the examined set equal, and an empty set comparing
+# equal to an empty set printed the same PASS as a fully covered workspace.
+empty_fixture="$work/lints-empty-fixture"
+mkdir -p "$empty_fixture/scripts"
+cp "$root/scripts/check-crate-lints.sh" "$empty_fixture/scripts/"
+cat > "$empty_fixture/Cargo.toml" <<'FIXTURE_EOF'
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+FIXTURE_EOF
+status=0
+(cd "$empty_fixture" && "$timer" --kill-after=5s "${FIXTURE_BOUND}s" bash scripts/check-crate-lints.sh) \
+    > "$work/lints-empty.log" 2>&1 || status=$?
+fixture_runs=$((fixture_runs + 1))
+if [[ $status != 1 ]] || ! grep -Fq 'nothing for the lint coverage claim to be about' "$work/lints-empty.log"; then
+    cat "$work/lints-empty.log"
+    echo "Unexpected empty-workspace lints result: got $status expected 1 (nothing for the lint coverage claim to be about)" >&2
+    exit 1
+fi
+negatives=$((negatives + 1))
+echo 'PASS negative lints: a workspace that resolves no member is refused'
 # The ledger attribution gate must fail closed on the two ways it used to
 # print PASS while verifying nothing: a ledger whose entries no longer match
 # the pattern, and a citation whose only path is a root-level file. The second
@@ -113,8 +163,9 @@ echo 'PASS negative lints: a member that drops a workspace lint level is refused
 # and the entry passed.
 ledger_expect_failure() {
     local fixture=$1 marker=$2 status=0
-    "$timer" --kill-after=5s 130s bash "$root/scripts/check-ledger-attribution.sh" \
+    "$timer" --kill-after=5s "${FIXTURE_BOUND}s" bash "$root/scripts/check-ledger-attribution.sh" \
         "$fixture" > "$work/ledger.log" 2>&1 || status=$?
+    fixture_runs=$((fixture_runs + 1))
     if [[ $status != 1 ]] || ! grep -Fq "$marker" "$work/ledger.log"; then
         cat "$work/ledger.log"
         echo "Unexpected ledger gate result: got $status expected 1 ($marker)" >&2
@@ -178,8 +229,9 @@ ledger_expect_failure "$work/deleted-file-ledger.md" \
     'not changed by any cited commit: hard'
 ledger_expect_pass() {
     local fixture=$1 label=$2 status=0
-    "$timer" --kill-after=5s 130s bash "$root/scripts/check-ledger-attribution.sh" \
+    "$timer" --kill-after=5s "${FIXTURE_BOUND}s" bash "$root/scripts/check-ledger-attribution.sh" \
         "$fixture" > "$work/ledger.log" 2>&1 || status=$?
+    fixture_runs=$((fixture_runs + 1))
     if [[ $status != 0 ]] || ! grep -Fq 'PASS: 1 FIX entries verified' "$work/ledger.log"; then
         cat "$work/ledger.log"
         echo "Unexpected ledger gate result: got $status expected 0 ($label)" >&2
@@ -202,6 +254,22 @@ printf -- '- [x] FIX: MEDIUM: per-file annotation probe (%s,%s) — fixed in 7e4
     "crates/eve-cli/src/main.rs" "crates/eve-cli/src/queue.rs" \
     > "$work/annotated-ledger.md"
 ledger_expect_pass "$work/annotated-ledger.md" "a per-file annotation is accepted"
+# Every ledger probe above runs on a fixture, and a fixture outside the
+# repository is skipped by the gate's own path check -- so the ledger that
+# actually ships was never verified by anything. A checked row citing a commit
+# that never touched the cited file failed no gate at all. The tracked ledger
+# is checked here, in the repository whose history its citations name.
+tracked_ledger="$root/.pi-glla/audit-loop/findings.md"
+status=0
+"$timer" --kill-after=5s "${FIXTURE_BOUND}s" bash "$root/scripts/check-ledger-attribution.sh" \
+    "$tracked_ledger" > "$work/tracked-ledger.log" 2>&1 || status=$?
+fixture_runs=$((fixture_runs + 1))
+if [[ $status != 0 ]]; then
+    cat "$work/tracked-ledger.log"
+    echo "FAIL: the tracked ledger does not pass its own attribution gate" >&2
+    exit 1
+fi
+echo "PASS ledger gate: the tracked ledger's $(grep -c '^- \[x\] FIX' "$tracked_ledger") checked entries are attributable"
 # A CI job's `timeout-minutes` is a hard kill that applies whatever the
 # steps' own `timeout` values say, so a per-step bound raised above the sum of
 # the per-gate budgets does nothing while the job bound stays smaller. Every
@@ -217,6 +285,7 @@ deadline_check() {
 import re, sys
 marker, text = sys.argv[1], open(sys.argv[2]).read()
 failed = 0
+jobs = 0
 # Only the top-level `jobs:` block holds jobs; everything above it (name, `on`,
 # permissions) is a trigger or setting and carries no bounds of its own.
 block = re.search(r'^jobs:\n(.*)\Z', text, re.S | re.M)
@@ -225,6 +294,7 @@ if not block:
     sys.exit(1)
 for m in re.finditer(r'^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)', block.group(1), re.S | re.M):
     job, body = m.group(1), m.group(2)
+    jobs += 1
     # First `timeout-minutes:` in the body is the job-level bound; any later
     # matches are step-level `timeout-minutes:` keys (they appear under the
     # `steps:` list, after the job-level key in the YAML order). The job's
@@ -258,6 +328,14 @@ for m in re.finditer(r'^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)', block.group(1), 
         print(f"  job {job}: timeout-minutes={bound.group(1)} is {budget}s, "
               f"not above its {total}s of step bounds", file=sys.stderr)
         failed += 1
+# A scan that matched no job has not checked the invariant, so its PASS would
+# be a claim about nothing: the regex requires the key line to end immediately,
+# and a job written `  linux: # explains the bound` is simply not seen. Every
+# other clause here fails closed; this one has to as well.
+if not jobs:
+    print('the jobs: scan matched no job, so no bound was actually checked',
+          file=sys.stderr)
+    sys.exit(1)
 sys.exit(1 if failed else 0)
 PYEOF
 }
@@ -310,6 +388,21 @@ if [[ $status != 1 ]] || ! grep -Fq "declares no step bounds and no '$EXEMPTION"
 fi
 negatives=$((negatives + 1))
 echo "PASS negative deadline gate: a job with no step bounds and no exemption is refused"
+# The scan has to see a job at all. The regex wants the key line to end
+# immediately, so `  linux: # explains the bound` matched nothing, the loop
+# body never ran, and the function printed PASS having checked no job. Every
+# other clause in this function fails closed; this one did not.
+printf 'jobs:\n  linux: # explains the bound\n    timeout-minutes: 190\n    steps:\n      - run: timeout --kill-after=5s 30s echo hi\n' \
+    > "$work/commented-job.yml"
+status=0
+deadline_check "$work/commented-job.yml" 2> "$work/deadline.log" || status=$?
+if [[ $status != 1 ]] || ! grep -Fq 'the jobs: scan matched no job' "$work/deadline.log"; then
+    cat "$work/deadline.log"
+    echo "Unexpected deadline result: got $status expected 1 (the jobs: scan matched no job)" >&2
+    exit 1
+fi
+negatives=$((negatives + 1))
+echo 'PASS negative deadline gate: a scan that matched no job is refused'
 printf 'jobs:\n  probe:\n    steps:\n      - run: timeout --kill-after=5s 30s echo hi\n' \
     > "$work/unbounded-job.yml"
 status=0
@@ -329,15 +422,31 @@ echo "PASS negative deadline gate: a job with no timeout-minutes is refused"
 # grew a second one (the build-script lint), and the documented 3900s
 # bound then sat below the real 4800s of deadlines -- a slow-but-passing
 # run was SIGKILLed and reported as a failure.
-gate_budget=$(bash "$root/scripts/verify.sh" budget)
+# The budget probe runs with the override unset, exactly like the clean run
+# above: the number every documented bound is compared against has to be the
+# default the numbers were written for, or an exported override quietly makes
+# a 600s outer bound pass.
+gate_budget=$(env -u EVE_GATE_TIMEOUT_SECONDS bash "$root/scripts/verify.sh" budget)
+# The same rule applies to the bound a caller puts around THIS script, which
+# is also a number an operator copies out of the docs. It used to sit below
+# this harness's own first inner bound (5100s), so a slow-but-passing run was
+# SIGKILLed by the wrapper and reported as a harness failure.
+harness_budget=$(bash "$root/scripts/test-gates.sh" budget)
 outer_bound_check() {
-    python3 - "$gate_budget" "$@" <<'PYEOF'
+    python3 - "$gate_budget" "$harness_budget" "$@" <<'PYEOF'
 import re, sys
-budget = int(sys.argv[1])
-files = sys.argv[2:]
-pattern = re.compile(r'timeout --kill-after=5s\s+(\d+)s\s+bash scripts/verify\.sh')
+budgets = {
+    'scripts/verify.sh': int(sys.argv[1]),
+    'scripts/test-gates.sh': int(sys.argv[2]),
+}
+patterns = {
+    script: re.compile(r'timeout --kill-after=5s\s+(\d+)s\s+bash ' + re.escape(script))
+    for script in budgets
+}
+files = sys.argv[3:]
 failed = 0
 checked = 0
+seen = dict.fromkeys(budgets, 0)
 for path in files:
     try:
         text = open(path).read()
@@ -345,22 +454,37 @@ for path in files:
         print(f'{path}: unreadable ({error})', file=sys.stderr)
         failed += 1
         continue
-    bounds = [int(match) for match in pattern.findall(text)]
-    if not bounds:
-        print(f'{path}: declares no outer bound for scripts/verify.sh', file=sys.stderr)
+    declared = 0
+    for script, pattern in patterns.items():
+        for bound in (int(match) for match in pattern.findall(text)):
+            declared += 1
+            seen[script] += 1
+            checked += 1
+            budget = budgets[script]
+            if bound <= budget:
+                print(
+                    f'{path}: outer bound {bound}s for {script} is not above '
+                    f'the {budget}s gate budget',
+                    file=sys.stderr,
+                )
+                failed += 1
+    if not declared:
+        print(f'{path}: declares no outer bound for any gate script', file=sys.stderr)
         failed += 1
-        continue
-    for bound in bounds:
-        checked += 1
-        if bound <= budget:
-            print(
-                f'{path}: outer bound {bound}s is not above the {budget}s gate budget',
-                file=sys.stderr,
-            )
-            failed += 1
+# Dropping every bound for one script would otherwise shrink the check to the
+# other one and still print PASS.
+for script, count in seen.items():
+    if not count:
+        print(f'no documented or CI outer bound for {script} was found at all',
+              file=sys.stderr)
+        failed += 1
 if failed:
     sys.exit(1)
-print(f'{checked} outer bound(s) exceed the {budget}s gate budget')
+print(
+    f"{checked} outer bound(s) exceed their gate budgets "
+    f"({budgets['scripts/verify.sh']}s verify, "
+    f"{budgets['scripts/test-gates.sh']}s harness)"
+)
 PYEOF
 }
 status=0
@@ -375,8 +499,13 @@ if [[ $status != 0 ]]; then
     echo 'FAIL: a documented or CI outer bound does not cover the gate budget' >&2
     exit 1
 fi
-echo "PASS: every documented and CI outer bound exceeds the ${gate_budget}s gate budget"
-printf 'timeout --kill-after=5s 600s bash scripts/verify.sh\n' > "$work/too-small-outer-bound.md"
+echo "PASS: every documented and CI outer bound exceeds the gate budget"
+# A fixture declares one good bound of each script, so the only defect left is
+# the number under test. Both scripts are covered: a bound below `verify.sh`'s
+# own budget, and a bound below what THIS harness runs.
+harness_ok=$((harness_budget + 1))
+printf 'timeout --kill-after=5s 600s bash scripts/verify.sh\ntimeout --kill-after=5s %ss bash scripts/test-gates.sh\n' \
+    "$harness_ok" > "$work/too-small-outer-bound.md"
 status=0
 outer_bound_check "$work/too-small-outer-bound.md" 2> "$work/outer.log" || status=$?
 if [[ $status != 1 ]] || ! grep -Fq "is not above the ${gate_budget}s gate budget" "$work/outer.log"; then
@@ -386,8 +515,22 @@ if [[ $status != 1 ]] || ! grep -Fq "is not above the ${gate_budget}s gate budge
 fi
 negatives=$((negatives + 1))
 echo 'PASS negative outer-bound gate: a bound below the gate budget is refused'
+# The harness bound is the one that used to be unchecked, so it gets its own
+# fixture: a bound that covers `verify.sh` but not the fixtures this script
+# runs must be refused too.
+printf 'timeout --kill-after=5s %ss bash scripts/verify.sh\ntimeout --kill-after=5s %ss bash scripts/test-gates.sh\n' \
+    "$((gate_budget + 1))" "$((harness_budget - 1))" > "$work/harness-bound-short.md"
+status=0
+outer_bound_check "$work/harness-bound-short.md" 2> "$work/outer.log" || status=$?
+if [[ $status != 1 ]] || ! grep -Fq "is not above the ${harness_budget}s gate budget" "$work/outer.log"; then
+    cat "$work/outer.log"
+    echo "Unexpected harness-bound result: got $status expected 1" >&2
+    exit 1
+fi
+negatives=$((negatives + 1))
+echo 'PASS negative outer-bound gate: a harness bound below its own budget is refused'
 # Use the real local HTTP fixtures; a renamed or filtered-out case must fail.
-(cd "$root" && "$timer" --kill-after=5s 600s cargo test --locked --offline -p eve-cli --test web web_board_ -- --test-threads=1) > "$work/board.log" 2>&1 || {
+(cd "$root" && "$timer" --kill-after=5s "${WEB_BOUND}s" cargo test --locked --offline -p eve-cli --test web web_board_ -- --test-threads=1) > "$work/board.log" 2>&1 || {
     cat "$work/board.log"; exit 1;
 }
 for case_name in denied_call_refuses_review failed_call_refuses_review cancelled_approval_refuses_review_and_resumes_child incomplete_evidence_refuses_review; do
@@ -395,5 +538,13 @@ for case_name in denied_call_refuses_review failed_call_refuses_review cancelled
     echo "PASS negative board: $case_name"
     negatives=$((negatives + 1))
 done
+# The declared fixture budget is what the outer bound is checked against, so
+# it has to match the fixture invocations that actually ran. A new case that
+# forgets to raise FIXTURE_RUNS would otherwise understate the harness budget.
+if [[ $fixture_runs != "$FIXTURE_RUNS" ]]; then
+    echo "FAIL: $fixture_runs bounded fixture runs but FIXTURE_RUNS declares $FIXTURE_RUNS" >&2
+    exit 1
+fi
+echo "PASS: the declared $FIXTURE_RUNS-run fixture budget matches the $fixture_runs runs"
 # Derived from the counter, so it cannot drift from the cases actually run.
 echo "PASS: $negatives negative cases; temporary fixture removed on exit"

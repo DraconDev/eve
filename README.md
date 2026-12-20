@@ -152,7 +152,7 @@ From the repository root:
 
 ```sh
 timeout --kill-after=5s 5100s bash scripts/verify.sh
-timeout --kill-after=5s 4200s bash scripts/test-gates.sh
+timeout --kill-after=5s 9000s bash scripts/test-gates.sh
 ```
 
 The shared runner checks formatting, compilation, Clippy (warnings denied), tests,

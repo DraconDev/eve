@@ -104,6 +104,17 @@ restating: list[str] = []
 # a checked line whose cited commit is gone reports as coverage, not as a
 # gap. The declared set and the examined set must agree, or the gate has
 # proven nothing about the difference.
+# An empty declared set compares equal to an empty examined set, so the
+# agreement check below would pass while the gate examined nothing at all:
+# `members = []`, or a glob that no longer matches after a rename. The PASS
+# has to be a claim about the members that exist, not about the empty set.
+if not expanded:
+    print(
+        "FAIL: no workspace member resolved from `members`, so there is "
+        "nothing for the lint coverage claim to be about"
+    )
+    sys.exit(1)
+
 examined: list[Path] = []
 unexamined: list[Path] = []
 for manifest in sorted(p for p in expanded if (p / "Cargo.toml").is_file()):

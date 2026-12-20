@@ -189,7 +189,7 @@ timeout --kill-after=5s 5100s bash scripts/verify.sh
 
 ```sh
 timeout --kill-after=5s 5100s bash scripts/verify.sh
-timeout --kill-after=5s 4200s bash scripts/test-gates.sh
+timeout --kill-after=5s 9000s bash scripts/test-gates.sh
 ```
 
 ### Step 3 — Move projection tests + boundary guard to `eve-frontend`
@@ -242,7 +242,7 @@ without the matching doc edit, the claim-loop gate fails on the
 
 ```sh
 timeout --kill-after=5s 5100s bash scripts/verify.sh
-timeout --kill-after=5s 4200s bash scripts/test-gates.sh
+timeout --kill-after=5s 9000s bash scripts/test-gates.sh
 ```
 
 ### Step 4 — Drop the stale `eve-m0` dep
@@ -277,7 +277,7 @@ at `test-gates.sh:129-130` is what holds the rule). Verify
 same extant path in the same pass.
 
 ```sh
-timeout --kill-after=5s 4200s bash scripts/test-gates.sh
+timeout --kill-after=5s 9000s bash scripts/test-gates.sh
 ```
 
 ### Step 6 — Doc reconciliation (one pass)
@@ -323,7 +323,7 @@ In this single commit:
 
 ```sh
 timeout --kill-after=5s 5100s bash scripts/verify.sh
-timeout --kill-after=5s 4200s bash scripts/test-gates.sh
+timeout --kill-after=5s 9000s bash scripts/test-gates.sh
 ```
 
 ### Step 7 — Crate removal
@@ -355,7 +355,7 @@ timeout --kill-after=5s 4200s bash scripts/test-gates.sh
 
 ```sh
 timeout --kill-after=5s 5100s bash scripts/verify.sh
-timeout --kill-after=5s 4200s bash scripts/test-gates.sh
+timeout --kill-after=5s 9000s bash scripts/test-gates.sh
 git ls-files --error-unmatch dist/loadout/default.json vendor/cc/src/target/llvm.rs
 ```
 
