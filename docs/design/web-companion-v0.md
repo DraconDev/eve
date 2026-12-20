@@ -94,9 +94,9 @@ read/write deadlines.
 
 The shell is the exception, and it has to be: a navigation carries no request
 header the page can set, and the token lives in the fragment, which browsers
-never send to the server. `/`, `/index.html`, `/app.js`, `/style.css`, the three images and the icon are
-therefore served before the token check, under the same Host rule, so the page
-can load and read the token from its own URL. `/health` is public for
+never send to the server. `/`, `/index.html`, `/app.js`, `/style.css`, the three
+images and the icon are therefore served before the token check, under the same
+Host rule, so the page can load and read the token from its own URL. `/health` is public for
 the same reason — a caller that wants a liveness answer cannot know a token that
 is generated per launch and printed to stdout — so a local process can learn
 that Eve's web server is listening. Nothing behind `/api/` is reachable without
