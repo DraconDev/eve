@@ -1,4 +1,3 @@
-mod adapter;
 mod board;
 mod harness;
 mod mentions;
