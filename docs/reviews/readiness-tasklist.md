@@ -1,6 +1,6 @@
 # Eve readiness tasklist · 2026-11-28
 
-The [readiness audit](../audit-2026-11-28.md) establishes the evidence. This is
+The [readiness audit](audit-2026-11-28.md) establishes the evidence. This is
 the delivery order for a polished local coding harness. The existing
 [EVE roadmap](../roadmap.md) owns the serialized work and protocol contracts.
 Use the IDs here to track readiness outcomes across those items.

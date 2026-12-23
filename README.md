@@ -1,186 +1,123 @@
 # Eve
 
-A Rust coding-agent harness with a local browser companion, a
-line-oriented CLI for pipes and automation, and an explicit terminal surface
-for operators who want it. The web direction is documented in
-[`docs/design/web-companion-v0.md`](docs/design/web-companion-v0.md). The
-fullscreen terminal surface returned on 2026-11-12 (per
-`docs/design/tui-return-v0.md`); its earlier source and captures remain under
-`archive/tui/retirement-20261029/` with pre-cut provenance.
+**A coding agent that runs on your machine and keeps a full record of its
+work.** Give it a task in the browser or the terminal. It reads, edits and runs
+commands in your project, and records every step in a journal you own.
 
-A bare `eve` on a terminal (stdin and stdout both tty) starts the local
-browser companion and opens its private loopback URL in your default browser.
-Keep Eve running while using the page. If no tab appears, copy the entire
-printed URL including the fragment into your browser. Set `EVE_NO_OPEN=1`
-to skip automatic opening for both `eve` and `eve web`. `eve tui` opens the fullscreen
-terminal surface explicitly. `eve chat`, a pipe, a redirect, and a script run
-the line-oriented prompt loop, which prints one settled result per submitted
-line, sends necessary questions and actionable errors to stderr, and never
-emits an escape sequence, token animation, or live transcript. `eve exec` runs
-one pipe-safe one-shot turn.
-For live prompts, `eve exec` requires a selected provider. An explicit
-`eve exec --demo "hello"` runs a local echo.
+![Eve fixing a failing test: the request, each tool call, and the reply](docs/art/web-chat.png)
 
-`eve web [workspace-root] [--port <port>]` starts the local browser
-companion on `127.0.0.1` (port 4173 by default). It discovers immediate
-project directories that contain an Eve `segments/` journal, lists their
-sessions, and replays the selected session's durable events. An HTTP prompt
-submission starts the same `eve exec` runtime for the selected `chat`
-session. The web contract is in
-[`docs/design/web-companion-v0.md`](docs/design/web-companion-v0.md).
+*The interface running a real edit and test. The model's replies are scripted
+for this picture.*
 
-In the fullscreen interface, type `/` to open the command menu. Search with
-the command name, move with the arrow keys, and press Enter to choose. The
-same menu drives `/settings`, where welcome artwork, themes, approval policy,
-and project trust are grouped into browsable screens.
+## Why Eve
 
-In the fullscreen interface, use `/settings welcome dusk` to preview
-and save the pixel-art portrait. Use `/settings welcome classic` to
-restore the default EVE logo. Dusk uses Unicode half blocks and terminal
-colors, works offline, and falls back to Classic in small windows.
+- **Ask about a whole session at once.** `/recall` sends the complete
+  transcript to the model in one request. If it doesn't fit your budget, Eve
+  refuses and says so; it never quietly trims.
+- **Every chat is a durable local journal.** Prompts, replies, tool calls and
+  results are saved in order. You can search them, branch from any turn, and
+  recover edits.
+- **Bring your own model.** Eve knows 21 providers, including Anthropic,
+  OpenAI, Gemini, OpenRouter and local servers such as Ollama. No Eve
+  account and no telemetry: the network is used only by the models, plugins
+  and commands you choose.
+- **Use it where you work.** One Rust program provides a browser companion, a
+  fullscreen terminal, a plain prompt, and one-shot runs for scripts.
 
-Eve ships no built-in tool deny list: cataloged tools run without a
-prompt unless the operator's own `policy.deny_tools` names them. Subprocess
-plugins run with ambient user authority — conformance is a wire audit,
-not a security audit.
+Eve is an early project: version 0.1.0, built from source, tested on Linux.
 
-This repository contains the shipped workspace and the approved
-research/design documents. The implementation follows the gated
-milestones in [`docs/design/implementation-plan.md`](docs/design/implementation-plan.md)
-with the dependency roadmap in
-[`docs/design/implementation-backlog.md`](docs/design/implementation-backlog.md).
-[`docs/research/cli-capability-comparison.md`](docs/research/cli-capability-comparison.md)
-compares what Eve can do against pi, Claude Code, Codex CLI, Aider,
-OpenCode and Goose, from their own documentation, and says where the
-gap is.
+## Install
 
-## What it looks like
-
-A bare `eve` opens this in your browser — a local companion, not a hosted
-service. First run says the one thing to do, and where the key goes:
-
-![First run: connect a provider](docs/art/web-first-run.png)
-
-Every prompt is a turn with its own controls, and the reply carries the
-runs that produced it — tool calls, approvals, edits — instead of a wall
-of text:
-
-![A chat turn with its actions](docs/art/web-chat.png)
-
-The optional board links a task to the turn that asked for it, and a
-worker's lifecycle is visible rather than inferred:
-
-![Workers & tasks](docs/art/web-board.png)
-
-## Recall: ask the whole session in one request
-
-`/recall <question>` inside a session (or `eve recall --session-root <dir>
-"<question>"` at a shell) sends the **entire** journal transcript — every
-operator note, assistant reply and tool output, in sequence order — to the
-model in exactly one request, and answers one cross-cutting question about
-all of it, citing the sequence numbers `/find` and `eve replay` print.
-
-Context policy is a setting you name per question, not a policy the harness applies
-behind your back: `--context whole` (default) reads everything, `--context
-summary` compresses first and reports how much of the session survived, and
-`--baseline summary` runs both so the difference is visible. The transcript is
-measured before anything is sent; over budget (`--budget-kb`, default 8 MiB)
-`whole` **refuses** rather than silently becoming `summary`.
-
-`scripts/recall-demo.sh` builds a multi-megabyte session from this repository's
-own history and prints what recall would send; `--live` asks the configured
-model (e.g. `eve login subq` for SubQ Savant). Background and the contest
-write-up: [`docs/contest/entry-readme.md`](docs/contest/entry-readme.md).
-
-## Local install
-
-From this checkout on Linux, install Eve and its coding tools together.
-Keep Git on `PATH`.
+You need Linux, [Rust](https://rustup.rs), a C compiler and Git. All dependencies are in the
+repository, so the clone is large (about 560 MB).
 
 ```sh
+git clone --depth 1 https://github.com/DraconDev/eve.git
+cd eve
 bash dist/install-local.sh "$HOME/.local/eve"
 export PATH="$HOME/.local/eve/bin:$PATH"
 ```
 
-Run `eve` from your project and use `/login` to connect a provider.
-If startup fails, `eve doctor` checks the installation and configuration offline.
-See [local packaging and smoke tests](dist/README.md) for the offline
-archive and the supported platform scope.
+Add the last line to your shell profile to keep it.
 
-## Workspace layout
-
-The workspace is a set of small crates around a trusted core. The
-three that define the shape:
-
-| Crate | Role | Depends on |
-|---|---|---|
-| `eve-core` | Trusted kernel contracts (event spine, journal, agent loop) | nothing |
-| `eve-plugin-api` | Public subprocess plugin protocol (v0 framing, byte caps) | nothing |
-| `eve-cli` | Binary wiring across core and headless contracts | workspace runtime crates |
-
-The rest are the plugin hosts (`eve-plugin-wasm`, `eve-mcp`,
-`eve-provider`, `eve-provider-host`, `eve-skills`), the storage and
-orchestration layers (`eve-fs`, `eve-bash`, `eve-git`, `eve-queue`,
-`eve-goals`, `eve-tasks`, `eve-loop`, `eve-fanout`, `eve-subagents`,
-`eve-supervise`, `eve-share`, `eve-fleet`), the frontends
-(`eve-frontend`, `eve-tui`), the command and hook layers
-(`eve-commands`, `eve-hooks`), and the release surface
-(`eve-install`, `eve-config`, `eve-community`, `eve-conformance`,
-`eve-m0`, `eve-eval`, `eve-soak`, `eve-observe`, `eve-templates`).
-The workspace has thirty-six members; the full list is the member
-list in `Cargo.toml`.
-
-Dependency rule: `eve-core` and `eve-plugin-api` never depend on providers,
-UI libraries or each other; `eve-cli` is the composition point. The view
-model lives in `eve-frontend::view`; the browser companion and terminal
-surfaces project the same state, while `eve-cli` drives it through the plain
-prompt/result adapter.
-The dependency graph is checked on every change to these manifests.
-
-## Toolchain policy
-
-- `rust-toolchain.toml` pins the exact stable toolchain (currently `1.97.1`)
-  used by the local quality gates.
-- `rust-version = "1.95"` in `[workspace.package]` is the MSRV floor; the
-  workspace is verified to compile on 1.95 in addition to the pinned toolchain.
-- `rustfmt` uses edition-2021 defaults (`rustfmt.toml`); clippy MSRV is 1.95
-  (`clippy.toml`).
-
-## Local quality gates
-
-From the repository root:
+## First task
 
 ```sh
-timeout --kill-after=5s 5100s bash scripts/verify.sh
-timeout --kill-after=5s 9000s bash scripts/test-gates.sh
+cd ~/your-project
+eve
 ```
 
-The shared runner checks formatting, compilation, Clippy (warnings denied), tests,
-the MSRV floor, and the crate-lint inheritance manifest with per-command
-deadlines. The separate fixture harness proves failures
-propagate without modifying workspace sources. See [development conventions](docs/development.md)
-for prerequisites, gate selectors, fixtures, CI authorization, and platform coverage.
+Your browser opens. Choose a provider, paste a key, pick a model, and describe
+what you want done. The key is stored in `~/.config/eve/credentials.env`,
+readable only by you.
 
-`unsafe` code is forbidden workspace-wide; lints are declared in
-`[workspace.lints]` and inherited by every crate, with one declared
-exception: `crates/eve-core` restates the workspace tables beside the
-`unsafe_code` relaxation its glibc `openpty` test binding needs, and
-`scripts/check-crate-lints.sh` enforces that the restatement cannot
-drift.
+![First run: connect a provider](docs/art/web-first-run.png)
 
-## Status
+To look around first, `eve web --demo` runs the same interface with a local
+echo and no model. If something won't start, `eve doctor` checks the
+installation offline.
 
-Research and design are complete and were independently approved; the
-implementation backlog (EVE-01…EVE-52) is done, and what ships is
-the workspace above. Nothing here is a release; publication, CI runs
-against external services, and live provider/API use are out of scope
-until separately authorized.
+## Before you let it loose
+
+**Eve runs tools without asking by default**, including shell commands and file
+edits, with your own permissions.
+
+- To approve each call, run `/policy ask` in a session, or choose Ask under
+  **Settings → Tools & approvals**.
+- To block a tool by name, list it under `policy.deny_tools` in your config.
+- `eve exec --sandbox read-only` refuses changes for a one-shot run.
+- Plugins run with your permissions and are not sandboxed. Use a container or
+  virtual machine for code you don't trust.
+
+[How approval and trust work](docs/design/safety-yolo-v0.md)
+
+## Ways to run it
+
+| Command | What it does |
+|---|---|
+| `eve` or `eve web` | Browser companion on `127.0.0.1` |
+| `eve tui` | Fullscreen terminal interface |
+| `eve chat` | Plain line-by-line prompt |
+| `eve exec "<prompt>"` | One prompt, one result, for scripts |
+| `eve recall "<question>"` | Ask about a saved session |
+
+A bare `eve` on a terminal (stdin and stdout both tty) starts the local browser
+companion and opens its private loopback address. If no tab appears, copy the
+whole printed address, including the part after `#`. Set `EVE_NO_OPEN=1` to
+stop it opening a tab. `eve chat`, a pipe, a redirect, and a script run the
+line-oriented prompt loop.
+
+`eve --help` shows the main commands, and `eve help --all` lists every one.
+
+## Recall
+
+```sh
+eve recall "which file is behind the most failures?"
+eve recall --context summary "what are we working on?"
+eve recall --baseline summary "what changed the design?"
+```
+
+The first reads everything and cites journal entries by number. The second
+compresses the session first and reports how much survived. The third does
+both, so you can compare the answers. `--dry-run` measures a session without
+sending anything.
+
+## Background tasks
+
+The optional board hands a task to a worker, links it to the request it came
+from, and holds the result for review.
+
+![Workers and tasks](docs/art/web-board.png)
+
+## Learn more
+
+- [Documentation index](docs/README.md)
+- [Write a plugin](docs/community/plugin-guide.md)
+- [How Eve compares with Pi, Claude Code, Codex CLI, Aider, OpenCode and
+  Goose](docs/research/cli-capability-comparison.md)
+- [Contributing](CONTRIBUTING.md) and [reporting a security
+  problem](SECURITY.md)
 
 ## License
 
-MIT (`Cargo.toml` declares `MIT` and the tracked `LICENSE` is the MIT text).
-This supersedes the 2026-11 AGPL-3.0 decision recorded for EVE-81: the
-licence moved to MIT on 2026-12-18 so the harness can be read, run and
-adopted without a copyleft conversation — the same permissive terms as the
-neighbouring harnesses (`dsh`, `omp`, Pi). Inbound code under permissive
-licences is welcome; anything else needs an explicit decision update.
+[MIT](LICENSE)

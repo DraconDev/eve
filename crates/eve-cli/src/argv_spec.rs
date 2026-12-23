@@ -325,7 +325,7 @@ pub const ARGV_SPEC: &[ArgvCommand] = &[
     ArgvCommand {
         name: "help",
         verbs: &[],
-        flags: &[],
+        flags: &["--all"],
         positionals: &[],
         values: &[],
     },

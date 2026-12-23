@@ -41,6 +41,9 @@ const token = location.hash.slice(1) || sessionStorage.getItem('eve.token');
 if (token) sessionStorage.setItem('eve.token', token);
 history.replaceState(history.state, '', location.pathname);
 const bytes = str => new TextEncoder().encode(str).length;
+// Matches MAX_PROMPT_BYTES in web.rs.
+const PROMPT_LIMIT = 32768;
+const LIMIT_TEXT = PROMPT_LIMIT.toLocaleString('en-US') + ' bytes';
 
 async function api(path, query = {}, body) {
   const qs = new URLSearchParams(query).toString();
@@ -87,13 +90,14 @@ function persistPref(p, s, change) {
   const refresh = !s && p === view?.p && 'default_model' in change;
   if (refresh) modelsData = null;
   api('prefs', query, JSON.stringify(change)).catch(err => {
-    if (refresh && p === view?.p) notice(err.message);
+    if (refresh && p === view?.p) fail(err.message);
   }).finally(() => {
     if (refresh && p === view?.p) refreshModels(view);
   });
 }
 
-const label = (p, s) => prefs(p, s).name || s?.title || p.name;
+// A chat takes its first prompt as its name once opened here.
+const label = (p, s) => prefs(p, s).name || (/^chat(-\d+)?$/.test(s?.title) ? 'Untitled chat' : s?.title) || p.name;
 const draft = v => keyFor('draft', v.p.id, v.s.key);
 const pendingModelKey = p => keyFor('selectedModel', p.id, 'new', activeProfile()?.id);
 const pendingPolicyKey = p => keyFor('selectedPolicy', p.id, 'new', activeProfile()?.id);
@@ -377,6 +381,15 @@ function notice(message = '', retry) {
   $('retry').onclick = retry || null;
 }
 
+// The composer's status line sits behind an open dialog, so a failure raised
+// from a panel is repeated inside the dialog that caused it.
+function fail(message, retry) {
+  notice(message, retry);
+  if (!dialog.open) return;
+  $('dialog-notice').textContent = message;
+  $('dialog-notice').hidden = false;
+}
+
 function openSettings(section, title) {
   toggleMoreMenu(false);
   if (mobile.matches) navigation(false);
@@ -385,7 +398,7 @@ function openSettings(section, title) {
     if (link.id === section) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
-  $('settings-project').textContent = label(view.p) + ' · Trust ' + (view.p.trust || 'undecided') + ' · Default ' + policyMeta(profilePolicy()).shortLabel;
+  $('settings-project').textContent = label(view.p) + '\nTrust ' + (view.p.trust || 'undecided') + ' · Default ' + policyMeta(profilePolicy()).shortLabel;
   $('panel-title').focus({preventScroll:true});
 }
 
@@ -393,7 +406,9 @@ function openPanel(title, mode = false) {
   dialog.classList.toggle('settings-page', mode === 'settings');
   $('close').setAttribute('aria-label', mode === 'settings' ? 'Back to chat' : 'Close');
   panel.replaceChildren();
+  $('dialog-notice').hidden = true;
   $('panel-title').textContent = title;
+  dialog.classList.remove('drawer');
   dialog.classList.toggle('wide', mode === true || mode === 'wide');
   dialog.classList.toggle('palette', mode === 'palette');
   dialog.classList.toggle('hub', mode === 'hub');
@@ -403,6 +418,9 @@ function openPanel(title, mode = false) {
   dialog.scrollTop = 0;
 }
 $('close').onclick = () => dialog.close();
+dialog.addEventListener('click', e => {
+  if (e.target === dialog && dialog.classList.contains('drawer')) dialog.close();
+});
 
 function navigation(open) {
   document.body.classList.toggle('collapsed', !open && !mobile.matches);
@@ -513,6 +531,7 @@ function openHub() {
     ['New chat', $('new-session').querySelector('svg'), () => { if (!sending) select(current.p, 'new'); }, $('new-session').disabled],
     ['Search chats', 'M14 8.5A5.5 5.5 0 1 1 3 8.5A5.5 5.5 0 1 1 14 8.5M13 13L18 18', () => globalSearch()],
     ['Models', 'M10 2L18 6L10 10L2 6ZM2 10L10 14L18 10M2 14L10 18L18 14', () => openModelPicker()],
+    ['Extensions', 'M10 2V6M10 14V18M2 10H6M14 10H18M5.7 5.7L8.5 8.5M11.5 11.5L14.3 14.3M14.3 5.7L11.5 8.5M8.5 11.5L5.7 14.3', openExtensions],
     ['Settings', 'M2 6H6M10 6H18M2 14H11M15 14H18M6 4H10V8H6ZM11 12H15V16H11Z', openProfilesAndSettings]
   ];
   for (const [name, path, action, disabled] of entries) {
@@ -547,7 +566,7 @@ function openHub() {
   }
   chats.append(element('h3', 'Recent chats'));
   if (!recent.length) chats.append(element('p', 'Your first chat will appear here.', 'meta'));
-  for (const {p, s} of recent.slice(0, 6)) {
+  for (const {p, s} of recent.slice(0, 24)) {
     const item = button(null, () => select(p, s.key));
     item.title = label(p, s) + ' · ' + p.root;
     item.append(element('span', label(p, s)), element('small', label(p)));
@@ -604,9 +623,7 @@ function rail() {
       const info = [
         query ? label(project) : '',
         pref.state,
-        sessionModelLabel(session, project),
-        session.modified ? new Date(session.modified * 1000).toLocaleDateString(undefined, {month: 'short', day: 'numeric'}) : '',
-        '#' + (session.high_water ?? '?')
+        session.modified ? new Date(session.modified * 1000).toLocaleDateString(undefined, {month: 'short', day: 'numeric'}) : ''
       ].filter(Boolean).join(' · ');
       if (query ? ![label(project, session), session.key, info].join(' ').toLowerCase().includes(query)
           : !!pref.archived !== archived) continue;
@@ -627,6 +644,17 @@ function rail() {
     $('sessions').append(element('small', query ? 'No matching chats' : archived ? 'No archived chats' : 'Your chats will appear here'));
   }
 }
+
+function toggleRailSection(id, button) {
+  const section = $(id);
+  const collapsed = button.getAttribute('aria-expanded') === 'true';
+  button.setAttribute('aria-expanded', String(!collapsed));
+  button.setAttribute('aria-label', `${collapsed ? 'Expand' : 'Collapse'} ${id === 'projects' ? 'projects' : 'recent chats'}`);
+  section.hidden = collapsed;
+}
+
+$('projects-toggle').onclick = e => toggleRailSection('projects', e.currentTarget);
+$('sessions-toggle').onclick = e => toggleRailSection('sessions', e.currentTarget);
 
 $('search').oninput = rail;
 $('search').onkeydown = e => {
@@ -970,18 +998,26 @@ function openProfilesAndSettings() {
     panel.append(element('h3', 'Active profile settings'));
     const form = element('div', null, 'profile-form');
 
+    const labelled = (row, control) => {
+      const caption = row.querySelector('label');
+      control.id = 'profile-' + caption.textContent.toLowerCase().replaceAll(' ', '-');
+      caption.htmlFor = control.id;
+      row.append(control);
+    };
     const nameRow = element('div', null, 'profile-row');
     nameRow.append(element('label', 'Profile name'));
     const nameInput = element('input');
     nameInput.type = 'text';
     nameInput.maxLength = 60;
     nameInput.value = prof.name;
-    nameRow.append(nameInput);
+    labelled(nameRow, nameInput);
 
     let chosenAccent = prof.accent || '#14b8c4';
     const accentRow = element('div', null, 'profile-row');
-    accentRow.append(element('label', 'Avatar accent'));
+    accentRow.append(element('span', 'Avatar accent', 'profile-caption'));
     const swatches = element('div', null, 'profile-swatches');
+    swatches.setAttribute('role', 'group');
+    swatches.setAttribute('aria-label', 'Avatar accent');
     for (const [labelName, hex] of PROFILE_COLORS) {
       const sw = button('', () => {
         chosenAccent = hex;
@@ -1004,7 +1040,7 @@ function openProfilesAndSettings() {
       artSelect.append(opt);
     }
     artSelect.onchange = () => theme(artSelect.value);
-    artRow.append(artSelect);
+    labelled(artRow, artSelect);
 
     const policyRow = element('div', null, 'profile-row');
     policyRow.append(element('label', 'Tool policy'));
@@ -1015,7 +1051,7 @@ function openProfilesAndSettings() {
       if (normalizePolicy(prof.approval_policy) === val) opt.selected = true;
       policySelect.append(opt);
     }
-    policyRow.append(policySelect);
+    labelled(policyRow, policySelect);
 
     const modelRow = element('div', null, 'profile-row');
     modelRow.append(element('label', 'Preferred model'));
@@ -1023,7 +1059,7 @@ function openProfilesAndSettings() {
     modelInput.type = 'text';
     modelInput.placeholder = 'provider/model (optional, e.g. openai/gpt-5.4)';
     modelInput.value = prof.default_model || '';
-    modelRow.append(modelInput);
+    labelled(modelRow, modelInput);
 
     const formMsg = element('small', '');
     const actions = element('div', null, 'line');
@@ -1048,6 +1084,7 @@ function openProfilesAndSettings() {
         saveBtn.disabled = false;
       }
     });
+    saveBtn.classList.add('primary');
     actions.append(saveBtn);
 
     if (data.items.length > 1 && prof.id !== 'default') {
@@ -1085,23 +1122,27 @@ function openProfilesAndSettings() {
 $('profiles').onclick = $('settings').onclick = $('open-settings').onclick = openProfilesAndSettings;
 
 function insert(text) {
-  if (bytes(input.value + text) > 8192) throw new Error('Message exceeds 8,192 bytes. Shorten the text first.');
+  if (bytes(input.value + text) > PROMPT_LIMIT) {
+    fail('Message exceeds ' + LIMIT_TEXT + '. Shorten the text first.');
+    return false;
+  }
   input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end');
   input.dispatchEvent(new Event('input'));
   if (dialog.open) dialog.close();
   input.focus();
+  return true;
 }
 
 async function attachTextFile(file) {
   const origin = view;
   if (!file || !origin || input.disabled) return;
   try {
-    if (file.size > 8192) throw new Error('Choose a text file under 8 KiB (8,192 bytes).');
+    if (file.size > PROMPT_LIMIT) throw new Error('Choose a text file under 32 KiB (' + LIMIT_TEXT + ').');
     const text = new TextDecoder('utf-8', {fatal: true}).decode(await file.arrayBuffer());
     if (text.includes('\0')) throw new Error('Binary files are not supported. Choose a plain UTF-8 text file.');
     if (origin === view) insert('\nFile ' + file.name + '\n' + text + '\n');
   } catch (err) {
-    if (origin === view) notice(err.message, () => $('file').click());
+    if (origin === view) fail(err.message, () => $('file').click());
   }
 }
 
@@ -1148,7 +1189,7 @@ async function openProjectFile(p, filename) {
       codeBlock(data.text, data.name.endsWith('.md') ? 'markdown' : 'text')
     );
   } catch (err) {
-    notice(err.message, () => context());
+    fail(err.message, () => context());
   }
 }
 
@@ -1198,8 +1239,7 @@ async function context() {
         !direct(p) ? button('New chat from source', () => {
           if (sending) return;
           select(p, 'new');
-          try { insert('Context from ' + item.source + '\n' + item.text.slice(0, 1800) + '\n\n'); }
-          catch (err) { notice(err.message, () => input.focus()); }
+          insert('Context from ' + item.source + '\n' + item.text.slice(0, 1800) + '\n\n');
         }) : '',
         button('Remove', async () => {
           await api('sources', {project: p.id}, JSON.stringify({op: 'remove', id: item.id}));
@@ -1228,7 +1268,7 @@ async function context() {
           await api('sources', {project: p.id}, JSON.stringify({op: 'remember', text: memInput.value.trim()}));
           context();
         } catch (err) {
-          notice(err.message);
+          fail(err.message);
           memSave.disabled = false;
         }
       };
@@ -1765,7 +1805,8 @@ async function openModelPicker(initialOptions) {
 $('model').onclick = openModelPicker;
 
 // Treat every journal string as text. Markdown is deliberately limited to
-// structural elements. No HTML, link navigation, or remote image requests.
+// structural elements built with textContent: no HTML and no remote image
+// requests. A link needs an explicit click and always shows its host.
 function copy(text) {
   const action = button('Copy', async () => {
     try { await navigator.clipboard.writeText(text); action.textContent = 'Copied'; }
@@ -1782,7 +1823,7 @@ function codeBlock(text, lang) {
       pre.append(element('span', line + '\n', line.startsWith('+') ? 'plus' : line.startsWith('-') ? 'minus' : ''));
     }
   } else {
-    pre.textContent = text;
+    highlight(pre, text, lang);
   }
   return pre;
 }
@@ -1852,92 +1893,232 @@ function artifact(source, type = 'text', title = '') {
   openCanvas(source, type, title);
 }
 
-function appendInlineMarkdown(node, text) {
-  for (const piece of text.split(/(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*)/g)) {
-    if (piece.length > 2 && piece.startsWith('`') && piece.endsWith('`')) {
-      node.append(element('code', piece.slice(1, -1)));
-    } else if (piece.length > 4 && piece.startsWith('**') && piece.endsWith('**')) {
-      node.append(element('strong', piece.slice(2, -2)));
-    } else if (piece.length > 2 && piece.startsWith('*') && piece.endsWith('*') && !piece.startsWith('**')) {
-      node.append(element('em', piece.slice(1, -1)));
-    } else {
-      node.append(piece);
-    }
-  }
+const LINK = /^https?:\/\//i;
+function appendLink(node, text, href) {
+  let url;
+  try { url = LINK.test(href) ? new URL(href) : null; } catch { url = null; }
+  if (!url) { node.append(text); return false; }
+  const link = element('a', text, 'md-link');
+  link.href = url.href;
+  link.title = url.href;
+  link.target = '_blank';
+  link.rel = 'noreferrer noopener';
+  node.append(link);
+  // The label is the model's claim. The host is where the click really goes.
+  if (!text.toLowerCase().includes(url.host)) node.append(element('span', ' (' + url.host + ')', 'md-host'));
+  return true;
 }
 
-function markdown(parent, text, actions = true) {
+const INLINE = /(`+)(.+?)\1(?!`)|!?\[([^\]\n]+)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)|\*\*(.+?)\*\*|~~(.+?)~~|\*([^*\s](?:[^*\n]*[^*\s])?)\*|(https?:\/\/[^\s<>"'`]+)/g;
+function appendInlineMarkdown(node, text, depth = 0) {
+  // Bound the pattern: a pathological line stays readable as plain text.
+  if (depth > 4 || text.length > 8000) { node.append(text); return; }
+  let from = 0;
+  for (const match of text.matchAll(INLINE)) {
+    if (match.index > from) node.append(text.slice(from, match.index));
+    from = match.index + match[0].length;
+    const [whole, , code, label, href, strong, struck, em, bare] = match;
+    if (code != null) {
+      node.append(element('code', /^ .*\S.* $/.test(code) ? code.slice(1, -1) : code));
+    } else if (label != null) {
+      if (LINK.test(href)) appendLink(node, label, href);
+      else node.append(whole);
+    } else if (bare) {
+      const url = bare.replace(/[.,;:!?)\]]+$/, '');
+      appendLink(node, url, url);
+      if (url.length < bare.length) node.append(bare.slice(url.length));
+    } else {
+      const child = element(strong != null ? 'strong' : struck != null ? 's' : 'em');
+      appendInlineMarkdown(child, strong ?? struck ?? em, depth + 1);
+      node.append(child);
+    }
+  }
+  if (from < text.length) node.append(text.slice(from));
+}
+
+const words = list => new Set(list.split(' '));
+const C_WORDS = 'if else for while do switch case default break continue return const static struct enum void int char bool float double long unsigned true false';
+const JS_WORDS = 'async await break case catch class const continue default delete do else export extends false finally for from function if import in instanceof interface let new null of return static super switch this throw true try type typeof undefined var void while yield';
+const KEYWORDS = {
+  rust: words('as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while'),
+  js: words(JS_WORDS),
+  python: words('and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield'),
+  shell: words('if then else elif fi for in do done while until case esac function return local export set unset exit'),
+  go: words('break case chan const continue default defer else false for func go if import interface map nil package range return select struct switch true type var'),
+  c: words(C_WORDS + ' auto class namespace new delete private protected public template this throw try catch using virtual final import package extends implements null nullptr'),
+  data: words('true false null yes no')
+};
+const LANGUAGES = {rs:'rust', rust:'rust', js:'js', jsx:'js', ts:'js', tsx:'js', javascript:'js', typescript:'js', mjs:'js', cjs:'js',
+  py:'python', python:'python', sh:'shell', bash:'shell', zsh:'shell', shell:'shell', console:'shell', go:'go',
+  c:'c', h:'c', cpp:'c', 'c++':'c', java:'c', kotlin:'c', json:'data', toml:'data', yaml:'data', yml:'data'};
+const hashComments = ['python', 'shell', 'data'];
+
+/** Colour source text without changing it: the spans join back to `text`. */
+function highlight(pre, text, lang) {
+  const family = LANGUAGES[String(lang || '').toLowerCase()];
+  if (!family || text.length > 65536) { pre.textContent = text; return; }
+  const known = KEYWORDS[family];
+  const comment = hashComments.includes(family) ? '#[^\\n]*' : '\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?(?:\\*\\/|$)';
+  // Rust lifetimes share the quote with characters, so only a closed one counts.
+  const single = family === 'rust' ? "'(?:\\\\.[^'\\n]*|[^'\\\\\\n])'" : "'(?:\\\\.|[^'\\\\\\n])*'";
+  const ticks = family === 'js' ? '|`(?:\\\\[\\s\\S]|[^`\\\\])*`' : '';
+  const token = new RegExp('(' + comment + ')|("(?:\\\\[\\s\\S]|[^"\\\\\\n])*"|' + single + ticks +
+    ')|\\b(\\d[\\w.]*)|([A-Za-z_$][\\w$]*)', 'g');
+  let from = 0;
+  for (const match of text.matchAll(token)) {
+    // `$#` and `a#b` are not comments in a shell.
+    if (match[1] && match[1][0] === '#' && match.index && !/\s/.test(text[match.index - 1])) continue;
+    const end = match.index + match[0].length;
+    const cls = match[1] ? 'tok-comment' : match[2] ? 'tok-string' : match[3] ? 'tok-number' :
+      known.has(match[4]) ? 'tok-key' : /^[A-Z]/.test(match[4]) ? 'tok-type' : text[end] === '(' ? 'tok-call' : '';
+    if (!cls) continue;
+    if (match.index > from) pre.append(text.slice(from, match.index));
+    pre.append(element('span', match[0], cls));
+    from = end;
+  }
+  pre.append(text.slice(from));
+}
+
+function codeFigure(code, lang, actions) {
+  const figure = element('figure'), caption = element('figcaption', null, 'line');
+  caption.append(element('span', lang, 'code-lang'));
+  const figActions = element('span', null, 'fig-actions');
+  figActions.append(copy(code));
+  if (actions) figActions.append(button('Preview', () => artifact(code, lang, lang + ' · Code')));
+  caption.append(figActions);
+  figure.append(caption, codeBlock(code, lang));
+  return figure;
+}
+
+const tableCells = line => line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '')
+  .split(/(?<!\\)\|/).map(cell => cell.trim().replaceAll('\\|', '|'));
+const tableRule = line => line != null && line.includes('-') && line.includes('|') && /^[\s|:-]+$/.test(line) &&
+  tableCells(line).every(cell => /^:?-+:?$/.test(cell));
+
+function markdown(parent, text, actions = true, depth = 0) {
   if (/^(diff --git |@@ |--- .*\n\+\+\+ )/.test(text)) {
     if (actions) parent.append(button('Review diff', () => artifact(text, 'diff', 'Diff preview')));
     parent.append(codeBlock(text, 'diff'));
     return;
   }
-  const sections = text.split(/^```([^\n`]*)\n([\s\S]*?)^```[ \t]*$/gm);
-  for (let i = 0; i < sections.length; i += 3) {
-    const lines = sections[i].trim().split('\n');
-    let listNode = null;
-    let listTag = '';
-    const flushList = () => {
-      if (listNode) { parent.append(listNode); listNode = null; listTag = ''; }
-    };
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) { flushList(); continue; }
-      if (/^([-*_]){3,}$/.test(trimmed)) {
-        flushList();
-        parent.append(element('hr', null, 'md-hr'));
-        continue;
-      }
-      const hMatch = line.match(/^(#{1,6}) (.*)$/);
-      if (hMatch) {
-        flushList();
-        const tag = hMatch[1].length <= 2 ? 'h3' : 'h4';
-        const h = element(tag);
-        appendInlineMarkdown(h, hMatch[2]);
-        parent.append(h);
-        continue;
-      }
-      if (line.startsWith('> ')) {
-        flushList();
-        const q = element('blockquote', null, 'md-quote');
-        appendInlineMarkdown(q, line.slice(2));
-        parent.append(q);
-        continue;
-      }
-      const ulMatch = line.match(/^\s*[-*] (.*)$/);
-      if (ulMatch) {
-        if (listTag !== 'ul') { flushList(); listTag = 'ul'; listNode = element('ul', null, 'md-list'); }
-        const li = element('li');
-        appendInlineMarkdown(li, ulMatch[1]);
-        listNode.append(li);
-        continue;
-      }
-      const olMatch = line.match(/^\s*\d+\. (.*)$/);
-      if (olMatch) {
-        if (listTag !== 'ol') { flushList(); listTag = 'ol'; listNode = element('ol', null, 'md-list'); }
-        const li = element('li');
-        appendInlineMarkdown(li, olMatch[1]);
-        listNode.append(li);
-        continue;
-      }
-      flushList();
-      const p = element('p');
-      appendInlineMarkdown(p, line);
-      parent.append(p);
-    }
-    flushList();
+  const lines = text.split('\n');
+  let lists = [], prose = null, blank = false;
+  const host = () => lists.length ? lists.at(-1).item : parent;
+  const flush = () => {
+    if (!prose) return;
+    const {node, parts} = prose;
+    prose = null;
+    parts.forEach((part, index) => {
+      const hard = / {2,}$|\\$/.test(part);
+      const last = index === parts.length - 1;
+      appendInlineMarkdown(node, (hard ? part.replace(/ {2,}$|\\$/, '') : part.trimEnd()) + (hard || last ? '' : ' '));
+      if (hard && !last) node.append(element('br'));
+    });
+  };
+  const closeLists = () => { flush(); lists = []; };
+  const block = node => { flush(); host().append(node); };
 
-    const code = sections[i + 2], lang = sections[i + 1]?.trim() || 'text';
-    if (code == null) continue;
-    const figure = element('figure'), caption = element('figcaption', null, 'line');
-    caption.append(element('span', lang, 'pill'));
-    const figActions = element('span', null, 'fig-actions');
-    figActions.append(copy(code));
-    if (actions) figActions.append(button('Preview', () => artifact(code, lang, lang + ' · Code')));
-    caption.append(figActions);
-    figure.append(caption, codeBlock(code, lang));
-    parent.append(figure);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], trimmed = line.trim();
+    const indent = line.length - line.trimStart().length;
+    if (!trimmed) { flush(); blank = true; continue; }
+    const wasBlank = blank;
+    blank = false;
+    const item = line.match(/^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/);
+    // Text back at the margin after a gap ends the list; a wrapped line does not.
+    if (lists.length && !item && indent <= lists.at(-1).indent && (wasBlank || /^(#{1,6} |>|`{3}|~{3}|\|)/.test(trimmed))) closeLists();
+
+    const fence = trimmed.match(/^(`{3,}|~{3,})\s*([^`]*)$/);
+    if (fence) {
+      const code = [], close = new RegExp('^\\s*' + fence[1][0] + '{' + fence[1].length + ',}\\s*$');
+      // An unclosed fence is a reply still being written: show it as code.
+      while (++i < lines.length && !close.test(lines[i])) {
+        code.push(lines[i].slice(Math.min(indent, lines[i].length - lines[i].trimStart().length)));
+      }
+      const lang = fence[2].trim().split(/\s/)[0] || 'text';
+      block(codeFigure(code.length ? code.join('\n') + '\n' : '', lang, actions));
+      continue;
+    }
+    if (/^([-*_])(\s*\1){2,}$/.test(trimmed)) { closeLists(); parent.append(element('hr', null, 'md-hr')); continue; }
+    const heading = trimmed.match(/^(#{1,6}) (.*)$/);
+    if (heading) {
+      const node = element(heading[1].length <= 2 ? 'h3' : 'h4');
+      appendInlineMarkdown(node, heading[2]);
+      block(node);
+      continue;
+    }
+    if (trimmed.startsWith('>') && depth < 4) {
+      const quoted = [];
+      for (; i < lines.length && lines[i].trim().startsWith('>'); i++) quoted.push(lines[i].trim().replace(/^> ?/, ''));
+      i--;
+      const node = element('blockquote', null, 'md-quote');
+      markdown(node, quoted.join('\n'), actions, depth + 1);
+      block(node);
+      continue;
+    }
+    if (trimmed.includes('|') && tableRule(lines[i + 1]) &&
+        tableCells(trimmed).length === tableCells(lines[i + 1]).length) {
+      const align = tableCells(lines[i + 1]).map(cell => cell.endsWith(':') ? cell.startsWith(':') ? 'center' : 'end' : '');
+      const table = element('table'), head = element('thead'), body = element('tbody');
+      const addRow = (target, tag, cells) => {
+        const tr = element('tr');
+        align.forEach((side, column) => {
+          const cell = element(tag, null, side && 'cell-' + side);
+          appendInlineMarkdown(cell, cells[column] || '');
+          tr.append(cell);
+        });
+        target.append(tr);
+      };
+      addRow(head, 'th', tableCells(trimmed));
+      for (i += 2; i < lines.length && lines[i].trim() && lines[i].includes('|'); i++) addRow(body, 'td', tableCells(lines[i]));
+      i--;
+      table.append(head, body);
+      const wrap = element('div', null, 'md-table');
+      wrap.append(table);
+      block(wrap);
+      continue;
+    }
+    if (item) {
+      flush();
+      while (lists.length && indent < lists.at(-1).indent) lists.pop();
+      const tag = /\d/.test(item[2]) ? 'ol' : 'ul';
+      let top = lists.at(-1);
+      const nested = top && indent >= top.indent + 2 && lists.length < 8;
+      if (top && !nested && top.node.localName !== tag) { lists.pop(); top = null; }
+      if (!top || nested) {
+        const node = element(tag, null, 'md-list');
+        // The source's own number survives an interruption by a code block.
+        if (tag === 'ol') node.start = parseInt(item[2], 10);
+        host().append(node);
+        lists.push({indent, node, item: null});
+        top = lists.at(-1);
+      }
+      const li = element('li');
+      top.node.append(li);
+      top.item = li;
+      const task = item[3].match(/^\[([ xX])\]\s+(.*)$/);
+      if (task) {
+        const box = element('input');
+        box.type = 'checkbox';
+        box.checked = task[1] !== ' ';
+        box.disabled = true;
+        box.setAttribute('aria-label', box.checked ? 'Done' : 'Not done');
+        li.classList.add('md-task');
+        li.append(box);
+      }
+      const body = element('span');
+      li.append(body);
+      prose = {node: body, parts: [task ? task[2] : item[3]]};
+      continue;
+    }
+    if (!prose) {
+      const node = element('p');
+      host().append(node);
+      prose = {node, parts: []};
+    }
+    prose.parts.push(line.trimStart());
   }
+  flush();
 }
 
 function decode(event) {
@@ -1952,16 +2133,48 @@ function decode(event) {
   return {event, raw, tag, text, fact};
 }
 
+// Journal tags are contract names. Raw records keep them; headings do not.
+const RECORD_LABELS = {
+  'eve/chat-user-v0': 'Your prompt',
+  'eve/chat-steer-v0': 'Steering note',
+  'eve/edit-receipt-v0': 'Edit receipt',
+  'eve/harness-v0': 'Run settings',
+  'eve/turn-provider-v0': 'Model used',
+  'eve/loop-turn-v0': 'Loop step',
+  usage: 'Token usage',
+  message: 'Reply'
+};
+const PHASE_LABELS = {RUNNING: 'Running', DONE: 'Finished', FAILED: 'Failed', WAITING_FOR_HUMAN: 'Waiting for you'};
+const bookkeeping = ({event, tag, fact}) => Boolean(fact?.phase && fact.phase !== 'FAILED') || event.kind === 'usage' ||
+  ['eve/harness-v0', 'eve/turn-provider-v0', 'eve/loop-turn-v0'].includes(tag);
+
+const CALL_LABELS = {message: 'Tool output', 'call-admitted': 'Tool started', 'call-settled': 'Tool finished'};
+// AllowedByPolicy reads as "Allowed by policy". Expanded rows keep the record.
+const decisionLabel = decision => decision === 'AllowedByAsk' ? 'Approved when asked'
+  : decision === 'DeniedByAsk' ? 'Denied when asked'
+  : decision === 'AllowedBySession' ? 'Allowed for this session'
+  : String(decision).replace(/([a-z])([A-Z])/g, (_, a, b) => a + ' ' + b.toLowerCase());
+
+// The row for one tool call: what ran, on what, and how it went.
+function callSummary(summary, item) {
+  const {fact} = item;
+  if (fact?.kind !== 'call') { summary.textContent = describe(item); return; }
+  const status = activityStatus(item);
+  summary.replaceChildren(element('span', null, 'state-dot ' + status), element('code', fact.tool));
+  if (fact.subject) summary.append(element('span', fact.subject, 'row-subject'));
+  summary.append(element('span', (status === 'done' ? '' : fact.status + ' · ') + fact.took_ms + ' ms', 'row-meta'));
+}
+
 function describe({event, tag, fact}) {
   if (tag === 'eve/provider-failure-v0' && fact) {
     return 'Provider error · ' + (fact.provider || 'provider') + ' · ' + (fact.detail || fact.class || 'failed');
   }
-  if (fact?.kind === 'approval') return 'Approval · ' + fact.tool + ' · ' + fact.decision;
+  if (fact?.kind === 'approval') return decisionLabel(fact.decision) + ' · ' + fact.tool;
   if (fact?.kind === 'call') return [fact.tool, fact.status, fact.took_ms + ' ms'].join(' · ');
-  if (fact?.phase) return fact.phase;
+  if (fact?.phase) return PHASE_LABELS[fact.phase] || fact.phase;
   if (event.kind === 'recovered-tail') return 'Recovered journal tail';
-  if (event.call) return event.call + ' · ' + (event.kind === 'message' ? 'Output' : event.kind);
-  return tag || event.kind;
+  if (event.call) return (CALL_LABELS[event.kind] || event.kind) + ' · ' + event.call;
+  return RECORD_LABELS[tag || event.kind] || tag || event.kind;
 }
 
 function activityStatus(item) {
@@ -1982,7 +2195,7 @@ function activity(item, raw = false) {
   if (dotCls) details.dataset.status = dotCls;
   const summary = element('summary');
   if (dotCls) summary.append(element('span', null, 'state-dot ' + dotCls));
-  summary.append(element('span', '#' + event.sequence + ' · ' + describe(item)));
+  summary.append(element('span', describe(item)), element('span', '#' + event.sequence, 'row-meta'));
   details.append(summary);
   const body = raw ? item.raw : fact?.kind === 'approval' ? [fact.scope, fact.detail].join('\n') :
     fact?.kind === 'call' ? [fact.subject, fact.arguments, fact.reason].filter(Boolean).join('\n') : text;
@@ -2020,14 +2233,14 @@ async function applySessionPolicy(v, nextPolicy, expected) {
     if (dialog.open && $('panel-title').textContent.startsWith('Tools')) dialog.close();
     if (v.s.key !== 'new') follow(v);
   } catch (err) {
-    notice(err.message);
+    fail(err.message);
   } finally {
     approvalBusy = false;
     controls();
   }
 }
 
-function renderApprovalCard(container, v, compact) {
+function renderApprovalCard(container, v, compact, decide = null) {
   const pending = v.run?.pending_approval;
   if (!pending) return;
   const card = element('div', null, 'card approval-card');
@@ -2044,13 +2257,14 @@ function renderApprovalCard(container, v, compact) {
     element('pre', pending.detail || pending.raw)
   );
   const actions = element('div', null, 'actions');
-  const approve = button(approvalBusy ? 'Sending…' : 'Approve (' + pending.scope.toLowerCase() + ')', () => answerApproval(v, pending.qid, 'y'));
+  const answer = decide || (decision => answerApproval(v, pending.qid, decision));
+  const approve = button(approvalBusy ? 'Sending…' : 'Approve (' + pending.scope.toLowerCase() + ')', () => answer('y'));
   approve.className = 'approve';
-  const yoloBtn = (sessionPolicy(v) !== 'allow-explicit' && ['new', 'chat'].includes(v.s.id))
+  const yoloBtn = (!decide && sessionPolicy(v) !== 'allow-explicit' && ['new', 'chat'].includes(v.s.id))
     ? button('Approve & enable YOLO', () => applySessionPolicy(v, 'allow-explicit'))
     : null;
   if (yoloBtn) yoloBtn.className = 'approve yolo';
-  const deny = button('Deny', () => answerApproval(v, pending.qid, 'n'));
+  const deny = button('Deny', () => answer('n'));
   deny.className = 'deny';
   approve.disabled = approvalBusy || v.run.state === 'stopping';
   if (yoloBtn) yoloBtn.disabled = approvalBusy || v.run.state === 'stopping';
@@ -2071,7 +2285,7 @@ async function answerApproval(v, qid, decision) {
     notice(decision === 'y' ? 'Approval granted · resuming…' : 'Approval denied · settling…');
     if (dialog.open && $('panel-title').textContent.startsWith('Tools')) inspect(true);
   } catch (err) {
-    notice(err.message);
+    fail(err.message);
   } finally {
     approvalBusy = false;
     follow(v);
@@ -2153,8 +2367,8 @@ function renderQueue(v) {
 }
 function enqueue(){
   const v=view, text=input.value, list=queued(v);
-  if(!text.trim() || bytes(text)>8192 || list.length>=8 || !isRunning(v)) return;
-  list.push({text});
+  if(!text.trim() || bytes(text)>PROMPT_LIMIT || list.length>=8 || !isRunning(v)) return;
+  list.push({id: crypto.randomUUID(), text});
   saveQueue(v,list);
   input.value='';input.dispatchEvent(new Event('input'));
 }
@@ -2162,14 +2376,24 @@ async function drainQueue(v) {
   if(v!==view || sending || !v.ready || v.run.state!=='completed' || dialog.open) return;
   const list=queued(v), item=list[0];
   if(!item || item.state) return;
+  // Assign an identity to older queue entries before sending. The current
+  // queue must be re-read after the request because the user can remove or
+  // edit another queued entry while the prompt is in flight.
+  if (!item.id) {
+    item.id = crypto.randomUUID();
+    saveQueue(v, list);
+  }
+  const itemId = item.id;
   item.state='Check journal before retry';
   saveQueue(v,list);
   sending=true; controls();
   try {
     const result=await api('prompt',{project:v.p.id,key:v.s.key,session:v.s.id},item.text);
-    saveQueue(v,list.slice(1));
+    sessionStorage.setItem(keyFor('last', v.p.id, v.s.key), item.text);
+    const current = queued(v);
+    saveQueue(v, current.filter(entry => entry.id !== itemId));
     v.run={run:result.run,state:'running'};
-  } catch(err) {notice(err.message);}
+  } catch(err) {fail(err.message);}
   finally {sending=false;controls();}
 }
 $('steer-now').onclick=async()=>{
@@ -2182,7 +2406,7 @@ $('steer-now').onclick=async()=>{
       input.value='';input.dispatchEvent(new Event('input'));
       notice('Steering queued for the next model round. Check the journal for delivery.');
     }
-  } catch(err){notice(err.message);}
+  } catch(err){fail(err.message);}
   finally {$('steer-now').disabled=false;}
 };
 $('queue-next').onclick=enqueue;
@@ -2200,7 +2424,7 @@ function renderEdits(card, items) {
     const oldLines = lines(before), newLines = lines(after);
     const block = element('details', null, 'edit-receipt');
     block.append(element('summary', `${path} · +${newLines.length} −${oldLines.length} · #${event.sequence}`),
-      element('div', `Verified replacement · ${call} · excerpt, not whole file`, 'meta'),
+      element('div', `Eve-authored · verified receipt · ${call} · excerpt, not whole file`, 'meta'),
       element('pre', [...oldLines.map(s => '- ' + s), ...newLines.map(s => '+ ' + s)].join('\n')));
     const owner=view;
     if (!isRunning(owner) && owner.s.id==='chat' && !owner.s.key.startsWith('.eve-chat-board-')) {
@@ -2216,7 +2440,7 @@ function renderEdits(card, items) {
     }
     card.append(block);
   }
-  card.append(element('div', (paths.size ? `Verified files: ${paths.size}` : 'No verified edits recorded') + ' · Other effects unknown', 'meta'));
+  card.append(element('div', (paths.size ? `Eve-authored files: ${paths.size}` : 'No Eve-authored edits recorded') + ' · User-authored and other effects unknown', 'meta'));
 }
 
 /**
@@ -2361,10 +2585,10 @@ function turnRecovery(card, v, items) {
   const partial = v.run.state === 'partial' && prompt.event.sequence > (v.run.event_start ?? 0)
     && failed.event.sequence <= v.run.event_end;
   card.append(element('div', partial ? failureMessage(v.run) : 'Failed turn', 'meta'));
-  if (prompt.tag === 'eve/chat-user-v0' && prompt.text && !input.disabled && bytes(prompt.text) <= 8192) {
+  if (prompt.tag === 'eve/chat-user-v0' && prompt.text && !input.disabled && bytes(prompt.text) <= PROMPT_LIMIT) {
     const restore = retry => {
       if (view !== v || sending || isRunning(v) || !v.ready || input.value) return;
-      insert(prompt.text);
+      if (!insert(prompt.text)) return;
       if (retry && !$('send').disabled) $('composer').requestSubmit();
     };
     const load = button('Restore prompt', () => restore(false));
@@ -2465,12 +2689,20 @@ function inspect(tools, selectedTurn = null) {
     const last = sessionStorage.getItem(keyFor('last', view.p.id, view.s.key));
     if (last && !input.value) acts.append(button('Restore prompt', () => insert(last)));
     acts.append(button(view.run.category === 'policy_save' ? 'Open policy' : 'Open models',
-      () => (view.run.category === 'policy_save' ? openSettings('tools', 'Tools & approvals') : openModelPicker())));
+      () => (view.run.category === 'policy_save' ? inspect(true) : openModelPicker())));
     failure.append(acts);
     panel.append(failure);
   }
   if (!view.items.length) panel.append(element('p', 'No activity yet.'));
-  for (const item of [...scopedItems].reverse()) panel.append(activity(item, true));
+  const newest = [...scopedItems].reverse();
+  for (const item of newest) if (!bookkeeping(item)) panel.append(activity(item, true));
+  const kept = newest.filter(bookkeeping);
+  if (kept.length) {
+    const fold = element('details', null, 'bookkeeping');
+    fold.append(element('summary', 'Bookkeeping · ' + kept.length + (kept.length === 1 ? ' record' : ' records')));
+    for (const item of kept) fold.append(activity(item, true));
+    panel.append(fold);
+  }
 }
 $('journal').onclick = () => { toggleMoreMenu(false); inspect(false); };
 $('tools').onclick = () => { toggleMoreMenu(false); inspect(true); };
@@ -2491,28 +2723,72 @@ function boardField(parent, name, title, options) {
   field.required = true;
   if (options) {
     for (const [value, text] of options) field.add(new Option(text, value));
-  } else field.maxLength = 3000;
+  } else {
+    field.type = 'text';
+    field.maxLength = 3000;
+  }
   label.append(field);
   parent.append(label);
   return field;
 }
 
-function boardTask(task, writable, request) {
+function boardTask(task, writable, request, project) {
   const {id, revision, attempt, state} = task;
   const card = element('div', null, 'card board-task');
+  card.dataset.task = id;
+  card.dataset.state = state;
+  card.tabIndex = -1;
   card.append(element('b', `Task #${id} · ${state} · ${task.brief}`),
     element('p', `Prompt event #${task.turn} · Gate: ${task.gate}`),
     element('p', 'Acceptance criteria: ' + task.criteria), boardRecord(task));
   const history = element('details');
   history.append(element('summary', 'Evidence & history'));
   for (const row of task.history) history.append(boardRecord(row));
+  if (task.child_key) {
+    const facts = element('div', null, 'board-facts');
+    const inspect = button('Inspect worker journal', async () => {
+      inspect.disabled = true;
+      try {
+        const trace = await api('trace', {project:project.id, key:task.child_key, session:task.child_session});
+        facts.replaceChildren();
+        for (const turn of trace.turns) {
+          if (turn.sequence <= task.event_start || (task.event_end && turn.sequence > task.event_end)) continue;
+          facts.append(element('p', '#' + turn.sequence + ' · ' + turn.prompt));
+          for (const fact of turn.facts) {
+            facts.append(element('p', '#' + fact.sequence + ' · ' + fact.kind + ' · ' + traceDetail(fact), 'meta'));
+          }
+          if (turn.truncated) facts.append(element('p','Some facts were omitted.'));
+        }
+        if (!facts.childElementCount) facts.append(element('p','No recent trace for this attempt.'));
+        if (trace.truncated) facts.append(element('p','Earlier turns omitted.'));
+      } catch (err) { facts.textContent = err.message; }
+      finally { inspect.disabled = false; }
+    });
+    history.append(inspect, facts);
+  }
   card.append(history);
   if (!writable) return card;
   const actions = element('div', null, 'actions');
   const apply = (action, extra) => request({action, id, revision, attempt, ...extra});
-  if (state === 'queued') actions.append(button('Start', () => apply('start')));
-  if (state === 'running') actions.append(button('Stop', () => apply('stop')));
-  if (state === 'interrupted') {
+  if (task.approval) {
+    const {run, question} = task.approval;
+    card.dataset.pending = 'true';
+    renderApprovalCard(card, {p:project, run:{pending_approval:question}}, false,
+      decision => apply('answer', {run, qid:question.qid, decision}));
+  }
+  if (state === 'queued') {
+    const brief=boardField(card, 'task-brief', 'Brief');
+    const criteria=boardField(card, 'task-criteria', 'Acceptance criteria');
+    const gate=boardField(card, 'task-gate', 'Review gate', [['human','Human'], ['none','None'], ['tests','Tests'], ['diff','Diff']]);
+    brief.value=task.brief; criteria.value=task.criteria; gate.value=task.gate;
+    actions.append(button('Save task', () => apply('edit', {
+      brief: brief.value.trim(), criteria: criteria.value.trim(), gate: gate.value
+    })), button('Disable', () => apply('disable')), button('Cancel', () => apply('cancel')), button('Start', () => apply('start')));
+  }
+  if (state === 'disabled') actions.append(button('Enable', () => apply('enable')), button('Run now', () => apply('run-now')), button('Cancel', () => apply('cancel')));
+  if (state === 'cancelled') actions.append(button('Run now', () => apply('run-now')));
+  if (state === 'running') actions.append(button('Pause', () => apply('pause')), button('Stop', () => apply('stop')));
+  if (state === 'interrupted' || state === 'paused') {
     card.append(element('p','Effects unknown. Check the worker journal and current files before resuming.'));
     const review=button('Inspect current changes',async()=>{
       try {
@@ -2567,15 +2843,15 @@ function openAbout() {
     list.append(element('dt', term), element('dd', value));
   }
   panel.append(
-    element('p', 'Eve is a local coding harness: a durable journal per chat, tools that ask before they act, and a browser companion that ships in the binary. When a session grows long, the memory policy is yours to name — read all of it, compress it on purpose, or compare the two.', 'about-lede'),
+    element('p', 'Eve is a local coding harness: a durable journal per chat, tools that run on your approval policy, and a browser companion that ships in the binary. When a session grows long, the memory policy is yours to name — read all of it, compress it on purpose, or compare the two.', 'about-lede'),
     list,
     element('p', 'Tools run with your own authority in the folder above. There is no sandbox and no telemetry: nothing leaves this machine except the model calls you configure.', 'meta')
   );
   const links = element('div', null, 'actions');
   for (const [label, href] of [
-    ['Source, issues & release notes', 'https://github.com/DraconDev/eve'],
-    ['Design docs', 'https://github.com/DraconDev/eve/tree/main/docs/design'],
-    ['Recall & the contest write-up', 'https://github.com/DraconDev/eve/blob/main/docs/contest/entry-readme.md']
+    ['Source & issues', 'https://github.com/DraconDev/eve'],
+    ['Documentation', 'https://github.com/DraconDev/eve/blob/main/docs/README.md'],
+    ['How recall works', 'https://github.com/DraconDev/eve#recall']
   ]) {
     const a = element('a', label, 'about-link');
     a.href = href;
@@ -2596,18 +2872,58 @@ function openBoard(selectedTurn) {
   const status = element('p');
   status.setAttribute('role', 'status');
   const list = element('div');
-  panel.append(element('p', 'Durable handoff journal', 'meta'), refresh, status);
+  const approval = element('div', null, 'activity-approval');
+  panel.append(element('p', 'Durable handoff journal · ' + label(v.p, v.s) + ' · ' + v.s.key, 'meta'), approval, refresh, status);
+  refreshActivityApproval(v);
+  const toolbar = element('div', null, 'board-toolbar');
+  const search = element('input');
+  search.type = 'search';
+  search.placeholder = 'Find tasks or workers…';
+  search.setAttribute('aria-label', 'Find tasks or workers');
+  const filter = element('select');
+  filter.setAttribute('aria-label', 'Filter by state');
+  const count = element('span', '', 'meta');
+  count.setAttribute('role','status');
+  const visible = () => [...list.querySelectorAll('[data-state]:not([hidden])')];
+  function narrow() {
+    const term = search.value.trim().toLowerCase();
+    for (const row of list.querySelectorAll('[data-state]')) {
+      const match = filter.value === 'approval' ? row.dataset.pending :
+        !filter.value || row.dataset.state === filter.value;
+      row.hidden = !match || !row.dataset.search.includes(term);
+    }
+    count.textContent = visible().length + ' matching';
+  }
+  search.oninput = filter.onchange = narrow;
+  search.onkeydown = e => {
+    if (['Enter','ArrowDown'].includes(e.key)) {
+      e.preventDefault();
+      visible()[0]?.querySelector('summary')?.focus();
+    }
+  };
+  list.onkeydown = e => {
+    if (!e.target.matches('summary')) return;
+    const rows = visible();
+    const index = rows.indexOf(e.target.closest('[data-state]'));
+    const next = {ArrowUp:index-1, ArrowDown:index+1, Home:0, End:rows.length-1}[e.key];
+    if (next === undefined) return;
+    e.preventDefault();
+    if (next < 0) search.focus();
+    else rows[next]?.querySelector('summary')?.focus();
+  };
+  toolbar.append(search,filter,count);
+  panel.append(toolbar);
   // Only ordinary user notes are valid parent events, not steering messages.
   const prompts = new Set(v.items.filter(i => i.tag === 'eve/chat-user-v0').map(i => i.event.sequence));
   const turns = v.turns.filter(t => t.sequence && prompts.has(t.sequence));
   const writable = query.session === 'chat' && !direct(v.p) && !query.key.startsWith('.eve-chat-board-');
-  const form = element('form', null, 'card profile-form');
+  const form = element('form', null, 'profile-form');
+  const creator = element('details', null, 'card board-create');
   if (!turns.length) {
     panel.append(element('p', 'No prompt turn yet. Send a message in a regular chat first.'));
   } else if (!writable) {
     panel.append(element('p', 'Select a regular chat to create tasks.'));
   } else {
-    form.append(element('b', 'Create a task · queued until you start it'));
     const turn = boardField(form, 'turn', 'Linked prompt', turns.map(t => [t.sequence, `You #${t.number} · ${t.text}`]));
     const current = selectedTurn || turns.find(t => t.mark === v.mapCurrent) || turns.at(-1);
     turn.value = String(current.sequence);
@@ -2615,14 +2931,17 @@ function openBoard(selectedTurn) {
     boardField(form, 'brief', 'Brief');
     boardField(form, 'criteria', 'Acceptance criteria');
     boardField(form, 'gate', 'Review gate', [['human','Human'], ['none','None'], ['tests','Tests'], ['diff','Diff']]);
-    form.append(element('button', 'Create task'));
+    form.append(element('button', 'Create task', 'primary'));
     form.onsubmit = e => {
       e.preventDefault();
       request({...Object.fromEntries(new FormData(form)), action: 'create', turn: Number(turn.value)});
     };
-    panel.append(form);
+    creator.append(element('summary', 'Create a task · queued until you start it'), form);
+    creator.open = Boolean(selectedTurn);
+    panel.append(creator);
   }
   panel.append(list);
+  let settled = false;
   async function request(body) {
     if (refresh.disabled || view !== v) return;
     refresh.disabled = form.inert = list.inert = true;
@@ -2630,23 +2949,77 @@ function openBoard(selectedTurn) {
     try {
       const board = await api('board', query, JSON.stringify(body));
       if (!list.isConnected || view !== v) return;
+      const previous = new Map([...list.querySelectorAll('.board-task')].map(row=>[row.dataset.task,row]));
       list.replaceChildren();
       if (body?.action === 'create') {
         form.elements.brief.value = form.elements.criteria.value = '';
       }
-      for (const task of board.tasks) list.append(boardTask(task, writable, request));
+      for (const task of board.tasks) {
+        const prior = previous.get(String(task.id));
+        const version = JSON.stringify([task.revision, task.state, task.approval, task.reason]);
+        // Preserve drafts and open evidence when a different worker changes.
+        const row = prior?.dataset.version === version ? prior : boardTask(task, writable, request, v.p);
+        row.dataset.version = version;
+        row.dataset.search = [task.id,task.brief,task.criteria,task.reason,task.child_key,task.state].join(' ').toLowerCase();
+        list.append(row);
+      }
+      const goal = board.goals;
+      const goalCard = element('div', null, 'card supervisor-goal');
+      goalCard.append(element('b', 'Goal supervision'));
+      if (!goal || !goal.present) {
+        goalCard.append(element('p', 'No active goal is recorded for this chat.', 'meta'));
+      } else if (goal.state === 'unavailable') {
+        goalCard.append(element('p', goal.reason || 'Goal journal unavailable or corrupt', 'meta'));
+      } else if (goal.state === 'active') {
+        goalCard.append(element('p', `${goal.goal} · ${goal.percent}% · ${goal.objective}`));
+        if (goal.current) goalCard.append(element('p', 'Current: ' + goal.current, 'meta'));
+        if (goal.next) goalCard.append(element('p', 'Next: ' + goal.next, 'meta'));
+        if (goal.checkpoint) goalCard.append(element('p', 'Checkpoint: ' + goal.checkpoint, 'meta'));
+        goalCard.append(button('View goal evidence', () => inspect(false)));
+      } else {
+        goalCard.append(element('p', `Goal ${goal.state}`, 'meta'));
+        goalCard.append(button('View goal journal', () => inspect(false)));
+      }
+      // Work first. An absent goal is a footnote; a recorded one leads.
+      if (goal?.present) list.prepend(goalCard);
+      if (!settled && !board.tasks.length) creator.open = true;
+      settled = true;
       list.append(element('h3', 'Worker handoffs'));
       if (!board.workers.length) list.append(element('p', 'No worker tasks recorded for this session.'));
       for (const worker of board.workers) {
         const card = element('div', null, 'card worker-card');
+        card.dataset.state = worker.state;
+        card.dataset.search = [worker.child_session,worker.summary,worker.reason,worker.state].join(' ').toLowerCase();
         card.append(element('div', worker.child_session + ' · ' + worker.state, 'line'));
         if (worker.summary) card.append(element('p', worker.summary));
         if (worker.reason) card.append(element('p', worker.reason, 'meta'));
         card.append(element('div', 'Review: ' + worker.review + ' · output: ' + worker.output_bytes + ' bytes', 'meta'));
+        const evidence = element('details');
+        evidence.append(element('summary','Handoff evidence'),
+          element('p', 'Journal only · This host has no live control handle for this worker.', 'meta'),
+          element('p', worker.summary || worker.reason || 'No summary recorded.'),
+          button('View parent evidence', () => inspect(false)));
+        card.append(evidence);
         list.append(card);
       }
-      status.textContent = `${board.tasks.length} durable tasks · Refresh for worker updates.`;
+      if (!goal?.present) list.append(goalCard);
+      const selected = filter.value;
+      const states = new Set([...board.tasks,...board.workers].map(row=>row.state));
+      const waiting = board.tasks.filter(task=>task.approval).length;
+      filter.replaceChildren(new Option('All states',''), new Option('Needs approval','approval'),
+        ...[...states].sort().map(state=>new Option(state,state)));
+      if (states.has(selected) || (selected === 'approval' && waiting)) filter.value = selected;
+      toolbar.hidden = !states.size;
+      narrow();
+      status.textContent = `${board.tasks.length} durable tasks · ${waiting} awaiting approval · Refresh for worker updates.`;
+      if (waiting) status.append(button('Find approval', () => {
+        filter.value = 'approval';
+        search.value = '';
+        narrow();
+        visible()[0]?.focus();
+      }));
       form.inert = list.inert = false;
+      if (body?.id) list.querySelector('[data-task="'+body.id+'"]:not([hidden])')?.focus();
     } catch (err) {
       status.textContent = `${err.message}. Board may be stale. Refresh before retrying.`;
     } finally {
@@ -2655,14 +3028,19 @@ function openBoard(selectedTurn) {
   }
   request();
 }
+function composerMenuItems() {
+  return Array.from($('more-menu').querySelectorAll('button:enabled'))
+    .filter(item => !item.closest('[hidden]'));
+}
 $('more').onclick = () => {
   toggleMoreMenu();
-  if (!$('more-menu').hidden) $('more-menu').querySelector('button:enabled').focus({preventScroll:true});
+  if (!$('more-menu').hidden) composerMenuItems()[0]?.focus({preventScroll:true});
 };
 $('more-menu').onkeydown = e => {
   if (!['ArrowUp', 'ArrowDown', 'End', 'Home'].includes(e.key)) return;
   e.preventDefault();
-  const items = Array.from($('more-menu').querySelectorAll('button:enabled'));
+  const items = composerMenuItems();
+  if (!items.length) return;
   const index = items.indexOf(document.activeElement);
   items[e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 :
     (index + (e.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length].focus();
@@ -2671,6 +3049,48 @@ $('more-menu').onfocusout = e => {
   if (e.relatedTarget && e.relatedTarget !== $('more') && !$('more-menu').contains(e.relatedTarget)) toggleMoreMenu(false);
 };
 
+
+async function fixturePanel(parent, project) {
+  const box = element('section', null, 'card fixture');
+  const state = element('p');
+  state.setAttribute('role', 'status');
+  const actions = element('div', null, 'actions');
+  const output = element('pre');
+  let selected = '';
+  async function update(action, size = {}) {
+    actions.inert = true;
+    try {
+      const result = await api('fixture', {project, id:selected, ...size}, action);
+      if (!result.registered || !parent.isConnected) return;
+      selected = result.id;
+      const running = result.state === 'running';
+      state.textContent = result.state + (result.state === 'idle' ? '' : ' · effects unknown') +
+        (result.truncated ? ' · output truncated' : '');
+      output.hidden = !result.output;
+      output.textContent = result.output;
+      actions.replaceChildren(button('Refresh fixture', () => update()));
+      if (running) {
+        actions.append(button('Resize to 100 × 32', () => update('resize', {cols:100,rows:32})),
+          button('Stop fixture', () => update('stop')));
+      } else {
+        actions.append(button('Start inert fixture', () => update('start-inert-v0')));
+      }
+      if (!box.isConnected) {
+        box.append(element('b', 'Adapter · ' + result.profile),
+          element('p', result.directory, 'meta'), element('p', result.warning, 'truth-banner warn'),
+          element('p', 'Fixed PTY test only. No prompt input or provider credentials. Stops after 30 seconds idle.', 'meta'),
+          state, actions, output);
+        parent.append(box);
+      }
+    } catch (err) {
+      if (err.status !== 404) {
+        state.textContent = err.message;
+        if (!box.isConnected) parent.append(state);
+      }
+    } finally { actions.inert = false; }
+  }
+  await update();
+}
 
 async function openExtensions() {
   const {p, s} = view;
@@ -2685,16 +3105,23 @@ async function openExtensions() {
       element('p', 'Schema ' + data.schema + ' v' + data.version + ' · trust ' + data.trust + ' · host renders validated text only (no custom HTML or scripts).')
     );
     content.append(element('h3', 'Agent command center'));
+    fixturePanel(content, p.id);
     content.append(element('p', 'Inventory only. Eve has not launched or authorized any external CLI. Profiles will select an agent in a later control-plane step.', 'meta'));
-    for (const agent of agents.agents || []) {
-      const card = element('div', null, 'card agent-card');
-      const top = element('div', null, 'line');
-      top.append(element('b', agent.name));
-      top.append(element('span', agent.available ? 'Detected' : 'Unavailable', agent.available ? 'pill ok' : 'pill off'));
-      card.append(top, element('div', `Scope: ${agent.scope} · Kind: ${agent.kind}`, 'meta'));
-      if (agent.reason) card.append(element('p', agent.reason));
-      content.append(card);
+    const found = agents.agents || [];
+    // One reason shared by every agent is said once, not once per row.
+    const shared = found.length > 1 && found.every(a => a.reason && a.reason === found[0].reason) ? found[0].reason : '';
+    if (shared) content.append(element('p', shared, 'meta'));
+    const list = element('div', null, 'card agent-list');
+    for (const agent of found) {
+      const row = element('div', null, 'agent-row');
+      const unchecked = !agent.available && /^Discovery off/.test(agent.reason || '');
+      row.append(element('b', agent.name), element('span', `${agent.scope} · ${agent.kind}`, 'meta'));
+      if (agent.reason && !shared) row.append(element('span', agent.reason, 'agent-reason'));
+      row.append(element('span', agent.available ? 'Detected' : unchecked ? 'Not checked' : 'Unavailable',
+        agent.available ? 'pill ok' : unchecked ? 'pill' : 'pill off'));
+      list.append(row);
     }
+    if (found.length) content.append(list);
     if (!data.items.length) {
       content.append(element('p', 'No contributions registered for this project.'));
       return;
@@ -2749,7 +3176,7 @@ async function branchAt(v, seq) {
       showState(view);
     }
   } catch (err) {
-    notice(err.message);
+    fail(err.message);
   } finally {
     sending = false; controls();
   }
@@ -2785,11 +3212,15 @@ function messageMenu(entries, label) {
   const menu = element('div', null, 'msg-menu');
   menu.setAttribute('role', 'menu');
   menu.hidden = true;
+  // Rows render while a run is live, so what is possible is asked on open.
+  const checks = [];
   for (const [text, run, disabled] of entries) {
     const item = button(text, () => { closeMessageMenu(); run(); });
     item.setAttribute('role', 'menuitem');
     item.type = 'button';
-    item.disabled = Boolean(disabled);
+    const refresh = () => { item.disabled = Boolean(typeof disabled === 'function' ? disabled() : disabled); };
+    refresh();
+    checks.push(refresh);
     menu.append(item);
   }
   trigger.onclick = event => {
@@ -2797,6 +3228,7 @@ function messageMenu(entries, label) {
     const wasOpen = openMessageMenu?.trigger === trigger;
     closeMessageMenu();
     if (wasOpen) return;
+    for (const refresh of checks) refresh();
     menu.hidden = false;
     trigger.setAttribute('aria-expanded', 'true');
     openMessageMenu = {trigger, menu};
@@ -2868,7 +3300,7 @@ function appendEvent(v, event) {
     } catch {}
     return;
   }
-  if (tag === 'eve/loop-turn-v0' || event.kind === 'usage') return;
+  if (tag === 'eve/loop-turn-v0' || tag === 'eve/turn-provider-v0' || event.kind === 'usage') return;
   const user = tag === 'eve/chat-user-v0' || tag === 'eve/chat-steer-v0';
   if (user || (event.kind === 'message' && !event.call)) {
     const body = tag === 'eve/chat-steer-v0' ? text.slice(text.indexOf('\n') + 1) : text;
@@ -2877,6 +3309,8 @@ function appendEvent(v, event) {
       updateJumpBottom();
       return;
     }
+    // The durable reply replaces the live preview of the same round.
+    if (!user) v.lastReply = event.sequence;
     const article = element('article', null, user ? 'user' : 'assistant');
     article.dataset.seq = String(event.sequence || 0);
     article.setAttribute('aria-label', user ? 'You' : 'Eve');
@@ -2886,7 +3320,7 @@ function appendEvent(v, event) {
       // Colour is the identity: the square carries the speaker, the number
       // is what the timeline needs. A second word repeating "You" is noise.
       const who = element('span', null, 'turn-who user');
-      who.append(element('span', null, 'turn-sq'), element('span', '#' + v.turns.length, 'prompt-number'));
+      who.append(element('span', null, 'turn-sq'));
       const metaBtns = element('span', null, 'turn-meta-actions');
       metaBtns.append(messageMenu([
         ['Copy', () => copy(body).click()],
@@ -2896,7 +3330,7 @@ function appendEvent(v, event) {
           input.focus();
         }],
         ['Retry as a new turn', () => resendPrompt(v, body, true),
-          Boolean(input.value) || isRunning(v) || !v.ready]
+          () => Boolean(input.value) || isRunning(v) || !v.ready]
       ], 'Prompt actions'));
       meta.append(who, metaBtns);
       $('events').append(meta);
@@ -2913,11 +3347,7 @@ function appendEvent(v, event) {
       const eveMark = element('span', null, 'turn-who assistant');
       eveMark.append(element('span', null, 'turn-sq'));
       headLeft.append(eveMark);
-      const modelBadge = workspace.demo ? 'Demo echo' :
-        [v.s.provider ? providerShort(v.s.provider) : '', v.s.model].filter(Boolean).join(' · ');
-      if (modelBadge) headLeft.append(element('span', modelBadge, 'turn-model'));
       head.append(headLeft);
-      if (event.sequence) head.append(element('span', '#' + event.sequence, 'turn-seq'));
       $('events').append(head);
 
       markdown(article, body, true);
@@ -2934,7 +3364,7 @@ function appendEvent(v, event) {
           }));
           notice(body.length > 4000 ? 'Saved the first 4,000 characters' : 'Saved to project sources');
         } catch (err) {
-          notice(err.message);
+          fail(err.message);
         }
       };
       const prevPrompt = precedingUserPrompt(v, event.sequence);
@@ -2945,8 +3375,7 @@ function appendEvent(v, event) {
         ['New chat from reply', () => {
           if (sending) return;
           select(v.p, 'new');
-          try { insert('Context from ' + source + '\n' + body.slice(0, 1800) + '\n\n'); }
-          catch (err) { notice(err.message, () => input.focus()); }
+          insert('Context from ' + source + '\n' + body.slice(0, 1800) + '\n\n');
         }, direct(v.p)],
         ['Branch here', () => branchAt(v, event.sequence), direct(v.p) || !(event.sequence > 0)],
         ['Retry prompt', () => resendPrompt(v, prevPrompt, false), !prevPrompt || direct(v.p)],
@@ -2996,7 +3425,7 @@ function appendEvent(v, event) {
       const group = v.calls.get(call);
       const status = activityStatus(item);
       if (status) group.dataset.status = status;
-      group.firstChild.textContent = describe(item);
+      callSummary(group.firstChild, item);
       group.append(activity(item));
     } else {
       const node = activity(item);
@@ -3021,10 +3450,10 @@ function composerState(v) {
 function updateByteMeter() {
   const len = bytes(input.value);
   const meter = $('byte-meter');
-  if (len >= 4096) {
+  if (len >= PROMPT_LIMIT / 2) {
     meter.hidden = false;
-    meter.textContent = len.toLocaleString() + ' / 8,192 B';
-    meter.className = 'byte-meter' + (len > 8192 ? ' over' : len >= 7000 ? ' warn' : '');
+    meter.textContent = len.toLocaleString() + ' / ' + PROMPT_LIMIT.toLocaleString() + ' B';
+    meter.className = 'byte-meter' + (len > PROMPT_LIMIT ? ' over' : len >= PROMPT_LIMIT * 0.85 ? ' warn' : '');
   } else {
     meter.hidden = true;
   }
@@ -3086,8 +3515,10 @@ function queueMap() {
             previewPrompt(null);
             view.autoScroll = false;
             view.focusSeq = 0;
-            turn.node.scrollIntoView({block:'start'});
             inspect(false, turn);
+            // Beside the chat on a wide screen, so the prompt stays in view.
+            dialog.classList.add('drawer');
+            turn.node.scrollIntoView({block:'start'});
             queueMap();
           });
           turn.mark.append(element('span', String(i + 1), 'timeline-index'));
@@ -3111,7 +3542,7 @@ function queueMap() {
       mark.tabIndex = 0;
       view.mapCurrent = mark;
       if (!timeline.contains(document.activeElement)) {
-        timeline.scrollTop = mark.offsetTop - timeline.clientHeight / 2;
+        timeline.scrollTop = Math.max(0, mark.offsetTop - 8);
       }
     }
   });
@@ -3162,39 +3593,65 @@ $('jump-bottom').onclick = () => {
   scrollToBottom();
 };
 
+function elapsedText(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  return total < 60 ? total + 's' : Math.floor(total / 60) + 'm ' + String(total % 60).padStart(2, '0') + 's';
+}
+
+/**
+ * The turn in flight: what the model has written so far, what it is doing,
+ * and for how long.
+ *
+ * The text is a preview. The journal's reply replaces it, which is why text
+ * whose round has already settled (`live.after` is older than the last
+ * durable reply) is never shown twice.
+ */
 function renderLiveTurn(v) {
   const box = $('live-turn');
-  if (!box) return;
   const activeRun = v && v === view && v.s.key !== 'new' && isRunning(v) && !v.run?.pending_approval;
   if (!activeRun) {
     box.hidden = true;
     box.replaceChildren();
     return;
   }
-  // Keep the focused button mounted when polling returns the same question.
-  const key = JSON.stringify([v.run.run, v.run.pending_approval, sessionPolicy(v), approvalBusy, v.run.state]);
-  if (!box.hidden && v.approvalKey === key) return;
-  v.approvalKey = key;
   const wasHidden = box.hidden;
-  const active = resolvedActiveModel(v);
-  const head = element('div', null, 'turn-head');
-  const headLeft = element('span', null, 'turn-head-left');
-  const who = element('span', null, 'turn-who assistant live');
-  who.append(element('span', null, 'turn-sq'));
-  headLeft.append(who);
-  if (active.label) headLeft.append(element('span', active.label, 'turn-model'));
-  head.append(headLeft, element('span', v.run.state === 'stopping' ? 'Stopping…' : 'Thinking…', 'turn-seq'));
-  let liveText = v.run.state === 'stopping' ? 'Interrupting active run…' : 'Working in workspace…';
-  for (const group of v.calls.values()) {
-    if (group.dataset.status === 'running' && group.firstChild?.textContent) {
-      liveText = 'Running ' + group.firstChild.textContent;
+  if (!box.firstChild) {
+    const strip = element('div', null, 'live-turn-box');
+    const line = element('div', null, 'live-line');
+    const clock = element('span', '', 'live-clock');
+    clock.setAttribute('aria-hidden', 'true');
+    line.append(element('span', null, 'state-dot running'), element('span', '', 'live-label'), clock);
+    strip.append(element('div', null, 'live-text'), line);
+    box.append(strip);
+  }
+  const live = v.run.live;
+  const text = live && v.lastReply <= live.after ? live.text : '';
+  const body = box.querySelector('.live-text');
+  if (body.dataset.text !== text) {
+    body.dataset.text = text;
+    body.replaceChildren();
+    if (text) {
+      if (live.clipped) body.append(element('p', '… earlier text appears when the reply settles', 'meta'));
+      markdown(body, text, false);
     }
   }
-  const strip = element('div', liveText, 'live-turn-box');
-  box.replaceChildren(head, strip);
+  let doing = text ? 'Writing…' : 'Thinking…';
+  for (const group of v.calls.values()) {
+    if (group.dataset.status === 'running' && group.firstChild?.textContent) doing = 'Running ' + group.firstChild.textContent;
+  }
+  if (v.run.state === 'stopping') doing = 'Stopping…';
+  const labelNode = box.querySelector('.live-label');
+  if (labelNode.textContent !== doing) labelNode.textContent = doing;
+  tickClock();
   box.hidden = false;
   if (wasHidden) scrollToBottom(v);
 }
+
+function tickClock() {
+  const clock = document.querySelector('.live-clock');
+  if (clock) clock.textContent = view?.startedAt ? elapsedText(performance.now() - view.startedAt) : '';
+}
+setInterval(tickClock, 1000);
 
 function controls() {
   if (!view) return;
@@ -3206,6 +3663,8 @@ function controls() {
   $('queue-next').disabled=disabled || !input.value.trim() || queued(v).length>=8;
   input.disabled = disabled;
   $('attach').disabled = disabled;
+  input.placeholder = running ? 'Queue a follow-up…' : readonly ? 'Read-only journal'
+    : mobile.matches ? 'Message Eve' : 'Message Eve · @ for files';
   const sendBtn = $('send');
   sendBtn.replaceChildren(running
     ? svgEl('0 0 20 20', 14, 14, [{tag: 'rect', x: 5, y: 5, width: 10, height: 10, rx: 2, fill: 'currentColor'}])
@@ -3213,7 +3672,7 @@ function controls() {
   );
   sendBtn.setAttribute('aria-label', running ? 'Stop run' : 'Send message');
   sendBtn.disabled = sending || (running ? v.run.state === 'stopping' :
-    disabled || !v.ready || !input.value.trim() || bytes(input.value) > 8192);
+    disabled || !v.ready || !input.value.trim() || bytes(input.value) > PROMPT_LIMIT);
   $('new-session').disabled = direct(v.p) || sending;
   if ($('more')) $('more').disabled = false;
   // Starter prompts without a provider are four dead ends; the first-run
@@ -3246,7 +3705,7 @@ function failureMessage(run) {
 
 function showState(v) {
   if (sending || v !== view) return;
-  if (bytes(input.value) > 8192) return notice('Message exceeds 8,192 bytes.');
+  if (bytes(input.value) > PROMPT_LIMIT) return notice('Message exceeds ' + LIMIT_TEXT + '.');
   if (v.run.next_policy && isRunning(v)) return notice(
     (v.run.state === 'stopping' ? 'Stopping…' : 'Working…') + ' · Next turn: ' + policyMeta(v.run.next_policy).shortLabel);
   if (v.run.state === 'stopping') return notice('Stopping…');
@@ -3282,6 +3741,7 @@ async function follow(v) {
     const run = await api('run', query);
     if (stale()) return;
     v.run = run;
+    v.startedAt = run.elapsed_ms == null ? 0 : performance.now() - run.elapsed_ms;
     if (run.active_policy) v.s.approval = run.active_policy;
     renderApprovalDock(v);
     // Publish a held approval and the waiting state in the same paint.
@@ -3349,7 +3809,7 @@ function select(p, key, method = 'pushState', focusSeq = 0) {
   view = {
     p, s,
     run: {state: 'idle', pending_approval: null},
-    items: [], turns: [], after: 0, epoch: 0,
+    items: [], turns: [], after: 0, epoch: 0, lastReply: 0, startedAt: 0,
     calls: new Map(), notices: new Set(),
     discovering: !existing && !!key && key !== 'new',
     ready: s.key === 'new',
@@ -3367,6 +3827,9 @@ function select(p, key, method = 'pushState', focusSeq = 0) {
   $('menu-folder-name').textContent = p.root;
   $('menu-folder').title = 'Open projects · ' + p.root;
   $('menu-folder').disabled = false;
+  $('menu-project').textContent = label(p);
+  $('menu-project').title = p.root;
+  $('menu').setAttribute('aria-label', 'Open sidebar · ' + label(p));
   $('search').value = '';
   archived = !!prefs(p, s).archived;
   input.value = sessionStorage.getItem(draft(view)) || '';
@@ -3692,6 +4155,9 @@ function unavailable(route, method, reason, projects) {
   input.value = '';
   input.disabled = $('send').disabled = $('new-session').disabled = true;
   $('menu-folder').disabled = true;
+  $('menu-project').textContent = 'Workspace unavailable';
+  $('menu-project').title = route?.folder || route?.project || '';
+  $('menu').setAttribute('aria-label', 'Open sidebar · workspace unavailable');
   $('subtitle').textContent = 'Workspace unavailable';
   openPanel('Folder unavailable');
   $('close').disabled = true;
@@ -3705,3 +4171,4 @@ function unavailable(route, method, reason, projects) {
 window.onpopstate = e => load(e.state);
 navigation(!mobile.matches);
 load(history.state);
+mobile.addEventListener('change', () => { if (view) controls(); });

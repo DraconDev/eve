@@ -61,7 +61,8 @@ tool calls, results, diffs and approvals. A composer submits a prompt to the
 selected session and shows its request state while durable events catch up.
 
 When the transcript overflows, the right edge shows one marker per prompt.
-Click a marker or use the arrow keys and Enter to jump to a prompt. Latest
+Click a marker or use the arrow keys and Enter to jump to a prompt and open its
+Activity beside the chat. Clicking the chat closes that panel. Latest
 resumes following the run. Teal marks ordinary turns, blue indicates work in
 progress, amber flags pending approval or partial output, and red signals
 failure. Each marker also names its state and previews the prompt.
@@ -111,18 +112,34 @@ The journal remains authoritative. The server only serializes the existing
 projection and does not write browser-specific records.
 
 The first write capability is prompt submission for the selected `chat`
-session. `POST /api/v0/prompt?project=<id>&key=<folder>&session=chat` accepts a bounded
-plain-text prompt and starts the same `eve exec` runtime that the CLI uses.
+session. `POST /api/v0/prompt?project=<id>&key=<folder>&session=chat` accepts a
+plain-text prompt of up to 32 KiB and starts the same `eve exec` runtime that the CLI uses.
 The response acknowledges submission. The event route supplies durable text and
 tool evidence. The run route adds process-local outcome, safe error category
 and event range from `eve/final-result-v0`. The pipe reader keeps at most
 2 MiB plus one overflow byte and drains the rest. Missing or invalid results
-fail closed. Raw errors and replies stay out of run receipts. A browser
+fail closed. Raw errors and settled replies stay out of run receipts. A browser
 reload can recover these receipts while the companion is still running.
-Restarting the server leaves only the durable journal.
+Restarting the server leaves only the durable journal. Every other write route
+accepts at most 8 KiB.
+
+While a run is active its receipt also carries `elapsed_ms` and `live`, a
+preview of the reply being written. The child keeps the current round's text in
+`ui.live.tmp` in its session root, mode 0600 and at most 256 KiB, and removes it
+when the session closes. The `.tmp` name matters: the journal refuses unknown
+files in a session root and accounts these as scratch, so a file left by a
+killed run never blocks the session. `live.after` is the journal position when
+the round opened, `live.text` holds at most the last 64 KiB, and `live.clipped`
+says whether earlier text was left out. The preview is not evidence. Nothing
+replays it, and the page drops it once the journal holds a later reply.
+
+Replies render as a Markdown subset built from DOM nodes, never from HTML in the
+reply. Only `http` and `https` links are clickable, each shows its host, and
+they open in a new tab without a referrer. Images are not loaded. Code is
+highlighted in the page with no added dependency.
 
 Settings shows the project, trust and active tool policy. Selecting a timeline
-marker opens Activity for that turn. The recorded trace covers the latest 16
+marker opens Activity for that turn, with session bookkeeping folded. The recorded trace covers the latest 16
 prompts, with at most 128 facts and 48 KiB of fact data per turn. Tool input
 and output excerpts use up to 2,048 bytes per field plus a truncation marker.
 Call IDs link admission, output, settlement and timing. Approval receipts
@@ -206,3 +223,31 @@ Hosted mode and external CLI adapters remain design-only contracts in
 shipped slice keeps the line CLI and fullscreen terminal surface unchanged and
 passes the normal offline gates. No cloud listener, registry, remote plugin
 distribution or external CLI adapter ships in local `eve web`.
+
+## Worker board supervision
+
+Open Settings → Workers & tasks from a regular chat. The top approval belongs
+to that chat. A child question appears in its own task card after Refresh
+board. Find approval filters the list and focuses the first waiting task.
+The board offers a single decision per child request. Changing the parent
+policy is a separate operation.
+
+A board answer carries the task id, revision, attempt, live run id, question
+id and either `y` or `n`. Eve resolves the child from the locked task and
+checks the live binding, then checks the current outbox and answers before
+writing. The response projects the updated task. Pending questions are live
+state and are never copied to the task history.
+
+Pause and Stop request an interrupt. Only the reaper can turn a live
+`pausing` task into `paused`. Stop settles as `interrupted`. Check the
+journal and project changes before Resume. Resume starts another attempt in
+the same child journal and asks the worker to check prior progress. Retry
+starts a new child journal. Neither action rewinds file changes. A lost host
+cannot signal a child using persisted identifiers.
+
+Search matches task text, state, reason or child key and worker summary or
+identity. Enter or Down from search focuses the first visible evidence
+summary. Up, Down, Home and End move between summaries. Enter toggles the
+current history. Up from the first summary returns to search. Inspect worker
+journal loads recent facts inline, subject to the trace bounds. Hand-offs
+started by another supervisor remain inspectable and read-only.

@@ -5,6 +5,7 @@ const fs=require('node:fs'), os=require('node:os'), path=require('node:path');
 const http=require('node:http');
 const {spawn,execFileSync}=require('node:child_process');
 const {once}=require('node:events');
+const {runReadingSmoke}=require('./web-smoke-reading.cjs');
 
 const eveBin=path.resolve('target/debug/eve');
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'eve-web-'));
@@ -22,6 +23,7 @@ const demoEnv={
   EVE_CREDENTIALS_FILE:path.join(stateRoot,'no-creds.env'),
   EVE_WEB_STATE_DIR:path.join(stateRoot,'web-state'),
   EVE_WEB_CONTRIB_FIXTURE:fixturePath,
+  EVE_INERT_ADAPTER_MANIFEST:path.resolve('dist/web/inert-pty-v0.json'),
   EVE_NO_OPEN:'1'
 };
 const server=spawn(eveBin,['web',root,'--port','0','--demo'],{stdio:['ignore','pipe','inherit'],env:demoEnv});
@@ -33,7 +35,7 @@ async function openComposerMenu(page){
   await page.waitForSelector('#more-menu:visible');
 }
 
-function startMockOpenAI(holdThird){
+function startMockOpenAI(holdFourth){
   let turn=0;
   const responses=[
     'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-web-1","function":{"name":"tool/shell","arguments":"{\\"command\\":\\"printf chrome_ok\\"}"}}]},"finish_reason":null}]}\n\n'+
@@ -54,14 +56,14 @@ function startMockOpenAI(holdThird){
         res.end(JSON.stringify({object:'list',data:[{id:'gpt-4o-mini',object:'model'}]}));
       } else if(req.url.startsWith('/v1/chat/completions')){
         const index=turn++;
-        if(index===2 && holdThird) await holdThird();
-        if(holdThird && index===3){
+        if(index===3 && holdFourth) await holdFourth();
+        if(holdFourth && index===4){
           res.writeHead(400,{'Content-Type':'application/json'});
           return res.end(JSON.stringify({error:{message:'Mock refusal'}}));
         }
-        const sse=holdThird && index===4
+        const sse=holdFourth && index===5
           ? responses[1].replace('Approved in Chromium!', 'Partial in Chromium').replace('"stop"', '"length"')
-          : index===2 && holdThird
+          : index===3 && holdFourth
           ? responses[0].replace('call-web-1','call-held').replace('printf chrome_ok','printf unexpected > held-marker')
           : responses[Math.min(index,responses.length-1)];
         res.writeHead(200,{'Content-Type':'text/event-stream'});
@@ -427,6 +429,12 @@ async function runApprovalSmoke(browser){
     const [origin,token]=line.toString().match(/http:\/\/\S+/)[0].split('/#');
     const page=await browser.newPage({viewport:{width:1280,height:800}});
     page.setDefaultTimeout(10000);
+    let holdQueued=false, releaseQueued;
+    const queuedGate=new Promise(resolve=>{releaseQueued=resolve;});
+    await page.route('**/api/v0/prompt?*',async route=>{
+      if(holdQueued && route.request().postData()==='queue race') await queuedGate;
+      await route.continue();
+    });
     await page.goto(origin+'/#'+token);
     await page.waitForSelector('#prompt:enabled');
     await page.waitForSelector('#settings[data-policy="ask"]');
@@ -454,6 +462,12 @@ async function runApprovalSmoke(browser){
     assert(overlap.scrollBottom<=overlap.dockTop+1,`scroll overlaps dock: ${JSON.stringify(overlap)}`);
     if(overlap.jbRect) assert(overlap.jbRect.bottom<=overlap.dockTop+1,`jump-bottom overlaps dock: ${JSON.stringify(overlap)}`);
     if(process.env.EVE_SCREENSHOTS) await page.screenshot({path:path.join(process.env.EVE_SCREENSHOTS,'approval.png')});
+    await page.click('#settings');
+    await page.click('#board');
+    const parentApproval=page.locator('#panel .activity-approval .approval-card');
+    await parentApproval.waitFor();
+    assert.match(await parentApproval.innerText(),/chrome_ok/);
+    await page.click('#close');
     const writes=[];
     page.on('request',r=>{
       if(r.method()==='POST' && /\/api\/v0\/(policy|model)\?/.test(r.url())) writes.push(r.url());
@@ -485,6 +499,10 @@ async function runApprovalSmoke(browser){
     await page.click('#queue-next');
     await page.click('#more');
     await page.click('#queued button:has-text("Remove")');
+    await page.fill('#prompt','queue race');
+    await openComposerMenu(page);
+    await page.click('#queue-next');
+    await page.click('#more');
     await page.fill('#prompt','unsent while waiting');
     await page.click('#timeline button:last-child');
     const panelApproval=page.locator('#panel .activity-approval .approval-card');
@@ -496,21 +514,31 @@ async function runApprovalSmoke(browser){
     assert(await approve.evaluate(b=>b.isConnected && b===document.activeElement));
     assert.equal(await page.inputValue('#prompt'),'unsent while waiting');
     await page.click('#close');
+    holdQueued=true;
+    const queuedRequest=page.waitForRequest(r=>r.method()==='POST' && r.url().includes('/api/v0/prompt?') && r.postData()==='queue race');
     await page.fill('#prompt','');
     await page.locator('#approval button:has-text("Approve & enable YOLO")').click();
+    await queuedRequest;
+    await page.locator('#queued button:has-text("Remove")').click();
+    holdQueued=false;
+    releaseQueued();
+    await page.waitForSelector('article.user:has-text("queue race")');
     await page.waitForSelector('article.assistant:has-text("Approved in Chromium!")');
     await page.waitForSelector('#composer[data-state="completed"]');
+    assert.equal(await page.locator('#queued').textContent(),'');
     await page.waitForSelector('#settings[data-policy="allow-explicit"]');
     await page.locator('#more').click();
     await page.locator('#open-settings').click();
     await page.locator('#tools').click();
     await page.waitForSelector('#panel .policy-card button.selected:has-text("YOLO")');
+    await page.waitForSelector('#settings-nav #tools[aria-current="page"]');
+    assert.equal(await page.locator('#settings-nav button[aria-current="page"]').getAttribute('id'),'tools');
     if(process.env.EVE_SCREENSHOTS) await page.screenshot({path:path.join(process.env.EVE_SCREENSHOTS,'settings-tools.png')});
     await page.locator('#close').click();
     const summaries=await page.locator('#events details summary').allTextContents();
     assert(summaries.some(s=>s.includes('tool/shell')),summaries.join('\n'));
 
-    await page.click('#timeline button:last-child');
+    await page.click('#timeline button:nth-last-child(2)');
     await page.click('.trace-facts summary');
     await page.waitForSelector('.trace-fact:has-text("chrome_ok")');
     const details=await page.locator('.trace-rows').innerText();
@@ -572,6 +600,7 @@ async function runApprovalSmoke(browser){
     await page.fill('#prompt',original);
     await page.press('#prompt','Enter');
     await page.waitForSelector('#composer[data-state="failed"]');
+    await page.waitForSelector('#timeline button:last-child[data-state="failed"]');
     const failureIndex=await page.locator('#timeline button').count();
     const failureMark='#timeline button:nth-child('+failureIndex+')';
     await page.fill('#prompt','continue with partial reply');
@@ -805,6 +834,11 @@ async function runCodingSmoke(browser) {
       await page.getByRole('button',{name:'Workers & tasks',exact:true}).filter({visible:true}).last().click();
     };
     await openTask();
+    await page.waitForSelector('#panel form:not([inert])');
+    for(const name of ['brief','criteria']){
+      const field=page.locator('#panel form [name='+name+']');
+      assert(await field.evaluate(el=>parseFloat(getComputedStyle(el).borderTopWidth)>0),name+' needs a visible field boundary');
+    }
     await capture(page,'board-task-controls');
     const task=page.locator('.board-task');
     const act=name=>task.getByRole('button',{name,exact:true}).click({timeout:5000});
@@ -828,6 +862,9 @@ async function runCodingSmoke(browser) {
     assert.equal(await task.getByText('Approve',{exact:true}).count(),0);
     await act('Resume');
     await settle('review');
+    await task.locator('summary').click();
+    await act('Inspect worker journal');
+    await task.locator('.board-facts').getByText(/Board task 1 attempt 2/).waitFor({timeout:5000});
     await capture(page,'board-review-gate');
     await task.locator('[name=rationale]').fill('Checked worker evidence');
     await act('Approve');
@@ -1008,6 +1045,81 @@ async function runFirstRunSmoke(browser){
   } finally { srv.kill(); fs.rmSync(home,{recursive:true,force:true}); }
 }
 
+// The Rust board tests exercise live child ownership. These synthetic rows
+// keep state, long identifiers and approval content reproducible on screen.
+async function checkBusyBoard(page) {
+  const tasks=Array.from({length:24},(_,i)=>{
+    const state=i===22?'running':i%3===0?'blocked':'accepted';
+    const row={id:i+1,turn:2,brief:'Review module '+(i+1),criteria:'Verify tests',state,
+      gate:'human',attempt:1,revision:3,child_key:'.eve-chat-board-'+String(i).padStart(32,'0'),
+      child_session:'chat',event_start:1,event_end:12,evidence:state==='accepted'?12:0};
+    return {...row,history:[row],approval:i===22?{run:37,question:{
+      qid:'question-23',tool:'tool/shell',scope:'Allow once',detail:'printf fixture',reason:'Ask policy'
+    }}:null};
+  });
+  const route='**/api/v0/board?*';
+  const decisions=[];
+  await page.route(route,async r=>{
+    if(r.request().method()==='POST') decisions.push(r.request().postDataJSON());
+    await r.fulfill({json:{tasks,workers:[]}});
+  });
+  try {
+    await page.click('#settings');
+    await page.click('#board');
+    await page.waitForSelector('[data-task="24"]');
+    const filter=page.getByLabel('Filter by state');
+    const search=page.getByLabel('Find tasks or workers');
+    for(const width of [1440,390]){
+      await page.setViewportSize({width,height:844});
+      await filter.selectOption('blocked');
+      await search.fill('module');
+      assert.equal(await page.locator('.board-task:visible').count(),8);
+      await search.press('ArrowDown');
+      await page.keyboard.press('End');
+      await page.keyboard.press('Enter');
+      assert(await page.locator('[data-task="22"] details[open] summary:focus').count());
+      await page.keyboard.press('Enter');
+      await page.keyboard.press('Home');
+      await page.keyboard.press('ArrowUp');
+      assert(await search.evaluate(el=>el===document.activeElement));
+      await page.getByText('Find approval',{exact:true}).click();
+      const card=page.locator('[data-task="23"]');
+      assert.equal(await page.locator('.board-task:visible').count(),1);
+      assert.equal(await card.locator('.yolo').count(),0);
+      await card.locator('.deny').focus();
+      await card.locator('.approval-card').scrollIntoViewIfNeeded();
+      const layout=await card.evaluate(el=>{
+        const box=s=>document.querySelector(s).getBoundingClientRect();
+        const approve=box('.board-task .approve'), deny=box('.board-task .deny');
+        const panel=document.querySelector('#panel');
+        return [panel.scrollWidth<=panel.clientWidth,approve.top>=box('.board-toolbar').bottom,
+          deny.bottom<=innerHeight,approve.right<=deny.left || approve.bottom<=deny.top,
+          getComputedStyle(el).borderLeftColor, getComputedStyle(el.querySelector('.approve')).backgroundColor];
+      });
+      assert.deepEqual(layout,[true,true,true,true,'rgb(251, 191, 36)','rgb(20, 184, 196)'],'approval layout at '+width);
+      // Sample inside the fill, clear of text and border. This catches
+      // clipping and overlays even when computed styles still look correct.
+      const point=await card.locator('.approve').boundingBox();
+      const png=await page.screenshot({clip:{x:Math.floor(point.x)+5,y:Math.floor(point.y)+5,width:2,height:2}});
+      const pixel=await page.evaluate(async data=>{
+        const bitmap=await createImageBitmap(new Blob([new Uint8Array(data)],{type:'image/png'}));
+        const ctx=new OffscreenCanvas(2,2).getContext('2d');
+        ctx.drawImage(bitmap,0,0);
+        return [...ctx.getImageData(0,0,1,1).data];
+      },[...png]);
+      assert.deepEqual(pixel,[20,184,196,255],'visible approval fill at '+width);
+      if(process.env.EVE_SCREENSHOTS) await page.screenshot({path:path.join(process.env.EVE_SCREENSHOTS,'board-'+width+'.png')});
+    }
+    await page.locator('.board-task .deny').click();
+    await page.waitForSelector('#panel form:not([inert])',{state:'attached'});
+    assert.deepEqual(decisions,[{action:'answer',id:23,revision:3,attempt:1,run:37,qid:'question-23',decision:'n'}]);
+    await page.click('#close');
+  } finally {
+    await page.unroute(route);
+    await page.setViewportSize({width:1440,height:900});
+  }
+}
+
 async function main(){
   const [line]=await once(server.stdout,'data');
   const [origin,token]=line.toString().match(/http:\/\/\S+/)[0].split('/#');
@@ -1029,7 +1141,7 @@ async function main(){
     assert.equal(page.url(),origin+'/');
     await page.waitForSelector('#welcome-pill:visible');
     assert.equal(await page.locator('.setup-options').count(),0);
-    assert.equal(await page.getByRole('textbox',{name:'Message Eve'}).getAttribute('placeholder'),null);
+    assert.equal(await page.getByRole('textbox',{name:'Message Eve'}).getAttribute('placeholder'),'Message Eve · @ for files');
     const artBg=await page.evaluate(()=>getComputedStyle(document.getElementById('art')).backgroundImage);
     assert(artBg && artBg!=='none',`expected #art background image, got ${artBg}`);
     await assertViewportGeometry(page,'desktop-1440-welcome');
@@ -1047,6 +1159,19 @@ async function main(){
     await screenshot('welcome');
     assert(await page.locator('body.prism').count());
     assert.deepEqual(await page.locator('.composer-bar button:visible').evaluateAll(nodes=>nodes.map(n=>n.id)),['more','model','send']);
+    await page.click('#projects-toggle');
+    assert(await page.locator('#projects').isHidden());
+    await page.click('#projects-toggle');
+    await page.click('#sessions-toggle');
+    assert(await page.locator('#sessions').isHidden());
+    await page.click('#sessions-toggle');
+    const railPolish=await page.evaluate(()=>({
+      newChat:getComputedStyle(document.querySelector('#new-session')).width,
+      send:getComputedStyle(document.querySelector('#send')).backgroundColor,
+      sendBorder:getComputedStyle(document.querySelector('#send')).borderColor
+    }));
+    assert.equal(railPolish.newChat,'30px');
+    assert.match(railPolish.send,/rgba?\(0, 0, 0/);
     for(const theme of ['quiet','sunset','dusk','prism']){
       await click('#choose-art');
       await click('.art-options [data-theme="'+theme+'"]');
@@ -1068,6 +1193,8 @@ async function main(){
       }
     }
     await click('#more');
+    await page.keyboard.press('ArrowDown');
+    assert(await page.locator('#attach:focus').count());
     await page.keyboard.press('ArrowDown');
     assert(await page.locator('#open-settings:focus').count());
     await page.keyboard.press('Escape');
@@ -1151,6 +1278,7 @@ async function main(){
     await click('#settings');
     await click('#board');
     const form=page.locator('#panel form');
+    await page.waitForSelector('#panel form:not([inert])');
     assert.equal(await form.locator('[name=turn]').inputValue(),await page.locator('article.user').getAttribute('data-seq'));
     await form.locator('[name=brief]').fill('Inspect demo output');
     await form.locator('[name=criteria]').fill('Report the result');
@@ -1164,6 +1292,7 @@ async function main(){
     await task.waitFor({timeout:5000});
     assert.match(await task.innerText(),/queued.*Inspect demo output[\s\S]*Gate: none[\s\S]*Report the result/);
     await click('#close');
+    await checkBusyBoard(page);
     await assertViewportGeometry(page,'desktop-1440-chat');
     const rowRadii=await page.evaluate(()=>Array.from(document.querySelectorAll('#projects .row.active, #sessions .row.active')).map(el=>({tl:getComputedStyle(el).borderTopLeftRadius,bl:getComputedStyle(el).borderBottomLeftRadius,tr:getComputedStyle(el).borderTopRightRadius,br:getComputedStyle(el).borderBottomRightRadius})));
     assert(rowRadii.length>=1,`expected at least one active rail row, got ${JSON.stringify(rowRadii)}`);
@@ -1180,6 +1309,7 @@ async function main(){
     assert(widthCheck.dock>=widthCheck.stage-2 && widthCheck.events>=widthCheck.stage-2,`chat should use full width, got ${JSON.stringify(widthCheck)}`);
     assert.equal(widthCheck.userRadii,'0px');
     assert.equal(widthCheck.asstRadii,'0px');
+    assert.equal(await page.locator('.turn-model').count(),0,'provider labels are omitted from message headers');
     await page.setViewportSize({width:1920,height:900});
     for(const selector of ['article.user','article.assistant','#composer']){
       assert(await page.locator(selector).first().evaluate(el=>el.offsetWidth>=document.querySelector('#stage').clientWidth-80),selector);
@@ -1200,13 +1330,17 @@ async function main(){
     await page.waitForSelector('dialog.hub[open]');
     await page.waitForSelector('.hub-lists section button:has-text("Explain this")');
     await screenshot('hub');
-    assert(await page.locator('dialog.hub').evaluate(el=>el.offsetHeight<550),'short hub should fit content');
+    assert(await page.locator('dialog.hub').evaluate(el=>Math.abs(el.getBoundingClientRect().height-innerHeight)<1),'hub should use the full workspace height');
     await click('.hub-banner button');
     assert.equal(await page.inputValue('#prompt'),'keep this draft across the hub');
     assert(await page.locator('#prompt').evaluate(el=>el===document.activeElement));
     await click('#hub');
     await click('.hub-shortcuts button:has-text("Settings")');
     await page.waitForSelector('dialog:not(.hub) .profile-card');
+    await click('#close');
+    await click('#hub');
+    await click('.hub-shortcuts button:has-text("Extensions")');
+    await page.waitForSelector('dialog:not(.hub) #panel-title:has-text("Extensions")');
     await click('#close');
     await click('#hub');
     await click('.hub-shortcuts button:has-text("Search chats")');
@@ -1216,7 +1350,8 @@ async function main(){
 
     // Side-by-side #canvas preview + Raw/Formatted toggle + prompt draft preservation
     await page.fill('#prompt','keep this draft across canvas');
-    await page.locator('article.assistant .turn-actions button:has-text("Preview")').first().click();
+    await page.locator('.turn-head .msg-more-trigger').first().click();
+    await page.locator('.turn-head .msg-menu button:has-text("Preview")').first().click();
     await page.waitForSelector('#canvas:visible');
     assert.equal(await page.locator('#canvas-mode').textContent(),'Raw');
     await page.locator('#canvas-mode').click();
@@ -1230,6 +1365,8 @@ async function main(){
     // The message menu's "Edit in composer" fills the prompt without
     // mutating session events.
     await page.locator('#events .msg-more-trigger').first().click();
+    const menuColor=await page.locator('#events .msg-menu:visible').evaluate(el=>getComputedStyle(el).backgroundColor);
+    assert.match(menuColor,/^rgb\(/,'message actions need an opaque background over the transcript');
     await page.locator('#events .msg-menu button:has-text("Edit in composer")').first().click();
     assert.equal(await page.inputValue('#prompt'),prompt);
     await page.fill('#prompt','');
@@ -1261,6 +1398,16 @@ async function main(){
     await click('#extensions');
     await page.waitForSelector('#panel .pill.ok:has-text("Available")');
     await page.waitForSelector('#panel .pill.off:has-text("Unavailable")');
+    if(process.platform==='linux'){
+      const probe=page.locator('.fixture');
+      await probe.waitFor();
+      assert.match(await probe.innerText(),/Native user permissions/);
+      await probe.getByText('Start inert fixture').click();
+      await probe.getByText('Resize to 100 × 32').click();
+      await probe.getByText('Refresh fixture').click();
+      await probe.getByText('Stop fixture').click();
+      await probe.getByText(/interrupted · effects unknown/).waitFor();
+    }
     assert.equal(await page.evaluate(()=>window.__eveXss),undefined);
     assert.equal(await page.locator('script').count(),1);
     await click('#close');
@@ -1268,8 +1415,8 @@ async function main(){
     // WEB-015: save excerpt durably, remember fact, inspect instructions & source file.
     fs.writeFileSync(path.join(root,'AGENTS.md'),'Stay offline and concise\n');
     fs.writeFileSync(path.join(root,'readme.txt'),'Source preview text\n');
-    await page.locator('article.assistant .msg-more-trigger').first().click();
-    await page.locator('article.assistant .msg-menu button:has-text("Save excerpt")').first().click();
+    await page.locator('.turn-head .msg-more-trigger').first().click();
+    await page.locator('.turn-head .msg-menu button:has-text("Save excerpt")').first().click();
     await page.waitForSelector('#status:has-text("Saved to project")');
     await click('#more');
     await click('#open-settings');
@@ -1288,8 +1435,8 @@ async function main(){
 
     // WEB-016: branch from turn without mutating source, and search across journals.
     const beforeBranch=await replay('');
-    await page.locator('article.assistant .msg-more-trigger').first().click();
-    await page.locator('article.assistant .msg-menu button:has-text("Branch here")').first().click();
+    await page.locator('.turn-head .msg-more-trigger').first().click();
+    await page.locator('.turn-head .msg-menu button:has-text("Branch here")').first().click();
     await page.waitForSelector('#status:has-text("Branched through")');
     assert.equal((await replay('')).events.length,beforeBranch.events.length);
     await page.locator('#sessions .row:has-text("Explain this") button').first().click();
@@ -1317,6 +1464,8 @@ async function main(){
     await page.setViewportSize({width:390,height:844});
     await page.fill('#prompt','');
     await assertViewportGeometry(page,'mobile-390-empty');
+    assert((await page.textContent('#menu-project')).trim().length > 0,
+      'closed mobile rail should retain the active project identity');
     await screenshot('mobile');
     await click('#more');
     await assertViewportGeometry(page,'mobile-menu');
@@ -1351,6 +1500,7 @@ async function main(){
     await click('#retry');
     await page.waitForSelector('#retry[hidden]',{state:'attached'});
     assert.equal(await page.inputValue('#prompt'),'first draft');
+    await page.waitForSelector('#send:enabled[aria-label="Send message"]');
     await page.press('#prompt','Control+Enter');
     await page.waitForSelector('article.assistant:has-text("first draft")');
     await page.waitForSelector('#composer[data-state="completed"]');
@@ -1365,9 +1515,17 @@ async function main(){
     await page.waitForSelector('#timeline button:nth-child(5)[aria-current][data-state="completed"]');
     assert.equal(await page.locator('#timeline button').count(),await page.locator('article.user').count());
     assert.deepEqual(await page.locator('#timeline .timeline-index').allTextContents(),['1','2','3','4','5']);
+    const timelineStart=await page.evaluate(()=>{
+      const rail=document.querySelector('#timeline').getBoundingClientRect();
+      const first=document.querySelector('#timeline button').getBoundingClientRect();
+      return {gap:first.top-rail.top, scroll:document.querySelector('#timeline').scrollTop};
+    });
+    assert(timelineStart.gap<20 && timelineStart.scroll===0,`timeline should begin at top: ${JSON.stringify(timelineStart)}`);
     const firstMarkerLabel=await page.locator('#timeline button:first-child').getAttribute('aria-label');
     assert.match(firstMarkerLabel,/^You #1 · .* · Explain this/);
-    assert.deepEqual(await page.locator('.turn-meta .prompt-number').allTextContents(),['#1','#2','#3','#4','#5']);
+    assert.equal(await page.locator('.turn-meta .prompt-number').count(),0);
+    const promptMetaHeights=await page.locator('.turn-meta').evaluateAll(nodes=>nodes.map(node=>Math.round(node.getBoundingClientRect().height)));
+    assert(promptMetaHeights.every(height=>height===0),`prompt metadata should not reserve transcript space: ${promptMetaHeights}`);
     await page.hover('#timeline button:nth-child(3)');
     await page.waitForSelector('#prompt-preview:has-text("Waypoint 1")');
     await page.mouse.move(10,200);
@@ -1398,9 +1556,11 @@ async function main(){
     await click('#panel button');
     await page.waitForSelector('#subtitle:text("Sample")',{state:'attached'});
     assert(fs.existsSync(path.join(root,'Sample','.eve-chat')));
+    await openComposerMenu(page);
     await folder.waitFor();
     assert.equal(await folder.textContent(),fs.realpathSync(path.join(root,'Sample')));
     assert(await folder.evaluate(el=>el.getBoundingClientRect().right<=innerWidth));
+    await click('#more');
 
     // WEB-019: project color + settings persist across page reload.
     await click('#menu');
@@ -1421,6 +1581,7 @@ async function main(){
     await runMentionSmoke(browser);
     await runMultiProviderGeminiSmoke(browser);
     await runSubqAndPiBridgeSmoke(browser);
+    await runReadingSmoke(browser,eveBin);
     console.log('Eve browser smoke passed');
   } finally {await browser.close();}
 }

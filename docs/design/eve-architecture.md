@@ -14,7 +14,7 @@
 > historical architecture document are superseded unless explicitly
 > labelled as past implementation or research context.
 
-Status: research and design complete; Designer checkpoint complete — verdict **proceed-with-changes, no P0 blockers** ([`designer-review.md`](designer-review.md)) — and its findings applied. Contract-rehearsal findings were addressed by the author (not a reviewer-issued passing verdict). Detached audit rounds 1–2 identified replay and storage-policy gaps; this revision adds lossless quota/admission semantics and the corresponding plan gates. The research/design package was approved on 2026-09-17 at 17:30:43 UTC in audit round 3 ([archived record](../../.pi-glla/archive/20260917163205-2fpzgf.md#audit-history)); this is not implementation verification. Execution ownership is mapped in [implementation-backlog.md](implementation-backlog.md).
+Status: research and design complete; Designer checkpoint complete — verdict **proceed-with-changes, no P0 blockers** ([`designer-review.md`](designer-review.md)) — and its findings applied. Contract-rehearsal findings were addressed by the author (not a reviewer-issued passing verdict). Detached audit rounds 1–2 identified replay and storage-policy gaps; this revision adds lossless quota/admission semantics and the corresponding plan gates. The research/design package was approved on 2026-09-17 at 17:30:43 UTC in audit round 3 (archived record); this is not implementation verification. Execution ownership is mapped in [implementation-backlog.md](implementation-backlog.md).
 
 ## Goal shape
 

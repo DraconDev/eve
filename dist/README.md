@@ -48,7 +48,7 @@ requires Git on `PATH` and `/bin/sh` for shell calls.
 To install a verified native archive, extract it into a local directory,
 put that directory's `bin` on `PATH`, and run `eve plugin loadout` to
 check the companion paths. Run bare `eve` from your project to open the
-terminal interface.
+browser companion, or `eve tui` for the fullscreen terminal interface.
 
 If Eve cannot open a session, run `eve doctor` from the project to check
 the installation, config files, and writer locks offline.

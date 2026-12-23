@@ -127,7 +127,7 @@ MIT · local · github.com/DraconDev/eve
 - Project name: EVE
 - Repo: https://github.com/DraconDev/eve
 - X post: (your post URL)
-- Short description (up to 500 chars): see `docs/contest/entry-readme.md`
+- Short description (up to 500 chars): see `docs/reviews/contest/entry-readme.md`
   opening section — trim to the first paragraph plus the measured line.
 
 ---

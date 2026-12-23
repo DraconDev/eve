@@ -792,6 +792,29 @@ impl CommandRegistry {
         out
     }
 
+    /// What `eve --help` prints: the few commands a newcomer needs, spelled
+    /// the way a shell takes them, and where the rest are listed.
+    pub fn argv_help(&self) -> String {
+        let mut out = String::from(
+            "Eve is a coding agent that runs on your machine.\n\n\
+             usage: eve [command]\n\n\
+             Run `eve` in a terminal to open the local browser companion.\n",
+        );
+        for (heading, rows) in ARGV_HELP {
+            out.push_str(&format!("\n{heading}:\n"));
+            for (line, summary) in *rows {
+                out.push_str(&format!("  {line:<28} {summary}\n"));
+            }
+        }
+        out.push_str(
+            "\nTools run without asking by default. To be asked first, use\n\
+             /policy ask in a session.\n\n\
+             `eve <command> --help` shows usage for most commands.\n\
+             `eve help --all` lists every command.\n",
+        );
+        out
+    }
+
     /// Full built-in help, grouped by category.
     pub fn help(&self) -> String {
         let mut out = String::from(
@@ -803,6 +826,42 @@ impl CommandRegistry {
         out
     }
 }
+
+/// The short help, as (heading, [(what to type, what it does)]).
+const ARGV_HELP: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Get started",
+        &[
+            ("eve login <provider>", "save a model provider's API key"),
+            (
+                "eve default <provider> <id>",
+                "choose the model new sessions use",
+            ),
+            ("eve doctor", "check the installation, offline"),
+        ],
+    ),
+    (
+        "Work",
+        &[
+            ("eve web [folder]", "open the local browser companion"),
+            ("eve tui", "open the fullscreen terminal interface"),
+            ("eve chat", "use the plain line-by-line prompt"),
+            ("eve exec \"<prompt>\"", "run one prompt and exit"),
+            (
+                "eve exec --demo \"hello\"",
+                "try it without a provider (echo only)",
+            ),
+        ],
+    ),
+    (
+        "Look back",
+        &[
+            ("eve recall \"<question>\"", "ask about a whole session"),
+            ("eve list <segments-dir>", "list saved sessions"),
+            ("eve usage", "show recorded token use"),
+        ],
+    ),
+];
 
 fn validate_name(name: &str) -> Result<(), CommandError> {
     if name.is_empty() || name.len() > 64 {
@@ -2045,6 +2104,28 @@ mod tests {
                 spec.canonical
             );
         }
+    }
+
+    #[test]
+    fn the_short_help_only_teaches_commands_that_resolve_on_argv() {
+        let registry = CommandRegistry::builtins().expect("builtins build");
+        for (_, rows) in ARGV_HELP {
+            for (line, summary) in *rows {
+                let name = line.split(' ').nth(1).expect("a command name");
+                assert!(
+                    registry.resolve_id(name, InvocationSource::Argv).is_ok(),
+                    "{line} names an argv command"
+                );
+                assert!(
+                    line.len() <= 28 && summary.len() <= 48,
+                    "{line} stays aligned inside 80 columns"
+                );
+            }
+        }
+        let help = registry.argv_help();
+        assert!(help.lines().count() <= 32, "it fits one screen: {help}");
+        assert!(help.contains("eve help --all"), "{help}");
+        assert!(help.contains("run without asking"), "{help}");
     }
 
     #[test]

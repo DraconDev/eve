@@ -18,7 +18,7 @@ frontend parity, starter templates, community guide, observability,
 bounded soak harness, local packaging + smoke, provider auth +
 model catalog.
 
-The [2026-11-28 readiness audit](audit-2026-11-28.md) and
+The [2026-11-28 readiness audit](reviews/audit-2026-11-28.md) and
 [prioritized tasklist](reviews/readiness-tasklist.md) set the delivery
 order for install, first run, and daily coding workflows.
 The browser parity audit and implementation order live in
@@ -117,7 +117,7 @@ closing the chat gap.
 
 ## The capability comparison — where the gap is
 
-[`docs/research/cli-capability-comparison.md`](../research/cli-capability-comparison.md)
+[`docs/research/cli-capability-comparison.md`](research/cli-capability-comparison.md)
 compares Eve against pi, Claude Code, Codex CLI, Aider, OpenCode and
 Goose, from each project's own documentation. With the fullscreen surface
 restored (`docs/design/tui-return-v0.md`), the gap moves from "there is no
@@ -146,7 +146,7 @@ The ranking above is the September reading, and it is a comparison
 against a **field**. Since then the gap to Pi itself has been measured
 against the Pi the operator actually runs — **1.4.0**
 (`pi --version`) — in
-[`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md).
+[`docs/reviews/pi-gap-tasklist.md`](reviews/pi-gap-tasklist.md).
 It carries seventeen ranked historical gaps. The header's retirement
 note was superseded on 2026-11-12: the fullscreen surface returned under
 `docs/design/tui-return-v0.md`, so the TUI rows below describe a surface
@@ -319,7 +319,7 @@ fix, and the tasklist has been re-ranked to match:
     (`docs/design/model-context-v0.md`.)
 
 The full re-ranking, with the conversations' own numbers, is in
-[`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md)
+[`docs/reviews/pi-gap-tasklist.md`](reviews/pi-gap-tasklist.md)
 under "The adjustment: scale first, not ergonomics".
 
 ## Phase 1 — Providers are real (EVE-53–EVE-55, EVE-52 done)

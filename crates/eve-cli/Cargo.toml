@@ -65,7 +65,7 @@ eve-hooks = { path = "../eve-hooks" }
 # the supervision layer's `stop_fanout_watch` thread inside `fanout::run`
 # does the rest.
 signal-hook = "0.3"
-rustix = { version = "1.1.5", features = ["fs", "process"] }
+rustix = { version = "1.1.5", features = ["fs", "process", "pty", "termios"] }
 libc = "0.2"
 
 [dev-dependencies]

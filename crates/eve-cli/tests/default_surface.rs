@@ -886,7 +886,7 @@ fn supported_help_advertises_eve_web() {
         .expect("eve --help runs");
     let text = String::from_utf8_lossy(&help.stdout);
     assert!(
-        text.contains("/web") && text.contains("local browser companion"),
+        text.contains("eve web") && text.contains("local browser companion"),
         "`eve --help` advertises the local companion: {text}"
     );
 }

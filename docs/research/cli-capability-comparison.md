@@ -22,8 +22,8 @@ competitor was installed or run.
   The active key set was read from the line editor in
   `crates/eve-cli/src/plain.rs`; the command set is the registry in
   `crates/eve-cli/src/command_registry.rs` (seventy-seven commands in seven
-  groups, counted on 2026-11-28). Bare `eve` opens fullscreen in a
-  terminal. The
+  groups, counted on 2026-11-28). Bare `eve` opens the
+  browser companion; `eve tui` opens fullscreen. The
   provider list from `crates/eve-provider/src/shapes.rs` (twenty-two
   names: openai, anthropic, gemini, deepseek, xai, groq, mistral,
   openrouter, opencode-go, together, fireworks, cerebras, moonshot,
@@ -86,7 +86,7 @@ distinguish the two where their input behavior differs.
 
 | | Eve | Pi | Claude Code | Codex CLI | Aider | OpenCode | Goose |
 |---|---|---|---|---|---|---|---|
-| Terminal TUI | yes (bare `eve` on a terminal) | yes | yes | yes | no | yes | yes |
+| Terminal TUI | yes (`eve tui`) | yes | yes | yes | no | yes | yes |
 | Alternate-screen (whole-window) UI | yes (fullscreen surface) | yes | yes | — | no | — | — |
 | Completion list under the caret | yes (fullscreen surface); line CLI shows slash suggestions under the prompt | yes | — | yes | — | — | — |
 | Completion is fuzzy, not prefix-only | yes (Tab) | — | — | — | — | — | — |
@@ -107,8 +107,8 @@ distinguish the two where their input behavior differs.
 | Queued follow-up while a turn runs | yes (line queue; fullscreen queue row, `Alt+Up` recall) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
 | Shortcut help in the app | yes (`/hotkeys`) | yes (`/hotkeys`) | yes (`?`) | — | — | — | — |
 
-Eve's default on a terminal is the returned fullscreen surface; the
-line CLI remains the contract for pipes, redirects, scripts and `eve
+Eve's default on a terminal is the browser companion, and `eve tui`
+opens the fullscreen surface; the line CLI remains the contract for pipes, redirects, scripts and `eve
 chat`. The line editor provides fuzzy Tab completion, bounded history,
 word-wise motion, a kill ring, undo, an external editor
 (`$VISUAL`/`$EDITOR`), remappable keys, and a short slash-command

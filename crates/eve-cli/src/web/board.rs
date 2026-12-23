@@ -29,6 +29,7 @@ struct Task {
     brief: String,
     criteria: String,
     gate: String,
+    owner: String,
     state: String,
     key: String,
     start: u64,
@@ -69,7 +70,7 @@ impl Task {
     }
     fn row(&self) -> String {
         format!(
-            r#"{{"id":{},"revision":{},"attempt":{},"turn":{},"brief":{},"criteria":{},"gate":{},"state":{},"child_key":{},"child_session":"chat","event_start":{},"event_end":{},"evidence":{},"reason":{},"rationale":{}}}"#,
+            r#"{{"id":{},"revision":{},"attempt":{},"turn":{},"brief":{},"criteria":{},"gate":{},"owner":{},"state":{},"child_key":{},"child_session":"chat","event_start":{},"event_end":{},"evidence":{},"reason":{},"rationale":{}}}"#,
             self.id,
             self.revision,
             self.attempt,
@@ -77,6 +78,7 @@ impl Task {
             json_string(&self.brief),
             json_string(&self.criteria),
             json_string(&self.gate),
+            json_string(&self.owner),
             json_string(&self.state),
             json_string(&self.key),
             self.start,
@@ -103,6 +105,11 @@ impl Task {
             brief: input(v, "brief")?.into(),
             criteria: input(v, "criteria")?.into(),
             gate: text(v, "gate")?.into(),
+            owner: v
+                .get("owner")
+                .and_then(JVal::as_str)
+                .unwrap_or("operator")
+                .into(),
             state: text(v, "state")?.into(),
             key: key.into(),
             start: number(v, "event_start")?,
@@ -114,7 +121,7 @@ impl Task {
         })
     }
     fn active(&self) -> bool {
-        matches!(self.state.as_str(), "running" | "stopping")
+        matches!(self.state.as_str(), "running" | "stopping" | "pausing")
     }
     fn save(&mut self, parent: &Path) -> Result<(), Failure> {
         self.revision += 1;
@@ -175,11 +182,11 @@ fn load(parent: &Path) -> Result<(File, BTreeMap<u64, Task>), Failure> {
         let mut task =
             Task::decode(&parse_json(line.as_bytes()).map_err(|_| IO)?).map_err(|_| IO)?;
         if let Some(old) = tasks.remove(&task.id) {
+            let fields_changed =
+                task.brief != old.brief || task.criteria != old.criteria || task.gate != old.gate;
             if task.revision != old.revision + 1
                 || task.turn != old.turn
-                || task.brief != old.brief
-                || task.criteria != old.criteria
-                || task.gate != old.gate
+                || (fields_changed && (old.state != "queued" || task.state != "queued"))
             {
                 return Err(IO);
             }
@@ -219,14 +226,56 @@ fn writer_available(path: &Path) -> bool {
         && eve_core::lock::SessionLock::check_available(&lock).is_ok()
 }
 
-pub(super) fn read(parent: &Path) -> Result<String, Failure> {
+fn owned_run<'a>(
+    runs: &'a mut Runs,
+    project: &str,
+    parent: &Path,
+    t: &Task,
+) -> Result<&'a mut Run, Failure> {
+    let run = runs
+        .entries
+        .get_mut(&(project.to_owned(), t.key.clone()))
+        .filter(|r| {
+            r.board.as_ref().is_some_and(|b| {
+                b.parent == parent && b.id == t.id && b.attempt == t.attempt && b.key == t.key
+            })
+        })
+        .ok_or(STALE)?;
+    run.poll();
+    if run.state != "running" || run.child.is_none() {
+        return Err(STALE);
+    }
+    Ok(run)
+}
+
+fn pending(host: &Host, project: &str, parent: &Path, t: &Task) -> Option<String> {
+    if t.state != "running" {
+        return None;
+    }
+    let mut runs = host.runs.lock().expect("run table");
+    let run = owned_run(&mut runs, project, parent, t).ok()?;
+    run.answered.absorb(&run.session_dir, "chat");
+    let q = pending_approvals_in_outbox(&run.session_dir, "chat", run.outbox_offset, &run.answered)
+        .pop()?;
+    Some(format!(
+        r#"{{"run":{},"question":{}}}"#,
+        run.id,
+        q.to_json()
+    ))
+}
+
+pub(super) fn read(host: &Host, project: &str, parent: &Path) -> Result<String, Failure> {
     let (_lock, tasks) = load(parent)?;
     Ok(tasks
         .into_values()
         .map(|t| {
             let mut row = t.row();
             row.pop();
-            format!(r#"{row},"history":[{}]}}"#, t.history.join(","))
+            let approval = pending(host, project, parent, &t).unwrap_or_else(|| "null".into());
+            format!(
+                r#"{row},"approval":{approval},"history":[{}]}}"#,
+                t.history.join(",")
+            )
         })
         .collect::<Vec<_>>()
         .join(","))
@@ -467,6 +516,7 @@ pub(super) fn action(host: &Host, params: &Params, body: &str) -> Result<String,
             brief: input(&v, "brief")?.into(),
             criteria: input(&v, "criteria")?.into(),
             gate: gate.into(),
+            owner: "operator".into(),
             state: "queued".into(),
             ..Task::default()
         };
@@ -477,30 +527,69 @@ pub(super) fn action(host: &Host, params: &Params, body: &str) -> Result<String,
             return Err(STALE);
         }
         match action {
+            "edit" if t.state == "queued" => {
+                let gate = text(&v, "gate")?;
+                if !matches!(gate, "none" | "human" | "tests" | "diff") {
+                    return Err(BAD);
+                }
+                t.brief = input(&v, "brief")?.into();
+                t.criteria = input(&v, "criteria")?.into();
+                t.gate = gate.into();
+                t.save(&parent)?;
+            }
+            "disable" if t.state == "queued" => {
+                t.state = "disabled".into();
+                t.save(&parent)?;
+            }
+            "enable" if t.state == "disabled" => {
+                t.state = "queued".into();
+                t.save(&parent)?;
+            }
+            "run-now" if matches!(t.state.as_str(), "disabled" | "cancelled") => {
+                t.state = "queued".into();
+                start(host, params, &p, &parent, t, false)?;
+            }
+            "cancel" if matches!(t.state.as_str(), "queued" | "disabled") => {
+                t.state = "cancelled".into();
+                t.save(&parent)?;
+            }
             "start" if t.state == "queued" => start(host, params, &p, &parent, t, false)?,
             "retry"
                 if matches!(
                     t.state.as_str(),
-                    "failed" | "interrupted" | "blocked" | "rejected" | "partial"
+                    "failed" | "interrupted" | "blocked" | "rejected" | "partial" | "cancelled"
                 ) =>
             {
                 start(host, params, &p, &parent, t, false)?
             }
-            "resume" if t.state == "interrupted" => start(host, params, &p, &parent, t, true)?,
-            "stop" if t.state == "running" => {
+            "resume" if matches!(t.state.as_str(), "interrupted" | "paused") => {
+                start(host, params, &p, &parent, t, true)?
+            }
+            "answer" if t.state == "running" => {
+                let decision = match text(&v, "decision")? {
+                    "y" => "y",
+                    "n" => "n",
+                    _ => return Err(BAD),
+                };
                 let mut runs = host.runs.lock().expect("run table");
-                let run = runs
-                    .entries
-                    .get_mut(&(p.id.clone(), t.key.clone()))
-                    .filter(|r| {
-                        r.board.as_ref().is_some_and(|b| {
-                            b.parent == parent && b.id == t.id && b.attempt == t.attempt
-                        })
-                    })
-                    .ok_or(STALE)?;
+                let run = owned_run(&mut runs, &p.id, &parent, t)?;
+                if number(&v, "run")? != run.id {
+                    return Err(STALE);
+                }
+                let path = run.session_dir.clone();
+                record_approval(run, &path, text(&v, "qid")?, decision)?;
+            }
+            "pause" | "stop" if t.state == "running" => {
+                let mut runs = host.runs.lock().expect("run table");
+                let run = owned_run(&mut runs, &p.id, &parent, t)?;
                 run.interrupt()?;
                 drop(runs);
-                t.state = "stopping".into();
+                t.state = if action == "pause" {
+                    "pausing"
+                } else {
+                    "stopping"
+                }
+                .into();
                 t.save(&parent)?;
             }
             "review" if t.state == "review" => {
@@ -520,13 +609,28 @@ pub(super) fn action(host: &Host, params: &Params, body: &str) -> Result<String,
                 .into();
                 t.save(&parent)?;
             }
-            "start" | "stop" | "resume" | "retry" | "review" => return Err(STALE),
+            "answer" | "start" | "stop" | "resume" | "pause" | "retry" | "review" | "disable"
+            | "enable" | "cancel" | "run-now" => return Err(STALE),
             _ => return Err(BAD),
         }
     }
     drop(lock);
     board_route(host, params)
 }
+/// Whether a worker's journal holds anything. A worker paused as it starts can
+/// leave an empty one, which names no session and has nothing to protect. If
+/// the worker cannot open it, the task fails and offers a retry.
+fn recorded(segments: &Path) -> bool {
+    match std::fs::read_dir(segments) {
+        Ok(mut entries) => entries.any(|entry| {
+            entry
+                .and_then(|e| e.metadata())
+                .map_or(true, |m| !m.is_file() || m.len() > 0)
+        }),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 fn start(
     host: &Host,
     params: &Params,
@@ -557,7 +661,7 @@ fn start(
         std::fs::create_dir(p.dir.join(&t.key)).map_err(|_| IO)?;
     } else if t.key.is_empty()
         || !directory(&p.dir.join(&t.key))
-        || (p.dir.join(&t.key).join("segments").exists()
+        || (recorded(&p.dir.join(&t.key).join("segments"))
             && !p.sessions.get(&t.key).is_some_and(|s| s.as_str() == "chat"))
     {
         return Err(STALE);
@@ -615,8 +719,11 @@ pub(super) fn settle(host: &Host) {
         if t.active() && t.attempt == b.attempt && t.key == b.key {
             t.start = outcome.start.unwrap_or(0);
             t.end = outcome.end.unwrap_or(0);
-            if t.state == "stopping" {
-                t.state = "interrupted".into()
+            if t.state == "pausing" {
+                t.state = "paused".into();
+                t.reason = "Paused by operator".into();
+            } else if t.state == "stopping" {
+                t.state = "interrupted".into();
             } else if state == "completed" {
                 let verified = evidence(&path, t).filter(|_| {
                     journal(&b.parent).is_some_and(|id| {
@@ -648,7 +755,12 @@ pub(super) fn settle(host: &Host) {
             }
         }
         if let Some(r) = host.runs.lock().expect("run table").entries.get_mut(&key) {
-            r.board = None;
+            if r.board
+                .as_ref()
+                .is_some_and(|binding| Arc::ptr_eq(binding, &b))
+            {
+                r.board = None;
+            }
         }
     }
 }

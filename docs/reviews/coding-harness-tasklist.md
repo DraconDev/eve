@@ -143,12 +143,18 @@ performance ranking or a shared Draft default.
   permission."). **Check** Separate discovery, executable validation,
   registration and launch permission. Test a non-executable file, a missing
   binary and a disabled profile. Inventory never runs a candidate.
-- [ ] **H15 · Supervise one external adapter.** Start with the inert fixture
+- [x] **H15 · Supervise one external adapter.** Start with the inert fixture
   adapter (not a real provider CLI) behind one explicitly registered manifest.
   Display profile, working tree, native permissions and supported controls.
   **Check** Bound output, stop and reap the child, recover after host loss and
   label unverifiable effects unknown. Repeat before enabling additional CLIs.
   Browser accounts and AI Studio require a separate consent and session design.
+
+  **21 December 2026.** [Linux inert fixture](../design/web-external-cli-adapters-v0.md#linux-inert-fixture)
+  in Extensions. `web_fixture_requires_registration_caps_output_and_fences_stop_after_host_loss`
+  covers the opt-in manifest, stale handles, bounded capture, resize, stop,
+  reaping and unknown state after a lost host. Chromium exercised the visible
+  warning and controls. No provider CLI is enabled.
 
 **Composer simplification, 20 December 2026.** The dock is now one row:
 active-folder switch, attachments, Steer, Queue next and Settings live in the

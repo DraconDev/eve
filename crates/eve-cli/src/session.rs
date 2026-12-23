@@ -5001,6 +5001,8 @@ pub(crate) struct ChatSession {
     /// that outlived its turn made the *next* turn start cancelled.
     turn_cancel: std::rc::Rc<eve_provider::CancelFlag>,
     exec_output_limited: bool,
+    /// The web host's preview of the round being written, when it asked.
+    live_text: Option<super::live_text::LiveText>,
     // A provider error draws a system line, which would otherwise count
     // as a successful headless reply. Keep only this turn's human detail.
     exec_provider_failure: Option<String>,
@@ -5314,6 +5316,7 @@ impl ChatSession {
             pending_messages: Vec::new(),
             turn_cancel: std::rc::Rc::new(eve_provider::CancelFlag::new()),
             exec_output_limited: false,
+            live_text: None,
             exec_provider_failure: None,
             exec_provider: None,
             fanout_stop: eve_fanout::StopFlag::new(),
@@ -6415,6 +6418,17 @@ impl ChatSession {
         fail_on_partial: bool,
     ) -> Result<String, String> {
         self.exec_turn_with_approvals(text, fail_on_partial, None)
+    }
+
+    pub(crate) fn preview_live_text(&mut self) {
+        self.live_text = Some(super::live_text::LiveText::new(&self.root));
+    }
+
+    fn begin_live_text(&mut self) {
+        let after = self.high_water_mark().unwrap_or(0);
+        if let Some(live) = &mut self.live_text {
+            live.begin(after);
+        }
     }
 
     pub(crate) fn exec_turn_with_approvals(
@@ -9166,6 +9180,7 @@ impl ChatSession {
                     return false;
                 }
                 self.view.begin_assistant();
+                self.begin_live_text();
                 match super::turn::stream_turn_with_history(
                     &mut provider.source,
                     &provider.model,
@@ -9182,6 +9197,9 @@ impl ChatSession {
                     &mut |event| match event {
                         super::turn::TurnEvent::Fragment(fragment) => {
                             self.view.append_chunk(fragment);
+                            if let Some(live) = &mut self.live_text {
+                                live.push(fragment);
+                            }
                             Self::repaint_live(&mut self.view, &self.phase_started, draw);
                             // Input stays live while the stream holds
                             // the turn: Escape sets the cancel latch
@@ -9204,6 +9222,9 @@ impl ChatSession {
                             // reset the line so the retry repaints
                             // clean instead of duplicating them.
                             self.view.restart_assistant();
+                            if let Some(live) = &mut self.live_text {
+                                live.restart();
+                            }
                             Self::repaint_live(&mut self.view, &self.phase_started, draw);
                             Self::drain_turn_pump(
                                 &self.turn_cancel,
@@ -9225,6 +9246,9 @@ impl ChatSession {
                             // the next fragment. The turn's own text is
                             // untouched: a heartbeat is not a fragment
                             // and not a retry.
+                            if let Some(live) = &mut self.live_text {
+                                live.tick();
+                            }
                             Self::repaint_live(&mut self.view, &self.phase_started, draw);
                             Self::drain_turn_pump(
                                 &self.turn_cancel,
@@ -10548,6 +10572,7 @@ impl ChatSession {
             }
             self.update_status("provider", "streaming");
             self.view.begin_assistant();
+            self.begin_live_text();
             // The chain's model is the live one — the check below proves
             // it — and naming it here keeps the border title's subject from
             // borrowing the provider the streaming call holds.
@@ -10594,6 +10619,9 @@ impl ChatSession {
                 &mut |event| match event {
                     super::turn::TurnEvent::Fragment(fragment) => {
                         self.view.append_chunk(fragment);
+                        if let Some(live) = &mut self.live_text {
+                            live.push(fragment);
+                        }
                         Self::repaint_live(&mut self.view, &self.phase_started, draw);
                         Self::drain_turn_pump(
                             &self.turn_cancel,
@@ -10608,6 +10636,9 @@ impl ChatSession {
                     }
                     super::turn::TurnEvent::Retry => {
                         self.view.restart_assistant();
+                        if let Some(live) = &mut self.live_text {
+                            live.restart();
+                        }
                         Self::repaint_live(&mut self.view, &self.phase_started, draw);
                         Self::drain_turn_pump(
                             &self.turn_cancel,
@@ -10624,6 +10655,9 @@ impl ChatSession {
                         // The provider is quiet: the frame ticks and the
                         // keyboard is read, so a stop pressed while the
                         // model thinks reaches the turn.
+                        if let Some(live) = &mut self.live_text {
+                            live.tick();
+                        }
                         Self::repaint_live(&mut self.view, &self.phase_started, draw);
                         Self::drain_turn_pump(
                             &self.turn_cancel,

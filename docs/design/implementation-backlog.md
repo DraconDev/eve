@@ -13,7 +13,7 @@
 
 Status: execution roadmap for the 51 queued EVE items, 2026-09-17. This document is planning, not evidence that the implementation gates have passed. EVE-01 changes documentation only.
 
-Sources: [architecture](eve-architecture.md), [milestone plan](implementation-plan.md), [Designer dispositions](designer-review.md), and the queued EVE-01–EVE-51 objectives. The research/design goal was approved at **2026-09-17T17:30:43.319Z**, after two repair rounds: [archived verdict](../../.pi-glla/archive/20260917163205-2fpzgf.md#audit-history). Approval covers the research and design, not unbuilt software.
+Sources: [architecture](eve-architecture.md), [milestone plan](implementation-plan.md), [Designer dispositions](designer-review.md), and the queued EVE-01–EVE-51 objectives. The research/design goal was approved at **2026-09-17T17:30:43.319Z**, after two repair rounds: archived verdict. Approval covers the research and design, not unbuilt software.
 
 ## Execution and authorization boundaries
 

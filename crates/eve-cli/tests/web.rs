@@ -493,6 +493,7 @@ fn web_companion_routes_cover_approvals_sources_search_branch_prefs_and_extensio
     );
     assert_eq!(st, 200);
     assert!(board_json.contains("\"workers\":[]"));
+    assert!(board_json.contains("\"goals\":{\"present\":false,\"state\":\"none\""));
     assert!(board_json.contains("durable-handoff-journal"));
     let (st, changes_json) = http_call(
         addr,
@@ -1468,6 +1469,22 @@ fn web_policy_route_switches_to_yolo_and_unblocks_pending_approval() {
     assert!(
         body.contains(r#""saved":true"#) && body.contains(r#""policy":"ask""#),
         "the route must still save the submitted policy: {body}"
+    );
+
+    // Invalid new-chat policy is rejected before allocating the next session
+    // directory. A rejected request must not consume a `.eve-chat-N` name.
+    let next_chat = proj.join(".eve-chat-1");
+    let (st, body) = http_call(
+        addr,
+        "POST",
+        "/api/v0/prompt?project=alpha&key=new&session=new&policy=invalid",
+        token,
+        Some("invalid policy must not create a chat"),
+    );
+    assert_eq!(st, 400, "invalid new-chat policy must be rejected: {body}");
+    assert!(
+        !next_chat.exists(),
+        "rejected policy allocated {next_chat:?}"
     );
 
     // Turn 1 pauses in Ask mode, then switching policy to allow-explicit both saves YOLO & unblocks.
@@ -2551,7 +2568,13 @@ fn num(task: &JVal, key: &str) -> u64 {
 }
 impl BoardWeb {
     fn open(dir: &Path, demo: bool) -> Self {
+        Self::open_with_manifest(dir, demo, None)
+    }
+    fn open_with_manifest(dir: &Path, demo: bool, manifest: Option<&Path>) -> Self {
         let mut cmd = isolated_cmd(dir, &dir.join("creds"), &dir.join("state"));
+        if let Some(file) = manifest {
+            cmd.env("EVE_INERT_ADAPTER_MANIFEST", file);
+        }
         cmd.args(["web", dir.to_str().unwrap(), "--port", "0"]);
         if demo {
             cmd.arg("--demo");
@@ -2643,7 +2666,7 @@ impl BoardWeb {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let t = self.task(None);
-            if !matches!(field(&t, "state"), "running" | "stopping") {
+            if !matches!(field(&t, "state"), "running" | "stopping" | "pausing") {
                 return t;
             }
             assert!(Instant::now() < deadline, "{t:?}");
@@ -2672,6 +2695,138 @@ fn web_board_demo_start_review_approve_and_reload() {
     assert_eq!(field(&accepted, "state"), "accepted");
     drop(web);
     assert_eq!(BoardWeb::open(dir, true).task(None), accepted);
+}
+
+#[test]
+fn web_board_queued_task_can_be_edited_before_start() {
+    let scratch = Scratch::new("board-edit");
+    let dir = scratch.path();
+    board_seed(dir, "ask");
+    let web = BoardWeb::open(dir, true);
+    let trace = web.request(
+        "/api/v0/trace?project=alpha&key=.eve-chat&session=chat",
+        None,
+        200,
+    );
+    let turn = num(trace.get("turns").unwrap().nth(0).unwrap(), "sequence");
+    let created = web.task(Some(&format!(
+        r#"{{"action":"create","turn":{turn},"brief":"first brief","criteria":"first check","gate":"human"}}"#
+    )));
+    let edited = web.task(Some(&format!(
+        r#"{{"action":"edit","id":1,"revision":{},"attempt":{},"brief":"edited brief","criteria":"edited check","gate":"tests"}}"#,
+        num(&created, "revision"),
+        num(&created, "attempt")
+    )));
+    assert_eq!(field(&edited, "state"), "queued");
+    assert_eq!(field(&edited, "brief"), "edited brief");
+    assert_eq!(field(&edited, "criteria"), "edited check");
+    assert_eq!(field(&edited, "gate"), "tests");
+}
+
+#[test]
+fn web_board_disabled_task_cannot_start_until_enabled() {
+    let scratch = Scratch::new("board-disable");
+    let dir = scratch.path();
+    board_seed(dir, "ask");
+    let web = BoardWeb::open(dir, true);
+    let trace = web.request(
+        "/api/v0/trace?project=alpha&key=.eve-chat&session=chat",
+        None,
+        200,
+    );
+    let turn = num(trace.get("turns").unwrap().nth(0).unwrap(), "sequence");
+    let created = web.task(Some(&format!(
+        r#"{{"action":"create","turn":{turn},"brief":"disabled work","criteria":"check","gate":"none"}}"#
+    )));
+    let disabled = web.task(Some(&format!(
+        r#"{{"action":"disable","id":1,"revision":{},"attempt":{}}}"#,
+        num(&created, "revision"),
+        num(&created, "attempt")
+    )));
+    assert_eq!(field(&disabled, "state"), "disabled");
+    web.request(
+        BOARD,
+        Some(&format!(
+            r#"{{"action":"start","id":1,"revision":{},"attempt":{}}}"#,
+            num(&disabled, "revision"),
+            num(&disabled, "attempt")
+        )),
+        409,
+    );
+    let enabled = web.task(Some(&format!(
+        r#"{{"action":"enable","id":1,"revision":{},"attempt":{}}}"#,
+        num(&disabled, "revision"),
+        num(&disabled, "attempt")
+    )));
+    assert_eq!(field(&enabled, "state"), "queued");
+}
+
+#[test]
+fn web_board_queued_task_can_be_cancelled_and_retried() {
+    let scratch = Scratch::new("board-cancel");
+    let dir = scratch.path();
+    board_seed(dir, "ask");
+    let web = BoardWeb::open(dir, true);
+    let trace = web.request(
+        "/api/v0/trace?project=alpha&key=.eve-chat&session=chat",
+        None,
+        200,
+    );
+    let turn = num(trace.get("turns").unwrap().nth(0).unwrap(), "sequence");
+    let created = web.task(Some(&format!(
+        r#"{{"action":"create","turn":{turn},"brief":"cancel me","criteria":"check","gate":"none"}}"#
+    )));
+    let cancelled = web.task(Some(&format!(
+        r#"{{"action":"cancel","id":1,"revision":{},"attempt":{}}}"#,
+        num(&created, "revision"),
+        num(&created, "attempt")
+    )));
+    assert_eq!(field(&cancelled, "state"), "cancelled");
+    let retried = web.task(Some(&format!(
+        r#"{{"action":"run-now","id":1,"revision":{},"attempt":{}}}"#,
+        num(&cancelled, "revision"),
+        num(&cancelled, "attempt")
+    )));
+    assert_eq!(field(&retried, "state"), "running");
+}
+
+#[test]
+fn web_board_running_task_can_be_paused_and_resumed() {
+    let scratch = Scratch::new("board-pause");
+    let dir = scratch.path();
+    board_seed(dir, "ask");
+    let web = BoardWeb::open(dir, true);
+    let started = web.start("human");
+    let pausing = web.action(&started, "pause", 202);
+    assert!(matches!(field(&pausing, "state"), "pausing" | "paused"));
+    web.action(&started, "stop", 409);
+    let paused = web.terminal();
+    assert_eq!(field(&paused, "state"), "paused", "{paused:?}");
+    assert!(field(&paused, "reason").contains("Paused"));
+    let resumed = web.action(&paused, "resume", 202);
+    assert_eq!(field(&resumed, "state"), "running", "{resumed:?}");
+}
+
+#[test]
+fn web_board_worker_paused_before_its_first_record_can_resume() {
+    let scratch = Scratch::new("board-pause-early");
+    let dir = scratch.path();
+    board_seed(dir, "ask");
+    let web = BoardWeb::open(dir, true);
+    let started = web.start("human");
+    web.action(&started, "pause", 202);
+    let paused = web.terminal();
+    assert_eq!(field(&paused, "state"), "paused", "{paused:?}");
+    // What an interrupt between the directory and the first write leaves.
+    let segments = dir
+        .join("alpha")
+        .join(field(&paused, "child_key"))
+        .join("segments");
+    let _ = std::fs::remove_dir_all(&segments);
+    std::fs::create_dir(&segments).unwrap();
+    let resumed = web.action(&paused, "resume", 202);
+    assert_eq!(field(&resumed, "state"), "running", "{resumed:?}");
+    assert_eq!(field(&web.terminal(), "state"), "review");
 }
 
 #[test]
@@ -2802,6 +2957,48 @@ fn web_board_diff_receipt_allows_review() {
 }
 
 #[test]
+fn web_board_approval_binds_attempt_run_and_question_once() {
+    let scratch = Scratch::new("board-answer");
+    let (web, mock) = board_mock(
+        scratch.path(),
+        "ask",
+        vec![
+            sse_tool_call("c1", "tool/shell", r#"{"command":"printf approved"}"#),
+            sse_reply("done"),
+        ],
+    );
+    let task = web.start("human");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pending = loop {
+        let row = web.task(None);
+        if let Some(q) = row.get("approval").filter(|q| q.get("question").is_some()) {
+            break q.clone();
+        }
+        assert!(Instant::now() < deadline, "{row:?}");
+        std::thread::yield_now();
+    };
+    let question = pending.get("question").unwrap();
+    assert!(field(question, "detail").contains("approved"));
+    let qid = field(question, "qid");
+    let run = num(&pending, "run");
+    let attempt = num(&task, "attempt");
+    let answer = |a: u64, r: u64, q: &str, status| {
+        let body = format!(
+            r#"{{"action":"answer","id":1,"revision":{},"attempt":{a},"run":{r},"qid":"{q}","decision":"y"}}"#,
+            num(&task, "revision")
+        );
+        web.request(BOARD, Some(&body), status);
+    };
+    answer(attempt + 1, run, qid, 409);
+    answer(attempt, run + 1, qid, 409);
+    answer(attempt, run, "stale", 409);
+    answer(attempt, run, qid, 202);
+    answer(attempt, run, qid, 409);
+    assert_eq!(field(&web.terminal(), "state"), "review");
+    mock.join().unwrap();
+}
+
+#[test]
 fn web_board_cancelled_approval_refuses_review_and_resumes_child() {
     let scratch = Scratch::new("board-stop");
     let dir = scratch.path();
@@ -2842,6 +3039,19 @@ fn web_board_cancelled_approval_refuses_review_and_resumes_child() {
     mock.join().unwrap();
 }
 
+/// Waits for a lock this process just dropped. A child that another test is
+/// forking holds a copy of it until that child execs.
+fn released<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "the lock was never released");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn web_board_lost_supervisor_checks_writer_before_retry() {
     let scratch = Scratch::new("board-recovery");
@@ -2868,13 +3078,19 @@ fn web_board_lost_supervisor_checks_writer_before_retry() {
     let web = BoardWeb::open(dir, true);
     assert_eq!(web.task(None), started);
     drop(lease);
-    let pending = web.task(None);
+    let pending = released(|| {
+        let task = web.task(None);
+        (field(&task, "state") != "running").then_some(task)
+    });
     assert_eq!(field(&pending, "state"), "recovery-required");
     for action in ["stop", "resume", "retry", "review"] {
         web.action(&pending, action, 409);
     }
     drop(writer);
-    let interrupted = web.task(None);
+    let interrupted = released(|| {
+        let task = web.task(None);
+        (field(&task, "state") != "recovery-required").then_some(task)
+    });
     assert_eq!(field(&interrupted, "state"), "interrupted");
     web.action(&interrupted, "review", 409);
     let fresh = web.action(&interrupted, "retry", 202);
@@ -3061,6 +3277,14 @@ fn harness_terminal_corrects_failed_check_after_restart() {
         assert!(text.contains(expected), "{expected}: {text}");
     }
     assert!(text.matches("eve/edit-receipt-v0").count() >= 2, "{text}");
+    let trace = web.request(
+        "/api/v0/trace?project=alpha&key=.eve-chat&session=chat",
+        None,
+        200,
+    );
+    let trace_debug = format!("{trace:?}");
+    assert!(trace_debug.contains("edit"), "{trace_debug}");
+    assert!(trace_debug.contains("right"), "{trace_debug}");
     std::fs::write(repo.join("right"), "external").unwrap();
     web.request(
         "/api/v0/harness?project=alpha&key=.eve-chat&session=chat&op=reverse",
@@ -3146,4 +3370,299 @@ fn web_composer_is_one_row_and_message_actions_share_one_menu() {
     for gone in ["#working-policy", ".harness-actions", ".turn-actions"] {
         assert!(!css.contains(gone), "style.css no longer styles {gone}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn web_fixture_requires_registration_caps_output_and_fences_stop_after_host_loss() {
+    let scratch = Scratch::new("inert");
+    let dir = scratch.path();
+    board_seed(dir, "ask");
+    let route = "/api/v0/fixture?project=alpha";
+    let start = Some("start-inert-v0");
+    let file = dir.join("fixture.json");
+    let registered = || BoardWeb::open_with_manifest(dir, true, Some(&file));
+    BoardWeb::open(dir, true).request(route, start, 403);
+    std::fs::write(&file, "{}").unwrap();
+    registered().request(route, start, 403);
+    std::fs::write(&file, include_str!("../../../dist/web/inert-pty-v0.json")).unwrap();
+    let web = registered();
+    let row = web.request(route, start, 202);
+    assert_eq!(field(&row, "profile"), "inert-v0");
+    assert_eq!(field(&row, "state"), "running");
+    assert_eq!(
+        field(&row, "directory"),
+        dir.join("alpha").to_str().unwrap()
+    );
+    assert!(field(&row, "warning").contains("Native user permissions"));
+    let control = format!("{route}&id={}", field(&row, "id"));
+    web.request(route, start, 409);
+    web.request(&format!("{route}&id=stale"), Some("stop"), 409);
+    web.request(&format!("{control}&rows=0&cols=80"), Some("resize"), 400);
+    web.request(&format!("{control}&rows=32&cols=100"), Some("resize"), 202);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = web.request(route, None, 200);
+        let output = field(&status, "output");
+        assert!(output.len() <= 4096);
+        if status.get("truncated") == Some(&JVal::Bool(true)) {
+            assert!(output.starts_with("Inert fixture ready"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status:?}");
+        std::thread::yield_now();
+    }
+    let stopped = web.request(&control, Some("stop"), 202);
+    assert_eq!(field(&stopped, "state"), "interrupted");
+    web.request(&control, Some("stop"), 409);
+    let second = web.request(route, start, 202);
+    web.request(&control, Some("stop"), 409);
+    drop(web);
+    let recovered = registered();
+    let unknown = recovered.request(route, None, 200);
+    assert_eq!(field(&unknown, "state"), "unknown");
+    assert_eq!(field(&unknown, "effects"), "unknown");
+    recovered.request(
+        &format!("{route}&id={}", field(&second, "id")),
+        Some("stop"),
+        409,
+    );
+}
+
+#[test]
+fn web_board_reports_a_malformed_goal_journal_as_unavailable() {
+    let scratch = Scratch::new("goal-malformed");
+    let dir = scratch.path();
+    board_seed(dir, "ask");
+    let segments = dir.join("alpha/.eve-chat/goals/segments");
+    let goals = || {
+        BoardWeb::open(dir, true)
+            .request(BOARD, None, 200)
+            .get("goals")
+            .cloned()
+            .unwrap()
+    };
+    let session = eve_core::SessionId::new("chat").unwrap();
+    let branch = eve_core::BranchId::new("main").unwrap();
+    let config = eve_goals::JournalConfig::default();
+    let mut ledger =
+        eve_goals::GoalLedger::open(&segments, session.clone(), branch.clone(), config).unwrap();
+    ledger.open_goal("Keep the gate green").unwrap();
+    let last = ledger.cursor().unwrap();
+    drop(ledger);
+    assert_eq!(field(&goals(), "objective"), "Keep the gate green");
+
+    let (mut writer, _) = released(|| {
+        eve_core::segments::LockedSegmentWriter::create_or_recover_with_quota_rooted(
+            &segments,
+            session.clone(),
+            eve_core::writer::WriteMode::Strict,
+            eve_core::segments::SegmentConfig {
+                max_segment_bytes: config.max_segment_bytes,
+            },
+            eve_core::quota::QuotaConfig {
+                budget_bytes: config.quota_bytes,
+            },
+            &segments,
+        )
+        .ok()
+    });
+    let event = eve_core::EventEnvelope {
+        session,
+        branch,
+        sequence: last.next().unwrap(),
+        parent: Some(last),
+        kind: eve_core::EventKind::Custom,
+        call: None,
+        plugin: Some(eve_core::PluginId::new(eve_goals::PLUGIN_ID).unwrap()),
+        schema: eve_core::SchemaVersion::V0,
+        payload: format!("{}\nkind=progress goal=zz", eve_goals::GOAL_SCHEMA).into_bytes(),
+    };
+    writer
+        .append(eve_core::encode_envelope(&event).as_bytes())
+        .unwrap();
+    writer.commit().unwrap();
+    drop(writer);
+    // The goal before the damage must not be shown as the current one.
+    let damaged = goals();
+    assert_eq!(field(&damaged, "state"), "unavailable");
+    assert_eq!(damaged.get("objective"), None);
+}
+
+/// The event route carries payloads as base64.
+fn wire(payload: &str) -> String {
+    let encoded = eve_core::envelope::b64_encode(payload.as_bytes());
+    format!("\"payload\":\"{encoded}\"")
+}
+
+#[test]
+fn web_prompt_accepts_32_kib_while_other_routes_keep_8_kib() {
+    let scratch = Scratch::new("prompt-limit");
+    let dir = scratch.path();
+    board_seed(dir, "ask");
+    let web = BoardWeb::open(dir, true);
+    let prompt = "/api/v0/prompt?project=alpha&key=.eve-chat&session=chat";
+    let run = "/api/v0/run?project=alpha&key=.eve-chat&session=chat";
+    // The length alone is refused, before any of the body is read.
+    let announce = |path: &str, length: usize| {
+        let mut stream = TcpStream::connect(&web.addr).unwrap();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: {0}\r\nX-Eve-Token: {1}\r\nOrigin: http://{0}\r\nContent-Length: {length}\r\n\r\n",
+            web.addr, web.token
+        )
+        .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply
+    };
+    for (path, most) in [(prompt, 32 * 1024), ("/api/v0/prefs?project=alpha", 8192)] {
+        let reply = announce(path, most + 1);
+        assert!(reply.starts_with("HTTP/1.1 413 "), "{reply}");
+        assert!(reply.contains(&format!("exceeds {most} bytes")), "{reply}");
+    }
+    let whole = format!("{}end", "p".repeat(32 * 1024 - 3));
+    web.request(prompt, Some(&whole), 202);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let row = web.request(run, None, 200);
+        if field(&row, "state") != "running" {
+            assert_eq!(field(&row, "state"), "completed", "{row:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{row:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (status, events) = http_call(
+        &web.addr,
+        "GET",
+        "/api/v0/events?project=alpha&key=.eve-chat&session=chat",
+        &web.token,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert!(
+        events.contains(&wire(&format!("eve/chat-user-v0\n{whole}"))),
+        "the journal holds the whole prompt"
+    );
+}
+
+#[test]
+fn web_run_receipt_previews_a_reply_before_the_journal_has_it() {
+    let scratch = Scratch::new("live-preview");
+    let dir = scratch.path();
+    board_seed(dir, "ask");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let provider = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let request = read_http_request(&stream).unwrap();
+            if request.starts_with("GET ") {
+                let body = r#"{"object":"list","data":[{"id":"gpt-4o-mini","object":"model"}]}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                continue;
+            }
+            let say = |text: &str| {
+                format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                    eve_provider::esc(text)
+                )
+            };
+            // No length: the body ends when the connection closes.
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+                say("The first half")
+            )
+            .unwrap();
+            stream.flush().unwrap();
+            hold.recv_timeout(Duration::from_secs(20)).unwrap();
+            stream
+                .write_all(sse_reply(" and the rest.").as_bytes())
+                .unwrap();
+            break;
+        }
+    });
+    write_creds(&dir.join("creds"), &url);
+    let web = BoardWeb::open(dir, false);
+    let at = "project=alpha&key=.eve-chat&session=chat";
+    let run = format!("/api/v0/run?{at}");
+    let events = || {
+        let route = format!("/api/v0/events?{at}");
+        http_call(&web.addr, "GET", &route, &web.token, None).1
+    };
+    web.request(&format!("/api/v0/prompt?{at}"), Some("write slowly"), 202);
+    let wait = |ready: &dyn Fn(&JVal) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let row = web.request(&run, None, 200);
+            if ready(&row) {
+                return row;
+            }
+            assert!(Instant::now() < deadline, "{row:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    // The provider is quiet from here, so the held words must still arrive.
+    let row = wait(&|row| row.get("live").is_some_and(|live| *live != JVal::Null));
+    let live = row.get("live").unwrap();
+    assert_eq!(field(live, "text"), "The first half");
+    assert_eq!(live.get("clipped"), Some(&JVal::Bool(false)));
+    assert!(num(live, "after") > 0);
+    assert!(row.get("elapsed_ms").and_then(JVal::as_u64).is_some());
+    // The prompt is journaled, and nothing after it is a reply yet.
+    let journal = events();
+    assert!(journal.contains(&wire("eve/chat-user-v0\nwrite slowly")));
+    assert!(!journal.contains(&wire("The first half")));
+
+    release.send(()).unwrap();
+    provider.join().unwrap();
+    let row = wait(&|row| field(row, "state") != "running");
+    assert_eq!(field(&row, "state"), "completed", "{row:?}");
+    assert_eq!(row.get("live"), Some(&JVal::Null));
+    assert_eq!(row.get("elapsed_ms"), Some(&JVal::Null));
+    let settled = events();
+    assert!(
+        settled.contains(&wire("The first half and the rest.")),
+        "{settled}"
+    );
+    assert!(!dir.join("alpha/.eve-chat/ui.live.tmp").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn web_server_survives_a_failed_accept() {
+    use rustix::process::{prlimit, Pid, Resource, Rlimit};
+    let scratch = Scratch::new("accept");
+    let dir = scratch.path();
+    board_seed(dir, "ask");
+    let mut web = BoardWeb::open(dir, true);
+    let pid = Pid::from_child(web._guard.0.as_ref().unwrap());
+    // No descriptor is left for a new connection, so accept fails.
+    let before = prlimit(
+        Some(pid),
+        Resource::Nofile,
+        Rlimit {
+            current: Some(3),
+            maximum: rustix::process::getrlimit(Resource::Nofile).maximum,
+        },
+    )
+    .unwrap();
+    let waiting = TcpStream::connect(&web.addr).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let child = web._guard.0.as_mut().unwrap();
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "a failed accept must not end the server"
+    );
+    prlimit(Some(pid), Resource::Nofile, before).unwrap();
+    drop(waiting);
+    web.request("/api/v0/workspace", None, 200);
 }

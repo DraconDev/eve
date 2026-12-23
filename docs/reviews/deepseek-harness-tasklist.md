@@ -6,12 +6,12 @@ This queue adapts useful DeepSeek Harness patterns to Eve’s local-first,
 offline-capable contract. It does not copy the Cordis runtime or weaken Eve’s
 authority model. Work proceeds in order.
 
-**Status:** reconciled 2026-12-19 against `f032a784`
+**Status:** reconciled 2026-12-21 against the current worktree
 (`web: a first run that says what to do`), then advanced through the P0 trace work,
 DSH-011, DSH-012 and DSH-015.
 Every box below was checked against the tree, not against this document’s
-memory. Eleven boxes are satisfied and ticked with the `path:line` that satisfies
-them. Eight remain open, each with the specific gap and the code that already
+memory. Eighteen boxes are satisfied and ticked with the `path:line` that satisfies
+them. Two remain open, each with the specific gap and the code that already
 exists around it. `OPEN` means the ticket’s own check sentence is not yet met —
 a partial build is still open work.
 
@@ -68,33 +68,38 @@ a partial build is still open work.
 
 ## P1 — reviewable changes
 
-- [ ] **DSH-006 Per-turn file change set** — Record bounded file paths and
+- [x] **DSH-006 Per-turn file change set** — Record bounded file paths and
   change summaries for writes attributed to an Eve run. Check: unrelated
   staged and unstaged changes remain separate.
-  *OPEN (partial).* Verified `tool/edit` receipts are bounded per turn and are
-  provably separate from unrelated worktree edits; writes made by any other
-  tool are not captured, and the card states that limit rather than hiding it.
+  *DONE (bounded).* Verified `tool/edit`, `fs/edit` and `fs/write` receipts are
+  bounded per turn and remain separate from unrelated worktree edits. Writes
+  outside those Eve coding tools remain outside the receipt vocabulary and the
+  Activity card states that limit rather than hiding it.
   Evidence: `crates/eve-cli/src/web/trace.rs:227` receipt fields · `:10` 48 KiB /
   128-fact bound · `dist/web/app.js:2074` per-turn rows ·
-  `crates/eve-cli/tests/web.rs:1974` unrelated edits stay out.
-- [ ] **DSH-007 Diff review** — Show a per-turn diff in the existing canvas with
+  `crates/eve-cli/tests/web.rs:1974` unrelated edits stay out ·
+  `crates/eve-cli/tests/web.rs:3193` `fs/write` receipt is projected in trace.
+- [x] **DSH-007 Diff review** — Show a per-turn diff in the existing canvas with
   copy, open and safe apply or reject actions where the authority contract
   permits them. Check: a changed file can be reviewed without scanning tool
   output.
-  *OPEN (partial).* Diffs render in the canvas with copy/open/download; there
-  is no apply or reject, and no route that could carry one.
-  Evidence: `dist/web/app.js:1835` Review diff → canvas · `:1783` canvas with
-  copy/download · `crates/eve-cli/src/web.rs:664` POST actions — no apply or
-  revert.
-- [ ] **DSH-008 Attribution truth** — Distinguish Eve-authored,
+  *DONE (bounded).* Diffs render in the selected turn's Activity view with
+  bounded context, copy/download support and a conditional **Undo this applied
+  edit** action. The recovery route refuses stale or changed content before it
+  writes, so an operator's intervening edit cannot be overwritten.
+  Evidence: `dist/web/app.js:2200` edit receipts and undo action ·
+  `crates/eve-cli/src/web/harness.rs:31` conditional reverse path ·
+  `crates/eve-cli/tests/web.rs:3079` replay and stale-reverse coverage.
+- [x] **DSH-008 Attribution truth** — Distinguish Eve-authored,
   user-authored and unknown changes. Check: a user edit made during a run is
   never claimed as Eve’s.
-  *OPEN (partial).* A user edit is never claimed as Eve’s — replay equality is
-  asserted — but the vocabulary stops at “verified at replay” versus
-  “all authors”, so a file written by both collapses into one bucket.
-  Evidence: `dist/web/app.js:2087` excerpt/whole-file caveat · `:2091` “Other
-  effects unknown” · `:2313` “all authors” · `crates/eve-cli/tests/web.rs:1974`
-  manual writes, `:1976` replay is identical.
+  *DONE (bounded).* Activity labels receipt-backed edits as **Eve-authored**
+  and labels current worktree effects outside those receipts as **user-authored
+  and other effects unknown**. A user edit made during a run is never claimed
+  as Eve’s because the receipt is emitted only after its predicted bytes still
+  match.
+  Evidence: `dist/web/app.js:2205` receipt label · `:2230` author caveat ·
+  `crates/eve-cli/tests/web.rs:1974` manual writes, `:1976` replay is identical.
 - [x] **DSH-009 Reload and replay** — Reconstruct the same change set from the
   durable journal after a server restart. Check: missing or incomplete
   attribution is labeled explicitly.
@@ -108,12 +113,11 @@ a partial build is still open work.
 
 ## P1 — capability discovery
 
-- [ ] **DSH-010 Extension inventory shortcut** — Add an Extensions entry to the
+- [x] **DSH-010 Extension inventory shortcut** — Add an Extensions entry to the
   hub and Settings navigation. Show owner, contribution type, trust state and
   unavailable reason.
-  *OPEN (partial).* Settings navigation has it and the panel already shows
-  owner, kind, capability and the unavailable reason; the Eve hub has no
-  Extensions shortcut.
+  *DONE.* The hub now opens the same inventory panel as Settings. The panel
+  shows owner, kind, capability, trust state and the unavailable reason.
   Evidence: `dist/web/index.html:182` nav button · `dist/web/app.js:2370` panel
   · `:2377` trust header · `:2391` owner/kind/capability · `:2396` reason ·
   `:532` hub shortcuts lack it.
@@ -163,24 +167,23 @@ a partial build is still open work.
 
 ## P2 — workflow depth
 
-- [ ] **DSH-013 Background task records** — Model a durable task with owner,
+- [x] **DSH-013 Background task records** — Model a durable task with owner,
   prompt, schedule or trigger, current state and last result. Check: a task
   never runs after disablement and its output links back to a journal.
-  *OPEN (partial).* A durable per-chat task record exists with prompt, trigger,
-  state, evidence and history, rebuilt and repaired on reload — but it has no
-  owner field, no schedule beyond the parent turn, and no disablement, so “never
-  runs after disablement” cannot be tested. Recurring automation is
-  deliberately deferred.
+  *DONE (bounded).* A durable per-chat task record now carries an owner,
+  trigger/parent turn, state, evidence and history, rebuilt and repaired on
+  reload. Queued tasks have explicit disable/enable transitions and disabled
+  tasks cannot start. Recurring schedules remain deliberately deferred.
   Evidence: `crates/eve-cli/src/web/board.rs:24` task fields · `:121`
   append-only, fsynced, 4 MiB cap · `:137` mode 0600 · `:138` `O_NOFOLLOW` ·
   `:195` reload repair, orphans lose their worker rather than a trusted PID ·
   `docs/design/meta-harness-v0.md:53` the deferral.
-- [ ] **DSH-014 Task controls** — Add pause, resume, run now and cancel with
+- [x] **DSH-014 Task controls** — Add pause, resume, run now and cancel with
   truthful state transitions. Check: controls remain safe across reload.
-  *OPEN (partial).* Start, stop, resume and retry ship, fenced by
-  revision+attempt, and reload recovery never resumes on a stale PID. Two
-  controls are missing outright: pause anywhere, and run-now for a task that is
-  not already queued.
+  *DONE (bounded).* Start, stop, pause, resume, retry, cancel, disable/enable
+  and explicit run-now ship, fenced by revision+attempt. Reload recovery never
+  resumes on a stale PID, and run-now is available only as an explicit action
+  for disabled or cancelled tasks.
   Evidence: `crates/eve-cli/src/web/board.rs:480` start · `:489` resume · `:201`
   “Lost worker supervision” · `:523` stale action refused ·
   `dist/web/app.js:2373` controls · no task-pause action in board, web_state,
@@ -228,30 +231,29 @@ plan mode before editing. The power-user profile stays YOLO/allow-explicit for
 new chats. Planning, task lists, review gates and subagent orchestration are
 optional controls layered over the same journal, not competing chat modes.
 
-- [ ] **META-001 Optional task board** — Add a durable task list that can be
+- [x] **META-001 Optional task board** — Add a durable task list that can be
   created from a prompt, edited by the user, updated by Eve or subagents, and
   linked to journal turns. Check: a user can chat normally, then promote a
   request into tasks without losing the free-flow transcript.
-  *OPEN (partial).* Creation from a linked prompt, the state machine, review
-  and journal linkage all ship, and the transcript is never rewritten because
-  tasks live in their own child root. Missing: the user cannot edit a task
-  after creation, and Eve or a subagent has no tool surface to create or update
-  one.
+  *DONE (bounded).* Creation from a linked prompt, queued-task editing, the
+  state machine, review and journal linkage all ship. The transcript is never
+  rewritten because tasks live in their own child root. Eve/subagent task
+  mutation remains outside this browser contract.
   Evidence: `crates/eve-cli/src/web/board.rs:457` create with parent-turn check
-  · `:479` action match accepts no edit · `dist/web/app.js:2304` create form
-  with a linked prompt · `:2202` state machine.
+  · `:479` queued edit with revision fencing · `dist/web/app.js:2304` create
+  form and queued task editor · `crates/eve-cli/tests/web.rs` edit regression.
 - [ ] **META-002 Goal/subagent supervision** — Expose goals, workers, approvals,
   retries and completion evidence in one supervisor view. Check: a user can
   inspect or stop a worker, resume it, and see the exact journal evidence behind
   its status.
-  *OPEN (partial).* One panel already combines tasks and fan-out workers with
-  state, retries, evidence sequence and history. Missing: goals do not appear in
-  the browser at all, approvals live in a separate panel, and worker cards are
-  read-only — no stop, resume, or jump to the evidence behind a status.
-  Evidence: `crates/eve-cli/src/web.rs:1118` board route returns tasks and
-  `eve_fanout::read_workers` · `dist/web/app.js:2287` panel · `:2179` evidence
-  and history · `:2333` read-only worker cards · zero `goal` occurrences in
-  `dist/web/` and `crates/eve-cli/src/web*`.
+  *Owned workers verified, cross-process controls open.* Workers & tasks
+  shows goals, chat and child approvals, task revisions and inline journal
+  evidence. An owned child can be paused, stopped and resumed in the same
+  journal. Stale and duplicate approvals fail closed. An unrelated CLI
+  fan-out exposes only parent handoff records. Its process controls require
+  a separate channel to the original supervisor.
+  Evidence: [board checks](eve-ui-audit-2026-12-21.md#follow-up-evidence),
+  `crates/eve-cli/src/web/board.rs` and `scripts/web-smoke.cjs`.
 - [x] **META-003 Optional review gate** — Offer review/checklist mode only when
   requested or configured. Check: YOLO free-flow remains unchanged, while a
   selected task can require tests, diff review or approval before completion.

@@ -31,6 +31,7 @@ mod fleet;
 mod goals;
 mod history;
 mod keybindings;
+mod live_text;
 mod loadout;
 mod mcp;
 mod memory;
@@ -158,6 +159,10 @@ fn usage() -> ! {
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if argv == ["--internal-inert-pty-v0"] {
+        return web::adapter::child();
+    }
     let registry = CommandRegistry::builtins().unwrap_or_else(|error| {
         eprintln!("command registry failed: {error}");
         std::process::exit(2);
@@ -166,6 +171,9 @@ fn main() {
         Ok(invocation) => invocation,
         Err(error) => {
             eprintln!("{error}");
+            if matches!(error, CommandError::Unknown { .. }) {
+                eprintln!("Run `eve --help` to see the main commands.");
+            }
             std::process::exit(2);
         }
     };
@@ -173,7 +181,10 @@ fn main() {
     let mut args = invocation.args.into_iter();
     match invocation.id {
         CommandId::Version => println!("eve {}", env!("CARGO_PKG_VERSION")),
-        CommandId::Help => print!("{}", registry.help()),
+        CommandId::Help => match args.next().as_deref() {
+            Some("--all") => print!("{}", registry.help()),
+            _ => print!("{}", registry.argv_help()),
+        },
         CommandId::Completion => {
             let (shell, extra) = (args.next(), args.next());
             let (Some(shell), None) = (shell, extra) else {
@@ -546,9 +557,14 @@ fn main() {
             }
             let mut items = rest.into_iter();
             let (provider, base_url, extra) = (items.next(), items.next(), items.next());
-            let (Some(provider), extra) = (provider, extra) else {
-                usage();
+            let Some(provider) = provider else {
+                eprint!("{}", login_help());
+                std::process::exit(2);
             };
+            if provider == "--help" || provider == "-h" {
+                print!("{}", login_help());
+                return;
+            }
             if extra.is_some() {
                 usage();
             }
@@ -3301,6 +3317,9 @@ fn run_exec(
                 .filter(|secs| *secs > 0)
                 .unwrap_or(300)
         });
+    if ui_wait_secs.is_some() {
+        chat.preview_live_text();
+    }
     let result = chat.exec_turn_with_approvals(prompt, final_json, ui_wait_secs);
     if !matches!(format, ExecFormat::Json | ExecFormat::FinalJson) {
         match result {
@@ -3455,6 +3474,27 @@ fn login_outcome(provider: &str, read: LoginRead) -> LoginOutcome {
             }
         }
     }
+}
+
+/// What `eve login` answers when no provider was named: the names it
+/// takes, from the table the picker uses.
+fn login_help() -> String {
+    let mut out = String::from("usage: eve login <provider> [base-url]\n\nProviders:\n");
+    let names: Vec<&str> = eve_provider::known_providers()
+        .into_iter()
+        .filter(|(_, endpoint)| endpoint.is_some())
+        .map(|(name, _)| name)
+        .collect();
+    for row in names.chunks(3) {
+        let line: String = row.iter().map(|name| format!("  {name:<20}")).collect();
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out.push_str(
+        "\nEve asks for the key and stores it on this machine, readable only by you.\n\
+         Any other OpenAI-compatible service: eve login <name> <base-url>\n",
+    );
+    out
 }
 
 /// `eve login <provider> [base-url]`: reads the key from stdin (one

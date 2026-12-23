@@ -1,9 +1,9 @@
 # Eve external CLI adapter design v0
 
-Status: design contract only. Controlling external coding CLIs (Pi, Codex CLI,
+The Linux inert fixture is available for local testing. Controlling external coding CLIs (Pi, Codex CLI,
 Claude Code, OpenCode, Agy) is excluded from local `eve web` v0
 (`docs/design/web-companion-v0.md`) and requires all contracts below before any
-adapter ships.
+provider CLI can ship.
 
 ## Core rule
 
@@ -81,3 +81,30 @@ guarantees do **not** apply:
 - **Approval separation:** if an external CLI prompts on its PTY for permission,
   that prompt is surfaced only as an explicit adapter PTY interaction — never
   confused with Eve's native `eve/run-fact-v0` approval gate.
+
+
+## Linux inert fixture
+
+To opt in for one web host, set `EVE_INERT_ADAPTER_MANIFEST` to the absolute
+path of [the fixture manifest](../../dist/web/inert-pty-v0.json). The file
+must match the embedded bytes. Leave the variable unset for ordinary use.
+Open Settings → Extensions to see the profile, working directory and
+authority warning. Registration alone never starts a process.
+
+Start runs only the current executable through `/proc/self/exe` with a
+fixed internal argument, empty environment, dedicated PTY and process
+group. The fixture prints a fixed ASCII test pattern and waits for the
+terminal to close. No provider, arbitrary program, prompt input or shell
+is available. The host keeps the first 4096 printable bytes and line feeds,
+marks truncation, and continues draining. Resize and Stop require the
+current run identity. Stop signals the group, escalates if necessary and
+waits for the child. A run times out at 30 seconds idle or 60 seconds
+elapsed. Closing the tab leaves the host to enforce those limits.
+
+The latest intent and terminal snapshot live in the per-project web
+state directory. Unfinished intent without the original live handle is
+reported as unknown. A new host never recovers a PID or assumes authority
+over that process. The fixture has no descendants and exits on PTY loss.
+These snapshots are separate from native chat events. General terminal
+normalization, external approval protocols and durable provider transcripts
+remain requirements before any provider CLI integration.

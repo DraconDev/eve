@@ -20,6 +20,11 @@
         </svg>
       </button>
       <div class="rail-top-actions">
+        <button id="new-session" type="button" disabled aria-label="New chat" title="New chat">
+          <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+            <path d="M10 4v12M4 10h12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          </svg>
+        </button>
         <button id="search-all" type="button" title="Search across all journals (Ctrl/Cmd+K)" aria-label="Search all journals">
           <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
             <circle cx="8.5" cy="8.5" r="5" fill="none" stroke="currentColor" stroke-width="1.65"/>
@@ -34,17 +39,12 @@
         </button>
       </div>
     </div>
-    <button id="new-session" type="button" disabled>
-      <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
-        <path d="M3 5L8 10 3 15M11 15H18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
-      <span>New chat</span>
-    </button>
     <div class="search-row">
       <input type="search" id="search" placeholder="Filter chats…" aria-label="Filter chats and transcripts">
     </div>
     <div class="line section-head">
       <h3>Projects</h3>
+      <button id="projects-toggle" class="section-toggle" type="button" aria-expanded="true" aria-controls="projects" aria-label="Collapse projects"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 10l4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
       <button id="add" type="button" title="Create project folder" aria-label="Create project">
         <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
           <path d="M10 4.5v11M4.5 10h11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
@@ -54,6 +54,7 @@
     <div id="projects"></div>
     <div class="line section-head">
       <h3 id="heading">Recent chats</h3>
+      <button id="sessions-toggle" class="section-toggle" type="button" aria-expanded="true" aria-controls="sessions" aria-label="Collapse recent chats"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 10l4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
       <button id="archive" type="button">Archived</button>
     </div>
     <div id="sessions"></div>
@@ -64,8 +65,8 @@
         <span id="subtitle" class="profile-sub">Connecting…</span>
       </span>
       <svg class="profile-gear" viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
-        <circle cx="10" cy="10" r="2.7" fill="none" stroke="currentColor" stroke-width="1.6"/>
-        <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        <path d="M8.1 2.7h3.8l.5 2a6.1 6.1 0 0 1 1.5.9l1.9-.7 1.9 3.3-1.5 1.3a6 6 0 0 1 0 1.8l1.5 1.3-1.9 3.3-1.9-.7a6.1 6.1 0 0 1-1.5.9l-.5 2H8.1l-.5-2a6.1 6.1 0 0 1-1.5-.9l-1.9.7-1.9-3.3 1.5-1.3a6 6 0 0 1 0-1.8L2.3 8.2l1.9-3.3 1.9.7a6.1 6.1 0 0 1 1.5-.9l.5-2Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+        <circle cx="10" cy="10.4" r="2.2" fill="none" stroke="currentColor" stroke-width="1.35"/>
       </svg>
     </button>
   </nav>
@@ -74,6 +75,7 @@
       <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
         <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
       </svg>
+      <span id="menu-project" aria-hidden="true"></span>
     </button>
     <div class="workspace-split">
       <section id="stage" class="empty">
@@ -93,7 +95,7 @@
             </button>
           </div>
           <div id="events" aria-label="Conversation"></div>
-          <div id="live-turn" hidden aria-live="polite"></div>
+          <div id="live-turn" hidden></div>
         </div>
         <div id="timeline" role="group" aria-label="Jump to your messages" hidden></div>
         <div id="prompt-preview" aria-hidden="true" hidden></div>
@@ -134,7 +136,7 @@
                   <path d="M10 3v14M3 10h14" stroke="currentColor" stroke-width="1.6"/>
                 </svg>
               </button>
-              <textarea id="prompt" rows="1" aria-label="Message Eve" disabled></textarea>
+              <textarea id="prompt" rows="1" aria-label="Message Eve" placeholder="Message Eve · @ for files" disabled></textarea>
               <input type="file" id="file" hidden>
               <span id="status-wrap" class="status-wrap" hidden><span class="state-indicator" aria-hidden="true"></span><span role="status" id="status"></span><button hidden id="retry" type="button">Retry</button></span>
               <span id="byte-meter" class="byte-meter" hidden></span>
@@ -191,6 +193,7 @@
       <div id="settings-project"></div>
     </div>
     <div id="panel"></div>
+    <p id="dialog-notice" role="alert" hidden></p>
   </dialog>
 </body>
 </html>

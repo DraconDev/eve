@@ -492,7 +492,7 @@ outer_bound_check \
     "$root/docs/development.md" \
     "$root/docs/design/core-contracts.md" \
     "$root/docs/design/web-retirement.md" \
-    "$root/README.md" \
+    "$root/CONTRIBUTING.md" \
     "$root/dist/runners/OPERATORS.md" \
     "$root/.github/workflows/quality.yml" || status=$?
 if [[ $status != 0 ]]; then

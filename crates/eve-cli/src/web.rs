@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub(crate) mod adapter;
 mod board;
 mod harness;
 mod mentions;
@@ -32,7 +34,10 @@ struct Runs {
 struct Run {
     board: Option<Arc<board::Binding>>,
     id: u64,
+    started: std::time::Instant,
     child: Option<Child>,
+    /// When the child was seen to exit with its result still being read.
+    exited: Option<std::time::Instant>,
     state: &'static str,
     outbox_offset: u64,
     answered: Answered,
@@ -152,10 +157,27 @@ impl Run {
             .unwrap_or_else(|| "null".into());
         let word = |s: Option<&str>| s.map(json_string).unwrap_or_else(|| "null".into());
         let number = |n: Option<u64>| n.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+        // Both describe a run in flight. A settled run is the journal's story.
+        let active = matches!(self.state, "running" | "stopping");
+        let live = active
+            .then(|| crate::live_text::read(&self.session_dir))
+            .flatten()
+            .map(|live| {
+                format!(
+                    r#"{{"after":{},"text":{},"clipped":{}}}"#,
+                    live.after,
+                    json_string(&live.text),
+                    live.clipped
+                )
+            })
+            .unwrap_or_else(|| "null".into());
+        let elapsed =
+            active.then(|| u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX));
         format!(
-            r#"{{"run":{},"state":"{}","pending_approval":{approval},"active_policy":{},"next_policy":{},"outcome":{},"category":{},"event_start":{},"event_end":{}}}"#,
+            r#"{{"run":{},"state":"{}","elapsed_ms":{},"live":{live},"pending_approval":{approval},"active_policy":{},"next_policy":{},"outcome":{},"category":{},"event_start":{},"event_end":{}}}"#,
             self.id,
             self.state,
+            number(elapsed),
             json_string(self.active_policy),
             word(self.desired_policy),
             word(self.outcome.outcome),
@@ -166,7 +188,12 @@ impl Run {
     }
 
     fn interrupt(&mut self) -> Result<(), Failure> {
-        let child = self.child.as_ref().ok_or((409, "Already finished"))?;
+        // A reaped child's process id may already belong to something else.
+        let child = self
+            .child
+            .as_ref()
+            .filter(|_| self.exited.is_none())
+            .ok_or((409, "Already finished"))?;
         rustix::process::kill_process(
             rustix::process::Pid::from_child(child),
             rustix::process::Signal::INT,
@@ -179,13 +206,21 @@ impl Run {
     fn poll(&mut self) {
         let Some(child) = &mut self.child else { return };
         if let Ok(Some(status)) = child.try_wait() {
+            // The reader normally delivers before wait. A long reply on a busy
+            // machine can take longer to parse, and a completed run must not
+            // be called failed for that, so later polls ask again. The grace
+            // is bounded in case another process inherited a writer.
+            let exited = *self.exited.get_or_insert_with(std::time::Instant::now);
+            self.outcome = match self.result.recv_timeout(Duration::from_millis(100)) {
+                Ok(outcome) => outcome,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    if exited.elapsed() < RESULT_GRACE =>
+                {
+                    return;
+                }
+                Err(_) => FinalResult::default(),
+            };
             self.child = None;
-            // The reader normally reaches EOF before wait. Bound the fallback
-            // in case another process inherited a writer.
-            self.outcome = self
-                .result
-                .recv_timeout(Duration::from_millis(100))
-                .unwrap_or_default();
             self.state = match self.outcome.outcome {
                 _ if self.board.is_some() && self.state == "stopping" => "interrupted",
                 Some("partial") => "partial",
@@ -364,7 +399,12 @@ fn run_status(host: &Host, params: &Params, stop: bool) -> Result<String, Failur
 
 const INDEX: &str = include_str!("../../../dist/web/index.html");
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
-const MAX_PROMPT_BYTES: usize = 8192;
+/// A prompt is one argument to `eve exec`; Linux allows 128 KiB for that.
+/// Matches PROMPT_LIMIT in app.js.
+/// How long an exited run waits for its result to be read.
+const RESULT_GRACE: Duration = Duration::from_secs(10);
+const MAX_PROMPT_BYTES: usize = 32 * 1024;
+const MAX_BODY_BYTES: usize = 8192;
 
 fn query_params(query: &str) -> Option<BTreeMap<String, String>> {
     let mut params = BTreeMap::new();
@@ -448,6 +488,48 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
     #[test]
+    fn an_exited_run_waits_for_its_result_before_it_is_called_failed() {
+        let run = || {
+            let mut child = std::process::Command::new("true").spawn().expect("child");
+            child.wait().expect("exit");
+            let (tx, result) = std::sync::mpsc::channel();
+            let run = super::Run {
+                board: None,
+                id: 1,
+                started: std::time::Instant::now(),
+                child: Some(child),
+                exited: None,
+                state: "running",
+                outbox_offset: 0,
+                answered: super::Answered::default(),
+                session_dir: std::env::temp_dir().join("eve-web-no-such-session"),
+                active_policy: "ask",
+                desired_policy: None,
+                result,
+                outcome: super::FinalResult::default(),
+            };
+            (tx, run)
+        };
+        let (tx, mut slow) = run();
+        slow.poll();
+        assert_eq!(slow.state, "running", "the reader has not delivered yet");
+        assert!(slow.interrupt().is_err(), "a reaped child is not signalled");
+        tx.send(super::FinalResult {
+            outcome: Some("completed"),
+            ..super::FinalResult::default()
+        })
+        .expect("deliver");
+        slow.poll();
+        assert_eq!(slow.state, "completed");
+        assert!(slow.child.is_none());
+
+        let (_held, mut stuck) = run();
+        stuck.exited = std::time::Instant::now().checked_sub(super::RESULT_GRACE);
+        stuck.poll();
+        assert_eq!(stuck.state, "failed", "the wait is bounded");
+    }
+
+    #[test]
     fn result_metadata_is_bounded_and_excludes_private_errors() {
         let failure = super::read_result(br#"{"schema":"eve/final-result-v0","outcome":"failed","error":"session kernel lock held: private details"}"#.as_slice());
         assert_eq!(failure.category, Some("session_locked"));
@@ -496,6 +578,8 @@ mod tests {
 type Failure = (u16, &'static str);
 type Params = BTreeMap<String, String>;
 struct Host {
+    #[cfg(target_os = "linux")]
+    adapter: Mutex<Option<adapter::Fixture>>,
     runs: Mutex<Runs>,
     tails: Mutex<BTreeMap<PathBuf, Tail>>,
     root: PathBuf,
@@ -556,6 +640,8 @@ fn listen(root: &Path, port: u16, demo: bool) -> std::io::Result<()> {
         });
     }
     let host = Arc::new(Host {
+        #[cfg(target_os = "linux")]
+        adapter: Mutex::default(),
         runs: Mutex::default(),
         tails: Mutex::default(),
         root,
@@ -574,13 +660,20 @@ fn listen(root: &Path, port: u16, demo: bool) -> std::io::Result<()> {
                 .values_mut()
                 .for_each(Run::poll);
             board::settle(&host);
+            #[cfg(target_os = "linux")]
+            adapter::tick(&host);
             drop(host);
             std::thread::sleep(Duration::from_millis(200));
         }
     });
     let mut workers = Vec::<std::thread::JoinHandle<()>>::new();
     for incoming in listener.incoming() {
-        let mut stream = incoming?;
+        // One failed accept (a reset peer, a full descriptor table) concerns
+        // one connection. Pause so a persistent failure cannot spin.
+        let Ok(mut stream) = incoming else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
         workers.retain(|w| !w.is_finished());
         if workers.len() >= 24 {
             continue;
@@ -749,6 +842,8 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
             let p = selected(host, &params).map_err(into_api_err)?;
             extensions_json(&p.dir)
         }
+        #[cfg(target_os = "linux")]
+        ("GET", "/api/v0/fixture") => adapter::route(host, &params, None).map_err(into_api_err)?,
         ("GET", "/api/v0/agents") => {
             let p = selected(host, &params).map_err(into_api_err)?;
             agents_json(&p.dir)
@@ -758,7 +853,7 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
             "/api/v0/harness" | "/api/v0/board" | "/api/v0/prompt" | "/api/v0/stop"
             | "/api/v0/project" | "/api/v0/approval" | "/api/v0/branch" | "/api/v0/sources"
             | "/api/v0/prefs" | "/api/v0/model" | "/api/v0/provider" | "/api/v0/policy"
-            | "/api/v0/profiles",
+            | "/api/v0/profiles" | "/api/v0/fixture",
         ) => {
             if headers.get("origin").copied() != Some(format!("http://{}", host.address).as_str()) {
                 return Err(denied);
@@ -768,8 +863,13 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
                 .ok_or_else(|| bad.clone())?
                 .parse::<usize>()
                 .map_err(|_| bad.clone())?;
-            if len > MAX_PROMPT_BYTES {
-                return Err((413, "Payload exceeds 8192 bytes".to_string()));
+            let most = if path == "/api/v0/prompt" {
+                MAX_PROMPT_BYTES
+            } else {
+                MAX_BODY_BYTES
+            };
+            if len > most {
+                return Err((413, format!("Payload exceeds {most} bytes")));
             }
             let mut body = vec![0; len];
             let prefix = &buf[end + 4..n];
@@ -786,6 +886,10 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
                     run_status(host, &params, true).map_err(into_api_err)?
                 }
                 "/api/v0/harness" => harness::action(host, &params, text).map_err(into_api_err)?,
+                #[cfg(target_os = "linux")]
+                "/api/v0/fixture" => {
+                    adapter::route(host, &params, Some(text)).map_err(into_api_err)?
+                }
                 "/api/v0/board" => board::action(host, &params, text).map_err(into_api_err)?,
                 "/api/v0/project" => create_project(host, text).map_err(into_api_err)?,
                 "/api/v0/prompt" => {
@@ -1251,6 +1355,7 @@ fn board_route(host: &Host, params: &Params) -> Result<String, Failure> {
     let (root, session_id) = session(&p, params)?;
     let workers =
         read_workers(&root, session_id).map_err(|_| (500, "Worker journal unavailable"))?;
+    let goals = goal_projection(&root);
     let rows = workers.into_iter().map(|w| {
         let review = match w.review {
             Some(eve_fanout::WorkerReview::Pending) => "pending".to_string(),
@@ -1263,12 +1368,148 @@ fn board_route(host: &Host, params: &Params) -> Result<String, Failure> {
             json_string(&w.reason), w.output_bytes, json_string(&review))
     }).collect::<Vec<_>>().join(",");
     Ok(format!(
-        r#"{{"project":{},"session":{},"workers":[{}],"tasks":[{}],"source":"durable-handoff-journal"}}"#,
+        r#"{{"project":{},"session":{},"workers":[{}],"tasks":[{}],"goals":{},"source":"durable-handoff-journal"}}"#,
         json_string(&p.id),
         json_string(session_id.as_str()),
         rows,
-        board::read(&root)?
+        board::read(host, &p.id, &root)?,
+        goals
     ))
+}
+
+/// Projects the session-owned goal journal without taking its writer lock.
+/// The live session holds that lock, so the browser supervisor must inspect
+/// the durable segment stream directly and report an unavailable/corrupt
+/// ledger honestly instead of creating a second writer.
+fn goal_projection(root: &Path) -> String {
+    if !root.join("goals/segments").is_dir() {
+        return r#"{"present":false,"state":"none","terminal":null}"#.into();
+    }
+    let mut active: Option<(String, String, u8, String, String, Option<String>)> = None;
+    let mut terminal: Option<String> = None;
+    let id = SessionId::new("chat").expect("static goal session id");
+    // Returning false only stops the replay, so remember why it stopped:
+    // the state before a malformed record is not the current state.
+    let mut intact = true;
+    let result =
+        eve_core::segments::replay_session_dir(&root.join("goals/segments"), &id, |item| {
+            intact = (|| {
+                let eve_core::journal::ReplayItem::Record(record) = item else {
+                    return true;
+                };
+                let event = record.event();
+                if event.kind != eve_core::EventKind::Custom
+                    || event
+                        .plugin
+                        .as_ref()
+                        .is_none_or(|p| p.as_str() != eve_goals::PLUGIN_ID)
+                {
+                    return true;
+                }
+                let Some(body) = event
+                    .payload
+                    .strip_prefix(eve_goals::GOAL_SCHEMA.as_bytes())
+                    .and_then(|v| v.strip_prefix(b"\n"))
+                    .and_then(|v| std::str::from_utf8(v).ok())
+                else {
+                    return false;
+                };
+                let mut fields = BTreeMap::new();
+                for field in body.split_whitespace() {
+                    let Some((key, value)) = field.split_once('=') else {
+                        return false;
+                    };
+                    if fields.insert(key, value).is_some() {
+                        return false;
+                    }
+                }
+                let decode = |key: &str| -> Option<String> {
+                    let raw = fields.get(key)?;
+                    if raw.len() % 2 != 0 {
+                        return None;
+                    }
+                    let bytes = (0..raw.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).ok())
+                        .collect::<Option<Vec<_>>>()?;
+                    String::from_utf8(bytes).ok()
+                };
+                let Some(kind) = fields.get("kind") else {
+                    return false;
+                };
+                let Some(goal) = decode("goal") else {
+                    return false;
+                };
+                match *kind {
+                    "opened" => {
+                        let Some(objective) = decode("objective") else {
+                            return false;
+                        };
+                        active = Some((goal, objective, 0, String::new(), String::new(), None));
+                        terminal = None;
+                    }
+                    "progress" => {
+                        let Some((current_goal, objective, percent, current, next, checkpoint)) =
+                            active.as_mut()
+                        else {
+                            return false;
+                        };
+                        if *current_goal != goal {
+                            return false;
+                        }
+                        let Some(raw_percent) =
+                            fields.get("percent").and_then(|v| v.parse::<u8>().ok())
+                        else {
+                            return false;
+                        };
+                        let Some(new_current) = decode("current") else {
+                            return false;
+                        };
+                        let Some(new_next) = decode("next") else {
+                            return false;
+                        };
+                        *percent = raw_percent;
+                        *current = new_current;
+                        *next = new_next;
+                        *checkpoint = fields.get("checkpoint").and_then(|_| decode("checkpoint"));
+                        let _ = objective;
+                    }
+                    "completed" | "blocked" => {
+                        if active
+                            .as_ref()
+                            .is_none_or(|(current_goal, ..)| current_goal != &goal)
+                        {
+                            return false;
+                        }
+                        terminal = Some((*kind).to_string());
+                        active = None;
+                    }
+                    _ => return false,
+                }
+                true
+            })();
+            intact
+        });
+    if result.is_err() || !intact {
+        return r#"{"present":true,"state":"unavailable","reason":"Goal journal unavailable or corrupt"}"#.into();
+    }
+    match active {
+        Some((goal, objective, percent, current, next, checkpoint)) => format!(
+            r#"{{"present":true,"state":"active","goal":{},"objective":{},"percent":{},"current":{},"next":{},"checkpoint":{}}}"#,
+            json_string(&goal),
+            json_string(&objective),
+            percent,
+            json_string(&current),
+            json_string(&next),
+            checkpoint.map_or_else(|| "null".into(), |v| json_string(&v))
+        ),
+        None => format!(
+            r#"{{"present":{},"state":{},"terminal":{}}}"#,
+            terminal.is_some(),
+            json_string(terminal.as_deref().unwrap_or("none")),
+            terminal.map_or_else(|| "null".into(), |v| json_string(&v))
+        ),
+    }
 }
 
 fn selected(host: &Host, params: &Params) -> Result<Project, Failure> {
@@ -1448,18 +1689,27 @@ fn submit_approval(host: &Host, params: &Params, body: &str) -> Result<String, F
         .entries
         .get_mut(&(p.id.clone(), params["key"].clone()))
         .ok_or((409, "No active run"))?;
+    record_approval(run, &path, qid, decision)
+}
+
+fn record_approval(
+    run: &mut Run,
+    path: &Path,
+    qid: &str,
+    decision: &str,
+) -> Result<String, Failure> {
     run.poll();
     if run.state != "running" {
         return Err((409, "Run is no longer accepting approvals"));
     }
-    run.answered.absorb(&path, id.as_str());
-    let pending = pending_approvals_in_outbox(&path, id.as_str(), run.outbox_offset, &run.answered);
+    run.answered.absorb(path, "chat");
+    let pending = pending_approvals_in_outbox(path, "chat", run.outbox_offset, &run.answered);
     if !pending.iter().any(|item| item.qid == qid) {
         return Err((409, "Approval request is no longer pending"));
     }
     let message = InboxMessage {
         token: qid.to_string(),
-        session: id.as_str().to_string(),
+        session: "chat".into(),
         text: decision.to_string(),
     };
     inbox::append_ui_answer(&path.join(UI_ANSWER_FILE), &message)
@@ -1600,6 +1850,21 @@ fn launch(
             prompt_model(&p.dir, session, explicit_model).map(Some)
         }
     };
+    let new_policy = if params.get("key").is_some_and(|s| s == "new") {
+        params
+            .get("policy")
+            .map(
+                |raw_policy| match raw_policy.trim().to_ascii_lowercase().as_str() {
+                    "allow-explicit" | "yolo" => Ok("allow-explicit"),
+                    "ask" => Ok("ask"),
+                    "deny" => Ok("deny"),
+                    _ => Err((400, "Invalid policy query parameter")),
+                },
+            )
+            .transpose()?
+    } else {
+        None
+    };
     let (key, path, model_override) = if let Some(binding) = &board {
         if runs
             .entries
@@ -1673,24 +1938,17 @@ fn launch(
         .map(|m| m.len())
         .unwrap_or(0);
     if params.get("key").is_some_and(|s| s == "new") {
-        if let Some(raw_policy) = params.get("policy") {
-            let norm = match raw_policy.trim().to_ascii_lowercase().as_str() {
-                "allow-explicit" | "yolo" => Some("allow-explicit"),
-                "ask" => Some("ask"),
-                "deny" => Some("deny"),
-                _ => return Err((400, "Invalid policy query parameter")),
-            };
-            if let Some(policy_word) = norm {
-                let mut state = eve_core::session_state::load(&path)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                state.approval_default = policy_word.to_string();
-                eve_core::session_state::save(&path, &state)
-                    .map_err(|_| (500, "Cannot save initial session policy"))?;
-            }
+        if let Some(policy_word) = new_policy {
+            let mut state = eve_core::session_state::load(&path)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            state.approval_default = policy_word.to_string();
+            eve_core::session_state::save(&path, &state)
+                .map_err(|_| (500, "Cannot save initial session policy"))?;
         }
     }
+    crate::live_text::forget(&path);
     let mut cmd = Command::new(std::env::current_exe().map_err(|_| (500, "Cannot locate Eve"))?);
     cmd.current_dir(&p.dir)
         .env("EVE_WEB_UI_APPROVAL", "1")
@@ -1726,8 +1984,10 @@ fn launch(
         coordinates,
         Run {
             id,
+            started: std::time::Instant::now(),
             board,
             child: Some(child),
+            exited: None,
             state: "running",
             outbox_offset,
             answered: Answered::default(),

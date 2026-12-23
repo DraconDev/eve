@@ -262,3 +262,52 @@ fn the_full_usage_list_names_supported_shell_commands() {
         "the full usage list omits commands a shell can resolve: {missing:?}\n{usage}"
     );
 }
+
+/// `eve --help` is a first screen, and `eve help --all` still lists
+/// everything it leaves out.
+#[test]
+fn the_first_help_screen_is_short_and_points_at_the_full_list() {
+    let run = |args: &[&str]| {
+        let out = Command::new(eve()).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let short = run(&["--help"]);
+    assert_eq!(short, run(&["help"]));
+    assert!(short.lines().count() <= 32, "{short}");
+    assert!(short.contains("eve login <provider>"), "{short}");
+    let all = run(&["help", "--all"]);
+    assert!(
+        all.contains("/recover") && all.contains("navigation commands:"),
+        "{all}"
+    );
+}
+
+/// `eve login` without a provider names the providers rather than
+/// printing every command's usage, and stores nothing.
+#[test]
+fn login_without_a_provider_lists_the_choices() {
+    let dir = scratch("login-help");
+    std::fs::create_dir_all(&dir).unwrap();
+    let creds = dir.join("creds.env");
+    let run = |args: &[&str]| {
+        Command::new(eve())
+            .args(args)
+            .env("EVE_CREDENTIALS_FILE", &creds)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let bare = run(&["login"]);
+    assert_eq!(bare.status.code(), Some(2), "{bare:?}");
+    let text = String::from_utf8(bare.stderr).unwrap();
+    assert!(
+        text.contains("anthropic") && text.contains("ollama"),
+        "{text}"
+    );
+    assert!(!text.contains("eve plugin"), "{text}");
+    let asked = run(&["login", "--help"]);
+    assert!(asked.status.success(), "{asked:?}");
+    assert_eq!(String::from_utf8(asked.stdout).unwrap(), text);
+    assert!(!creds.exists(), "asking for help stores nothing");
+}
