@@ -184,4 +184,8 @@ target/
 /.opencode/
 /conversation-*.txt
 /pi-session-*.html
+# Exported transcripts can carry keys read during the session, so they
+# stay out wherever a tool writes them.
+.pi-glla/reviews/*.html
 /session-*.md
+/codex-session-*.md
