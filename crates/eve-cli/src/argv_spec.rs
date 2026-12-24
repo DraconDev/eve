@@ -232,10 +232,15 @@ pub const ARGV_SPEC: &[ArgvCommand] = &[
             "--sandbox",
             "--session-root",
             "--stop-after-budget-usd",
+            "--thinking",
             "--",
         ],
         positionals: &[],
         values: &[
+            ArgvValue {
+                flag: "--thinking",
+                candidates: &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            },
             ArgvValue {
                 flag: "--provider",
                 candidates: PROVIDERS,
@@ -343,6 +348,7 @@ pub const ARGV_SPEC: &[ArgvCommand] = &[
             "--client-id",
             "--device-url",
             "--oauth",
+            "--reuse",
             "--scope",
             "--token-url",
         ],

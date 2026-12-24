@@ -236,6 +236,9 @@ fn place_rows(
         wrap.source = paragraph;
         let mut words_here = 0usize;
         for word in words(paragraph, offset) {
+            if words_here == 0 {
+                wrap.indent(&word, offset);
+            }
             words_here += 1;
             let mut piece = word;
             loop {
@@ -365,6 +368,24 @@ impl<'a> Wrap<'a> {
             return 0;
         }
         display_width(&self.source[self.byte_end..byte])
+    }
+
+    /// Starts a paragraph's first row at its margin, so the spaces before
+    /// its first word are drawn: code without them is not the code.
+    ///
+    /// An indent that leaves the word no room is dropped, as it would only
+    /// push the word onto a row of its own.
+    fn indent(&mut self, first: &Word<'a>, offset: usize) {
+        let columns = display_width(&self.source[..first.byte]);
+        let word = display_width(first.text).min(self.row_width);
+        if columns == 0 || columns + word > self.row_width {
+            return;
+        }
+        self.started = true;
+        self.byte_start = 0;
+        self.byte_end = 0;
+        self.start = offset;
+        self.end = offset;
     }
 
     /// Adds a word's text to the row in progress.
@@ -612,7 +633,7 @@ pub fn entry_row_count(entry: &ChatLine, width: usize) -> u16 {
         return 0;
     }
     wrapped_rows_at(
-        &entry_display_text(entry),
+        &entry_display_text(entry, entry_text_width(entry, width)),
         entry_text_width(entry, width),
         width,
     )
@@ -627,11 +648,13 @@ pub(crate) fn empty_assistant_entry(entry: &ChatLine) -> bool {
 /// The assistant subset is applied here and only here, so the renderer
 /// and the row counter cannot disagree about it. The markers an
 /// interpreted line loses are the same characters that made its raw form
-/// wrap one row longer.
-pub(crate) fn entry_display_text(entry: &ChatLine) -> String {
+/// wrap one row longer. `width` is the first row's, the narrowest: a table
+/// that does not fit it stays as written. A terminal cell cannot hold a
+/// tab, so a tab is drawn as spaces.
+pub(crate) fn entry_display_text(entry: &ChatLine, width: usize) -> String {
     match entry.role {
-        Role::Assistant => crate::markdown::interpret(&entry.text).text,
-        _ => entry.text.clone(),
+        Role::Assistant => crate::markdown::interpret_within(&entry.text, width).text,
+        _ => entry.text.replace('\t', crate::markdown::TAB),
     }
 }
 
@@ -2103,5 +2126,26 @@ mod tests {
              named sizes. A size in one and not the other makes the doc a claim \
              nothing walks"
         );
+    }
+
+    /// Code keeps its shape: the spaces before a line are drawn.
+    #[test]
+    fn a_row_keeps_the_indent_it_was_written_with() {
+        let code = "for t in x:\n    print(t)\n        deeper words here";
+        assert_eq!(
+            wrap_row_text(code, 40, 40),
+            ["for t in x:", "    print(t)", "        deeper words here"]
+        );
+        assert_eq!(
+            wrap_row_text("        deeper words", 15, 15),
+            ["        deeper", "words"]
+        );
+        assert_eq!(
+            wrap_row_text("          word", 8, 8),
+            ["word"],
+            "an indent that leaves no room is dropped"
+        );
+        let (_, caret) = wrap_row_text_with_caret("    ab", 20, 20, Some(5));
+        assert_eq!(caret, Some((0, 5)));
     }
 }

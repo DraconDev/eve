@@ -26,7 +26,13 @@ pub enum LockError {
 impl std::fmt::Display for LockError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Held(owner) => write!(f, "session kernel lock held: {owner:?}"),
+            Self::Held(owner) => {
+                f.write_str("session kernel lock held: another Eve process")?;
+                if let Some(owner) = owner {
+                    write!(f, " (pid {})", owner.pid)?;
+                }
+                f.write_str(" is using this session. Close it, then try again")
+            }
             Self::Corrupt(_) => f.write_str("corrupt owner record; manual reconciliation required"),
             Self::Io(e) => write!(f, "session lock I/O: {e}"),
             Self::Poisoned => f.write_str("session lock metadata writer poisoned"),

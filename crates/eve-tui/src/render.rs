@@ -1180,10 +1180,14 @@ fn entry_rows(entry: &ChatLine, width: u16, roles: &Roles) -> Vec<Line<'static>>
     // is not absorbable at any price.
     let mut rows: Vec<Vec<Span<'static>>> = match entry.role {
         Role::Assistant => {
-            let parsed = crate::markdown::interpret(&entry.text);
+            let parsed = crate::markdown::interpret_within(&entry.text, first_width);
             styled_rows(&parsed.text, first_width, width, &parsed.runs)
         }
-        _ => wrap_rows(&entry.text, first_width, width),
+        _ => wrap_rows(
+            &crate::layout::entry_display_text(entry, first_width),
+            first_width,
+            width,
+        ),
     };
     let call_header_rows = if entry.role == Role::Call {
         let header = entry.text.split('\n').next().unwrap_or_default();

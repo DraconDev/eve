@@ -10,6 +10,10 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
+/// Longest line of an SSE reply. Tighter than the whole-reply cap, so the
+/// two refusals read differently.
+pub const MAX_SSE_LINE_BYTES: usize = 64 << 10;
+
 /// `http://` endpoint split (mirrors the `eve-provider` subset:
 /// no TLS, no empty hosts, no IPv6 literals). Only `Mcp-Session-Id`
 /// needs case-insensitive matching, so it gets one constant.
@@ -319,7 +323,7 @@ impl HttpConn {
         started: Instant,
         deadline: Duration,
     ) -> Result<JVal, McpError> {
-        let mut parser = SseParser::new();
+        let mut parser = SseParser::with_line_cap(MAX_SSE_LINE_BYTES);
         let want = id.to_string();
         let mut pending_refusals: Vec<String> = Vec::new();
         let mut found: Option<JVal> = None;

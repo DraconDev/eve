@@ -216,9 +216,19 @@ struct CrosstermPump {
     bindings: Keybindings,
 }
 
+/// Whether the terminal was closed. crossterm reads a closed terminal
+/// forever, which would keep a running turn from noticing its cancel.
+fn terminal_is_gone() -> bool {
+    use rustix::event::{poll, PollFd, PollFlags};
+    let stdin = std::io::stdin();
+    let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+    poll(&mut fds, Some(&rustix::event::Timespec::default())).is_ok()
+        && fds[0].revents().contains(PollFlags::HUP)
+}
+
 impl TurnPump for CrosstermPump {
     fn poll_turn_key(&mut self) -> Option<InputKey> {
-        while event::poll(Duration::ZERO).unwrap_or(false) {
+        while !terminal_is_gone() && event::poll(Duration::ZERO).unwrap_or(false) {
             match event::read() {
                 Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
                     match input_key(key, &self.bindings) {
@@ -520,6 +530,8 @@ fn clear_kitty_images(state: &mut KittyImages) {
 /// Returns whether every turn that ran succeeded, the same answer the
 /// plain loop gives, so the two surfaces report the same run.
 pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
+    let stop = crate::stop::end_session_on_signal(eve_tui::term::leave_stdout);
+    chat.set_exec_stop(&stop);
     // The guard restores the terminal on every exit path — clean
     // return, error, or panic — so an operator is never left in raw
     // mode on a machine they do not own.
@@ -541,7 +553,13 @@ pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
     chat.view
         .set_inline_images(detect_inline_images(&|name| std::env::var(name).ok()));
     let mut kitty = KittyImages::default();
+    // Held until the terminal is handed back below, so a request to end
+    // waits for this loop to notice it and leave in order.
+    let working = crate::stop::Working::begin();
     loop {
+        if chat.asked_to_end() {
+            break;
+        }
         if std::mem::take(&mut chat.theme_changed) {
             roles = load_roles();
         }
@@ -674,7 +692,8 @@ pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
     }
     clear_kitty_images(&mut kitty);
     guard.restore();
-    Ok(!chat.run_failed())
+    drop(working);
+    Ok(!chat.run_failed() && !chat.asked_to_end())
 }
 
 #[cfg(test)]

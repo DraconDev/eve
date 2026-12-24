@@ -36,9 +36,20 @@ the credentials or model. Existing chats use their saved or remembered
 selection ahead of the project default and skip the profile preference.
 Board workers inherit model resolution from their parent chat.
 
-The composer is one row: plus menu, prompt, model and send. The active folder
-is switched from that menu, which shows the absolute path, and the tool policy
-is stated in Settings rather than repeated beside every message. The project hub offers
+The composer is one row: plus menu, prompt, thinking level, tool permission,
+model and send. On a narrow screen the prompt takes its own row above the
+controls. Each control opens one popover. The thinking control appears only for
+a model Eve can set a level on, and a chat keeps its level in web state. The
+model popover lists connected providers only and links to the full catalog.
+
+Connecting a provider is its own dialog. Unless the page runs with `--demo`, it
+asks the provider for its model list with the key just entered, which is free,
+before saving anything. A refused key is reported and not saved. If the provider
+cannot be reached, the operator can choose to save the key unchecked. A model
+list that comes back is cached the way `eve models` caches it.
+
+The active folder is switched from the plus menu, which shows the absolute
+path. The project hub offers
 **New chat here** for projects that support sibling sessions. If a saved
 route names a missing project, Eve blocks sending until the operator retries
 or chooses another project. Draft text stays in tab storage by workspace,
@@ -60,6 +71,28 @@ completed and failed states. A transcript separates assistant text, prompts,
 tool calls, results, diffs and approvals. A composer submits a prompt to the
 selected session and shows its request state while durable events catch up.
 
+Each tool call is one row: what it did in plain words, on what, and how
+long it took if that was a tenth of a second or more. The tool's own name is
+the row's tooltip and is in the record inside. An approval is folded into
+the call it allowed, which says so when somebody was asked, and an edit's
+receipt into the edit. A refused call keeps its own row, naming what was
+refused; the journal's own sentence about it is not repeated below. A
+refusal is an answer, so a run that goes on from one and replies is finished,
+not failed. A call whose run was stopped reads "Stopped". A command that
+starts by moving to the project folder is shown without that part; the whole
+command is its tooltip.
+
+The Git view and its count leave out Eve's own untracked chat records.
+Commands, agents, memory and skills under `.eve-chat` are still listed.
+
+Images can be pasted, dropped or picked from the plus menu: PNG, JPEG, GIF
+and WebP up to 8 MiB, judged by their bytes. `POST /api/v0/image` saves one in
+the project's `.eve-images/`, a folder that ignores itself in git, and the
+message mentions it on its own last line, so what is sent is an ordinary
+`@image`. Thumbnails sit above the text and removing one removes its mention.
+The chat shows the picture from the copy in its own `assets/` instead of the
+file name. Files in `.eve-images/` stay until somebody deletes them.
+
 When the transcript overflows, the right edge shows one marker per prompt.
 Click a marker or use the arrow keys and Enter to jump to a prompt and open its
 Activity beside the chat. Clicking the chat closes that panel. Latest
@@ -67,8 +100,8 @@ resumes following the run. Teal marks ordinary turns, blue indicates work in
 progress, amber flags pending approval or partial output, and red signals
 failure. Each marker also names its state and previews the prompt.
 
-The composer keeps the plus menu, model picker and send or stop button
-visible, and nothing else sits above the conversation: a status line appears
+The composer keeps the plus menu, thinking, permission and model controls,
+and send or stop button visible, and nothing else sits above the conversation: a status line appears
 inside that row only when there is something to say, and a held approval or a
 queued message appears as its own card. The plus menu switches the active
 folder, offers text attachments, carries Steer and Queue next during a run,
@@ -83,6 +116,14 @@ context, extensions and activity. The transcript scrollbar stays teal across
 run states. Status colors belong to the numbered prompt markers.
 
 New profiles default to the Prism emblem. The built-in Reviewer uses Quiet.
+New chat names the project (click it to switch) and shows its branch, how
+many files have changed, and its path. The starters follow from that:
+uncommitted work offers a review and picking up where you left off, a clean
+repository offers a review of the last commit, and a folder without git gets
+general ones. They come from the same read-only `changes` route as the
+Changes view, leave out Eve's own `.eve-chat*` journals, and only fill in the
+message; nothing is sent until you send it.
+
 The New chat artwork picker preserves each profile’s choice of Prism, Dusk,
 Sunset, Eclipse, Orbit or Quiet across restarts. Artwork stays outside the session protocol.
 
@@ -121,7 +162,7 @@ and event range from `eve/final-result-v0`. The pipe reader keeps at most
 fail closed. Raw errors and settled replies stay out of run receipts. A browser
 reload can recover these receipts while the companion is still running.
 Restarting the server leaves only the durable journal. Every other write route
-accepts at most 8 KiB.
+accepts at most 8 KiB, except the image route.
 
 While a run is active its receipt also carries `elapsed_ms` and `live`, a
 preview of the reply being written. The child keeps the current round's text in
@@ -159,13 +200,17 @@ the selected terminal phase where sibling journals are supported. Earlier
 file changes remain in place.
 The latest partial reply is labelled using the run receipt's sequence range.
 
-Approval cards show the working directory. During a run, changing to Ask or Deny interrupts
-the owned child. The current policy remains visible until that child exits
+Approval cards say what Eve wants to do in plain words, with the tool's name
+as a tooltip, and show the exact arguments and the working directory. During a
+run, changing to Ask or Deny interrupts the owned child. The current policy remains visible until that child exits
 and the server saves the next policy. Stopping cannot reverse prior effects.
-Selecting YOLO at an approval answers the current request and queues YOLO
-for the next turn. A pending choice lives in the server process until
-settlement. A save error is reported explicitly. A one-time answer leaves
-the session policy unchanged.
+Selecting YOLO at an approval answers the current request and lets the rest
+of that run go ahead without asking; the chat keeps YOLO afterwards. Chosen
+while nothing is being asked, it waits for the next turn. A message sent
+while a choice is still being saved waits for it, and is not sent if the
+save fails. A pending choice
+lives in the server process until settlement. A save error is reported
+explicitly. A one-time answer leaves the session policy unchanged.
 
 Polling validates the selected project and journal independently of sibling
 sessions. A complete replay without recovery notices can populate a bounded
@@ -207,6 +252,19 @@ adapter feature. It would require a process/PTY reader, output normalization,
 capability warnings and an authority boundary. It is excluded from the web
 foundation so an external process cannot become an accidental privilege
 escalation path.
+
+## Motion
+
+Movement reports something: the start-page line answers typing and the
+pointer, the line beside the live label rises with the text arriving and beats
+while a call runs, and a run seen finishing sweeps the composer once. The
+drawing loop stops when neither line is visible, the tab is hidden, a dialog
+covers the start page, or the page has been left alone for 30 seconds. With
+`prefers-reduced-motion` each line is a single still frame and nothing else
+moves. The Quiet artwork choice removes the start-page line.
+
+While a run is alive, a refused read of its journal means it is being written.
+The page looks again within 150 ms, at most 20 times, before it reports it.
 
 ## Delivery slices
 

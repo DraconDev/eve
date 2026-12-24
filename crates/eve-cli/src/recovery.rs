@@ -152,6 +152,18 @@ impl EditReceipt {
         {
             return Err(overlap());
         }
+        // A file too long to travel whole is anchored on the edited lines
+        // alone. They were just shown to be unique, and the tool checks
+        // them again before it writes.
+        if current.len() > eve_fs::MAX_WRITE_BYTES {
+            return Ok(format!(
+                r#"{{"path":{},"expected":{},"replacement":{}}}"#,
+                eve_provider::esc(&path),
+                eve_provider::esc(&self.after),
+                eve_provider::esc(&self.before),
+            )
+            .into_bytes());
+        }
         let restored = format!("{}{}{}", &current[..at], self.before, &current[end..]);
         Ok(format!(
             r#"{{"path":{},"expected":{},"replacement":{}}}"#,
@@ -294,6 +306,24 @@ mod tests {
         assert_eq!(
             json.get("replacement").unwrap().as_str(),
             Some("original\noperator edit\n")
+        );
+    }
+
+    #[test]
+    fn an_edit_in_a_long_file_is_reversed_by_its_own_lines() {
+        let root = eve_test_support::scratch::scratch("eve-edit-receipt-long");
+        let file = root.join("long.txt");
+        let filler = "filler\n".repeat(20_000);
+        std::fs::write(&file, format!("{filler}original\n{filler}")).unwrap();
+        let args = br#"{"path":"long.txt","expected":"original","replacement":"changed"}"#;
+        let probe = EditProbe::capture(root.as_path(), "call-1", args).unwrap();
+        std::fs::write(&file, format!("{filler}changed\n{filler}")).unwrap();
+        let inverse = probe.verify().unwrap().inverse(root.as_path()).unwrap();
+        assert!(inverse.len() < 200, "the whole file does not travel");
+        eve_fs::dispatch(root.as_path(), "fs/edit", &inverse).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("{filler}original\n{filler}")
         );
     }
 }

@@ -505,6 +505,12 @@ fn web_companion_routes_cover_approvals_sources_search_branch_prefs_and_extensio
     assert_eq!(st, 200);
     assert!(changes_json.contains("\"title\""));
     assert!(changes_json.contains("\"view\":\"unstaged\""));
+    // A folder without a repository is an answer, not a server error.
+    std::fs::rename(proj.join(".git"), proj.join("git-away")).expect("hide git");
+    let (st, plain) = http_call(addr, "GET", "/api/v0/changes?project=alpha", token, None);
+    assert_eq!(st, 200, "{plain}");
+    assert!(plain.contains("not a git repository"), "{plain}");
+    std::fs::rename(proj.join("git-away"), proj.join(".git")).expect("restore git");
 
     // 3. Global search + branch from turn (WEB-016)
     let (st, search_json) = http_call(addr, "GET", "/api/v0/search?q=searchable+demo", token, None);
@@ -1329,7 +1335,7 @@ fn web_configures_chatgpt_gemini_claude_providers_in_browser_and_redacts_keys() 
         _ => Vec::new(),
     };
     assert!(
-        model_ids.contains(&"claude-sonnet-4-6") && model_ids.contains(&"claude-haiku-4-5"),
+        model_ids.contains(&"claude-sonnet-4-6") && model_ids.contains(&"claude-opus-5-6"),
         "expected Claude presets, got {model_ids:?}"
     );
 
@@ -3665,4 +3671,308 @@ fn web_server_survives_a_failed_accept() {
     prlimit(Some(pid), Resource::Nofile, before).unwrap();
     drop(waiting);
     web.request("/api/v0/workspace", None, 200);
+}
+
+/// A checked connect asks the provider first: a refused key is not
+/// saved, an unreachable provider is reported as its own outcome, and
+/// an accepted key brings the provider's model list with it.
+#[test]
+fn web_checked_connect_saves_only_a_key_the_provider_accepts() {
+    let scratch = Scratch::new("checked-connect");
+    let dir = scratch.path();
+    let creds = dir.join("creds.env");
+    let state_dir = dir.join("state");
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    std::fs::create_dir_all(&workspace).expect("ws dir");
+    let provider = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = provider.local_addr().expect("addr").port();
+    let answers = std::thread::spawn(move || {
+        for (status, body) in [
+            ("401 Unauthorized", r#"{"error":{"message":"no"}}"#),
+            ("200 OK", r#"{"data":[{"id":"listed-model"}]}"#),
+        ] {
+            let (mut stream, _) = provider.accept().expect("accept");
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).expect("request head");
+                head.push(byte[0]);
+            }
+            assert!(head.starts_with(b"GET /v1/models "), "a free read only");
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("answer");
+        }
+    });
+
+    let mut child = isolated_cmd(&workspace, &creds, &state_dir)
+        .args(["web", workspace.to_str().unwrap(), "--port", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn web");
+    let mut reader = BufReader::new(child.stdout.as_mut().expect("stdout"));
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("url");
+    let (origin, token) = line
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .expect("url")
+        .split_once("/#")
+        .expect("token");
+    let addr = origin.strip_prefix("http://").expect("addr").to_string();
+    let _guard = ChildGuard(Some(child));
+    let connect = |key: &str, port: u16| {
+        let body = format!(
+            r#"{{"op":"connect","provider":"openai","api_key":"{key}","base_url":"http://127.0.0.1:{port}/v1","check":true}}"#
+        );
+        http_call(&addr, "POST", "/api/v0/provider", token, Some(&body))
+    };
+    let stored = || std::fs::read_to_string(&creds).unwrap_or_default();
+
+    let (st, body) = connect("sk-refused", port);
+    assert_eq!(st, 422, "{body}");
+    assert!(body.contains("Nothing was saved"), "{body}");
+    assert!(!body.contains("sk-refused") && !stored().contains("sk-refused"));
+
+    let (st, body) = connect("sk-accepted", port);
+    assert_eq!(st, 202, "{body}");
+    assert!(body.contains(r#""checked":true"#), "{body}");
+    assert!(!body.contains("sk-accepted") && stored().contains("sk-accepted"));
+    answers.join().expect("provider thread");
+    let (_, models) = http_call(&addr, "GET", "/api/v0/models", token, None);
+    assert!(models.contains("listed-model"), "{models}");
+
+    // The listener is gone: that is not a bad key, and nothing changes.
+    let (st, body) = connect("sk-offline", port);
+    assert_eq!(st, 424, "{body}");
+    assert!(stored().contains("sk-accepted") && !stored().contains("sk-offline"));
+}
+
+/// The picture route takes pictures only, behind the same token and origin
+/// checks as every other write, and gives back only what a chat keeps.
+#[test]
+fn a_pasted_image_becomes_a_project_file_and_nothing_else_does() {
+    let scratch = Scratch::new("paste");
+    let dir = scratch.path();
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace).expect("ws dir");
+    let mut child = isolated_cmd(&workspace, &dir.join("creds.env"), &dir.join("state"))
+        .args(["web", workspace.to_str().unwrap(), "--port", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("web");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().expect("stdout"))
+        .read_line(&mut line)
+        .expect("link");
+    let _guard = ChildGuard(Some(child));
+    let link = line.split("http://").nth(1).expect("link").trim();
+    let (addr, token) = link.split_once("/#").expect("token");
+    let post = |token: &str, body: &str| {
+        http_call(addr, "POST", "/api/v0/image?project=.", token, Some(body))
+    };
+
+    let gif = "GIF89a\u{2}\0\u{3}\0\0\0\0";
+    let (status, body) = post(token, gif);
+    assert_eq!(status, 202, "{body}");
+    let doc = parse_json(body.as_bytes()).expect("json");
+    let path = doc.get("path").and_then(JVal::as_str).expect("path");
+    assert!(path.starts_with(".eve-images/") && path.ends_with(".gif"));
+    assert_eq!(
+        std::fs::read(workspace.join(path)).expect("saved"),
+        gif.as_bytes()
+    );
+    assert_eq!(post(token, "#!/bin/sh").0, 415);
+    assert_eq!(post("wrong", gif).0, 403);
+    let kept = "/api/v0/image?project=.&key=.eve-chat&session=chat&name=a.gif";
+    assert_eq!(http_call(addr, "GET", kept, token, None).0, 404);
+}
+
+/// A model only Pi's list describes takes the levels that list gives it.
+#[test]
+fn a_model_from_pis_list_takes_its_thinking_level() {
+    let scratch = Scratch::new("pi-thinking");
+    let dir = scratch.path();
+    let creds = dir.join("creds.env");
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace).expect("ws dir");
+    let models = dir.join("models.json");
+    std::fs::write(
+        &models,
+        r#"{"providers":{"openai":{"models":[{"id":"house-model","reasoning":true,"thinkingLevelMap":{"max":"utmost"}}]}}}"#,
+    )
+    .expect("models file");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    write_creds(
+        &creds,
+        &format!("http://{}", listener.local_addr().expect("addr")),
+    );
+    let provider = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let request = read_http_request(&stream).expect("request");
+        let reply = sse_reply("ok");
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        )
+        .expect("answer");
+        request
+    });
+    let run = isolated_cmd(&workspace, &creds, &dir.join("state"))
+        .env("EVE_PI_MODELS_FILE", &models)
+        .args(["exec", "--session-root", "s", "--provider", "openai"])
+        .args(["--model", "house-model", "--thinking", "max", "--", "hi"])
+        .output()
+        .expect("exec");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let request = provider.join().expect("provider thread");
+    assert!(
+        request.contains(r#""reasoning_effort":"utmost""#),
+        "{request}"
+    );
+}
+
+/// The level picked beside the message box rides the first prompt, is
+/// kept with the chat, and rides the next prompt without being resent.
+/// A model that takes no level is refused on the command line by name.
+#[test]
+fn web_thinking_level_reaches_the_provider_and_stays_with_the_chat() {
+    let scratch = Scratch::new("thinking");
+    let dir = scratch.path();
+    let creds = dir.join("creds.env");
+    let state_dir = dir.join("state");
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace).expect("ws dir");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let provider = std::thread::spawn(move || {
+        let mut efforts = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let request = read_http_request(&stream).expect("request");
+            let (_, body) = request.split_once("\r\n\r\n").expect("body");
+            let doc = parse_json(body.as_bytes()).expect("the body is valid JSON");
+            efforts.push(
+                doc.get("reasoning_effort")
+                    .and_then(JVal::as_str)
+                    .map(str::to_owned),
+            );
+            let reply = sse_reply("ok");
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .expect("answer");
+        }
+        efforts
+    });
+    write_creds(&creds, &base_url);
+
+    let refused = isolated_cmd(&workspace, &creds, &state_dir)
+        .args([
+            "exec",
+            "--session-root",
+            "refused",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-4o-mini",
+            "--thinking",
+            "high",
+            "--",
+            "hi",
+        ])
+        .output()
+        .expect("exec");
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(said.contains("takes no thinking level"), "{said}");
+    std::fs::remove_dir_all(workspace.join("refused")).expect("clean refused root");
+
+    let mut child = isolated_cmd(&workspace, &creds, &state_dir)
+        .args(["web", workspace.to_str().unwrap(), "--port", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn web");
+    let mut reader = BufReader::new(child.stdout.as_mut().expect("stdout"));
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("url");
+    let (origin, token) = line
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .expect("url")
+        .split_once("/#")
+        .expect("token");
+    let addr = origin.strip_prefix("http://").expect("addr").to_string();
+    let _guard = ChildGuard(Some(child));
+    let send = |query: &str| {
+        http_call(
+            &addr,
+            "POST",
+            &format!("/api/v0/prompt?{query}"),
+            token,
+            Some("hi"),
+        )
+    };
+    let new = "project=.&key=new&session=new&provider=openai&model=gpt-5-mini";
+    let (st, body) = send(&format!("{new}&thinking=extreme"));
+    assert_eq!(st, 400, "{body}");
+    let (st, body) = send(&format!("{new}&thinking=high"));
+    assert_eq!(st, 202, "{body}");
+    let chat = "project=.&key=.eve-chat&session=chat";
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, run) = http_call(&addr, "GET", &format!("/api/v0/run?{chat}"), token, None);
+        if run.contains(r#""state":"completed""#) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "first turn settles: {run}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (st, body) = send(chat);
+    assert_eq!(st, 202, "{body}");
+    let efforts = provider.join().expect("provider thread");
+    assert_eq!(
+        efforts,
+        [Some("high".to_string()), Some("high".to_string())]
+    );
+}
+
+/// `eve web | head -1` closes the pipe after the address, so nothing may be
+/// written after it. A datagram socket keeps each write as its own message.
+#[test]
+fn web_startup_lines_are_one_write() {
+    let scratch = Scratch::new("startup");
+    let dir = scratch.path();
+    let (ours, theirs) = std::os::unix::net::UnixDatagram::pair().expect("socket pair");
+    ours.set_read_timeout(Some(Duration::from_secs(60)))
+        .expect("read timeout");
+    let child = isolated_cmd(dir, &dir.join("creds"), &dir.join("state"))
+        .args(["web", "--demo", dir.to_str().unwrap(), "--port", "0"])
+        .stdout(Stdio::from(std::os::fd::OwnedFd::from(theirs)))
+        .spawn()
+        .expect("spawn web");
+    let _guard = ChildGuard(Some(child));
+    let mut buf = [0u8; 4096];
+    let len = ours.recv(&mut buf).expect("startup text");
+    let text = std::str::from_utf8(&buf[..len]).expect("utf-8");
+    assert!(
+        text.starts_with("Eve web companion listening at http://")
+            && text.contains("\nWorkspace root: ")
+            && text.ends_with('\n'),
+        "startup came in more than one write: {text:?}"
+    );
 }

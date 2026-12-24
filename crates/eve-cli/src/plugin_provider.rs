@@ -278,6 +278,7 @@ mod tests {
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     images: Vec::new(),
+                    replay: None,
                 },
                 ChatMessage {
                     role: ChatRole::User,
@@ -285,6 +286,7 @@ mod tests {
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     images: Vec::new(),
+                    replay: None,
                 },
                 ChatMessage {
                     role: ChatRole::Tool,
@@ -292,6 +294,7 @@ mod tests {
                     tool_call_id: Some("call-1".to_string()),
                     tool_calls: Vec::new(),
                     images: Vec::new(),
+                    replay: None,
                 },
             ],
             tools: vec![ToolDef {
@@ -332,6 +335,7 @@ mod tests {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             }],
             tools: Vec::new(),
         };
@@ -413,6 +417,7 @@ mod tests {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             }],
             tools: Vec::new(),
         };
@@ -542,6 +547,7 @@ mod tests {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             }],
             tools: vec![ToolDef {
                 name: "fs/read".to_string(),

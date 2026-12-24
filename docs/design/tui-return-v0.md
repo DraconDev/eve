@@ -119,7 +119,7 @@ Archived renderer, by module:
 | `render.rs` | 5,736 | transcript, tool rows, approvals, palette, diff, start card, strip |
 | `layout.rs` | 2,029 | the frame's regions, narrow/wide fitting, scroll |
 | `styles.rs` | 1,291 | the theme grammar shared with `dist/themes/*.toml` |
-| `markdown.rs` | 741 | fenced code, emphasis, links in model text |
+| `markdown.rs` | 741 | fenced code, emphasis, links, tables that fit the window |
 | `term.rs` | 592 | raw mode / alternate screen / mouse capture, restore-on-drop |
 | `start.rs` | 145 | the start card |
 | `lib.rs` | 69 | the crate boundary and the frame-work counters |

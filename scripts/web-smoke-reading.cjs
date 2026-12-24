@@ -37,10 +37,11 @@ async function runReadingSmoke(browser,eveBin){
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'eve-reading-'));
   const workspace=path.join(home,'ws'), project=path.join(workspace,'demo');
   fs.mkdirSync(project,{recursive:true});
-  let release, turns=0;
+  let release, turns=0, lastBody='', script=[];
   const held=new Promise(resolve=>{release=resolve;});
   const provider=http.createServer((req,res)=>{
-    req.resume();
+    let body='';
+    req.on('data',piece=>{body+=piece;});
     req.on('end',async()=>{
       if(req.url.startsWith('/v1/models')){
         res.writeHead(200,{'Content-Type':'application/json'});
@@ -49,7 +50,20 @@ async function runReadingSmoke(browser,eveBin){
       res.writeHead(200,{'Content-Type':'text/event-stream'});
       const send=choice=>res.write('data: '+JSON.stringify({choices:[choice]})+'\n\n');
       const say=content=>send({delta:{content},finish_reason:null});
-      if(turns++===0){
+      lastBody=body;
+      const turn=turns++;
+      const next=script.shift();
+      if(next){
+        send({delta:{tool_calls:[{index:0,id:'call-'+turn,function:{name:'tool/shell',arguments:JSON.stringify({command:next})}}]},finish_reason:null});
+        send({delta:{},finish_reason:'tool_calls'});
+        return res.end('data: [DONE]\n\n');
+      }
+      if(turn===3){
+        send({delta:{tool_calls:[{index:0,id:'call-slow',function:{name:'tool/shell',arguments:JSON.stringify({command:`cd ${project} && sleep 2; echo slow_ok`})}}]},finish_reason:null});
+        send({delta:{},finish_reason:'tool_calls'});
+        return res.end('data: [DONE]\n\n');
+      }
+      if(turn===0){
         const half=REPLY.indexOf('2. Add tests');
         say(REPLY.slice(0,40));
         await new Promise(resolve=>setTimeout(resolve,250));
@@ -69,7 +83,7 @@ async function runReadingSmoke(browser,eveBin){
     EVE_CREDENTIALS_FILE:path.join(home,'credentials.env'),EVE_WEB_STATE_DIR:path.join(home,'web-state'),
     EVE_SUBQ_KEY_FILE:write('subq.key','sk-reading'),EVE_PI_AUTH_FILE:write('pi-auth.json','{}'),
     EVE_PI_MODELS_FILE:write('pi-models.json',JSON.stringify({providers:{subq:{
-      baseUrl:`http://127.0.0.1:${provider.address().port}/v1`,api:'openai-completions',models:[{id:'m1',name:'M1'}]}}}))};
+      baseUrl:`http://127.0.0.1:${provider.address().port}/v1`,api:'openai-completions',models:[{id:'m1',name:'M1',input:['text','image']}]}}}))};
   execFileSync(eveBin,['exec','--demo','--session-root',path.join(project,'.eve-chat'),'--','seed'],{cwd:project,env});
   const web=spawn(eveBin,['web',workspace,'--port','0'],{stdio:['ignore','pipe','inherit'],env});
   let page;
@@ -97,7 +111,8 @@ async function runReadingSmoke(browser,eveBin){
     assert.equal(await page.locator('.live-label').textContent(),'Writing…');
     await page.waitForFunction(()=>/^[1-9]\d*s$/.test(document.querySelector('.live-clock').textContent));
     assert.equal(await page.getAttribute('#prompt','placeholder'),'Queue a follow-up…');
-    // A poll updates the strip in place.
+    // A poll updates the strip in place, once the arrived text has flowed out.
+    await page.waitForFunction(()=>document.querySelector('.live-text').dataset.text===view.liveTarget);
     await page.evaluate(()=>{window.liveStrip=document.querySelector('.live-turn-box');window.liveFigure=document.querySelector('.live-text figure');});
     for(let i=0;i<2;i++) await page.waitForResponse(r=>r.url().includes('/api/v0/run?'));
     assert(await page.evaluate(()=>window.liveStrip.isConnected && window.liveFigure.isConnected));
@@ -198,6 +213,152 @@ async function runReadingSmoke(browser,eveBin){
     await page.press('#prompt','Enter');
     await page.waitForSelector('article.user:has-text("long zzz")');
     await page.waitForSelector('#composer[data-state="completed"]');
+
+    // The line on the start page runs, answers typing, and rests under a dialog.
+    await page.click('#new-session');
+    await page.waitForFunction(()=>signal.moving());
+    const drawn=()=>page.evaluate(()=>document.getElementById('signal-field').toDataURL());
+    const before=await drawn();
+    await page.fill('#prompt','run the slow check');
+    await page.waitForFunction(old=>document.getElementById('signal-field').toDataURL()!==old,before);
+    await page.click('#settings');
+    await page.waitForFunction(()=>!signal.moving());
+    await page.click('#close');
+    await page.waitForFunction(()=>signal.moving());
+
+    // A new chat is listed just before its journal opens. Losing that race
+    // reads as opening, never as an error, and the running call has a name.
+    let early=0, said='';
+    await page.exposeFunction('smokeSaid',text=>{said+=text+'\n';});
+    await page.evaluate(()=>new MutationObserver(()=>smokeSaid(document.getElementById('status').textContent))
+      .observe(document.getElementById('status'),{childList:true,characterData:true,subtree:true}));
+    await page.route(/\/api\/v0\/(run|events)\?/,route=>early<4
+      ? route.fulfill({status:[404,500,503,404][early++],contentType:'application/json',body:'{"error":"Session unavailable"}'})
+      : route.continue());
+    const sent=Date.now();
+    await page.press('#prompt','Enter');
+    await page.waitForSelector('.live-label:has-text("Running sleep 2; echo slow_ok")');
+    assert(Date.now()-sent<3500,'the first turn must show before the old four second wait');
+    assert.equal(early,4);
+    await page.waitForSelector('#events details[data-inflight] > summary .state-dot.running');
+    await shot('running');
+    await page.waitForSelector('#composer[data-state="completed"]');
+    assert(!said.includes('Session unavailable'),said);
+    assert.equal(await page.locator('[data-inflight]').count(),0);
+    // One row for the call: plain words, a readable time, and the policy
+    // record that let it through folded inside.
+    const calls=page.locator('#events > details');
+    assert.equal(await calls.count(),1);
+    assert.match(await calls.locator('> summary').innerText(),/^Ran\s+sleep 2; echo slow_ok\s+2\.\d s$/);
+    assert.equal(await calls.locator('> summary .row-verb').getAttribute('title'),'tool/shell');
+    // Moving to the folder it is already in says nothing, so the row leaves
+    // it out and keeps the whole command one hover away.
+    assert.equal(await calls.locator('> summary .row-subject').getAttribute('title'),`cd ${project} && sleep 2; echo slow_ok`);
+    assert.equal(await calls.locator('details > summary:has-text("Allowed by policy")').count(),1);
+    await page.waitForFunction(()=>!signal.moving());
+    // A smaller window still ends at the newest message, at once rather
+    // than when something next redraws the chat.
+    const below=await page.evaluate(async()=>{
+      const pane=document.getElementById('scroll');
+      const filler=document.createElement('div');
+      filler.style.height='3000px';
+      document.getElementById('events').prepend(filler);
+      pane.scrollTop=pane.scrollHeight;
+      const frames=async count=>{while(count--)await new Promise(done=>requestAnimationFrame(done));};
+      await frames(3);
+      pane.style.maxHeight='200px';
+      await frames(4);
+      const left=pane.scrollHeight-pane.scrollTop-pane.clientHeight;
+      pane.style.maxHeight='';
+      filler.remove();
+      return left;
+    });
+    assert(below<3,`the newest message is ${below}px below the window`);
+
+    // A pasted picture is drawn beside the words, reaches the model as an
+    // image, and stands in for its file name in the chat.
+    const paste=()=>page.evaluate(async()=>{
+      const canvas=Object.assign(document.createElement('canvas'),{width:640,height:360});
+      canvas.getContext('2d').fillRect(0,0,300,300);
+      const clip=new DataTransfer();
+      clip.items.add(new File([await new Promise(done=>canvas.toBlob(done))],'image.png',{type:'image/png'}));
+      document.getElementById('prompt').dispatchEvent(new ClipboardEvent('paste',{clipboardData:clip,bubbles:true,cancelable:true}));
+    });
+    await page.click('#new-session');
+    await page.waitForSelector('#prompt:enabled');
+    await page.fill('#prompt','look at this');
+    await paste();
+    await page.waitForSelector('#pictures canvas');
+    assert.match(await page.inputValue('#prompt'),/^look at this\n@\.eve-images\/[0-9a-f]{8}\.png$/);
+    await page.click('#pictures button');
+    assert.equal(await page.inputValue('#prompt'),'look at this');
+    assert(await page.locator('#pictures').isHidden());
+    await paste();
+    await page.waitForSelector('#pictures canvas');
+    await shot('picture-draft');
+    await page.press('#prompt','Enter');
+    await page.waitForSelector('.sent-picture canvas');
+    await page.waitForSelector('#composer[data-state="completed"]');
+    assert.equal(await page.locator('article.user').last().textContent(),'look at this');
+    assert.equal(await page.locator('.sent-picture figcaption').textContent(),'Image · 640 × 360');
+    assert(lastBody.includes('data:image/png;base64,'),'the model gets the picture');
+    execFileSync('git',['init','-q'],{cwd:project,env});
+    assert.equal(execFileSync('git',['status','--porcelain','--','.eve-images'],{cwd:project,env}).toString(),'');
+    await page.click('.sent-picture button');
+    await page.waitForSelector('.sent-picture button[aria-label="Shrink image"]');
+    await shot('picture-sent');
+
+    // Refuse one call, allow the rest: the run finishes, each call has one
+    // row in plain words, and a stopped command stops saying it is running.
+    await page.click('#new-session');
+    await page.waitForSelector('#prompt:enabled');
+    // A message sent while the choice is still being saved waits for it.
+    await page.route(/\/api\/v0\/policy\?/,async route=>{await new Promise(done=>setTimeout(done,400));await route.continue();},{times:1});
+    await page.click('#policy');
+    await page.click('.dock-menu button:has-text("Ask me first")');
+    script=['echo no','echo one','echo two','echo three'];
+    await page.fill('#prompt','ask me');
+    await page.press('#prompt','Enter');
+    await page.waitForSelector('#approval:has-text("echo no")');
+    assert.match(await page.locator('#approval').innerText(),/Eve wants to run a command/);
+    await page.click('#approval button.deny');
+    await page.waitForSelector('#approval:has-text("echo one")');
+    await page.click('#approval button.approve:not(.yolo)');
+    await page.waitForSelector('#approval:has-text("echo two")');
+    await page.click('#approval button.yolo');
+    await page.waitForSelector('#composer[data-state="completed"]');
+    const heads=(await page.locator('#events > details > summary').allInnerTexts()).map(text=>text.replace(/\s+/g,' '));
+    assert.equal(heads.length,4,heads.join('\n'));
+    assert.match(heads[0],/^Denied when asked · tool\/shell · echo no/);
+    assert.match(heads[1],/^Ran echo one you approved/);
+    assert.match(heads[2],/^Ran echo two/);
+    assert.match(heads[3],/^Ran echo three(?!.*you approved)/);
+    assert.equal(await page.locator('article.assistant:has-text("DeniedByAsk")').count(),0);
+    assert.equal(await page.getAttribute('#settings','data-policy'),'allow-explicit');
+    script=['sleep 30'];
+    await page.fill('#prompt','then wait');
+    await page.press('#prompt','Enter');
+    await page.waitForSelector('#events details[data-inflight]:has-text("sleep 30")');
+    await page.click('#send[aria-label="Stop run"]');
+    await page.waitForSelector('#composer[data-state="interrupted"]');
+    await page.waitForSelector('#events > details > summary:has-text("Stopped")');
+    assert.equal(await page.locator('[data-inflight]').count(),0);
+    await page.fill('#prompt','what happened');
+    await page.press('#prompt','Enter');
+    await page.waitForSelector('#composer[data-state="completed"]');
+    for(const words of ['echo no: refused by the user','echo three: done','sleep 30: stopped before it finished']) assert(lastBody.includes(words),words);
+    await shot('refused-and-stopped');
+
+    // Reduced motion: one still frame, no loop, no entrances.
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await page.click('#new-session');
+    await page.fill('#prompt','still');
+    assert.equal(await page.evaluate(()=>signal.moving()),false);
+    assert(await page.evaluate(()=>{
+      const c=document.getElementById('signal-field');
+      return c.getContext('2d').getImageData(0,0,c.width,c.height).data.some(Boolean);
+    }),'the still frame is drawn');
+    await page.fill('#prompt','');
     assert.deepEqual(errors,[]);
   } finally {
     release();

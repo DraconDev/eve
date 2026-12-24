@@ -96,6 +96,7 @@ fn request() -> ChatRequest {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             },
             ChatMessage {
                 role: ChatRole::User,
@@ -103,6 +104,7 @@ fn request() -> ChatRequest {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             },
         ],
         tools: Vec::new(),
@@ -127,7 +129,7 @@ fn sse_data(json: &str) -> String {
 /// cap is provably the thing that refuses it.
 ///
 /// `provider-v0.md` caps the streaming path at `MAX_RESPONSE_BYTES`
-/// (1 MiB total) and `MAX_LINE_BYTES` (64 KiB per SSE line), and
+/// (64 MiB total) and `MAX_LINE_BYTES` (4 MiB per SSE line), and
 /// justifies the reader: "no `read_to_end` or read-to-end demand
 /// unbounded reads on close-delimited bodies". Neither cap had a fixture
 /// — both appeared only in the implementation and the doc, and the one
@@ -142,10 +144,13 @@ fn sse_data(json: &str) -> String {
 #[test]
 fn the_response_cap_refuses_a_stream_the_same_framing_accepts_small() {
     // A legal stream: N content chunks, then a finish chunk, then [DONE].
-    let serve_stream = |chunks: usize| {
+    let serve_stream = |chunks: usize, content: usize| {
+        let content = "x".repeat(content);
         let body = [
-            sse_data(r#"{"choices":[{"delta":{"content":"0123456789"},"finish_reason":null}]}"#)
-                .repeat(chunks),
+            sse_data(&format!(
+                r#"{{"choices":[{{"delta":{{"content":"{content}"}},"finish_reason":null}}]}}"#
+            ))
+            .repeat(chunks),
             sse_data(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#).to_string(),
             "data: [DONE]\n\n".to_string(),
         ]
@@ -160,13 +165,28 @@ fn the_response_cap_refuses_a_stream_the_same_framing_accepts_small() {
             let (a, b) = body.as_bytes().split_at(body.len() / 2);
             stream.write_all(a).unwrap();
             stream.flush().unwrap();
-            stream.write_all(b).unwrap();
-            stream.flush().unwrap();
+            // The client hangs up at the cap, so the rest may not land.
+            let _ = stream.write_all(b);
+            let _ = stream.flush();
         })
     };
 
+    // A long answer costs far more on the wire than its text: this one is
+    // 40,000 tokens' worth of framing and must arrive whole.
+    let long = serve_stream(40_000, 10);
+    let (chunks, outcome) = collect(&adapter(&long), &request(), &CancelFlag::new());
+    assert_eq!(outcome, Ok(FinishReason::Stop));
+    let text: usize = chunks
+        .iter()
+        .map(|chunk| match chunk {
+            Chunk::Text(text) => text.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(text, 400_000);
+
     // Small, same framing: accepted, so the refusal below is the cap.
-    let small = serve_stream(3);
+    let small = serve_stream(3, 60_000);
     let (_chunks, outcome) = collect(&adapter(&small), &request(), &CancelFlag::new());
     assert_eq!(
         outcome,
@@ -174,9 +194,9 @@ fn the_response_cap_refuses_a_stream_the_same_framing_accepts_small() {
         "the same stream, small, streams fine: {outcome:?}"
     );
 
-    // 40_000 content chunks is comfortably past 1 MiB, each chunk legal
-    // on its own, so only the running total can refuse it.
-    let large = serve_stream(40_000);
+    // Each chunk is legal on its own, so only the running total can
+    // refuse the stream.
+    let large = serve_stream(eve_provider::MAX_RESPONSE_BYTES / 60_000 + 1, 60_000);
     let (_chunks, outcome) = collect(&adapter(&large), &request(), &CancelFlag::new());
     assert!(
         outcome.is_err(),
@@ -207,8 +227,9 @@ fn the_line_cap_refuses_one_line_the_same_stream_accepts_small() {
                 body.len()
             );
             stream.write_all(head.as_bytes()).unwrap();
-            stream.write_all(body.as_bytes()).unwrap();
-            stream.flush().unwrap();
+            // The client hangs up at the cap, so the rest may not land.
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
         })
     };
 
@@ -227,8 +248,13 @@ fn the_line_cap_refuses_one_line_the_same_stream_accepts_small() {
         "and its content arrived: {chunks:?}"
     );
 
-    // One line past 64 KiB: refused, though its JSON is otherwise valid.
-    let huge = serve_one_line(70 * 1024);
+    // Some gateways send a whole tool call, a source file, as one line.
+    let whole_file = serve_one_line(200 * 1024);
+    let (_chunks, outcome) = collect(&adapter(&whole_file), &request(), &CancelFlag::new());
+    assert_eq!(outcome, Ok(FinishReason::Stop));
+
+    // One line past the cap: refused, though its JSON is otherwise valid.
+    let huge = serve_one_line(eve_provider::MAX_LINE_BYTES + 1024);
     let (_chunks, outcome) = collect(&adapter(&huge), &request(), &CancelFlag::new());
     assert!(
         outcome.is_err(),
@@ -279,6 +305,14 @@ fn streams_text_usage_and_finish_over_content_length() {
     );
     // Request contract asserted on the captured bytes.
     let raw = mock.request.recv_timeout(RECV_BOUND).expect("request sent");
+    assert!(
+        raw.contains(concat!(
+            "\r\nUser-Agent: eve/",
+            env!("CARGO_PKG_VERSION"),
+            "\r\n"
+        )),
+        "Eve names itself: {raw}"
+    );
     assert!(
         raw.starts_with("POST /chat/completions HTTP/1.1\r\n"),
         "got {raw:?}"
@@ -715,7 +749,9 @@ fn sse_parser_is_segmentation_independent() {
     }
     // Oversize lines and cut tails fail loudly.
     let mut parser = SseParser::new();
-    assert!(parser.push(&vec![b'x'; 70 << 10]).is_err());
+    assert!(parser
+        .push(&vec![b'x'; eve_provider::MAX_LINE_BYTES + 2])
+        .is_err());
     let mut parser = SseParser::new();
     parser.push(b"data: partial").expect("buffered");
     assert!(parser.finish().is_err(), "cut tail must fail");
@@ -1048,4 +1084,45 @@ fn a_slow_provider_is_still_streamed_whole() {
         })
         .collect();
     assert_eq!(text, "one two three", "the whole stream arrived: {text:?}");
+}
+
+/// The bodies are the ones real gateways sent, with account ids removed,
+/// and each goes over a socket: the credential filter rewrites quotes on
+/// the way, so a hand-built error would not test what the operator sees.
+#[test]
+fn a_refusal_carries_the_providers_own_reason() {
+    let reason = |body: &str| {
+        let body = body.to_string();
+        let mock = serve(move |_, stream| {
+            write!(
+                stream,
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("mock writes");
+        });
+        let (_, outcome) = collect(&adapter(&mock), &request(), &CancelFlag::new());
+        outcome.expect_err("403 is a refusal").reason()
+    };
+    for (body, want) in [
+        (
+            r#"{"error":{"type":"permission_error","message":"Your OpenCode Go subscription has ended. Get it back at https://opencode.ai/console/wrk_X/go."},"metadata":{}}"#,
+            Some("Your OpenCode Go subscription has ended"),
+        ),
+        (
+            r#"{"error":{"message":"Key limit exceeded (total limit). Manage it using https://openrouter.ai/x","code":403"#,
+            Some("Key limit exceeded (total limit)"),
+        ),
+        (
+            r#"{"message": "You're over the \"free\" limit"}"#,
+            Some("You're over the 'free' limit"),
+        ),
+        (r#"{"message":"https://example.com"}"#, None),
+        ("<html>Forbidden</html>", None),
+    ] {
+        assert_eq!(reason(body).as_deref(), want, "{body}");
+    }
+    let long = format!(r#"{{"message":"{}"}}"#, "x".repeat(900));
+    assert_eq!(reason(&long).map(|line| line.len()), Some(160));
+    assert_eq!(ProviderError::Timeout.reason(), None);
 }

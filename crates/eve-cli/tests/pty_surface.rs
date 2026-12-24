@@ -1750,7 +1750,10 @@ fn bare_eve_recovers_from_provider_failures_without_losing_the_draft() {
                 .into_iter()
                 .enumerate()
                 {
-                    let deadline = Instant::now() + Duration::from_secs(45);
+                    // Terminal cases run one at a time, and this clock starts
+                    // before the case gets its turn. The script's own waits
+                    // are what catch a request that never comes.
+                    let deadline = Instant::now() + Duration::from_secs(300);
                     let mut stream = loop {
                         match listener.accept() {
                             Ok((stream, _)) => break stream,
@@ -2431,4 +2434,37 @@ fn fresh_profile_edit(binary: &str, size: (u16, u16)) {
         std::fs::read_to_string(untracked).unwrap(),
         "operator scratch\n"
     );
+}
+
+/// A plain `kill` ends an interactive session in order: the command it was
+/// running stops too, and the terminal is handed back. The command sends
+/// the signal itself, so it is certain to be running when it lands.
+#[test]
+fn a_kill_stops_the_running_command_and_hands_the_terminal_back() {
+    for (surface, ready, exit) in [("chat", "eve>", 143), ("tui", "Enter to send", 1)] {
+        let dir = scratch(&format!("kill-{surface}"));
+        let run = run_surface_command(
+            &format!("kill-{surface}"),
+            &dir,
+            env!("CARGO_BIN_EXE_eve"),
+            surface,
+            ready,
+            Case {
+                script: &[
+                    Step::Type("!kill -TERM $PPID; sleep 3; touch outlived"),
+                    Step::Wait("touch outlived"),
+                    Step::Press("Enter"),
+                ],
+                env: &[],
+                teardown: Teardown::Wait,
+                wait_for: &[Evidence::once("__EVE_EXIT__")],
+            },
+        );
+        assert_eq!(run.exit, exit, "{surface}: {:?}", run.screen);
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(
+            !dir.join("outlived").exists(),
+            "{surface} left the command running"
+        );
+    }
 }

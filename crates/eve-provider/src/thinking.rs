@@ -18,17 +18,24 @@
 //!   so headless and piped turns keep their contracted bytes until
 //!   the operator opts in.
 //! - Pi keeps per-model thinking budgets; Eve v0 keeps one fixed
-//!   budget table ([`ThinkingLevel::budget_tokens`]). Anthropic
-//!   requires `budget_tokens >= 1024` and below `max_tokens`, and
-//!   Eve sends `max_tokens = 4096`, so the table spans that window
-//!   and `max` leaves 1024 tokens of headroom for the answer — the
-//!   same clamp shape Pi applies (`budget <= maxTokens - 1024`).
+//!   budget table ([`ThinkingLevel::budget_tokens`]). Claude models
+//!   follow their own generation's rules instead: 4.6 and later take
+//!   an effort name, and earlier ones a larger budget, because their
+//!   replies may be longer (see the `claude` module).
 //!
 //! Wire mapping: OpenAI-shape models take `reasoning_effort` by
-//! name, Anthropic takes `thinking: {type, budget_tokens}`, Gemini
+//! name, Anthropic takes `thinking: {type, budget_tokens}` (or, on
+//! Claude 4.6 and later, `thinking: {type: "adaptive"}` with
+//! `output_config: {effort}`), Gemini
 //! takes `generationConfig.thinkingConfig.thinkingBudget`. Off
 //! omits the parameter everywhere (the provider default), never a
 //! disable value — current behavior is exactly "no parameter".
+//!
+//! A model the table does not know can still take levels when the
+//! operator's own model list says so: [`EffortNames`] holds the names
+//! that list gives, and an adapter told about them
+//! ([`crate::OpenAiAdapter::set_effort_names`]) sends them. The table
+//! wins where both know the model.
 //!
 //! Contributed providers are out of scope: the provider protocol is
 //! frozen, so the neutral request carries no thinking field and the
@@ -37,7 +44,7 @@
 
 use std::fmt;
 
-use crate::{builtin_model, shapes::ApiShape};
+use crate::{builtin_model, claude::ClaudeModel, shapes::ApiShape};
 
 /// One of Pi's seven thinking levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -122,6 +129,43 @@ impl fmt::Display for ThinkingLevel {
     }
 }
 
+/// The effort name one model takes for each level above
+/// [`ThinkingLevel::Off`], as a model list declares them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffortNames([String; 6]);
+
+impl EffortNames {
+    const LEVELS: [ThinkingLevel; 6] = [
+        ThinkingLevel::Minimal,
+        ThinkingLevel::Low,
+        ThinkingLevel::Medium,
+        ThinkingLevel::High,
+        ThinkingLevel::XHigh,
+        ThinkingLevel::Max,
+    ];
+
+    /// Builds the names from `declared`, which answers `None` for a level
+    /// the model refuses. A refused level takes the nearest lighter one
+    /// the model has, or else the nearest heavier, as the built-in table
+    /// clamps. `None` when every level is refused.
+    pub fn new(declared: impl Fn(ThinkingLevel) -> Option<String>) -> Option<Self> {
+        let names = Self::LEVELS.map(declared);
+        let mut nearest = names.iter().flatten().next()?.clone();
+        Some(EffortNames(names.map(|name| {
+            if let Some(name) = name {
+                nearest = name;
+            }
+            nearest.clone()
+        })))
+    }
+
+    /// The name for `level`, or `None` for [`ThinkingLevel::Off`].
+    pub fn get(&self, level: ThinkingLevel) -> Option<&str> {
+        let at = Self::LEVELS.iter().position(|known| *known == level)?;
+        Some(&self.0[at])
+    }
+}
+
 /// Whether one model id takes a thinking control on one wire shape.
 ///
 /// Matching is exact-id or family-prefix against the lowercased id:
@@ -137,16 +181,10 @@ pub fn thinking_supported(shape: ApiShape, model: &str) -> bool {
             && matches!(shape, ApiShape::OpenAi | ApiShape::Anthropic);
     }
     const OPENAI_FAMILIES: &[&str] = &["o1", "o3", "o4", "gpt-5"];
-    const ANTHROPIC_FAMILIES: &[&str] = &[
-        "claude-3-7",
-        "claude-sonnet-4",
-        "claude-opus-4",
-        "claude-haiku-4",
-    ];
     const GEMINI_FAMILIES: &[&str] = &["gemini-2.5", "gemini-2.0-flash-thinking"];
     let families = match shape {
         ApiShape::OpenAi => OPENAI_FAMILIES,
-        ApiShape::Anthropic => ANTHROPIC_FAMILIES,
+        ApiShape::Anthropic => return ClaudeModel::parse(model).is_some_and(ClaudeModel::thinks),
         ApiShape::Gemini => GEMINI_FAMILIES,
     };
     let lower = model.to_lowercase();

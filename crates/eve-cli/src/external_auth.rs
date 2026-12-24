@@ -1,9 +1,14 @@
 //! Read-only credential & catalog bridge for SubQ Savant and locally installed harnesses (Pi / OpenCode).
 //!
 //! Credentials remain in their own operator-owned stores (`~/.config/subq/key`,
-//! `~/.pi/agent/auth.json`, or explicit `EVE_OPENCODE_AUTH_FILE` / `EVE_PI_AUTH_FILE` /
+//! `~/.pi/agent/auth.json`, `~/.local/share/opencode/auth.json`, or explicit `EVE_OPENCODE_AUTH_FILE` / `EVE_PI_AUTH_FILE` /
 //! `EVE_SUBQ_KEY_FILE`). Eve reads them read-only at resolution time without copying
 //! secrets into `credentials.env`. Eve's own env vars and `credentials.env` still win.
+//!
+//! A login another tool keeps in the home directory is only *offered* until the
+//! operator says yes; the yes is one line in `shared-logins` beside Eve's own store,
+//! naming the provider and the tool.
+//! Naming a source file through its environment variable is itself that yes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
@@ -51,6 +56,108 @@ pub struct PiModelInfo {
     pub reasoning: bool,
     pub image_input: bool,
     pub context_tokens: Option<u64>,
+    /// The effort names it takes, when Pi would send them the way Eve does.
+    pub efforts: Option<eve_provider::EffortNames>,
+    /// The reply cap to ask for, when Eve reaches the model as Pi would.
+    pub output: Option<eve_provider::OutputCap>,
+}
+
+/// The reply cap Pi's list gives a model, held to a quarter of its window so
+/// that asking for it never crowds out the conversation. Like Pi, the older
+/// field name goes only to the hosts that need it, or where the list says so.
+fn declared_output(model: &JVal, base_url: Option<&str>) -> Option<eve_provider::OutputCap> {
+    const OLD_FIELD_HOSTS: &[&str] = &[
+        "chutes.ai",
+        "moonshot.",
+        "gateway.ai.cloudflare.com",
+        "together.",
+        "nvidia.com",
+        "ant-ling.com",
+    ];
+    let whole = |key: &str| model.get(key).and_then(JVal::as_u64).filter(|&n| n > 0);
+    let tokens = whole("maxTokens")?.min(whole("contextWindow").map_or(32_000, |w| w / 4));
+    let field = model
+        .get("compat")
+        .and_then(|compat| compat.get("maxTokensField"))
+        .and_then(JVal::as_str);
+    Some(eve_provider::OutputCap {
+        tokens: u32::try_from(tokens).ok().filter(|&n| n > 0)?,
+        old_field: match field {
+            Some(name) => name == "max_tokens",
+            None => base_url.is_some_and(|url| OLD_FIELD_HOSTS.iter().any(|h| url.contains(h))),
+        },
+    })
+}
+
+/// The effort names Pi's list gives a model, or `None` when it takes no
+/// level or takes it in a form Eve does not send. Pi's rules: a level the
+/// map leaves out keeps its own name, except the top two, which must be
+/// named, and `null` refuses a level.
+fn declared_efforts(model: &JVal) -> Option<eve_provider::EffortNames> {
+    use eve_provider::ThinkingLevel;
+    let compat = |key: &str| model.get("compat").and_then(|compat| compat.get(key));
+    if !matches!(model.get("reasoning"), Some(JVal::Bool(true)))
+        || matches!(compat("supportsReasoningEffort"), Some(JVal::Bool(false)))
+        || compat("thinkingFormat").is_some_and(|format| format.as_str() != Some("openai"))
+    {
+        return None;
+    }
+    eve_provider::EffortNames::new(|level| {
+        let name = level.to_string();
+        match model.get("thinkingLevelMap").and_then(|map| map.get(&name)) {
+            Some(value) => value
+                .as_str()
+                .filter(|name| {
+                    (1..=32).contains(&name.len())
+                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+                .map(str::to_string),
+            None => (!matches!(level, ThinkingLevel::XHigh | ThinkingLevel::Max)).then_some(name),
+        }
+    })
+}
+
+/// Whether `model` takes a thinking level: the built-in table knows it, or
+/// Pi's list gives its effort names.
+pub fn takes_thinking(provider: &str, model: &str) -> bool {
+    eve_provider::thinking_supported(shape_for_provider(provider), model)
+        || pi_catalog_models(provider)
+            .iter()
+            .any(|known| known.id == model && known.efforts.is_some())
+}
+
+/// Whether `model` takes images: the built-in table knows it, or Pi's list
+/// says so.
+pub fn takes_images(provider: &str, model: &str) -> bool {
+    eve_provider::image_supported(shape_for_provider(provider), model)
+        || pi_catalog_models(provider)
+            .iter()
+            .any(|known| known.id == model && known.image_input)
+}
+
+/// An endpoint adapter for `provider` that knows what Pi's list says its
+/// models take: effort names and images. The request names the model.
+pub fn live_adapter(
+    provider: &str,
+    url: &str,
+    api_key: &str,
+) -> Result<eve_provider::OpenAiAdapter, eve_provider::ProviderError> {
+    let mut adapter = eve_provider::OpenAiAdapter::with_shape(
+        &eve_provider::ProviderConfig::new(url, api_key, eve_provider::UNSET_MODEL),
+        shape_for_provider(provider),
+    )?;
+    for model in pi_catalog_models(provider) {
+        if model.image_input {
+            adapter.set_image_input(&model.id);
+        }
+        if let Some(names) = model.efforts {
+            adapter.set_effort_names(&model.id, names);
+        }
+        if let Some(cap) = model.output {
+            adapter.set_output_cap(&model.id, cap);
+        }
+    }
+    Ok(adapter)
 }
 
 fn ambient_home_bridge_enabled() -> bool {
@@ -79,10 +186,197 @@ fn env_path_or_default(
     Some(path)
 }
 
+/// A login another tool keeps on this machine that Eve could use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedLogin {
+    /// Normalized Eve provider name.
+    pub provider: String,
+    /// The tool that owns the login.
+    pub source: &'static str,
+    /// Whether the operator allowed Eve to use it.
+    pub allowed: bool,
+}
+
+const SUBQ: &str = "SubQ";
+const PI: &str = "Pi";
+const OPENCODE: &str = "OpenCode";
+
+const SHARED_LOGINS_FILE: &str = "shared-logins";
+const MAX_SHARED_LOGINS_BYTES: usize = 64 << 10;
+
+fn shared_logins_path() -> Option<PathBuf> {
+    let store = eve_config::credentials::default_path().ok()?;
+    Some(store.with_file_name(SHARED_LOGINS_FILE))
+}
+
+/// The logins the operator allowed, as (normalized provider, tool). A yes
+/// covers one provider from one tool: allowing Pi's key never brings in
+/// another tool's key for the same service.
+fn allowed_logins() -> BTreeSet<(String, String)> {
+    shared_logins_path()
+        .and_then(|path| read_bounded_file(&path, MAX_SHARED_LOGINS_BYTES))
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| {
+                    let (provider, source) = line.trim().split_once(' ')?;
+                    Some((normalize_provider(provider)?, source.trim().to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn login_allowed(provider: &str, source: &str) -> bool {
+    allowed_logins().contains(&(provider.to_string(), source.to_string()))
+}
+
+fn named_explicitly(env_name: &str) -> bool {
+    std::env::var_os(env_name).is_some_and(|value| !value.is_empty())
+}
+
+/// Every login found in another tool's store, allowed or not, one per
+/// provider and tool. No key leaves this module.
+pub fn shared_logins() -> Vec<SharedLogin> {
+    let allowed = allowed_logins();
+    let mut found = Vec::new();
+    let mut add = |provider: String, source: &'static str, named: bool| {
+        found.push(SharedLogin {
+            allowed: named || allowed.contains(&(provider.clone(), source.to_string())),
+            provider,
+            source,
+        });
+    };
+    if subq_file_key().is_some() {
+        add(
+            "subq".to_string(),
+            SUBQ,
+            named_explicitly(SUBQ_KEY_FILE_ENV),
+        );
+    }
+    for (norm, login) in pi_logins() {
+        // Eve reads SubQ's key where SubQ keeps it.
+        if norm == "subq" && !login.from_auth_file {
+            continue;
+        }
+        if pi_compatible_base_url(&norm, &login.raw_name).is_some() {
+            let named = login.allowed(&norm);
+            add(norm, PI, named);
+        }
+    }
+    for norm in opencode_home_entries().into_keys() {
+        add(norm, OPENCODE, false);
+    }
+    found
+}
+
+/// Lets Eve use one tool's login for `provider`, in place of any other tool's.
+/// Without a `source`, the first tool that has the login is used. Returns the
+/// tool now in use.
+pub fn allow_shared_login(provider: &str, source: Option<&str>) -> Result<&'static str, String> {
+    let name = normalize_provider(provider).ok_or("unknown provider")?;
+    let login = shared_logins()
+        .into_iter()
+        .find(|login| {
+            login.provider == name
+                && source.is_none_or(|source| login.source.eq_ignore_ascii_case(source))
+        })
+        .ok_or_else(|| {
+            format!(
+                "no login for {name} was found in {}",
+                source.unwrap_or("another tool")
+            )
+        })?;
+    let mut allowed = allowed_logins();
+    allowed.retain(|(provider, _)| *provider != name);
+    allowed.insert((name, login.source.to_string()));
+    save_allowed_logins(&allowed)?;
+    Ok(login.source)
+}
+
+/// Stops using another tool's login. Reports whether one was in use.
+pub fn stop_shared_login(provider: &str) -> Result<bool, String> {
+    let name = normalize_provider(provider).ok_or("unknown provider")?;
+    let mut allowed = allowed_logins();
+    let before = allowed.len();
+    allowed.retain(|(provider, _)| *provider != name);
+    if allowed.len() == before {
+        return Ok(false);
+    }
+    save_allowed_logins(&allowed)?;
+    Ok(true)
+}
+
+fn save_allowed_logins(allowed: &BTreeSet<(String, String)>) -> Result<(), String> {
+    let path = shared_logins_path().ok_or("cannot find Eve's config folder")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let text: String = allowed
+        .iter()
+        .map(|(provider, source)| format!("{provider} {source}\n"))
+        .collect();
+    crate::session::write_file_atomic(&path, text.as_bytes())
+        .map_err(|error| format!("cannot save {}: {error}", path.display()))
+}
+
 fn opencode_auth_file() -> Option<PathBuf> {
     std::env::var_os(OPENCODE_AUTH_FILE_ENV)
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
+}
+
+/// OpenCode's own store, read only for logins the operator may allow.
+/// Setting `EVE_OPENCODE_AUTH_FILE` at all replaces this lookup.
+fn opencode_home_auth_file() -> Option<PathBuf> {
+    if !ambient_home_bridge_enabled() || std::env::var_os(OPENCODE_AUTH_FILE_ENV).is_some() {
+        return None;
+    }
+    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let data = match set("XDG_DATA_HOME") {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(set("HOME")?).join(".local/share"),
+    };
+    Some(data.join("opencode").join("auth.json"))
+}
+
+/// API keys in OpenCode's store, by normalized provider, for services Eve has
+/// its own address for. OpenCode's subscription sign-ins are left alone: those
+/// tokens belong to that app and only it can refresh them.
+fn opencode_home_entries() -> BTreeMap<String, (String, String)> {
+    let Some(JVal::Obj(entries)) = opencode_home_auth_file()
+        .and_then(|path| read_bounded_file(&path, MAX_AUTH_BYTES))
+        .and_then(|bytes| eve_provider::parse_json_floats(&bytes).ok())
+    else {
+        return BTreeMap::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|(raw_name, entry)| {
+            if entry.get("type")?.as_str()? != "api" {
+                return None;
+            }
+            let norm = normalize_provider(&raw_name)?;
+            let base_url = default_base_url(&norm)?.to_owned();
+            // OpenCode keeps a pasted key's trailing newline.
+            let key = valid_bearer(entry.get("key")?.as_str()?, true)?;
+            Some((norm, (key, base_url)))
+        })
+        .collect()
+}
+
+fn opencode_home_credentials(norm_provider: &str) -> Option<ProviderCredentials> {
+    if !login_allowed(norm_provider, OPENCODE) {
+        return None;
+    }
+    let (api_key, base_url) = opencode_home_entries().remove(norm_provider)?;
+    Some(ProviderCredentials {
+        provider: norm_provider.to_string(),
+        api_key,
+        base_url,
+        from_env: false,
+        auth: AuthSource::External,
+    })
 }
 
 fn pi_auth_file() -> Option<PathBuf> {
@@ -370,7 +664,8 @@ fn collect_pi_provider_models_into(
                 .get("name")
                 .and_then(JVal::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                // "House: model-id" only repeats the id behind its provider.
+                .filter(|name| !name.is_empty() && !name.ends_with(id_trimmed))
                 .unwrap_or(id_trimmed)
                 .to_string();
             let reasoning = m
@@ -380,8 +675,11 @@ fn collect_pi_provider_models_into(
                     _ => None,
                 })
                 .unwrap_or(false);
+            // Only for a model reached the way Eve reaches this provider.
             let image_input = match m.get("input") {
-                Some(JVal::Arr(inputs)) => inputs.iter().any(|item| item.as_str() == Some("image")),
+                Some(JVal::Arr(inputs)) if api_matches_shape(model_api, shape) => {
+                    inputs.iter().any(|item| item.as_str() == Some("image"))
+                }
                 _ => false,
             };
             let context_tokens = m
@@ -394,6 +692,15 @@ fn collect_pi_provider_models_into(
                 reasoning,
                 image_input,
                 context_tokens,
+                efforts: (shape == ApiShape::OpenAi && api_matches_shape(model_api, shape))
+                    .then(|| declared_efforts(m))
+                    .flatten(),
+                output: (shape == ApiShape::OpenAi && api_matches_shape(model_api, shape))
+                    .then(|| {
+                        let own = m.get("baseUrl").and_then(JVal::as_str);
+                        declared_output(m, own.or(out.compatible_base_url.as_deref()))
+                    })
+                    .flatten(),
             });
         }
     }
@@ -477,14 +784,19 @@ pub fn pi_model_context_window(provider: &str, model: &str) -> Option<u64> {
         .and_then(|m| m.context_tokens)
 }
 
+fn subq_file_key() -> Option<String> {
+    subq_key_file()
+        .and_then(|path| read_bounded_file(&path, MAX_KEY_BYTES))
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| valid_bearer(&text, true))
+}
+
 fn subq_credentials(norm_provider: &str) -> Option<ProviderCredentials> {
     if norm_provider != "subq" {
         return None;
     }
-    let key_from_file = subq_key_file()
-        .and_then(|path| read_bounded_file(&path, MAX_KEY_BYTES))
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| valid_bearer(&text, true));
+    let key_from_file = subq_file_key()
+        .filter(|_| named_explicitly(SUBQ_KEY_FILE_ENV) || login_allowed("subq", SUBQ));
     let (api_key, from_env) = match key_from_file {
         Some(key) => (key, false),
         None => {
@@ -512,6 +824,119 @@ fn subq_credentials(norm_provider: &str) -> Option<ProviderCredentials> {
     })
 }
 
+/// A login Pi holds: the name Pi files it under, and the key.
+struct PiLogin {
+    raw_name: String,
+    key: String,
+    /// From `auth.json`, the file `EVE_PI_AUTH_FILE` names and so allows. A
+    /// key written in `models.json` always needs its own yes.
+    from_auth_file: bool,
+}
+
+impl PiLogin {
+    fn allowed(&self, norm: &str) -> bool {
+        (self.from_auth_file && named_explicitly(PI_AUTH_FILE_ENV)) || login_allowed(norm, PI)
+    }
+}
+
+/// A path as a shell would read it, for the plain spellings only.
+fn home_path(raw: &str) -> Option<PathBuf> {
+    let raw = match raw.chars().next()? {
+        quote @ ('"' | '\'') => raw[1..].strip_suffix(quote)?,
+        _ => raw,
+    };
+    let under_home = ["~/", "$HOME/", "${HOME}/"]
+        .iter()
+        .find_map(|prefix| raw.strip_prefix(prefix));
+    let (base, rest) = match under_home {
+        Some(rest) => (
+            std::env::var_os("HOME").filter(|home| !home.is_empty())?,
+            rest,
+        ),
+        None => ("/".into(), raw.strip_prefix('/')?),
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-@+".contains(c);
+    (!rest.is_empty() && rest.chars().all(plain)).then(|| PathBuf::from(base).join(rest))
+}
+
+/// The key an `apiKey` in Pi's `models.json` stands for: the key itself, an
+/// environment variable, or a command that prints a file or a variable. Pi
+/// hands commands to a shell. Eve never runs one: it reads the file or the
+/// variable the command names, and treats any other command as no key.
+fn pi_configured_key(spec: &str) -> Option<String> {
+    let env_key = |name: &str| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        if name.is_empty() || !name.chars().all(plain) {
+            return None;
+        }
+        valid_bearer(&std::env::var(name).ok()?, true)
+    };
+    let Some(command) = spec.strip_prefix('!') else {
+        return match spec.strip_prefix('$') {
+            Some(name) => env_key(
+                name.strip_prefix('{')
+                    .and_then(|name| name.strip_suffix('}'))
+                    .unwrap_or(name),
+            ),
+            None => valid_bearer(spec, false),
+        };
+    };
+    command.split("||").find_map(|step| {
+        let mut words: Vec<&str> = step.split_whitespace().collect();
+        if words.last() == Some(&"2>/dev/null") {
+            words.pop();
+        }
+        match words.as_slice() {
+            ["printenv", name] => env_key(name),
+            ["cat", path] => {
+                let bytes = read_bounded_file(&home_path(path)?, MAX_KEY_BYTES)?;
+                valid_bearer(&String::from_utf8(bytes).ok()?, true)
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Providers the operator set up in Pi's `models.json` with a key.
+fn pi_configured_logins() -> BTreeMap<String, PiLogin> {
+    let doc = pi_models_file()
+        .and_then(|path| read_bounded_file(&path, MAX_MODELS_FILE_BYTES))
+        .and_then(|bytes| eve_provider::parse_json_floats(&bytes).ok());
+    let Some(JVal::Obj(entries)) = doc.as_ref().and_then(|doc| doc.get("providers")) else {
+        return BTreeMap::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(raw_name, entry)| {
+            let key = pi_configured_key(entry.get("apiKey")?.as_str()?)?;
+            let login = PiLogin {
+                raw_name: raw_name.clone(),
+                key,
+                from_auth_file: false,
+            };
+            Some((normalize_provider(raw_name)?, login))
+        })
+        .collect()
+}
+
+/// Every login Pi holds. As in Pi, `auth.json` wins over `models.json`.
+fn pi_logins() -> BTreeMap<String, PiLogin> {
+    // An empty `EVE_PI_AUTH_FILE` turns Pi's logins off altogether.
+    if pi_auth_file().is_none() {
+        return BTreeMap::new();
+    }
+    let mut map = pi_configured_logins();
+    for (norm, (raw_name, key)) in pi_auth_entries() {
+        let login = PiLogin {
+            raw_name,
+            key,
+            from_auth_file: true,
+        };
+        map.insert(norm, login);
+    }
+    map
+}
+
 fn pi_auth_entries() -> BTreeMap<String, (String, String)> {
     let mut map = BTreeMap::new();
     let Some(path) = pi_auth_file() else {
@@ -520,7 +945,7 @@ fn pi_auth_entries() -> BTreeMap<String, (String, String)> {
     let Some(bytes) = read_bounded_file(&path, MAX_AUTH_BYTES) else {
         return map;
     };
-    let Ok(JVal::Obj(entries)) = eve_provider::parse_json(&bytes) else {
+    let Ok(JVal::Obj(entries)) = eve_provider::parse_json_floats(&bytes) else {
         return map;
     };
     for (raw_name, entry) in entries {
@@ -555,12 +980,14 @@ fn pi_compatible_base_url(norm: &str, raw_name: &str) -> Option<String> {
 }
 
 fn pi_credentials(norm_provider: &str) -> Option<ProviderCredentials> {
-    let entries = pi_auth_entries();
-    let (raw_name, api_key) = entries.get(norm_provider)?;
-    let base_url = pi_compatible_base_url(norm_provider, raw_name)?;
+    let login = pi_logins().remove(norm_provider)?;
+    if !login.allowed(norm_provider) {
+        return None;
+    }
+    let base_url = pi_compatible_base_url(norm_provider, &login.raw_name)?;
     Some(ProviderCredentials {
         provider: norm_provider.to_string(),
-        api_key: api_key.clone(),
+        api_key: login.key,
         base_url,
         from_env: false,
         auth: AuthSource::External,
@@ -593,7 +1020,7 @@ pub fn external_credentials(provider: &str) -> Option<ProviderCredentials> {
     if let Some(creds) = subq_credentials(&normalized) {
         return Some(creds);
     }
-    pi_credentials(&normalized)
+    pi_credentials(&normalized).or_else(|| opencode_home_credentials(&normalized))
 }
 
 /// Human description of which external mechanism enabled `provider`, for `eve logout`.
@@ -610,7 +1037,7 @@ pub fn bridge_source_hint(provider: &str) -> &'static str {
         return "~/.config/subq/key (or EVE_SUBQ_KEY_FILE)";
     }
     if pi_credentials(&normalized).is_some() {
-        return "~/.pi/agent/auth.json (or set EVE_PI_AUTH_FILE=\"\")";
+        return "~/.pi/agent/auth.json (EVE_PI_AUTH_FILE)";
     }
     OPENCODE_AUTH_FILE_ENV
 }
@@ -653,11 +1080,12 @@ pub fn providers() -> Vec<String> {
     if subq_credentials("subq").is_some() {
         found.insert("subq".to_string());
     }
-    for (norm, (raw_name, _)) in pi_auth_entries() {
-        if pi_compatible_base_url(&norm, &raw_name).is_some() {
-            found.insert(norm);
-        }
-    }
+    found.extend(
+        shared_logins()
+            .into_iter()
+            .filter(|login| login.allowed)
+            .map(|login| login.provider),
+    );
     found.into_iter().collect()
 }
 
@@ -689,6 +1117,41 @@ mod tests {
         assert_eq!(plan.base_url, "https://api.minimax.io/anthropic");
         assert!(opencode_from_file(&path, "openai").is_none());
         assert!(opencode_from_file(&path, "unknown").is_none());
+    }
+
+    #[test]
+    fn a_key_command_is_read_and_never_run() {
+        let scratch = eve_test_support::scratch::scratch("eve-pi-key-command");
+        let dir = scratch.as_path();
+        let (key, ran) = (dir.join("key"), dir.join("ran"));
+        std::fs::write(&key, "file-key\n").expect("write key");
+        let (key, ran) = (key.display(), ran.display());
+        let read = |spec: String| pi_configured_key(&spec);
+
+        assert_eq!(read("literal-key".into()).as_deref(), Some("literal-key"));
+        for spec in [
+            format!("!cat {key}"),
+            format!("!cat \"{key}\" 2>/dev/null"),
+            format!("!printenv EVE_TEST_UNSET_KEY || cat {key}"),
+        ] {
+            assert_eq!(read(spec.clone()).as_deref(), Some("file-key"), "{spec}");
+        }
+        for spec in [
+            format!("!touch {ran}"),
+            format!("!cat {key}; touch {ran}"),
+            format!("!cat {key} | tee {ran}"),
+            format!("!cat $(touch {ran})"),
+            "!cat \"".to_string(),
+            "!cat \"/home/josé".to_string(),
+            format!("!cat \"{key}'"),
+            format!("!cat \"{key}"),
+            "!cat relative/key".to_string(),
+            "$EVE_TEST_UNSET_KEY".to_string(),
+            "!".to_string(),
+        ] {
+            assert_eq!(read(spec.clone()), None, "{spec}");
+        }
+        assert!(!dir.join("ran").exists(), "no command ran");
     }
 
     #[test]
@@ -750,6 +1213,56 @@ mod tests {
     }
 
     #[test]
+    fn pi_effort_names_follow_pi_and_skip_what_eve_cannot_send() {
+        use eve_provider::ThinkingLevel::{High, Low, Max, Minimal};
+        let efforts = |json: &str| {
+            declared_efforts(&eve_provider::parse_json(json.as_bytes()).expect("model json"))
+        };
+        let plain = efforts(r#"{"reasoning":true,"thinkingLevelMap":{"max":"max"}}"#)
+            .expect("takes levels");
+        assert_eq!(plain.get(Low), Some("low"));
+        assert_eq!(plain.get(Max), Some("max"));
+        let partial = efforts(
+            r#"{"reasoning":true,"thinkingLevelMap":{"minimal":null,"low":"high","max":"a\nb"}}"#,
+        )
+        .expect("takes levels");
+        assert_eq!(partial.get(Minimal), Some("high"), "a refused level clamps");
+        assert_eq!(partial.get(Max), partial.get(High), "a bad name is refused");
+        for none in [
+            r#"{"id":"plain"}"#,
+            r#"{"reasoning":false}"#,
+            r#"{"reasoning":true,"compat":{"supportsReasoningEffort":false}}"#,
+            r#"{"reasoning":true,"compat":{"thinkingFormat":"qwen"}}"#,
+        ] {
+            assert_eq!(efforts(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn a_reply_cap_leaves_room_for_the_conversation() {
+        let cap = |json: &str, url: &str| {
+            declared_output(
+                &eve_provider::parse_json(json.as_bytes()).expect("model json"),
+                Some(url),
+            )
+            .map(|cap| (cap.tokens, cap.old_field))
+        };
+        let big = r#"{"maxTokens":128000,"contextWindow":1000000}"#;
+        assert_eq!(cap(big, "https://a.example/v1"), Some((128_000, false)));
+        assert_eq!(
+            cap(big, "https://api.moonshot.ai/v1"),
+            Some((128_000, true))
+        );
+        let small = r#"{"maxTokens":32768,"contextWindow":32768}"#;
+        assert_eq!(cap(small, "http://127.0.0.1:1/v1"), Some((8_192, false)));
+        let named = r#"{"maxTokens":9000,"compat":{"maxTokensField":"max_tokens"}}"#;
+        assert_eq!(cap(named, "https://a.example/v1"), Some((9_000, true)));
+        for none in [r#"{"contextWindow":9000}"#, r#"{"maxTokens":0}"#] {
+            assert_eq!(cap(none, "https://a.example/v1"), None, "{none}");
+        }
+    }
+
+    #[test]
     fn pi_auth_and_models_parser_supports_api_key_oauth_expiry_and_shape_filtering() {
         let valid = eve_provider::parse_json(
             br#"{
@@ -794,6 +1307,13 @@ mod tests {
         );
         assert_eq!(subq_models.models.len(), 1);
         assert_eq!(subq_models.models[0].id, "subq-savant-1.4");
+        assert_eq!(subq_models.models[0].label, "Savant 1.4");
+        let echoed = eve_provider::parse_json_floats(
+            br#"{"providers":{"subq":{"api":"openai-completions","models":[{"id":"m-1","name":"SubQ: m-1"}]}}}"#,
+        )
+        .expect("models json");
+        let echoed = collect_pi_provider_models(&echoed, "subq", ApiShape::OpenAi, true);
+        assert_eq!(echoed.models[0].label, "m-1", "a name that repeats the id");
         assert!(subq_models.models[0].reasoning);
         assert!(subq_models.models[0].image_input);
         assert_eq!(subq_models.models[0].context_tokens, Some(128000));

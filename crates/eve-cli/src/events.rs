@@ -27,7 +27,7 @@
 //!   still the same projection of the same journal — a follower holds
 //!   no truth of its own.
 
-use crate::stop::{install_sigint, nap, StopFlag};
+use crate::stop::{install, nap, StopFlag};
 use eve_core::segments::SegmentShape;
 use eve_core::{Sequence, SessionId};
 use eve_frontend::events_json::event_to_json;
@@ -301,7 +301,7 @@ fn follow(plan: &Plan) -> Result<(), String> {
         return Err(format!("events: {} is not a directory", segments.display()));
     }
     let stop = StopFlag::new();
-    install_sigint(&stop);
+    install(&stop);
     let runner = HeadlessRunner::open(&segments, session_id, "eve-events")
         .map_err(|error| format!("events: open {}: {error}", segments.display()))?;
     let interval = Duration::from_millis(plan.poll_ms);

@@ -27,6 +27,7 @@ pub(crate) fn review_messages(title: &str, patch: &str) -> Vec<eve_provider::Cha
         tool_call_id: None,
         tool_calls: Vec::new(),
         images: Vec::new(),
+        replay: None,
     };
     vec![
         message(
@@ -126,6 +127,25 @@ fn diff_contains_location(patch: &str, path: &str, line: u64) -> bool {
     false
 }
 
+/// Whether an untracked path is one of Eve's own chat records: a file the
+/// session quota knows by name, in a `.eve-chat` folder at the top of the
+/// project. Commands and agents people write there are not.
+fn is_chat_record(path: &str) -> bool {
+    let mut parts = path.trim_matches('"').split('/');
+    let ours = parts
+        .next()
+        .and_then(|folder| folder.strip_prefix(".eve-chat"))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+    let rest: Vec<&str> = parts.collect();
+    let (Some(name), true) = (rest.last(), ours) else {
+        return false;
+    };
+    if ["agents", "commands", "memory", "skills"].contains(&rest[0]) {
+        return false;
+    }
+    eve_core::quota::classify_name(name, rest[0] == "assets" && rest.len() > 1).is_ok()
+}
+
 /// Read the requested Git view without updating the index.
 pub(crate) fn changes(project: &Path, tail: &str) -> Result<(&'static str, String), String> {
     let (mode, path) = tail.split_once(char::is_whitespace).unwrap_or((tail, ""));
@@ -180,6 +200,15 @@ pub(crate) fn changes(project: &Path, tail: &str) -> Result<(&'static str, Strin
         .map_err(|error| format!("Cannot read working tree: {}", error.message))?;
     let mut text = crate::plain::printable(&String::from_utf8_lossy(&bytes));
     if mode.is_empty() || mode == "status" {
+        if path.is_empty() {
+            // Records of this very chat are not work the user has to review.
+            text = text
+                .lines()
+                .filter(|line| !line.strip_prefix("?? ").is_some_and(is_chat_record))
+                .collect::<Vec<_>>()
+                .join("\n");
+            text.push('\n');
+        }
         text.push_str("\nX = staged · Y = unstaged · ?? = untracked · U = conflict");
     } else if text.trim().is_empty() {
         text = String::from("No changes in this view.");
@@ -387,6 +416,29 @@ fn read_head(folder: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_eves_own_records_leave_the_git_view() {
+        for record in [
+            ".eve-chat/session.cache",
+            ".eve-chat/segments.lock",
+            ".eve-chat-12/segments/seg-000001.evej",
+            ".eve-chat/assets/0a.png",
+        ] {
+            assert!(is_chat_record(record), "{record}");
+        }
+        for theirs in [
+            ".eve-chat/commands/ship.md",
+            ".eve-chat/agents/seg-1.evej",
+            ".eve-chat/notes.md",
+            ".eve-chat",
+            ".eve-chatter/session.cache",
+            "docs/.eve-chat/session.cache",
+            "Cargo.lock",
+        ] {
+            assert!(!is_chat_record(theirs), "{theirs}");
+        }
+    }
 
     #[test]
     fn review_locations_follow_the_destination_path_and_new_hunk_range() {

@@ -1074,6 +1074,39 @@ fn the_segment_size_floor_is_sixty_four_and_is_below_one_frame() {
     );
 }
 
+/// A browser follows a chat while the chat writes. A read makes two passes
+/// over a segment, and a record that lands between them belongs to the next
+/// read; it used to fail this one as corrupt history.
+#[test]
+fn a_reader_is_not_disturbed_by_records_that_land_while_it_reads() {
+    let set_dir = dir("read-while-writing").join("set.segments");
+    let wide = SegmentConfig {
+        max_segment_bytes: MIN_SEGMENT_BYTES.max(1 << 20),
+    };
+    let (mut writer, _) =
+        LockedSegmentWriter::create_or_recover(&set_dir, session(), WriteMode::Strict, wide)
+            .unwrap();
+    for seq in 1..=3u64 {
+        writer.append(&raw(seq)).unwrap();
+    }
+    let mut next = 4u64;
+    for expected in [3u64, 6] {
+        let mut seen = Vec::new();
+        eve_core::segments::replay_session_dir(&set_dir, &session(), |item| {
+            if let ReplayItem::Record(record) = item {
+                seen.push(record.event().sequence.get());
+                if seen.len() <= 3 {
+                    writer.append(&raw(next)).unwrap();
+                    next += 1;
+                }
+            }
+            true
+        })
+        .expect("a growing journal is not a corrupt one");
+        assert_eq!(seen, (1..=expected).collect::<Vec<_>>());
+    }
+}
+
 /// "It does not open for write, repair, flush, or sync; recovery evidence
 /// is read and emitted but never altered" describes
 /// `Journal::replay_file_readonly`, which every `replay_session_dir` call

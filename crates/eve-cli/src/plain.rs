@@ -78,6 +78,10 @@ pub(crate) fn answer_words(word: &str) -> Option<bool> {
     }
 }
 
+/// The browser's answer to one request that also lets the rest of the run
+/// go ahead without asking. Only the owner of the answers file can give it.
+pub(crate) const ALLOW_THE_REST: &str = "allow-explicit";
+
 fn question(
     input: &mut dyn BufRead,
     diagnostics: &mut dyn Write,
@@ -202,11 +206,32 @@ fn settle(
     pump: &mut dyn TurnPump,
     paint: Option<&Palette>,
 ) -> Result<bool, String> {
+    // Asked to end: no further line starts.
+    if chat.asked_to_end() {
+        return Ok(false);
+    }
+    let _working = crate::stop::Working::begin();
     let ui_root = chat.root().to_path_buf();
     let ui_session = chat.session_id().as_str().to_string();
+    // A person at a terminal is told that Eve is busy; the line goes when
+    // there is something to say. Nothing else reads it: pipes get no palette.
+    let busy = |diagnostics: &mut dyn Write, on: bool| {
+        let Some(palette) = paint else { return };
+        let line = if on {
+            palette.system.wrap("working… ")
+        } else {
+            "\r\u{1b}[K".to_string()
+        };
+        let _ = write!(diagnostics, "{line}").and_then(|_| diagnostics.flush());
+    };
+    busy(diagnostics, true);
     let result = chat.prompt_turn(text, pump, &mut |id, detail| {
-        question(input, diagnostics, id, detail, &ui_root, &ui_session)
+        busy(diagnostics, false);
+        let answer = question(input, diagnostics, id, detail, &ui_root, &ui_session);
+        busy(diagnostics, true);
+        answer
     });
+    busy(diagnostics, false);
     match result {
         Ok(None) => Ok(false),
         Ok(Some(reply)) => {
@@ -296,7 +321,7 @@ fn terminal_width() -> Option<usize> {
     (cols >= 20).then_some(cols)
 }
 
-fn saved_term_state() -> Option<String> {
+pub(crate) fn saved_term_state() -> Option<String> {
     // `stty` describes its stdin, and `output()` would give it a
     // null stdin by default — inherit so it sees the terminal.
     let output = std::process::Command::new("stty")
@@ -310,6 +335,11 @@ fn saved_term_state() -> Option<String> {
     let saved = String::from_utf8(output.stdout).ok()?;
     let saved = saved.trim().to_string();
     (!saved.is_empty()).then_some(saved)
+}
+
+/// Puts the terminal back to the state [`saved_term_state`] read.
+pub(crate) fn restore_term_state(saved: &str) {
+    let _ = std::process::Command::new("stty").arg(saved).status();
 }
 
 impl TermGuard {
@@ -329,7 +359,7 @@ impl TermGuard {
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("stty").arg(&self.saved).status();
+        restore_term_state(&self.saved);
     }
 }
 
@@ -522,7 +552,17 @@ struct Editor {
     /// the session hands over its loaded table; `/reload` replaces
     /// the session's, and the next line picks it up.
     bindings: Keybindings,
+    /// Until when a newline is an Enter pressed while a turn ran.
+    ///
+    /// The terminal is in the operator's own mode then, which turns Enter
+    /// into the byte this editor reads as "another line of this draft", so
+    /// a message typed ahead was never sent. Only bytes that were already
+    /// waiting arrive this soon after the prompt.
+    typed_ahead: Option<std::time::Instant>,
 }
+
+/// How long after the prompt a byte still counts as typed before it.
+const TYPED_AHEAD: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// What an escape sequence parsed to: a bindable key, a
 /// bracketed paste, or nothing the editor names (ignored, as
@@ -576,6 +616,7 @@ impl Editor {
             drawn: None,
             chord_draft: None,
             bindings: Keybindings::defaults(),
+            typed_ahead: None,
         }
     }
 
@@ -1129,29 +1170,58 @@ impl Editor {
         Ok(())
     }
 
+    /// The draft as terminal rows, and the caret's row and column in them.
+    ///
+    /// A line wider than the window is broken here rather than by the
+    /// terminal: rows the terminal made are rows no repaint knows to climb
+    /// over, and every key left another copy of the line on screen. The last
+    /// column stays free, so the caret always has a cell of its own.
+    ///
+    /// Widths are terminal columns, and the mask is measured as the bullets
+    /// it draws. Only the first row shares its line with the prompt.
+    fn draft_rows(&self, label: usize) -> (Vec<String>, (usize, usize)) {
+        let room = self.width.saturating_sub(1).max(label + 2);
+        let mut rows = vec![String::new()];
+        let mut used = label;
+        let mut caret = None;
+        for (index, &ch) in self.buffer.iter().enumerate() {
+            let ch = if self.mask { '•' } else { ch };
+            let columns = if ch == '\n' {
+                0
+            } else {
+                display_width(ch.encode_utf8(&mut [0; 4]))
+            };
+            if used + columns > room {
+                rows.push(String::new());
+                used = 0;
+            }
+            if index == self.cursor {
+                caret = Some((rows.len() - 1, used));
+            }
+            if ch == '\n' {
+                rows.push(String::new());
+                used = 0;
+            } else if let Some(row) = rows.last_mut() {
+                row.push(ch);
+                used += columns;
+            }
+        }
+        let end = (rows.len() - 1, used);
+        (rows, caret.unwrap_or(end))
+    }
+
     fn redraw(
         &mut self,
         diagnostics: &mut dyn Write,
         context: &CompletionContext,
     ) -> Result<(), String> {
-        let text = self.text();
         let rows = self.suggestion_rows(context);
         let label = self
             .prompt_override
             .clone()
             .unwrap_or_else(|| "eve> ".to_string());
         let prompt = self.paint.user.wrap(&label);
-        // One physical row per draft row; the mask never holds a
-        // newline, so its bullets stay one row.
-        let shown: Vec<String> = if self.mask {
-            vec!["•".repeat(self.buffer.len())]
-        } else {
-            text.split('\n').map(str::to_string).collect()
-        };
-        let caret_row = self.buffer[..self.cursor]
-            .iter()
-            .filter(|ch| **ch == '\n')
-            .count();
+        let (shown, (caret_row, column)) = self.draft_rows(display_width(&label));
         // Every repaint leaves the cursor on the caret row, so the
         // last repaint's navigation state walks back to the first
         // draft row. A fresh line (no state yet) is already there.
@@ -1211,30 +1281,17 @@ impl Editor {
                 .map_err(|e| format!("write candidates: {e}"))?;
             self.list_rows = rows.len();
         }
-        // The caret is placed by terminal columns, over the text that
-        // is actually on screen. A character count puts it in the
-        // wrong cell as soon as the line holds a wide glyph, and the
-        // masked prompt draws bullets rather than the buffer, so the
-        // prefix that is measured has to be the drawn one. Only the
-        // first row carries the prompt; deeper rows start at column
-        // zero.
-        let row_prefix: String = self.buffer[self.row_start()..self.cursor].iter().collect();
-        let drawn_prefix = if self.mask {
-            "•".repeat(row_prefix.chars().count())
-        } else {
-            row_prefix
-        };
-        let column = if caret_row == 0 {
-            display_width(&label) + display_width(&drawn_prefix)
-        } else {
-            display_width(&drawn_prefix)
-        };
         let rows_after = shown.len().saturating_sub(1).saturating_sub(caret_row);
         if rows_after > 0 {
             write!(diagnostics, "\u{1b}[{rows_after}A")
                 .map_err(|e| format!("write prompt: {e}"))?;
         }
-        write!(diagnostics, "\r\u{1b}[{column}C")
+        // A move of zero columns is read as a move of one.
+        let across = match column {
+            0 => String::new(),
+            column => format!("\u{1b}[{column}C"),
+        };
+        write!(diagnostics, "\r{across}")
             .and_then(|_| diagnostics.flush())
             .map_err(|e| format!("write prompt: {e}"))?;
         self.drawn = Some((shown.len(), caret_row));
@@ -1460,6 +1517,14 @@ impl Editor {
                     return Ok(EditedLine::Eof);
                 }
                 return Ok(EditedLine::Line(self.text()));
+            };
+            let ahead = self
+                .typed_ahead
+                .is_some_and(|until| std::time::Instant::now() < until);
+            let byte = if byte == b'\n' && ahead && !self.mask {
+                b'\r'
+            } else {
+                byte
             };
             match byte {
                 b'\r' => {
@@ -2117,6 +2182,26 @@ fn login_choices() -> Vec<String> {
         .collect()
 }
 
+/// The base URL a login to `provider` stores beside its key: the one
+/// given, or the one saved before when Eve knows no default for the name. A
+/// new key for a custom service must not lose its address, and a key saved
+/// with nowhere to send it reads as a login and never works.
+pub(crate) fn login_endpoint(provider: &str, base_url: Option<&str>) -> Result<String, String> {
+    if let Some(url) = base_url {
+        return Ok(url.to_string());
+    }
+    if eve_provider::default_base_url(provider).is_some() {
+        return Ok(String::new());
+    }
+    eve_config::credentials::default_path()
+        .and_then(|path| eve_config::credentials::load_file(&path))
+        .ok()
+        .and_then(|entries| eve_config::credentials::keyless_base_url(&entries, provider))
+        .ok_or_else(|| {
+            format!("{provider} is not a provider Eve knows; nothing stored. For any OpenAI-compatible service, add its address: eve login {provider} <base-url>")
+        })
+}
+
 /// Store the key (0600 credential store, as shell login does) and
 /// attach the provider to the running session. Key-optional local
 /// providers connect with an empty key and store nothing.
@@ -2130,10 +2215,11 @@ fn do_login(
     if key.is_empty() && !eve_provider::key_optional(provider) {
         return Err("empty key: nothing stored".to_string());
     }
+    let base_url = login_endpoint(provider, base_url)?;
     if !key.is_empty() {
         let path = eve_config::credentials::default_path()
             .map_err(|error| format!("credentials path: {error}"))?;
-        eve_config::credentials::store(&path, provider, key, base_url.unwrap_or(""))
+        eve_config::credentials::store(&path, provider, key, &base_url)
             .map_err(|error| format!("login failed: {error}"))?;
     }
     chat.attach_provider(provider)
@@ -2218,6 +2304,10 @@ pub(crate) fn run_interactive(
             // new map.
             let context = chat.completion_context();
             editor.set_bindings(chat.keybindings().clone());
+            if let Some(width) = terminal_width() {
+                editor.width = width;
+            }
+            editor.typed_ahead = Some(std::time::Instant::now() + TYPED_AHEAD);
             editor.read_line(input, diagnostics, &context, Some(&saved))
         };
         match edited? {
@@ -3230,6 +3320,53 @@ mod tests {
             !text.contains("\u{1b}[6C"),
             "the caret is not placed by character count: {text:?}"
         );
+    }
+
+    /// A long line is broken into rows the editor counts, so a repaint
+    /// climbs back over all of them instead of leaving copies behind.
+    #[test]
+    fn a_line_wider_than_the_window_is_drawn_in_counted_rows() {
+        let mut editor = Editor::new(History::load(None));
+        editor.width = 11;
+        for character in "abcdefgh中i".chars() {
+            editor.insert(character);
+        }
+        assert_eq!(
+            editor.draft_rows(5),
+            (vec!["abcde".into(), "fgh中i".into()], (1, 6))
+        );
+        let mut out = Vec::new();
+        editor.redraw(&mut out, &editor_ctx()).expect("redraw runs");
+        out.clear();
+        editor.redraw(&mut out, &editor_ctx()).expect("redraw runs");
+        let again = String::from_utf8(out).expect("utf8");
+        assert!(again.starts_with("\u{1b}[1A"), "climbs first: {again:?}");
+        editor.cursor = 5;
+        assert_eq!(
+            editor.draft_rows(5).1,
+            (1, 0),
+            "the caret goes with its character"
+        );
+    }
+
+    /// Enter pressed while a turn ran arrives as a newline, and still sends.
+    #[test]
+    fn a_line_typed_ahead_is_sent() {
+        let read = |ahead: bool| {
+            let mut editor = Editor::new(History::load(None));
+            editor.typed_ahead =
+                ahead.then(|| std::time::Instant::now() + std::time::Duration::from_secs(60));
+            editor
+                .read_line(
+                    &mut Cursor::new(b"one\ntwo\r"),
+                    &mut Vec::new(),
+                    &editor_ctx(),
+                    None,
+                )
+                .expect("reads")
+        };
+        assert_eq!(read(true), EditedLine::Line("one".into()));
+        assert_eq!(read(false), EditedLine::Line("one\ntwo".into()));
     }
 
     /// The line cap is a byte cap, like the piped path's. Before the

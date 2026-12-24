@@ -6,8 +6,8 @@
 //! lives in `eve-fanout`; this module is the host's half: which program a
 //! worker is, and what an operator is told when one dies.
 
-use crate::session::{live_session_id, round_cost_micro, LiveProvider};
-use crate::turn::{accumulate_usage, check_history_request, context_budget, max_usage, TurnSource};
+use crate::session::{input_budget, live_session_id, round_cost_micro, LiveProvider};
+use crate::turn::{accumulate_usage, check_history_request, max_usage, TurnSource};
 use eve_fanout::{
     Fanout, FanoutConfig, FanoutReport, StopFlag, WorkerOutcome, WorkerProgram, WorkerSpec,
 };
@@ -190,8 +190,12 @@ impl FreshReviewer for ModelReviewer<'_> {
 
 impl ModelReviewer<'_> {
     pub(crate) fn review_text(&mut self, messages: Vec<ChatMessage>) -> Result<String, ChildError> {
-        check_history_request(&messages, &[], context_budget(&self.provider.model))
-            .map_err(|error| ChildError::new(error.to_string()))?;
+        check_history_request(
+            &messages,
+            &[],
+            input_budget(&self.provider.name, &self.provider.model),
+        )
+        .map_err(|error| ChildError::new(error.to_string()))?;
         let request = ChatRequest {
             model: self.provider.model.clone(),
             messages,
@@ -207,7 +211,8 @@ impl ModelReviewer<'_> {
             .source
             .stream(&request, self.cancel, &mut |event| {
                 match event {
-                    ProviderEvent::Heartbeat | ProviderEvent::Chunk(Chunk::Finish(_)) => {}
+                    ProviderEvent::Heartbeat
+                    | ProviderEvent::Chunk(Chunk::Finish(_) | Chunk::Replay(_)) => {}
                     ProviderEvent::Chunk(Chunk::Usage(usage)) => {
                         accumulate_usage(streamed_usage.get_or_insert_with(Usage::default), usage);
                     }
@@ -277,6 +282,7 @@ fn review_messages(context: &FreshReviewContext) -> Result<Vec<ChatMessage>, Chi
         tool_call_id: None,
         tool_calls: Vec::new(),
         images: Vec::new(),
+        replay: None,
     };
     let mut input = format!(
         "{{\"worker\":{}",

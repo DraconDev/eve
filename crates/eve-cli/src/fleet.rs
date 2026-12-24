@@ -27,7 +27,7 @@
 //! on the fleet's own `done` marker, and it paints in place only on a
 //! terminal — a piped stdout is a script.
 
-use crate::stop::{install_sigint, nap, StopFlag};
+use crate::stop::{install, nap, StopFlag};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -764,7 +764,7 @@ fn run_fleet(plan: &Plan) -> i32 {
         project: plan.project.clone(),
     };
     let stop = StopFlag::new();
-    install_sigint(&stop);
+    install(&stop);
     let (handle, mut observer) =
         match eve_fleet::spawn_with_cancellation(&plan.dir, &spec, stop.shared()) {
             Ok(fleet) => fleet,
@@ -859,7 +859,7 @@ fn run_status(plan: &Plan) -> i32 {
 fn run_status_follow(plan: &Plan) -> i32 {
     let path = status_path(&plan.dir);
     let stop = StopFlag::new();
-    install_sigint(&stop);
+    install(&stop);
     let interval = Duration::from_millis(plan.poll_ms);
     let terminal = std::io::stdout().is_terminal();
     let mut shown: Option<String> = None;

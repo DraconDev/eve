@@ -7,7 +7,10 @@
 //! the point is that an answer's headings and code read as such in a
 //! terminal, not that a document round-trips.
 //!
-//! What it is not: HTML, links, tables, nested lists, block quotes
+//! A table is lined up in columns when it fits the window, and is left as
+//! written when it does not.
+//!
+//! What it is not: HTML, nested lists, block quotes
 //! deeper than one level, or anything that would need a stack. `_` is
 //! never a marker, so `snake_case` survives intact; only `*` italicizes.
 //!
@@ -31,7 +34,7 @@
 pub enum Mark {
     /// Not marked: drawn with the line's own style.
     Plain,
-    /// `# text` / `## text` — bold, markers stripped.
+    /// `# text` to `#### text` — bold, markers stripped.
     Heading,
     /// `**bold**` — bold.
     Bold,
@@ -84,6 +87,11 @@ const FENCE: &str = "```";
 /// interpreted, because a message that quotes code is not a document to be
 /// marked up.
 pub fn interpret(text: &str) -> Interpreted {
+    interpret_within(text, usize::MAX)
+}
+
+/// [`interpret`], for a window `width` columns wide.
+pub fn interpret_within(text: &str, width: usize) -> Interpreted {
     let fences = find_fences(text);
     let mut out = String::with_capacity(text.len());
     let mut runs: Vec<Run> = Vec::new();
@@ -93,7 +101,8 @@ pub fn interpret(text: &str) -> Interpreted {
     let mut at = 0usize;
     let mut cursor = 0usize;
 
-    for (index, line) in text.split('\n').enumerate() {
+    let mut lines = text.split('\n').enumerate();
+    while let Some((index, line)) = lines.next() {
         if index > 0 {
             out.push('\n');
             at += 1;
@@ -119,11 +128,142 @@ pub fn interpret(text: &str) -> Interpreted {
                 // text, so `**not bold**` stays those characters.
                 push_text(&mut out, &mut at, line);
             }
-            Fence::Literal => interpret_line(line, &mut out, &mut at, &mut runs),
+            Fence::Literal => {
+                let below = lines.clone().map(|(_, line)| line);
+                match Table::read(line, below).filter(|table| table.width() <= width) {
+                    Some(table) => {
+                        table.draw(&mut out, &mut at, &mut runs);
+                        // The rule and the body rows are drawn: step over them.
+                        for _ in 0..table.rows.len() {
+                            lines.next();
+                        }
+                    }
+                    None => interpret_line(line, &mut out, &mut at, &mut runs),
+                }
+            }
         }
     }
 
     Interpreted { text: out, runs }
+}
+
+/// What a tab is drawn as.
+pub(crate) const TAB: &str = "    ";
+
+/// What stands between two columns.
+const COLUMN_GAP: &str = " │ ";
+
+/// A pipe table: a header, a rule of dashes under it, and its rows.
+struct Table<'a> {
+    /// The header first, then the body.
+    rows: Vec<Vec<&'a str>>,
+    /// The columns each table column needs, as its cells are drawn.
+    widths: Vec<usize>,
+}
+
+impl<'a> Table<'a> {
+    /// The table that starts at `header`, if the lines below make it one.
+    fn read(header: &'a str, mut below: impl Iterator<Item = &'a str>) -> Option<Self> {
+        if !header.trim_start().starts_with('|') {
+            return None;
+        }
+        let rule = cells(below.next()?);
+        let ruled =
+            |cell: &&str| cell.contains('-') && cell.trim_matches(':').bytes().all(|b| b == b'-');
+        let head = cells(header);
+        if rule.len() != head.len() || !rule.iter().all(ruled) {
+            return None;
+        }
+        let mut rows = vec![head];
+        rows.extend(
+            below
+                .take_while(|line| line.trim_start().starts_with('|'))
+                .map(cells),
+        );
+        let mut widths = vec![0; rows.iter().map(Vec::len).max().unwrap_or(0)];
+        for row in &rows {
+            for (width, cell) in widths.iter_mut().zip(row) {
+                *width = (*width).max(drawn_width(cell));
+            }
+        }
+        Some(Self { rows, widths })
+    }
+
+    fn width(&self) -> usize {
+        let gaps = self.widths.len().saturating_sub(1) * COLUMN_GAP.chars().count();
+        self.widths.iter().sum::<usize>() + gaps
+    }
+
+    /// One line per row, with the rule under the header, and no newline
+    /// after the last.
+    fn draw(&self, out: &mut String, at: &mut usize, runs: &mut Vec<Run>) {
+        for (index, row) in self.rows.iter().enumerate() {
+            if index > 0 {
+                push_char(out, at, '\n');
+            }
+            let start = *at;
+            for (column, width) in self.widths.iter().enumerate() {
+                if column > 0 {
+                    push_text(out, at, COLUMN_GAP);
+                }
+                let cell = row.get(column).copied().unwrap_or_default();
+                if index == 0 {
+                    push_text(out, at, &drawn(cell));
+                } else {
+                    interpret_inline(&cell.replace("\\|", "|"), out, at, runs);
+                }
+                push_text(out, at, &" ".repeat(width - drawn_width(cell)));
+            }
+            if index == 0 {
+                runs.push(Run {
+                    href: None,
+                    start,
+                    end: *at,
+                    mark: Mark::Heading,
+                });
+                push_char(out, at, '\n');
+                let rule: Vec<String> = self.widths.iter().map(|w| "─".repeat(*w)).collect();
+                push_text(out, at, &rule.join("─┼─"));
+            }
+        }
+    }
+}
+
+/// The cells of one table line. A `\|` is a bar inside a cell.
+fn cells(line: &str) -> Vec<&str> {
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut escaped = false;
+    for (byte, character) in line.char_indices() {
+        if character == '|' && !escaped {
+            out.push(line[start..byte].trim());
+            start = byte + 1;
+        }
+        escaped = character == '\\' && !escaped;
+    }
+    // A closing bar ends the last cell rather than opening an empty one.
+    if start < line.len() {
+        out.push(line[start..].trim());
+    }
+    out
+}
+
+/// A cell's text as it is drawn, without its markers.
+fn drawn(cell: &str) -> String {
+    let mut text = String::new();
+    interpret_inline(
+        &cell.replace("\\|", "|"),
+        &mut text,
+        &mut 0,
+        &mut Vec::new(),
+    );
+    text
+}
+
+fn drawn_width(cell: &str) -> usize {
+    crate::layout::display_width(&drawn(cell))
 }
 
 /// Pairs fences within this `ChatLine`, once.
@@ -225,10 +365,10 @@ fn is_fence_line(line: &str) -> bool {
 
 /// One ordinary line: its block prefix, then the inline scan.
 fn interpret_line(line: &str, out: &mut String, at: &mut usize, runs: &mut Vec<Run>) {
-    // `# ` / `## ` heading. Bold for the whole line, markers stripped, and
+    // `# ` to `#### ` heading. Bold for the whole line, markers stripped, and
     // not scanned again for inline markers: the contract says a heading is
     // a bold line, and nesting is not in the subset.
-    for hashes in ["## ", "# "] {
+    for hashes in ["#### ", "### ", "## ", "# "] {
         if let Some(rest) = line.strip_prefix(hashes) {
             let start = *at;
             push_text(out, at, rest);
@@ -459,6 +599,11 @@ fn push_text(out: &mut String, at: &mut usize, text: &str) {
 }
 
 fn push_char(out: &mut String, at: &mut usize, character: char) {
+    if character == '\t' {
+        out.push_str(TAB);
+        *at += TAB.len();
+        return;
+    }
     out.push(character);
     *at += 1;
 }
@@ -737,5 +882,28 @@ mod tests {
             );
             previous_end = run.end;
         }
+    }
+
+    /// A table lines up by what its cells draw, not by how they are written.
+    #[test]
+    fn a_table_is_drawn_in_columns_when_it_fits() {
+        let text =
+            "before\n| Command | Does |\n|---|:-:|\n| `add` | **new** a\\|b |\n| 列表 |\nafter";
+        let parsed = interpret(text);
+        assert_eq!(
+            parsed.text,
+            "before\nCommand │ Does   \n────────┼────────\nadd     │ new a|b\n列表    │        \nafter"
+        );
+        for run in &parsed.runs {
+            assert!(run.end <= parsed.text.chars().count());
+        }
+        assert_eq!(
+            interpret_within(text, 10).text,
+            "before\n| Command | Does |\n|---|:-:|\n| add | new a\\|b |\n| 列表 |\nafter",
+            "a table too wide for the window stays as written"
+        );
+        assert_eq!(interpret("| not a table |\nx").text, "| not a table |\nx");
+        let fenced = "```\n| a |\n|---|\n```";
+        assert_eq!(interpret(fenced).text, "\n| a |\n|---|\n");
     }
 }

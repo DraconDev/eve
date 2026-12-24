@@ -239,7 +239,7 @@ fn login_refuses_empty_key_and_unknown_logout_fails() {
     std::fs::create_dir_all(&dir).expect("mkdir");
     let creds = dir.join("credentials.env");
     let (ok, _, _) = run(
-        Command::new(eve()).args(["login", "mock"]),
+        Command::new(eve()).args(["login", "openai"]),
         Some("   \n"),
         &creds,
     );
@@ -248,6 +248,89 @@ fn login_refuses_empty_key_and_unknown_logout_fails() {
     assert!(!ok, "unknown logout fails");
     assert!(err.contains("ghost"), "{err}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A name Eve has no address for is refused before a key is read, and a new
+/// key for a custom service keeps the address it was saved with.
+#[test]
+fn login_needs_an_address_and_a_new_key_keeps_it() {
+    let _guard = serial();
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let creds = dir.join("credentials.env");
+    let (ok, _, err) = run(Command::new(eve()).args(["login", "typo"]), None, &creds);
+    assert!(!ok && err.contains("eve login typo <base-url>"), "{err}");
+    assert!(!creds.exists(), "nothing stored");
+    let url = "http://127.0.0.1:9/v1";
+    for args in [&["login", "mine", url][..], &["login", "mine"][..]] {
+        let (ok, _, err) = run(Command::new(eve()).args(args), Some("key-1\n"), &creds);
+        assert!(ok, "{err}");
+        let saved = std::fs::read_to_string(&creds).expect("saved");
+        assert!(saved.contains(url), "the address is kept");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `--model provider/id` picks that provider when one is set up under the
+/// name, and an id a gateway lists under that very name stays the gateway's.
+#[test]
+fn a_model_named_with_its_provider_uses_that_provider() {
+    let _guard = serial();
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let creds = dir.join("credentials.env");
+    let dead = "http://127.0.0.1:9/v1";
+    for name in ["one", "two"] {
+        let (ok, _, err) = run(
+            Command::new(eve()).args(["login", name, dead]),
+            Some("k\n"),
+            &creds,
+        );
+        assert!(ok, "{err}");
+    }
+    let ask = |model: &str| {
+        let root = dir.join("session");
+        let mut eve = Command::new(eve());
+        eve.args(["exec", "--session-root"]).arg(root);
+        run(eve.args(["--model", model, "--", "hi"]), None, &creds).2
+    };
+    // Both fail to connect, and the failure names who was asked.
+    let err = ask("two/m1");
+    assert!(err.contains("provider two unreachable"), "{err}");
+    // With "one" chosen and its list known, only an id it does not list
+    // is read as naming another provider.
+    std::fs::write(dir.join("catalog-one.json"), r#"{"ids":["m0","two/m1"]}"#).expect("one");
+    std::fs::write(dir.join("catalog-two.json"), r#"{"ids":["m1"]}"#).expect("two");
+    for (model, asked) in [("two/m1", "one"), ("two/m2", "two"), ("one/m2", "one")] {
+        let project = dir.join(model.replace('/', "-"));
+        std::fs::create_dir_all(&project).expect("mkdir");
+        let here = |args: &[&str]| {
+            let mut eve = Command::new(eve());
+            run(eve.args(args).current_dir(&project), None, &creds)
+        };
+        let (ok, _, err) = here(&["default", "one", "m0"]);
+        assert!(ok, "{err}");
+        let err = here(&["exec", "--model", model, "--", "hi"]).2;
+        let expected = format!("provider {asked} unreachable");
+        assert!(err.contains(&expected), "{model}: {err}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A reader that stops early, as `head` does, is not a crash.
+#[test]
+fn a_closed_pipe_ends_quietly() {
+    let _guard = serial();
+    let mut eve = Command::new(eve())
+        .args(["help", "--all"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawns");
+    drop(eve.stdout.take());
+    let out = eve.wait_with_output().expect("waits");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "{err}");
 }
 
 /// One-shot mock asserting an exact models path and auth header line.
@@ -1001,4 +1084,157 @@ fn subq_and_pi_bridges_resolve_without_copying_secrets() {
     assert!(!stored.contains(or_secret));
     assert!(!stored.contains(kilo_secret));
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A login another tool keeps in the home directory is offered, used only
+/// after a yes, never copied, and dropped again by `eve logout`.
+#[test]
+fn a_login_from_another_tool_is_used_only_after_the_operator_allows_it() {
+    let _guard = serial();
+    let home = scratch();
+    let pi = home.join(".pi/agent");
+    std::fs::create_dir_all(&pi).expect("pi dir");
+    let fixture_value = "fixture-pi-home-login";
+    std::fs::write(
+        pi.join("auth.json"),
+        format!(r#"{{"openrouter":{{"type":"api_key","key":"{fixture_value}"}}}}"#),
+    )
+    .expect("pi auth");
+    // OpenCode holds its own key for the same service, one for a service Pi
+    // lacks, and a subscription sign-in that is not Eve's to use.
+    let opencode = home.join(".local/share/opencode");
+    std::fs::create_dir_all(&opencode).expect("opencode dir");
+    std::fs::write(
+        opencode.join("auth.json"),
+        format!(
+            r#"{{"openrouter":{{"type":"api","key":"{fixture_value}-oc"}},"opencode-go":{{"type":"api","key":"{fixture_value}-go\n"}},"openai":{{"type":"oauth","access":"{fixture_value}","expires":4102444800000}}}}"#
+        ),
+    )
+    .expect("opencode auth");
+    let eve_in_home = |args: &[&str]| {
+        let out = Command::new(eve())
+            .args(args)
+            .current_dir(&home)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .output()
+            .expect("run eve");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!text.contains(fixture_value), "the key never prints");
+        (out.status.success(), text)
+    };
+    let use_it = ["default", "openrouter", "meta/some-model"];
+
+    let (ok, text) = eve_in_home(&use_it);
+    assert!(!ok && text.contains("not logged in"), "not taken: {text}");
+    let (ok, text) = eve_in_home(&["login", "--reuse"]);
+    assert!(
+        ok && text.matches("openrouter").count() == 2
+            && text.contains("opencode_go")
+            && text.matches("available").count() == 3
+            && !text.contains("openai"),
+        "{text}"
+    );
+    let (ok, text) = eve_in_home(&["login", "--reuse", "mistral"]);
+    assert!(!ok && text.contains("no login for mistral"), "{text}");
+
+    let (ok, text) = eve_in_home(&["login", "--reuse", "openrouter"]);
+    assert!(ok, "{text}");
+    let (ok, text) = eve_in_home(&use_it);
+    assert!(ok, "allowed: {text}");
+    // The yes covers Pi's key only: with that gone, OpenCode's is not taken.
+    let pi_auth = pi.join("auth.json");
+    let kept = std::fs::read(&pi_auth).expect("pi auth");
+    std::fs::write(&pi_auth, "{}").expect("empty pi auth");
+    let (ok, text) = eve_in_home(&use_it);
+    assert!(!ok && text.contains("not logged in"), "one tool: {text}");
+    std::fs::write(&pi_auth, kept).expect("restore pi auth");
+
+    let (ok, text) = eve_in_home(&["login", "--reuse", "opencode/openrouter", "opencode-go"]);
+    assert!(ok && text.contains("your OpenCode login"), "{text}");
+    let (_, text) = eve_in_home(&["login", "--reuse"]);
+    assert_eq!(text.matches("in use").count(), 2, "one tool each: {text}");
+    let (ok, text) = eve_in_home(&["default", "opencode-go", "deepseek-v4"]);
+    assert!(ok, "OpenCode's key: {text}");
+    for entry in std::fs::read_dir(home.join(".config/eve")).expect("eve config") {
+        let path = entry.expect("entry").path();
+        if path.is_file() {
+            let body = std::fs::read_to_string(&path).unwrap_or_default();
+            assert!(
+                !body.contains(fixture_value),
+                "copied into {}",
+                path.display()
+            );
+        }
+    }
+
+    let (ok, text) = eve_in_home(&["logout", "openrouter"]);
+    assert!(ok && text.contains("stopped using"), "{text}");
+    let (ok, text) = eve_in_home(&use_it);
+    assert!(!ok && text.contains("not logged in"), "revoked: {text}");
+    std::fs::remove_dir_all(&home).ok();
+}
+
+/// A gateway set up by hand in Pi keeps its key behind a command in
+/// `models.json`. Eve offers it without running the command, and naming
+/// Pi's auth file does not count as a yes to it.
+#[test]
+fn a_custom_pi_provider_is_offered_with_its_own_address() {
+    let _guard = serial();
+    let home = scratch();
+    let pi = home.join(".pi/agent");
+    std::fs::create_dir_all(&pi).expect("pi dir");
+    let fixture_value = "fixture-gateway-key";
+    std::fs::write(home.join("gateway.key"), format!("{fixture_value}\n")).expect("key file");
+    std::fs::write(pi.join("auth.json"), "{}").expect("pi auth");
+    std::fs::write(
+        pi.join("models.json"),
+        r#"{"providers":{
+            "mygateway":{"baseUrl":"https://gateway.example/v1","api":"openai-completions","apiKey":"!cat ~/gateway.key 2>/dev/null","models":[{"id":"some-model"}]},
+            "scripted":{"baseUrl":"https://gateway.example/v1","api":"openai-completions","apiKey":"!touch ran; echo key","models":[{"id":"some-model"}]}
+        }}"#,
+    )
+    .expect("pi models");
+    let eve_in_home = |args: &[&str], name_auth_file: bool| {
+        let mut command = Command::new(eve());
+        command
+            .args(args)
+            .current_dir(&home)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        if name_auth_file {
+            command.env("EVE_PI_AUTH_FILE", pi.join("auth.json"));
+        }
+        let out = command.output().expect("run eve");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!text.contains(fixture_value), "the key never prints");
+        (out.status.success(), text)
+    };
+    let use_it = ["default", "mygateway", "some-model"];
+    for name_auth_file in [false, true] {
+        let (ok, text) = eve_in_home(&["login", "--reuse"], name_auth_file);
+        assert!(
+            ok && text.contains("mygateway") && text.contains("available"),
+            "{text}"
+        );
+        assert!(!text.contains("scripted"), "{text}");
+        let (ok, text) = eve_in_home(&use_it, name_auth_file);
+        assert!(!ok && text.contains("not logged in"), "not taken: {text}");
+    }
+    let (ok, text) = eve_in_home(&["login", "--reuse", "mygateway"], false);
+    assert!(ok, "{text}");
+    let (ok, text) = eve_in_home(&use_it, false);
+    assert!(ok, "allowed: {text}");
+    assert!(!home.join("ran").exists(), "no command ran");
+    std::fs::remove_dir_all(&home).ok();
 }

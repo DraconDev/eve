@@ -195,7 +195,8 @@ turn, so `/resume` and `/diff` see exactly what the user saw.
 
 Three bounds, all marked in the journaled verdict line:
 
-- Wall timeout (10 s): the child is killed and reaped (no
+- Wall timeout (120 s; a model call may ask for up to 600 s with
+  `timeout_secs`): the child is killed and reaped (no
   zombie), pre-kill output kept, `[timed out after …]` recorded
   (`shell_timeout_kills_and_keeps_partial` for the verdict and the
   pre-kill output). The process half of that sentence was asserted by
@@ -208,11 +209,13 @@ Three bounds, all marked in the journaled verdict line:
   carries the suite's one timing observation, deliberately: a host that
   stopped killing and merely waited would still reap, and the process
   table would come out clean thirty seconds later.
-- Per-stream caps (8 KiB stdout, 8 KiB stderr): Eve polls both pipes
-  without blocking, retains at most one extra byte per stream to detect
-  truncation, and closes each pipe as soon as it crosses the cap. A
-  finite emitter and a continuous `yes` stream both exercise the
-  truncation marker in the shell fixtures.
+- Per-stream caps (16 KiB stdout, 16 KiB stderr): Eve polls both pipes
+  without blocking and keeps the start and the end of each stream, with
+  a marker where the middle was. The command runs on past the cap, so a
+  noisy build can finish; a stream that passes 16 MiB is closed, so one
+  that never stops cannot hold the turn. A finite emitter and a
+  continuous `yes` stream both exercise the marker in the shell
+  fixtures.
 - Verdict: `[exit 0]`, `[exit N]`, `[exit killed]`, or the timeout
   note. A nonzero exit, signal, or timeout settles the call as failed
   and retains its bounded output in the journal. Stderr is labeled

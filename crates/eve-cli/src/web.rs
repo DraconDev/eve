@@ -2,6 +2,7 @@
 pub(crate) mod adapter;
 mod board;
 mod harness;
+mod images;
 mod mentions;
 mod trace;
 
@@ -179,7 +180,10 @@ impl Run {
             self.state,
             number(elapsed),
             json_string(self.active_policy),
-            word(self.desired_policy),
+            word(
+                self.desired_policy
+                    .filter(|&next| next != self.active_policy)
+            ),
             word(self.outcome.outcome),
             word(self.outcome.category),
             number(self.outcome.start),
@@ -313,7 +317,8 @@ impl Answered {
         self.offset = offset;
         for answer in answers {
             if answer.session == session_id
-                && crate::plain::answer_words(answer.text.trim()).is_some()
+                && (crate::plain::answer_words(answer.text.trim()).is_some()
+                    || answer.text.trim() == crate::plain::ALLOW_THE_REST)
             {
                 self.tokens.insert(answer.token);
             }
@@ -631,8 +636,17 @@ fn listen(root: &Path, port: u16, demo: bool) -> std::io::Result<()> {
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     let token = eve_core::b64_encode(&bytes);
     let url = format!("http://{address}/#{token}");
-    println!("Eve web companion listening at {url}");
-    println!("Workspace root: {}", root.display());
+    // One write: `eve web | head -1` takes the address and closes the pipe,
+    // and a second line written after that would end the server. `println!`
+    // would not do: stdout flushes at the newline inside the text.
+    let startup = format!(
+        "Eve web companion listening at {url}\nWorkspace root: {}\n",
+        root.display()
+    );
+    let mut out = std::io::stdout().lock();
+    out.write_all(startup.as_bytes())?;
+    out.flush()?;
+    drop(out);
     open_browser(url);
     if !demo {
         std::thread::spawn(|| {
@@ -782,6 +796,13 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
         return Err(denied);
     }
     let params = query_params(query).ok_or_else(|| bad.clone())?;
+    if (method, path) == ("GET", "/api/v0/image") {
+        let (session, _) = poll_session(host, &params).map_err(into_api_err)?;
+        let name = params.get("name").ok_or_else(|| bad.clone())?;
+        let (mime, bytes) = images::kept(&session, name)?;
+        respond(stream, 200, mime, &bytes);
+        return Ok(());
+    }
     let body = match (method, path) {
         ("GET", "/api/v0/workspace") => workspace(host),
         ("GET", "/api/v0/models") => models_route(host, &params).map_err(into_api_err)?,
@@ -798,8 +819,14 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
         ("GET", "/api/v0/changes") => {
             let p = selected(host, &params).map_err(into_api_err)?;
             let tail = params.get("view").map(String::as_str).unwrap_or("status");
-            let (title, text) = repo_changes(&p.dir, tail)
-                .map_err(|_| (500, "Cannot read working tree".to_string()))?;
+            let (title, text) = match repo_changes(&p.dir, tail) {
+                // An ordinary folder is not an error.
+                Err(error) if error.contains("not-a-repo") => (
+                    "working tree status",
+                    "This folder is not a git repository.".to_string(),
+                ),
+                read => read.map_err(|_| (500, "Cannot read working tree".to_string()))?,
+            };
             format!(
                 r#"{{"title":{},"view":{},"text":{}}}"#,
                 json_string(title),
@@ -853,7 +880,7 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
             "/api/v0/harness" | "/api/v0/board" | "/api/v0/prompt" | "/api/v0/stop"
             | "/api/v0/project" | "/api/v0/approval" | "/api/v0/branch" | "/api/v0/sources"
             | "/api/v0/prefs" | "/api/v0/model" | "/api/v0/provider" | "/api/v0/policy"
-            | "/api/v0/profiles" | "/api/v0/fixture",
+            | "/api/v0/profiles" | "/api/v0/fixture" | "/api/v0/image",
         ) => {
             if headers.get("origin").copied() != Some(format!("http://{}", host.address).as_str()) {
                 return Err(denied);
@@ -863,10 +890,10 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
                 .ok_or_else(|| bad.clone())?
                 .parse::<usize>()
                 .map_err(|_| bad.clone())?;
-            let most = if path == "/api/v0/prompt" {
-                MAX_PROMPT_BYTES
-            } else {
-                MAX_BODY_BYTES
+            let most = match path {
+                "/api/v0/prompt" => MAX_PROMPT_BYTES,
+                "/api/v0/image" => crate::session::MAX_IMAGE_BYTES,
+                _ => MAX_BODY_BYTES,
             };
             if len > most {
                 return Err((413, format!("Payload exceeds {most} bytes")));
@@ -880,6 +907,13 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
             stream
                 .read_exact(&mut body[prefix.len()..])
                 .map_err(|_| bad.clone())?;
+            if path == "/api/v0/image" {
+                let p = selected(host, &params).map_err(into_api_err)?;
+                let saved = images::save(&p.dir, &body)?;
+                let reply = format!(r#"{{"path":{}}}"#, json_string(&saved));
+                respond(stream, 202, "application/json", reply.as_bytes());
+                return Ok(());
+            }
             let text = std::str::from_utf8(&body).map_err(|_| bad.clone())?;
             match path {
                 "/api/v0/stop" if text.is_empty() => {
@@ -1102,11 +1136,23 @@ fn set_policy_route(host: &Host, params: &Params, body: &str) -> Result<String, 
                         let message = InboxMessage {
                             token: item.qid,
                             session: id.as_str().to_string(),
-                            text: if policy == "allow-explicit" { "y" } else { "n" }.into(),
+                            text: if policy == "allow-explicit" {
+                                crate::plain::ALLOW_THE_REST
+                            } else {
+                                "n"
+                            }
+                            .into(),
                         };
                         inbox::append_ui_answer(&path.join(UI_ANSWER_FILE), &message).map_err(
                             |_| (500, "Policy queued but approval answer failed".into()),
                         )?;
+                        if policy == "allow-explicit" {
+                            // The run stops asking with this answer, so
+                            // nothing waits for the next turn.
+                            run.active_policy = policy;
+                            active = policy;
+                            deferred = false;
+                        }
                     }
                 }
             }
@@ -1143,6 +1189,7 @@ fn respond(stream: &mut TcpStream, status: u16, mime: &str, body: &[u8]) {
         409 => "Conflict",
         413 => "Payload Too Large",
         422 => "Unprocessable Content",
+        424 => "Failed Dependency",
         _ => "Error",
     };
     let _=write!(stream,"HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nContent-Type: {mime}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\r\n",body.len()).and_then(|()|stream.write_all(body));
@@ -1865,6 +1912,13 @@ fn launch(
     } else {
         None
     };
+    let new_thinking = params
+        .get("thinking")
+        .map(|raw| {
+            eve_provider::ThinkingLevel::parse(raw).ok_or((400, "Invalid thinking query parameter"))
+        })
+        .transpose()?
+        .filter(|level| *level != eve_provider::ThinkingLevel::Off);
     let (key, path, model_override) = if let Some(binding) = &board {
         if runs
             .entries
@@ -1934,6 +1988,13 @@ fn launch(
             return Err((409, "Run already active"));
         }
     }
+    // A new chat brings its level with the first prompt; an existing one
+    // keeps the level it was given.
+    let thinking = if params.get("key").is_some_and(|s| s == "new") {
+        new_thinking
+    } else {
+        crate::web_state::session_thinking(&p.dir, &key)
+    };
     let outbox_offset = std::fs::metadata(path.join(UI_FILE))
         .map(|m| m.len())
         .unwrap_or(0);
@@ -1946,6 +2007,13 @@ fn launch(
             state.approval_default = policy_word.to_string();
             eve_core::session_state::save(&path, &state)
                 .map_err(|_| (500, "Cannot save initial session policy"))?;
+        }
+        if let Some(level) = thinking {
+            crate::web_state::update_prefs(
+                &p.dir,
+                Some(&key),
+                &format!(r#"{{"thinking":"{level}"}}"#),
+            )?;
         }
     }
     crate::live_text::forget(&path);
@@ -1963,6 +2031,13 @@ fn launch(
         cmd.arg("--demo");
     } else if let Some((provider, model)) = model_override {
         cmd.args(["--provider", &provider, "--model", &model]);
+        // A chat can move to a model that takes no level. The page shows
+        // the control as unavailable there, and the turn runs without it.
+        if let Some(level) =
+            thinking.filter(|_| crate::external_auth::takes_thinking(&provider, &model))
+        {
+            cmd.args(["--thinking", &level.to_string()]);
+        }
     }
     let active_policy = stored_policy(&path);
     let mut child = cmd

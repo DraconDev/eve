@@ -24,8 +24,8 @@ A message array, oldest first:
    messages: the operator's lines as `user`, the model's answers as
    `assistant`. The turns are *exchanges* — a question and the answers
    that followed it — and an exchange is admitted whole or not at all.
-3. **This turn's question.** The operator's line with the project docs
-   and the branch note above it, exactly as it was: a turn's own
+3. **This turn's question.** The operator's line with the project docs,
+   the record of earlier tool calls and the branch note above it, exactly as it was: a turn's own
    request does not change shape because the model now remembers.
 
 The follow-up chain carries the same conversation. A follow-up round is
@@ -91,7 +91,7 @@ turns stay in the model's view.
 
 ## The bound
 
-The per-model input ceiling (`turn::context_budget`) is the whole
+The per-model input ceiling (`input_budget`) is the whole
 budget for the request.
 
 - **This turn's question and the tool schemas take their share first.**
@@ -145,8 +145,23 @@ There is no separate compaction budget left — a second measure of the
 same thing would be a second truth about the model's context, and the
 two would drift.
 
+## What the earlier turns did
+
+An answer says what the model chose to mention, and a turn that was stopped
+says nothing: the next question found a model that denied writing a file it
+had just written. So the question carries an `<earlier-tool-calls>` note,
+read from the journal: one line per call with its tool, what it was used on
+and how it ended, without output. It holds the newest 40 calls or 4096
+bytes. A refused call is listed as refused. A call that never settled reads "stopped before it finished", and the
+note says so when the last turn was stopped or failed. A chat with no calls
+has no note.
+
 ## Tests
 
+- `allowing_the_rest_ends_the_questions_and_the_work_is_remembered` — the
+  next request names the earlier calls and that the turn was cut off.
+- `a_call_the_journal_never_settled_is_named_as_stopped` — so is a call
+  that has a start and no end.
 - `the_model_is_given_the_conversation` — the second request carries
   the first question and the first answer.
 - `a_resumed_session_still_gives_the_model_its_history` — the reopened

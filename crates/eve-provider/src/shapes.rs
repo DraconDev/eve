@@ -21,6 +21,7 @@
 //! arguments). Malformed or uncorrelated history is a loud
 //! `Protocol` error at render time, never a silent text downgrade.
 
+use crate::claude::ClaudeModel;
 use crate::images::{image_supported, is_base64_text, IMAGE_MEDIA_TYPES};
 use crate::json::{self, JVal};
 use crate::provider::{
@@ -33,6 +34,10 @@ use crate::thinking::{effort_name, thinking_supported, ThinkingLevel};
 /// Default cap for Anthropic turns: the Messages API requires an
 /// explicit `max_tokens`, so v0 sends this documented constant.
 pub const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 4096;
+/// Reply cap for models that are not Claude but speak the Messages API.
+/// A model that publishes its own cap keeps to it.
+const ANTHROPIC_COMPATIBLE_MAX_TOKENS: u32 = 16_384;
+
 /// Wire shape for one vendor family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiShape {
@@ -224,6 +229,8 @@ pub struct SseStreamState {
     /// INCREMENT keeps the accumulator correct for both a single delta
     /// and a stream of them.
     anthropic_output_seen: u64,
+    /// The turn's content blocks so far, kept to be sent back.
+    anthropic_blocks: Vec<AnthropicBlock>,
     /// Whether the OpenAI-shape content stream is inside an
     /// inline `<think>` reasoning span (MiniMax M-series streams
     /// reasoning that way, inside `delta.content`), after which
@@ -232,7 +239,16 @@ pub struct SseStreamState {
     /// Trailing bytes held back because they might be the start
     /// of a `<think>`/`</think>` tag split across two chunks.
     openai_think_tail: String,
+    /// Reasoning streamed beside the answer on the OpenAI shape, and the
+    /// field it came in, kept to be sent back.
+    openai_reasoning: Option<(&'static str, String)>,
 }
+
+/// Where OpenAI-shape endpoints put reasoning. An endpoint that fills two
+/// of them repeats itself, so the first one seen is the only one kept.
+const OPENAI_REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
+/// Reasoning longer than this is not kept: a cut one would misquote it.
+const MAX_KEPT_REASONING_BYTES: usize = 256 * 1024;
 
 impl ApiShape {
     /// Auth header lines for one request (the key is embedded here
@@ -255,13 +271,7 @@ impl ApiShape {
             ));
         }
         Ok(match self {
-            ApiShape::OpenAi => {
-                if host == "opencode.ai" || host.ends_with(".opencode.ai") {
-                    format!("Authorization: Bearer {api_key}\r\nx-opencode-session: eve-session")
-                } else {
-                    format!("Authorization: Bearer {api_key}")
-                }
-            }
+            ApiShape::OpenAi => format!("Authorization: Bearer {api_key}"),
             ApiShape::Anthropic => {
                 format!("x-api-key: {api_key}\r\nanthropic-version: 2023-06-01")
             }
@@ -303,11 +313,28 @@ impl ApiShape {
     /// rendered per-vendor (see the module doc) with the same
     /// placement/correlation rules the OpenAI shape enforces.
     pub fn chat_body(&self, model: &str, request: &ChatRequest) -> Result<String, ProviderError> {
+        self.chat_body_declared(model, request, None, false, None)
+    }
+
+    /// [`ApiShape::chat_body`] for a model a model list describes.
+    /// `sees` says it takes images. `declared` is the name for the request's level; it
+    /// counts only on the OpenAI shape and only where the built-in table
+    /// does not know the model.
+    pub(crate) fn chat_body_declared(
+        &self,
+        model: &str,
+        request: &ChatRequest,
+        declared: Option<&str>,
+        sees: bool,
+        cap: Option<crate::OutputCap>,
+    ) -> Result<String, ProviderError> {
+        let known = thinking_supported(*self, model);
+        let declared = declared.filter(|_| !known && *self == ApiShape::OpenAi);
         // Fail closed at the wire: a thinking level for a model that
         // does not take one is refused here, not sent to 400. The
         // session refuses earlier with a better message; this is the
         // backstop for direct callers.
-        if request.thinking != ThinkingLevel::Off && !thinking_supported(*self, model) {
+        if request.thinking != ThinkingLevel::Off && !known && declared.is_none() {
             return Err(ProviderError::Protocol(format!(
                 "thinking level {} is not supported by {model:?} on this shape",
                 request.thinking
@@ -316,13 +343,16 @@ impl ApiShape {
         // Fail closed at the wire, like thinking: the session
         // refuses earlier with a better message; this is the
         // backstop for direct callers.
-        if request.messages.iter().any(|m| !m.images.is_empty()) && !image_supported(*self, model) {
+        if request.messages.iter().any(|m| !m.images.is_empty())
+            && !sees
+            && !image_supported(*self, model)
+        {
             return Err(ProviderError::Protocol(format!(
                 "{model:?} does not take image parts on this shape"
             )));
         }
         match self {
-            ApiShape::OpenAi => openai_body(model, request),
+            ApiShape::OpenAi => openai_body(model, request, declared, cap),
             ApiShape::Anthropic => anthropic_body(model, request),
             ApiShape::Gemini => gemini_body(request),
         }
@@ -470,7 +500,7 @@ impl ApiShape {
                 }
                 let text = std::str::from_utf8(payload)
                     .map_err(|_| ProviderError::Protocol("non-UTF8 SSE payload".to_string()))?;
-                let value = json::parse(text.as_bytes())
+                let value = json::parse_floats(text.as_bytes())
                     .map_err(|e| ProviderError::Protocol(format!("bad SSE JSON: {e}")))?;
                 let mut chunks = Vec::new();
                 // A mid-stream provider error is a turn failure,
@@ -541,6 +571,8 @@ impl ApiShape {
                     }
                 } else if state.last_event == "content_block_start" {
                     if let Some(block) = value.get("content_block") {
+                        let at = value.get("index").and_then(|n| n.as_u64()).unwrap_or(0);
+                        state.anthropic_blocks.push(AnthropicBlock::open(at, block));
                         if block.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
                             let block_index =
                                 value.get("index").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
@@ -564,6 +596,15 @@ impl ApiShape {
                     }
                 } else if state.last_event == "content_block_delta" {
                     if let Some(delta) = value.get("delta") {
+                        let at = value.get("index").and_then(|n| n.as_u64()).unwrap_or(0);
+                        if let Some(block) = state
+                            .anthropic_blocks
+                            .iter_mut()
+                            .rev()
+                            .find(|block| block.at == at)
+                        {
+                            block.extend(delta);
+                        }
                         match delta.get("type").and_then(|t| t.as_str()) {
                             Some("text_delta") => {
                                 if let Some(fragment) = delta.get("text").and_then(|t| t.as_str()) {
@@ -653,9 +694,16 @@ impl ApiShape {
                             let reason = reason.as_str().ok_or_else(|| {
                                 ProviderError::Protocol("bad stop_reason".to_string())
                             })?;
+                            if matches!(reason, "tool_use" | "max_tokens") {
+                                if let Some(blocks) = replay_blocks(&state.anthropic_blocks) {
+                                    chunks.push(Chunk::Replay(blocks));
+                                }
+                            }
                             chunks.push(Chunk::Finish(match reason {
                                 "end_turn" | "stop_sequence" => FinishReason::Stop,
-                                "max_tokens" => FinishReason::Length,
+                                "max_tokens" | "model_context_window_exceeded" => {
+                                    FinishReason::Length
+                                }
                                 "tool_use" => FinishReason::ToolCalls,
                                 // Documented safety/content verdicts
                                 // (`refusal`, `pause_turn`) become
@@ -683,7 +731,7 @@ impl ApiShape {
                 }
                 let text = std::str::from_utf8(payload)
                     .map_err(|_| ProviderError::Protocol("non-UTF8 SSE payload".to_string()))?;
-                let value = json::parse(text.as_bytes())
+                let value = json::parse_floats(text.as_bytes())
                     .map_err(|e| ProviderError::Protocol(format!("bad SSE JSON: {e}")))?;
                 let mut chunks = Vec::new();
                 // Read the usage BEFORE the finishReason mapping
@@ -914,7 +962,7 @@ fn tool_arguments_object(call: &WireToolCall, shape: &str) -> Result<String, Pro
     if call.arguments.trim().is_empty() {
         return Ok("{}".to_string());
     }
-    let value = json::parse(call.arguments.as_bytes()).map_err(|e| {
+    let value = json::parse_floats(call.arguments.as_bytes()).map_err(|e| {
         ProviderError::Protocol(format!("{shape} tool call {:?} arguments: {e}", call.name))
     })?;
     if !matches!(value, JVal::Obj(_)) {
@@ -1056,7 +1104,9 @@ fn anthropic_body(model: &str, request: &ChatRequest) -> Result<String, Provider
                 first = false;
                 turns += 1;
                 messages.push_str("{\"role\":\"assistant\",\"content\":");
-                if message.tool_calls.is_empty() {
+                if let Some(blocks) = message.replay.as_ref().filter(|kept| kept.starts_with('[')) {
+                    messages.push_str(blocks);
+                } else if message.tool_calls.is_empty() {
                     messages.push_str(&json::esc(&message.content));
                 } else {
                     messages.push('[');
@@ -1119,10 +1169,21 @@ fn anthropic_body(model: &str, request: &ChatRequest) -> Result<String, Provider
             "anthropic needs at least one user/assistant message".to_string(),
         ));
     }
+    let claude = ClaudeModel::parse(model);
+    let max_tokens = match (claude, crate::builtin_model(model)) {
+        (Some(claude), _) => claude.max_tokens(),
+        (None, Some(builtin)) => u32::try_from(builtin.output_tokens)
+            .unwrap_or(u32::MAX)
+            .min(32_000),
+        (None, None) if model.to_ascii_lowercase().starts_with("claude") => {
+            ANTHROPIC_DEFAULT_MAX_TOKENS
+        }
+        (None, None) => ANTHROPIC_COMPATIBLE_MAX_TOKENS,
+    };
     let mut out = String::from("{\"model\":");
     out.push_str(&json::esc(model));
     out.push_str(",\"max_tokens\":");
-    out.push_str(&ANTHROPIC_DEFAULT_MAX_TOKENS.to_string());
+    out.push_str(&max_tokens.to_string());
     out.push_str(",\"stream\":true,\"system\":");
     out.push_str(&json::esc(&system));
     out.push_str(",\"messages\":");
@@ -1133,7 +1194,7 @@ fn anthropic_body(model: &str, request: &ChatRequest) -> Result<String, Provider
             if i > 0 {
                 out.push(',');
             }
-            json::parse(tool.parameters_json.as_bytes()).map_err(|e| {
+            json::parse_floats(tool.parameters_json.as_bytes()).map_err(|e| {
                 ProviderError::Protocol(format!("bad tool schema for {:?}: {e}", tool.name))
             })?;
             out.push_str("{\"name\":");
@@ -1146,16 +1207,131 @@ fn anthropic_body(model: &str, request: &ChatRequest) -> Result<String, Provider
         }
         out.push(']');
     }
-    if let Some(budget) = request.thinking.budget_tokens() {
-        // The budget must stay below max_tokens; the clamp leaves
-        // 1024 tokens of headroom for the answer.
-        let budget = budget.min(ANTHROPIC_DEFAULT_MAX_TOKENS.saturating_sub(1024));
-        out.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":");
-        out.push_str(&budget.to_string());
+    if let Some(effort) = claude
+        .filter(|claude| claude.adaptive())
+        .and_then(|claude| claude.effort(request.thinking))
+    {
+        out.push_str(",\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":");
+        out.push_str(&json::esc(effort));
         out.push('}');
+    } else if !claude.is_some_and(ClaudeModel::adaptive) {
+        let budget = match claude {
+            Some(_) => ClaudeModel::budget(request.thinking),
+            None => request.thinking.budget_tokens(),
+        };
+        if let Some(budget) = budget {
+            // The budget must stay below max_tokens, with room left for
+            // the answer.
+            let budget = budget.min(max_tokens.saturating_sub(1024));
+            out.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":");
+            out.push_str(&budget.to_string());
+            out.push('}');
+        }
+    }
+    if claude.is_some() {
+        // Every round of a task resends the whole conversation. This
+        // lets the provider reuse the part it has already read.
+        out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}");
     }
     out.push('}');
     Ok(out)
+}
+
+/// One content block of a streaming Messages reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnthropicBlock {
+    /// The block's index on the wire.
+    at: u64,
+    kind: String,
+    /// Call id and tool name; empty on every other kind.
+    id: String,
+    name: String,
+    /// Text, reasoning, redacted data or raw tool input, by kind.
+    body: String,
+    signature: String,
+}
+
+impl AnthropicBlock {
+    fn open(at: u64, block: &JVal) -> Self {
+        let field = |name: &str| {
+            block
+                .get(name)
+                .and_then(JVal::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let kind = field("type");
+        let body = match kind.as_str() {
+            "text" => field("text"),
+            "thinking" => field("thinking"),
+            "redacted_thinking" => field("data"),
+            _ => String::new(),
+        };
+        Self {
+            at,
+            id: field("id"),
+            name: field("name"),
+            signature: field("signature"),
+            kind,
+            body,
+        }
+    }
+
+    fn extend(&mut self, delta: &JVal) {
+        for name in ["text", "thinking", "partial_json"] {
+            if let Some(fragment) = delta.get(name).and_then(JVal::as_str) {
+                self.body.push_str(fragment);
+            }
+        }
+        if let Some(fragment) = delta.get("signature").and_then(JVal::as_str) {
+            self.signature.push_str(fragment);
+        }
+    }
+}
+
+/// The reply's blocks as a JSON array, when it carried reasoning.
+///
+/// `None` when there was none, since the plain text and calls say
+/// everything then, and when a block is of a kind this code does not
+/// know: sending back part of a signed reply would be refused.
+fn replay_blocks(blocks: &[AnthropicBlock]) -> Option<String> {
+    if !blocks.iter().any(|block| block.kind.ends_with("thinking")) {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let body = &block.body;
+        parts.push(match block.kind.as_str() {
+            // An empty text block is refused on the way back.
+            "text" if body.is_empty() => continue,
+            "text" => format!("{{\"type\":\"text\",\"text\":{}}}", json::esc(body)),
+            "thinking" => format!(
+                "{{\"type\":\"thinking\",\"thinking\":{},\"signature\":{}}}",
+                json::esc(body),
+                json::esc(&block.signature)
+            ),
+            "redacted_thinking" => format!(
+                "{{\"type\":\"redacted_thinking\",\"data\":{}}}",
+                json::esc(body)
+            ),
+            "tool_use" => {
+                // A call cut off at the output limit has half an input. It
+                // goes back empty, beside the result that says so, and the
+                // signed thinking before it still goes back whole.
+                let input = match json::parse_floats(body.as_bytes()) {
+                    Ok(JVal::Obj(_)) => body.as_str(),
+                    _ => "{}",
+                };
+                format!(
+                    "{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{input}}}",
+                    json::esc(&block.id),
+                    json::esc(&block.name)
+                )
+            }
+            _ => return None,
+        });
+    }
+    Some(format!("[{}]", parts.join(",")))
 }
 
 /// Builds the Gemini `streamGenerateContent` body: assistant
@@ -1279,7 +1455,7 @@ fn gemini_body(request: &ChatRequest) -> Result<String, ProviderError> {
             if i > 0 {
                 out.push(',');
             }
-            json::parse(tool.parameters_json.as_bytes()).map_err(|e| {
+            json::parse_floats(tool.parameters_json.as_bytes()).map_err(|e| {
                 ProviderError::Protocol(format!("bad tool schema for {:?}: {e}", tool.name))
             })?;
             out.push_str("{\"name\":");
@@ -1295,7 +1471,7 @@ fn gemini_body(request: &ChatRequest) -> Result<String, ProviderError> {
     if let Some(budget) = request.thinking.budget_tokens() {
         out.push_str(",\"generationConfig\":{\"thinkingConfig\":{\"thinkingBudget\":");
         out.push_str(&budget.to_string());
-        out.push_str("}}}");
+        out.push_str("}}");
     }
     out.push('}');
     Ok(out)
@@ -1304,7 +1480,12 @@ fn gemini_body(request: &ChatRequest) -> Result<String, ProviderError> {
 /// Builds the OpenAI `chat/completions` body. `stream: true` and
 /// `stream_options.include_usage` are always on; caller-supplied
 /// tool schemas are validated as JSON before embedding.
-fn openai_body(model: &str, request: &ChatRequest) -> Result<String, ProviderError> {
+fn openai_body(
+    model: &str,
+    request: &ChatRequest,
+    declared: Option<&str>,
+    cap: Option<crate::OutputCap>,
+) -> Result<String, ProviderError> {
     let mut out = String::from("{\"model\":");
     out.push_str(&json::esc(model));
     out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[");
@@ -1406,6 +1587,16 @@ fn openai_body(model: &str, request: &ChatRequest) -> Result<String, ProviderErr
             }
             out.push(']');
         }
+        // Reasoning kept from this shape is an object, whose one field
+        // joins the message; an array is another shape's and stays out.
+        let kept = message
+            .replay
+            .as_deref()
+            .filter(|_| message.role == ChatRole::Assistant);
+        if let Some(field) = kept.and_then(|kept| kept.strip_prefix('{')?.strip_suffix('}')) {
+            out.push(',');
+            out.push_str(field);
+        }
         out.push('}');
     }
     out.push_str("],\"tools\":[");
@@ -1415,7 +1606,7 @@ fn openai_body(model: &str, request: &ChatRequest) -> Result<String, ProviderErr
         }
         // Validate before embedding verbatim: a broken schema is a
         // caller bug, reported before any byte is sent.
-        json::parse(tool.parameters_json.as_bytes()).map_err(|e| {
+        json::parse_floats(tool.parameters_json.as_bytes()).map_err(|e| {
             ProviderError::Protocol(format!("bad tool schema for {:?}: {e}", tool.name))
         })?;
         out.push_str("{\"type\":\"function\",\"function\":{\"name\":");
@@ -1426,11 +1617,20 @@ fn openai_body(model: &str, request: &ChatRequest) -> Result<String, ProviderErr
         out.push_str(&tool.parameters_json);
         out.push_str("}}");
     }
-    if let Some(effort) = effort_name(model, request.thinking) {
+    out.push(']');
+    if let Some(effort) = declared.or_else(|| effort_name(model, request.thinking)) {
         out.push_str(",\"reasoning_effort\":");
         out.push_str(&json::esc(effort));
     }
-    out.push_str("]}");
+    if let Some(cap) = cap {
+        out.push_str(if cap.old_field {
+            ",\"max_tokens\":"
+        } else {
+            ",\"max_completion_tokens\":"
+        });
+        out.push_str(&cap.tokens.to_string());
+    }
+    out.push('}');
     Ok(out)
 }
 
@@ -1465,7 +1665,7 @@ fn openai_chunks(
     }
     let text = std::str::from_utf8(payload)
         .map_err(|_| ProviderError::Protocol("non-UTF8 SSE payload".to_string()))?;
-    let value = json::parse(text.as_bytes())
+    let value = json::parse_floats(text.as_bytes())
         .map_err(|e| ProviderError::Protocol(format!("bad SSE JSON: {e}")))?;
     let mut chunks = Vec::new();
     if let Some(choice) = value.get("choices").and_then(|c| c.nth(0)) {
@@ -1474,6 +1674,20 @@ fn openai_chunks(
                 let visible = strip_openai_think(state, content);
                 if !visible.is_empty() {
                     chunks.push(Chunk::Text(visible));
+                }
+            }
+            for field in OPENAI_REASONING_FIELDS {
+                let Some(text) = delta.get(field).and_then(JVal::as_str) else {
+                    continue;
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                let (kept, whole) = state
+                    .openai_reasoning
+                    .get_or_insert_with(|| (field, String::new()));
+                if *kept == field && whole.len() <= MAX_KEPT_REASONING_BYTES {
+                    whole.push_str(text);
                 }
             }
             if let Some(raw_calls) = delta.get("tool_calls") {
@@ -1557,25 +1771,7 @@ fn openai_chunks(
                     if matches!(usage, JVal::Null) {
                         return None;
                     }
-                    Some(Usage {
-                        prompt_tokens: usage
-                            .get("prompt_tokens")
-                            .and_then(|n| n.as_u64())
-                            .unwrap_or(0),
-                        completion_tokens: usage
-                            .get("completion_tokens")
-                            .and_then(|n| n.as_u64())
-                            .unwrap_or(0),
-                        total_tokens: usage
-                            .get("total_tokens")
-                            .and_then(|n| n.as_u64())
-                            .unwrap_or(0),
-                        // OpenAI's cached count stays inside the
-                        // prompt total until its inclusion semantics
-                        // get conformance coverage (see `Usage`).
-                        cache_read_tokens: 0,
-                        cache_write_tokens: 0,
-                    })
+                    Some(openai_usage(usage))
                 });
                 // A finish can end the stream with held-back
                 // bytes that only looked like a split tag; the
@@ -1584,6 +1780,17 @@ fn openai_chunks(
                 // that never closed).
                 if let Some(tail) = flush_openai_think(state) {
                     chunks.push(Chunk::Text(tail));
+                }
+                if let Some((field, whole)) = state.openai_reasoning.take() {
+                    if matches!(reason, "tool_calls" | "length")
+                        && whole.len() <= MAX_KEPT_REASONING_BYTES
+                    {
+                        chunks.push(Chunk::Replay(format!(
+                            "{{{}:{}}}",
+                            json::esc(field),
+                            json::esc(&whole)
+                        )));
+                    }
                 }
                 chunks.push(Chunk::Finish(match reason {
                     "stop" => FinishReason::Stop,
@@ -1600,28 +1807,36 @@ fn openai_chunks(
     }
     if let Some(usage) = value.get("usage") {
         if !matches!(usage, JVal::Null) {
-            chunks.push(Chunk::Usage(Usage {
-                prompt_tokens: usage
-                    .get("prompt_tokens")
-                    .and_then(|n| n.as_u64())
-                    .unwrap_or(0),
-                completion_tokens: usage
-                    .get("completion_tokens")
-                    .and_then(|n| n.as_u64())
-                    .unwrap_or(0),
-                total_tokens: usage
-                    .get("total_tokens")
-                    .and_then(|n| n.as_u64())
-                    .unwrap_or(0),
-                // OpenAI's cached count stays inside the prompt
-                // total until its inclusion semantics get
-                // conformance coverage (see `Usage`).
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-            }));
+            chunks.push(Chunk::Usage(openai_usage(usage)));
         }
     }
     Ok(chunks)
+}
+
+/// Billing counters in the chat-completions shape.
+///
+/// This wire counts cached tokens inside `prompt_tokens`, so they are taken
+/// out of the fresh count and the two still add up to what was reported.
+/// OpenAI and most hosts name them under `prompt_tokens_details`; DeepSeek's
+/// own API uses `prompt_cache_hit_tokens`. A count larger than the prompt
+/// it belongs to is held to the prompt.
+fn openai_usage(usage: &JVal) -> Usage {
+    let count = |name: &str| usage.get(name).and_then(|n| n.as_u64());
+    let prompt = count("prompt_tokens").unwrap_or(0);
+    let cached = usage
+        .get("prompt_tokens_details")
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(|n| n.as_u64())
+        .or_else(|| count("prompt_cache_hit_tokens"))
+        .unwrap_or(0)
+        .min(prompt);
+    Usage {
+        prompt_tokens: prompt - cached,
+        completion_tokens: count("completion_tokens").unwrap_or(0),
+        total_tokens: count("total_tokens").unwrap_or(0),
+        cache_read_tokens: cached,
+        cache_write_tokens: 0,
+    }
 }
 
 /// The longest suffix of `text` that is a proper prefix of

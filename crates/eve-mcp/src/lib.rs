@@ -15,6 +15,7 @@
 //! reconnects implicitly.
 
 mod http;
+pub use http::MAX_SSE_LINE_BYTES;
 mod stdio;
 
 use eve_plugin_api::approval::{

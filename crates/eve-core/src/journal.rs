@@ -634,6 +634,18 @@ impl<S: JournalStorage> Journal<S> {
     pub fn replay_continuing(
         &mut self,
         prev_high: Option<Sequence>,
+        visit: impl FnMut(ReplayItem<'_>),
+    ) -> Result<(), JournalError> {
+        self.replay_prefix(prev_high, true, visit)
+    }
+
+    /// `owner` says nobody else may be writing, so a record past the
+    /// high-water mark is a fault. A lock-free reader stops at the mark
+    /// instead: what the writer added after the scan is the next read's.
+    fn replay_prefix(
+        &mut self,
+        prev_high: Option<Sequence>,
+        owner: bool,
         mut visit: impl FnMut(ReplayItem<'_>),
     ) -> Result<(), JournalError> {
         if self.poisoned {
@@ -663,6 +675,9 @@ impl<S: JournalStorage> Journal<S> {
                     self.recovery_history[history].notice(),
                 ));
                 history += 1;
+            }
+            if !owner && seen == self.high_water {
+                break;
             }
             match next_record(&mut self.storage, &self.session, seen)? {
                 Some(record) => {
@@ -842,7 +857,7 @@ impl Journal<File> {
         let storage = File::open(path)?;
         let mut journal = Self::reopen_continuing_readonly(storage, prev_high)?;
         journal.recovery_history = history;
-        journal.replay_continuing(prev_high, visit)
+        journal.replay_prefix(prev_high, false, visit)
     }
 
     /// Reads only a journal file's header session (EVE-35 navigation

@@ -161,7 +161,7 @@ impl eve_loop::CompactPolicy for ModelPolicy {
     fn detail_cap(&self) -> Option<u64> {
         let provider = self.live.borrow().clone()?;
         Some(
-            (crate::turn::context_budget(&provider.model) as u64)
+            (crate::session::input_budget(&provider.name, &provider.model) as u64)
                 .saturating_sub(SUMMARY_RESERVE_BYTES),
         )
     }
@@ -195,6 +195,7 @@ impl eve_loop::CompactPolicy for ModelPolicy {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             }],
             tools: Vec::new(),
             // Summaries stay off: the account is a short write, not a

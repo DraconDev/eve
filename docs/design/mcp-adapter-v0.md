@@ -44,8 +44,8 @@ bytes, refused as `Protocol` "reply past byte cap". That total is the
 bound that keeps the pending-refusal queue finite — the read loop
 turns each server→client request in the stream into one queued
 refusal line, so an uncapped reply would grow host memory with
-request-shaped events. Its own SSE lines cap at the provider's 64 KiB
-`MAX_LINE_BYTES`, tighter than the stdio line cap above, so the two
+request-shaped events. Its own SSE lines cap at 64 KiB
+`MAX_SSE_LINE_BYTES`, tighter than the stdio line cap above, so the two
 refusals carry different messages
 (`an_oversize_http_reply_is_refused_before_any_refusal_queue_grows`,
 `an_oversize_http_sse_line_is_protocol_rather_than_a_read_failure`).

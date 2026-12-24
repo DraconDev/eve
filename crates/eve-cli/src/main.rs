@@ -15,6 +15,7 @@ mod agents;
 mod answer;
 mod argv_spec;
 mod branch;
+mod brief;
 mod callargs;
 mod cmd;
 mod command_contrib;
@@ -157,7 +158,23 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+/// `eve models | head` closes the pipe while Eve still writes. The standard
+/// library panics on that; a reader that has had enough is not a crash.
+fn end_quietly_on_a_closed_pipe() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let closed = info.payload().downcast_ref::<String>().is_some_and(|text| {
+            text.starts_with("failed printing to std") && text.contains("Broken pipe")
+        });
+        if closed {
+            std::process::exit(0);
+        }
+        report(info);
+    }));
+}
+
 fn main() {
+    end_quietly_on_a_closed_pipe();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(target_os = "linux")]
     if argv == ["--internal-inert-pty-v0"] {
@@ -520,6 +537,9 @@ fn main() {
                     println!("  --provider <name>         select a configured provider explicitly");
                     println!("  --model <id>              select a model id explicitly");
                     println!(
+                        "  --thinking <level>        off, minimal, low, medium, high, xhigh or max, for this run only"
+                    );
+                    println!(
                         "  --max-budget-usd          Strict ceiling. Provider requests currently refuse."
                     );
                     println!(
@@ -546,6 +566,7 @@ fn main() {
                 parsed.demo,
                 parsed.provider.as_deref(),
                 parsed.model.as_deref(),
+                parsed.thinking,
                 &parsed.prompt,
             );
         }
@@ -553,6 +574,10 @@ fn main() {
             let rest: Vec<String> = args.collect();
             if rest.iter().any(|arg| arg == "--oauth") {
                 run_oauth_login(&rest);
+                return;
+            }
+            if rest.first().is_some_and(|arg| arg == "--reuse") {
+                run_login_reuse(&rest[1..]);
                 return;
             }
             let mut items = rest.into_iter();
@@ -813,6 +838,7 @@ fn run_review(args: &[String]) {
                 false,
                 None,
                 None,
+                None,
                 &format!("/review --model {}", selection.join(" ")),
             );
             return;
@@ -921,7 +947,7 @@ fn run_fanout(args: &[String]) {
     // so the signal is read promptly and forwarded to the stop
     // flag without blocking the main thread.
     let stop_for_signal = stop.clone();
-    match signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT]) {
+    match signal_hook::iterator::Signals::new(stop::end_signals()) {
         Ok(mut signals) => {
             std::thread::Builder::new()
                 .name("eve-fanout-sigint".into())
@@ -2684,6 +2710,31 @@ fn select_live_provider(
     Ok(None)
 }
 
+/// `--model openai/gpt-4o` with no `--provider`: the provider the name
+/// starts with, when one is set up under it.
+///
+/// Gateways use slashes in their own ids, so an id the selected provider
+/// lists keeps the whole name. So does one it might list, when its list was
+/// never fetched, unless the name is the provider's own: Eve shows models as
+/// `provider/id`, and what it shows can be typed back. OpenRouter is the
+/// gateway that uses its own name in ids.
+fn named_provider(
+    model: &str,
+    selected: Option<&session::LiveProvider>,
+) -> Option<session::LiveProvider> {
+    let (provider, id) = model.split_once('/')?;
+    if let Some(live) = selected {
+        let mut listed = session::read_catalog(&live.name);
+        let shared = external_auth::pi_catalog_models(&live.name);
+        listed.extend(shared.into_iter().map(|model| model.id));
+        let own = provider == live.name && provider != "openrouter";
+        if listed.iter().any(|known| known == model) || (listed.is_empty() && !own) {
+            return None;
+        }
+    }
+    discover_explicit_live(provider, Some(id), None).ok()
+}
+
 fn discover_explicit_live(
     provider: &str,
     model: Option<&str>,
@@ -2701,11 +2752,8 @@ fn discover_explicit_live(
     } else {
         creds.base_url.trim()
     };
-    let adapter = eve_provider::OpenAiAdapter::with_shape(
-        &eve_provider::ProviderConfig::new(url, &creds.api_key, eve_provider::UNSET_MODEL),
-        eve_provider::shape_for_provider(provider),
-    )
-    .map_err(|error| format!("{provider}: {error}"))?;
+    let adapter = external_auth::live_adapter(provider, url, &creds.api_key)
+        .map_err(|error| format!("{provider}: {error}"))?;
     let chosen_model = match model {
         Some(explicit) => explicit.to_string(),
         None => session::read_catalog(provider)
@@ -2799,10 +2847,7 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
         // the catalogue and names it on the request. "chat" was a
         // placeholder that looked like a real model id — a provider
         // that ever received it answered for a model called "chat".
-        let adapter = match eve_provider::OpenAiAdapter::with_shape(
-            &eve_provider::ProviderConfig::new(url, &creds.api_key, eve_provider::UNSET_MODEL),
-            eve_provider::shape_for_provider(&name),
-        ) {
+        let adapter = match external_auth::live_adapter(&name, url, &creds.api_key) {
             Ok(adapter) => adapter,
             Err(error) => {
                 failures.push(format!("{name}: {error}"));
@@ -2937,6 +2982,13 @@ fn run_plain(root: &Path) {
     let stdin = std::io::stdin();
     let interactive = stdin.is_terminal();
     let edit = interactive && std::io::stderr().is_terminal();
+    let saved = edit.then(plain::saved_term_state).flatten();
+    let stop = stop::end_session_on_signal(move || {
+        if let Some(saved) = &saved {
+            plain::restore_term_state(saved);
+        }
+    });
+    chat.set_exec_stop(&stop);
     let result = if edit {
         plain::run_interactive(
             &mut chat,
@@ -3010,6 +3062,7 @@ struct ExecArgs {
     root: Option<String>,
     provider: Option<String>,
     model: Option<String>,
+    thinking: Option<eve_provider::ThinkingLevel>,
     demo: bool,
     level: session::SandboxLevel,
     budget: Option<session::SpendLimit>,
@@ -3051,6 +3104,7 @@ fn parse_exec_args(rest: &[String]) -> Result<ExecArgs, ExecParseError> {
     let mut root = None;
     let mut provider: Option<String> = None;
     let mut model: Option<String> = None;
+    let mut thinking = None;
     let mut demo = false;
     let mut level = session::SandboxLevel::Off;
     let mut budget = None;
@@ -3113,6 +3167,21 @@ fn parse_exec_args(rest: &[String]) -> Result<ExecArgs, ExecParseError> {
             }
             let raw = arg.strip_prefix("--model=").unwrap_or("");
             model = Some(validate_exec_model(raw).map_err(ExecParseError::ExecUsage)?);
+        } else if !flags_done && arg == "--thinking" {
+            if thinking.is_some() {
+                return Err(ExecParseError::ExecUsage(
+                    "specify at most one --thinking".to_string(),
+                ));
+            }
+            index += 1;
+            thinking = rest
+                .get(index)
+                .and_then(|raw| eve_provider::ThinkingLevel::parse(raw));
+            if thinking.is_none() {
+                return Err(ExecParseError::ExecUsage(
+                    "--thinking takes off, minimal, low, medium, high, xhigh or max".to_string(),
+                ));
+            }
         } else if !flags_done && arg == "--demo" {
             demo = true;
         } else if !flags_done && arg == "--sandbox" {
@@ -3178,6 +3247,11 @@ fn parse_exec_args(rest: &[String]) -> Result<ExecArgs, ExecParseError> {
             "--demo cannot be combined with --provider or --model".to_string(),
         ));
     }
+    if demo && thinking.is_some() {
+        return Err(ExecParseError::ExecUsage(
+            "--demo cannot be combined with --thinking".to_string(),
+        ));
+    }
     if demo && prompt.trim_start().starts_with(['/', '!']) {
         return Err(ExecParseError::ExecUsage(
             "--demo accepts a prompt only".to_string(),
@@ -3187,6 +3261,7 @@ fn parse_exec_args(rest: &[String]) -> Result<ExecArgs, ExecParseError> {
         root,
         provider,
         model,
+        thinking,
         demo,
         level,
         budget,
@@ -3210,6 +3285,7 @@ fn run_exec(
     demo: bool,
     provider: Option<&str>,
     model: Option<&str>,
+    thinking: Option<eve_provider::ThinkingLevel>,
     prompt: &str,
 ) {
     std::fs::create_dir_all(root).unwrap_or_else(|error| {
@@ -3234,11 +3310,18 @@ fn run_exec(
             }
         }
     } else if let Some(explicit_model) = model {
-        match discover_live(Some(root)) {
-            Ok(Some(mut live)) => {
+        let found = discover_live(Some(root));
+        let named = named_provider(explicit_model, found.as_ref().ok().and_then(Option::as_ref));
+        let found = match (named, found) {
+            (Some(live), _) => Ok(Some(live)),
+            (None, Ok(Some(mut live))) => {
                 live.model = explicit_model.to_string();
-                Some(live)
+                Ok(Some(live))
             }
+            (None, other) => other,
+        };
+        match found {
+            Ok(Some(live)) => Some(live),
             Ok(None) => {
                 let error = format!(
                     "live provider required for --model {explicit_model}; run `eve login <provider>` first"
@@ -3272,6 +3355,16 @@ fn run_exec(
             }
         }
     };
+    // A name that carried its provider was resolved above; the override
+    // below is given what it resolved to.
+    let resolved = live
+        .as_ref()
+        .filter(|_| provider.is_none() && model.is_some())
+        .map(|live| (live.name.clone(), live.model.clone()));
+    let (provider, model) = match &resolved {
+        Some((name, id)) => (Some(name.as_str()), Some(id.as_str())),
+        None => (provider, model),
+    };
     let mut chat = match session::ChatSession::open(root, live) {
         Ok(chat) => chat,
         Err(error) => {
@@ -3292,9 +3385,19 @@ fn run_exec(
             std::process::exit(1);
         }
     }
+    if let Some(thinking) = thinking {
+        if let Err(error) = chat.apply_explicit_thinking(thinking) {
+            if matches!(format, ExecFormat::FinalJson) {
+                print_final_result(None, demo, "failed", (None, None), None, Err(&error));
+            }
+            eprintln!("eve exec: {error}");
+            drop(chat);
+            std::process::exit(1);
+        }
+    }
     chat.configure_exec_provider(demo);
     let stop = stop::StopFlag::new();
-    stop::install_sigint(&stop);
+    stop::install(&stop);
     chat.set_exec_stop(&stop);
     chat.set_sandbox(level);
     if let Some(cap) = budget {
@@ -3320,11 +3423,23 @@ fn run_exec(
     if ui_wait_secs.is_some() {
         chat.preview_live_text();
     }
-    let result = chat.exec_turn_with_approvals(prompt, final_json, ui_wait_secs);
+    let result = chat.exec_turn_with_approvals(prompt, true, ui_wait_secs);
     if !matches!(format, ExecFormat::Json | ExecFormat::FinalJson) {
         match result {
-            Ok(reply) => println!("{reply}"),
+            Ok(reply) => {
+                println!("{reply}");
+                if chat.exec_output_limited() {
+                    eprintln!("eve exec: {OUTPUT_LIMITED}");
+                    drop(chat);
+                    std::process::exit(1);
+                }
+            }
             Err(reason) => {
+                // A run can fail on a check that never passed although the
+                // model went on to explain it: that is worth reading too.
+                if let Some(said) = chat.last_word().filter(|said| *said != reason) {
+                    println!("{said}");
+                }
                 eprintln!("eve exec: {reason}");
                 drop(chat);
                 std::process::exit(1);
@@ -3338,7 +3453,7 @@ fn run_exec(
     // contends with the open writer.
     let session_id = chat.session_id().as_str().to_string();
     let through = chat.high_water_mark();
-    let partial = final_json && result.is_ok() && chat.exec_output_limited();
+    let partial = result.is_ok() && chat.exec_output_limited();
     let failed = result.is_err() || partial;
     let outcome = if result.is_err() && chat.exec_was_cancelled() {
         "cancelled"
@@ -3353,7 +3468,7 @@ fn run_exec(
         eprintln!("eve exec: {reason}");
     }
     if partial {
-        eprintln!("eve exec: provider reached its output limit");
+        eprintln!("eve exec: {OUTPUT_LIMITED}");
     }
     if final_json {
         print_final_result(
@@ -3383,6 +3498,9 @@ fn run_exec(
         std::process::exit(1);
     }
 }
+
+/// Why a run whose reply stopped short exits 1.
+const OUTPUT_LIMITED: &str = "provider reached its output limit; the reply is not complete";
 
 fn print_final_result(
     session_id: Option<&str>,
@@ -3492,9 +3610,44 @@ fn login_help() -> String {
     }
     out.push_str(
         "\nEve asks for the key and stores it on this machine, readable only by you.\n\
-         Any other OpenAI-compatible service: eve login <name> <base-url>\n",
+         Any other OpenAI-compatible service: eve login <name> <base-url>\n\
+         Already signed in with Pi, OpenCode or SubQ: eve login --reuse lists what Eve can use\n",
     );
     out
+}
+
+/// `eve login --reuse [[tool/]provider...]`: lists the logins other tools keep
+/// on this machine, or lets Eve use the ones named. Nothing is copied.
+fn run_login_reuse(names: &[String]) {
+    let mut found = external_auth::shared_logins();
+    found.sort_by(|a, b| a.provider.cmp(&b.provider));
+    if names.is_empty() {
+        if found.is_empty() {
+            println!("no logins found in other tools (Eve looks in Pi, OpenCode and SubQ)");
+            return;
+        }
+        for login in &found {
+            let state = if login.allowed { "in use" } else { "available" };
+            println!("{:<22} {:<9} {state}", login.provider, login.source);
+        }
+        println!("\nUse one: eve login --reuse <provider>, or <tool>/<provider> to pick the tool.\nStop: eve logout <provider>.");
+        return;
+    }
+    for name in names {
+        let (source, provider) = match name.split_once('/') {
+            Some((source, provider)) => (Some(source), provider),
+            None => (None, name.as_str()),
+        };
+        match external_auth::allow_shared_login(provider, source) {
+            Ok(source) => {
+                println!("{provider}: Eve now uses your {source} login; nothing was copied")
+            }
+            Err(error) => {
+                eprintln!("eve login --reuse: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
 }
 
 /// `eve login <provider> [base-url]`: reads the key from stdin (one
@@ -3509,6 +3662,12 @@ fn login_help() -> String {
 /// line documents (`eve login <provider> < key.txt`).
 fn run_login(provider: &str, base_url: Option<&str>) {
     use std::io::{IsTerminal, Read};
+    // Before the key is asked for: a login that cannot work asks for none.
+    let saved = plain::login_endpoint(provider, base_url).unwrap_or_else(|refusal| {
+        eprintln!("eve login: {refusal}");
+        std::process::exit(1);
+    });
+    let base_url = Some(saved.as_str()).filter(|url| !url.is_empty());
     let terminal = std::io::stdin().is_terminal();
     // The prompt is printed *after* the terminal stops echoing, not
     // before: a prompt that invites a key while the terminal is still
@@ -3599,19 +3758,12 @@ fn run_login(provider: &str, base_url: Option<&str>) {
             std::process::exit(1);
         });
     drop(key);
-    if base_url.is_none() {
-        match eve_provider::default_base_url(provider) {
-            Some(default) => println!(
-                "logged in as {provider} ({}), default endpoint {default}",
-                path.display()
-            ),
-            None => println!(
-                "logged in as {provider} ({}), no default endpoint — pass a base URL next time",
-                path.display()
-            ),
-        }
-    } else {
-        println!("logged in as {provider} ({})", path.display());
+    match eve_provider::default_base_url(provider).filter(|_| base_url.is_none()) {
+        Some(default) => println!(
+            "logged in as {provider} ({}), default endpoint {default}",
+            path.display()
+        ),
+        None => println!("logged in as {provider} ({})", path.display()),
     }
 }
 
@@ -3681,10 +3833,18 @@ fn run_logout(provider: &str) {
         eprintln!("credentials path: {error}");
         std::process::exit(1);
     });
+    let revoked = external_auth::stop_shared_login(provider).unwrap_or_else(|error| {
+        eprintln!("logout failed: {error}");
+        std::process::exit(1);
+    });
+    if revoked {
+        println!("{provider}: Eve stopped using the login another tool keeps");
+    }
     let bridged = external_auth::external_credentials(provider).is_some();
     match eve_config::credentials::remove(&path, provider) {
         Ok(()) => println!("logged out {provider}"),
-        Err(eve_config::credentials::CredentialsError::UnknownProvider { .. }) if bridged => {}
+        Err(eve_config::credentials::CredentialsError::UnknownProvider { .. })
+            if bridged || revoked => {}
         Err(error) => {
             eprintln!("logout failed: {error}");
             std::process::exit(1);
@@ -4729,7 +4889,13 @@ fn run_models(provider: &str, force_refresh: bool) {
     });
     drop(creds);
     let models = adapter.list_models().unwrap_or_else(|error| {
-        eprintln!("models fetch failed: {error}");
+        // An HTTP refusal is said in the words a turn uses, not as the
+        // provider's raw body. Other failures already are one line.
+        let detail = match &error {
+            eve_provider::ProviderError::Status { .. } => session::provider_failure_detail(&error),
+            other => other.to_string(),
+        };
+        eprintln!("models fetch failed: {provider}: {detail}");
         std::process::exit(1);
     });
     let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();

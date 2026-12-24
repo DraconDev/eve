@@ -188,7 +188,7 @@ separately by `MAX_MODELS_LISTED`.
 That limit **stands** — it is the vendor path's own bound, and the
 stored-catalogue-URL route above is how a listing this size is read.
 Raising `MAX_MODELS_BODY_BYTES` to the response ceiling
-(`MAX_RESPONSE_BYTES`, 1 MiB) would let the vendor path read it
+(`MAX_RESPONSE_BYTES`, then 1 MiB) would let the vendor path read it
 directly; that is an optional product improvement, not a requirement
 for this wiring, and it is a source change this work deliberately did
 not make.

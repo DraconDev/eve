@@ -14,8 +14,8 @@ use std::time::Duration;
 use eve_provider::{
     cost_estimate_usd_micro, default_base_url, key_optional, known_providers, shape_for_provider,
     thinking_supported, ApiShape, CancelFlag, ChatImage, ChatMessage, ChatRequest, ChatRole, Chunk,
-    FinishReason, ImageGenRequest, OpenAiAdapter, ProviderConfig, ProviderError, SseStreamState,
-    ThinkingLevel, Usage,
+    EffortNames, FinishReason, ImageGenRequest, OpenAiAdapter, ProviderConfig, ProviderError,
+    SseStreamState, ThinkingLevel, Usage, WireToolCall,
 };
 
 const API_KEY: &str = "test-key-that-must-never-leak";
@@ -98,6 +98,7 @@ fn request() -> ChatRequest {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             },
             ChatMessage {
                 role: ChatRole::User,
@@ -105,6 +106,7 @@ fn request() -> ChatRequest {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             },
         ],
         tools: Vec::new(),
@@ -466,7 +468,7 @@ fn anthropic_shape_chat_and_models() {
         !raw.contains("Authorization: Bearer"),
         "bearer leaks: {raw:?}"
     );
-    assert!(raw.contains("\"max_tokens\":4096"), "got {raw:?}");
+    assert!(raw.contains("\"max_tokens\":16384"), "got {raw:?}");
     assert!(raw.contains("\"system\":\"be brief\""), "got {raw:?}");
 
     let doc = r#"{"data":[{"id":"claude-sonnet-4-6"},{"type":"model","id":"claude-haiku-4-5"}]}"#;
@@ -738,6 +740,7 @@ fn image_parts_render_per_shape_and_incapable_models_refuse() {
             tool_call_id: None,
             tool_calls: Vec::new(),
             images,
+            replay: None,
         }],
         tools: Vec::new(),
     };
@@ -820,6 +823,7 @@ fn minimax_m31_flash_renders_capabilities_and_costs_zero() {
             tool_call_id: None,
             tool_calls: Vec::new(),
             images: vec![image],
+            replay: None,
         }],
         tools: Vec::new(),
     };
@@ -1017,6 +1021,7 @@ fn anthropic_tool_history_is_correlated_not_mapped_to_user() {
         tool_call_id: tool_call_id.map(str::to_string),
         tool_calls: Vec::new(),
         images: Vec::new(),
+        replay: None,
     };
     let req = |messages: Vec<ChatMessage>| ChatRequest {
         thinking: ThinkingLevel::Off,
@@ -1322,6 +1327,7 @@ fn matrix_shapes_render_tools_and_reject_bad_ids_loudly() {
             tool_call_id: None,
             tool_calls: Vec::new(),
             images: Vec::new(),
+            replay: None,
         }],
         tools: vec![ToolDef {
             name: "t".to_string(),
@@ -1662,6 +1668,7 @@ fn openai_followup_history_renders_byte_for_byte() {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             },
             ChatMessage {
                 role: ChatRole::Assistant,
@@ -1673,6 +1680,7 @@ fn openai_followup_history_renders_byte_for_byte() {
                     arguments: "{\"command\":\"pwd\"}".to_string(),
                 }],
                 images: Vec::new(),
+                replay: None,
             },
             ChatMessage {
                 role: ChatRole::Tool,
@@ -1680,6 +1688,7 @@ fn openai_followup_history_renders_byte_for_byte() {
                 tool_call_id: Some("call_1".to_string()),
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             },
         ],
         tools: Vec::new(),
@@ -1720,6 +1729,7 @@ fn openai_orphan_tool_result_is_refused_at_render_time() {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             },
             ChatMessage {
                 role: ChatRole::Assistant,
@@ -1731,6 +1741,7 @@ fn openai_orphan_tool_result_is_refused_at_render_time() {
                     arguments: "{}".to_string(),
                 }],
                 images: Vec::new(),
+                replay: None,
             },
             // A result for a call nobody announced.
             ChatMessage {
@@ -1739,6 +1750,7 @@ fn openai_orphan_tool_result_is_refused_at_render_time() {
                 tool_call_id: Some("call_2".to_string()),
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             },
         ],
         tools: Vec::new(),
@@ -1762,6 +1774,7 @@ fn openai_orphan_tool_result_is_refused_at_render_time() {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             },
             ChatMessage {
                 role: ChatRole::Assistant,
@@ -1773,6 +1786,7 @@ fn openai_orphan_tool_result_is_refused_at_render_time() {
                     arguments: "{}".to_string(),
                 }],
                 images: Vec::new(),
+                replay: None,
             },
             ChatMessage {
                 role: ChatRole::Tool,
@@ -1780,6 +1794,7 @@ fn openai_orphan_tool_result_is_refused_at_render_time() {
                 tool_call_id: Some("call_1".to_string()),
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             },
         ],
         tools: Vec::new(),
@@ -1810,6 +1825,7 @@ fn openai_misplaced_tool_history_errors_loudly() {
             tool_call_id: None,
             tool_calls: Vec::new(),
             images: Vec::new(),
+            replay: None,
         }],
         tools: Vec::new(),
     };
@@ -1824,6 +1840,7 @@ fn openai_misplaced_tool_history_errors_loudly() {
             tool_call_id: Some("call_1".to_string()),
             tool_calls: Vec::new(),
             images: Vec::new(),
+            replay: None,
         }],
         tools: Vec::new(),
     };
@@ -1838,6 +1855,7 @@ fn openai_misplaced_tool_history_errors_loudly() {
             tool_call_id: Some("call_1".to_string()),
             tool_calls: vec![call()],
             images: Vec::new(),
+            replay: None,
         }],
         tools: Vec::new(),
     };
@@ -1853,7 +1871,7 @@ fn openai_misplaced_tool_history_errors_loudly() {
             ..call()
         },
         WireToolCall {
-            arguments: "x".repeat(64 * 1024 + 1),
+            arguments: "x".repeat(eve_provider::MAX_WIRE_TOOL_ARGUMENT_BYTES + 1),
             ..call()
         },
     ] {
@@ -1866,6 +1884,7 @@ fn openai_misplaced_tool_history_errors_loudly() {
                 tool_call_id: None,
                 tool_calls: vec![bad],
                 images: Vec::new(),
+                replay: None,
             }],
             tools: Vec::new(),
         };
@@ -1891,6 +1910,7 @@ fn non_openai_shapes_render_correlated_tool_history() {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             },
             ChatMessage {
                 role: ChatRole::Assistant,
@@ -1902,6 +1922,7 @@ fn non_openai_shapes_render_correlated_tool_history() {
                     arguments: "{}".to_string(),
                 }],
                 images: Vec::new(),
+                replay: None,
             },
             ChatMessage {
                 role: ChatRole::Tool,
@@ -1909,6 +1930,7 @@ fn non_openai_shapes_render_correlated_tool_history() {
                 tool_call_id: Some("call_1".to_string()),
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             },
         ],
         tools: Vec::new(),
@@ -2178,7 +2200,7 @@ fn every_shape_truncates_models_at_the_shared_bound() {
     let opencode_hdrs = shape_for_provider("opencode-go")
         .auth_headers("sk-test", "opencode.ai")
         .expect("opencode headers");
-    assert!(opencode_hdrs.contains("x-opencode-session: eve-session"));
+    assert_eq!(opencode_hdrs, "Authorization: Bearer sk-test");
 }
 
 /// A JSON document fragmented across two `data:` lines is refused,
@@ -2539,7 +2561,7 @@ fn a_thinking_level_renders_on_all_three_wire_shapes() {
         .chat_body("claude-sonnet-4-5", &req)
         .expect("anthropic renders");
     assert!(
-        anthropic.contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048}"),
+        anthropic.contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8192}"),
         "medium rides the Anthropic body as a thinking budget: {anthropic}"
     );
     let gemini = ApiShape::Gemini
@@ -2616,6 +2638,54 @@ fn effort_names_clamp_to_what_each_family_accepts() {
         body.contains("\"reasoning_effort\":\"xhigh\""),
         "max is xhigh on gpt-5: {body}"
     );
+}
+
+#[test]
+fn a_declared_effort_name_reaches_the_wire_only_for_its_model() {
+    let mock = serve(|_head, stream| {
+        stream
+            .write_all(&sse_response(
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ))
+            .expect("mock answers");
+    });
+    let mut adapter = shaped(&mock, "openai", "/v1");
+    let names = EffortNames::new(|level| match level {
+        ThinkingLevel::Low => Some("light".to_string()),
+        ThinkingLevel::High => Some("deep".to_string()),
+        _ => None,
+    })
+    .expect("two levels");
+    for (level, name) in [
+        (ThinkingLevel::Off, None),
+        (ThinkingLevel::Minimal, Some("light")),
+        (ThinkingLevel::Medium, Some("light")),
+        (ThinkingLevel::Max, Some("deep")),
+    ] {
+        assert_eq!(names.get(level), name, "{level}");
+    }
+    assert_eq!(EffortNames::new(|_| None), None);
+    adapter.set_effort_names("house-model", names);
+    adapter.set_output_cap(
+        "house-model",
+        eve_provider::OutputCap {
+            tokens: 64_000,
+            old_field: false,
+        },
+    );
+
+    let mut req = request();
+    req.thinking = ThinkingLevel::Max;
+    req.model = "other-model".to_string();
+    assert!(
+        matches!(collect(&adapter, &req).1, Err(ProviderError::Protocol(_))),
+        "a model nobody described is refused before anything is sent"
+    );
+    req.model = "house-model".to_string();
+    assert_eq!(collect(&adapter, &req).1, Ok(FinishReason::Stop));
+    let raw = mock.request.recv_timeout(RECV_BOUND).expect("request sent");
+    assert!(raw.contains("\"reasoning_effort\":\"deep\""), "{raw}");
+    assert!(raw.contains("\"max_completion_tokens\":64000"), "{raw}");
 }
 
 #[test]
@@ -2962,5 +3032,352 @@ fn a_peer_echoed_credential_never_reaches_a_diagnostic() {
     assert!(
         text.contains("[redacted]"),
         "the prefixed credential was redacted, not merely dropped: {text}"
+    );
+}
+
+/// Current Claude models refuse a token budget and take an effort name;
+/// they also get a reply long enough to write a file and a cached prefix.
+#[test]
+fn current_claude_models_get_effort_long_replies_and_caching() {
+    let mut req = request();
+    req.thinking = ThinkingLevel::XHigh;
+    let body = |model: &str, req: &ChatRequest| {
+        ApiShape::Anthropic
+            .chat_body(model, req)
+            .expect("anthropic renders")
+    };
+    let current = body("claude-opus-5-6", &req);
+    assert!(
+        current.contains(r#""thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"}"#),
+        "{current}"
+    );
+    assert!(!current.contains("budget_tokens"), "{current}");
+    assert!(current.contains(r#""max_tokens":32000"#), "{current}");
+    assert!(
+        current.contains(r#""cache_control":{"type":"ephemeral"}"#),
+        "{current}"
+    );
+    req.thinking = ThinkingLevel::Off;
+    let off = body("claude-opus-5-6", &req);
+    assert!(
+        !off.contains("\"thinking\"") && !off.contains("output_config"),
+        "off sends no setting, which every model accepts: {off}"
+    );
+    let other = body("some-compatible-model", &req);
+    assert!(
+        !other.contains("cache_control"),
+        "a field other vendors may refuse stays off their wire: {other}"
+    );
+}
+
+/// A reply that reasoned and then called a tool goes back word for word:
+/// the reasoning is signed, and the API checks it.
+#[test]
+fn claude_reasoning_is_sent_back_unchanged_with_the_tool_result() {
+    let mut state = SseStreamState::default();
+    let mut replay = None;
+    let mut finished = false;
+    for (event, data) in [
+        (
+            "message_start",
+            r#"{"message":{"usage":{"input_tokens":5}}}"#,
+        ),
+        (
+            "content_block_start",
+            r#"{"index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"index":0,"delta":{"type":"thinking_delta","thinking":"look \"first\""}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"index":0,"delta":{"type":"signature_delta","signature":"sig=="}}"#,
+        ),
+        (
+            "content_block_start",
+            r#"{"index":1,"content_block":{"type":"text","text":""}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"index":1,"delta":{"type":"text_delta","text":"Reading."}}"#,
+        ),
+        (
+            "content_block_start",
+            r#"{"index":2,"content_block":{"type":"tool_use","id":"t1","name":"fs__read","input":{}}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"index":2,"delta":{"type":"input_json_delta","partial_json":"\"a\"}"}}"#,
+        ),
+        (
+            "message_delta",
+            r#"{"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}"#,
+        ),
+    ] {
+        state.last_event = event.to_string();
+        for chunk in ApiShape::Anthropic
+            .line_chunks(&mut state, format!("data: {data}").as_bytes(), "k")
+            .expect("the line parses")
+        {
+            match chunk {
+                Chunk::Replay(blocks) => {
+                    assert!(!finished, "the blocks arrive before the finish");
+                    replay = Some(blocks);
+                }
+                Chunk::Finish(_) => finished = true,
+                _ => {}
+            }
+        }
+    }
+    let blocks = replay.expect("a reasoning turn with a call is replayed");
+    assert_eq!(
+        blocks,
+        r#"[{"type":"thinking","thinking":"look \"first\"","signature":"sig=="},{"type":"text","text":"Reading."},{"type":"tool_use","id":"t1","name":"fs__read","input":{"path":"a"}}]"#
+    );
+    let mut req = request();
+    req.messages.push(ChatMessage {
+        role: ChatRole::Assistant,
+        content: "Reading.".to_string(),
+        tool_call_id: None,
+        tool_calls: vec![WireToolCall {
+            id: "t1".to_string(),
+            name: "fs__read".to_string(),
+            arguments: r#"{"path":"a"}"#.to_string(),
+        }],
+        images: Vec::new(),
+        replay: Some(blocks.clone()),
+    });
+    req.messages.push(ChatMessage {
+        role: ChatRole::Tool,
+        content: "body".to_string(),
+        tool_call_id: Some("t1".to_string()),
+        tool_calls: Vec::new(),
+        images: Vec::new(),
+        replay: None,
+    });
+    let body = ApiShape::Anthropic
+        .chat_body("claude-opus-5-6", &req)
+        .expect("renders");
+    assert!(
+        body.contains(&format!(r#"{{"role":"assistant","content":{blocks}}}"#)),
+        "{body}"
+    );
+    let openai = ApiShape::OpenAi.chat_body("gpt-5", &req).expect("renders");
+    assert!(
+        !openai.contains("sig=="),
+        "no other shape sees it: {openai}"
+    );
+}
+
+/// Without its reasoning a model starts each round having forgotten why it
+/// made its last call. It goes back in the field it came in, and only with
+/// a turn that called tools.
+#[test]
+fn chat_completions_reasoning_goes_back_with_the_tool_result() {
+    let run = |lines: &[&str]| {
+        let mut state = SseStreamState::default();
+        let mut chunks = Vec::new();
+        for data in lines {
+            chunks.extend(
+                ApiShape::OpenAi
+                    .line_chunks(&mut state, format!("data: {data}").as_bytes(), "k")
+                    .expect("the line parses"),
+            );
+        }
+        chunks
+    };
+    let think = r#"{"choices":[{"delta":{"reasoning_content":"look \"first\"","reasoning":"look \"first\""}}]}"#;
+    let more = r#"{"choices":[{"delta":{"reasoning_content":", then act","content":null}}]}"#;
+    let call = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t1","function":{"name":"fs__read","arguments":"{}"}}]}}]}"#;
+    let calls = r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#;
+    let stop = r#"{"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}"#;
+
+    let chunks = run(&[think, more, call, calls]);
+    let kept = r#"{"reasoning_content":"look \"first\", then act"}"#;
+    assert_eq!(
+        chunks[chunks.len() - 2..],
+        [
+            Chunk::Replay(kept.to_string()),
+            Chunk::Finish(FinishReason::ToolCalls)
+        ],
+        "one copy, before the finish"
+    );
+    assert_eq!(text_of(&chunks), "", "reasoning is not answer text");
+    for plain in [run(&[think, stop]), run(&[call, calls])] {
+        assert!(!plain.iter().any(|chunk| matches!(chunk, Chunk::Replay(_))));
+    }
+    let long = format!(
+        r#"{{"choices":[{{"delta":{{"reasoning":"{}"}}}}]}}"#,
+        "x".repeat(300 * 1024)
+    );
+    assert!(
+        !run(&[&long, call, calls])
+            .iter()
+            .any(|chunk| matches!(chunk, Chunk::Replay(_))),
+        "reasoning too long to keep whole is not kept"
+    );
+
+    let mut req = request();
+    req.messages.push(ChatMessage {
+        role: ChatRole::Assistant,
+        content: String::new(),
+        tool_call_id: None,
+        tool_calls: vec![WireToolCall {
+            id: "t1".to_string(),
+            name: "fs__read".to_string(),
+            arguments: "{}".to_string(),
+        }],
+        images: Vec::new(),
+        replay: Some(kept.to_string()),
+    });
+    req.messages.push(ChatMessage {
+        role: ChatRole::Tool,
+        content: "body".to_string(),
+        tool_call_id: Some("t1".to_string()),
+        tool_calls: Vec::new(),
+        images: Vec::new(),
+        replay: None,
+    });
+    let body = ApiShape::OpenAi.chat_body("m", &req).expect("renders");
+    let doc = eve_provider::parse_json(body.as_bytes()).expect("valid JSON");
+    let sent = doc
+        .get("messages")
+        .and_then(|messages| messages.nth(req.messages.len() - 2))
+        .expect("the assistant turn");
+    assert_eq!(
+        sent.get("reasoning_content")
+            .and_then(eve_provider::JVal::as_str),
+        Some("look \"first\", then act")
+    );
+    assert!(sent.get("tool_calls").is_some());
+    let claude = ApiShape::Anthropic
+        .chat_body("claude-opus-5-6", &req)
+        .expect("renders");
+    assert!(!claude.contains("then act"), "no other shape sees it");
+}
+
+/// The effort field used to land inside the `tools` array, which made
+/// every OpenAI-shape turn with a thinking level invalid JSON. A
+/// substring check passed throughout, so this one parses the body.
+#[test]
+fn every_thinking_body_is_valid_json_with_and_without_tools() {
+    for tools in [true, false] {
+        for level in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            let mut req = request();
+            req.thinking = ThinkingLevel::parse(level).expect("level parses");
+            req.tools = if tools {
+                vec![eve_provider::ToolDef {
+                    name: "fs__read".into(),
+                    description: "Read a file".into(),
+                    parameters_json: r#"{"type":"object"}"#.into(),
+                }]
+            } else {
+                Vec::new()
+            };
+            for (shape, model) in [
+                (ApiShape::OpenAi, "gpt-5-mini"),
+                (ApiShape::Anthropic, "claude-sonnet-4-5"),
+                (ApiShape::Anthropic, "claude-opus-5-6"),
+                (ApiShape::Gemini, "gemini-2.5-flash"),
+            ] {
+                let body = shape.chat_body(model, &req).expect("body renders");
+                let doc = eve_provider::parse_json(body.as_bytes()).unwrap_or_else(|error| {
+                    panic!("{model} at {level}, tools {tools}: {error}: {body}")
+                });
+                if shape == ApiShape::OpenAi {
+                    assert_eq!(
+                        doc.get("reasoning_effort").is_some(),
+                        level != "off",
+                        "{level} is a top-level field: {body}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Gateways put the price of a reply in its last chunk, as Kilo Code and
+/// OpenRouter do. A decimal nobody reads must not end the reply, and the
+/// token counts beside it still arrive.
+#[test]
+fn a_decimal_or_huge_number_in_a_reply_does_not_end_it() {
+    use eve_provider::SseStreamState;
+    for (provider, line) in [
+        (
+            "openai",
+            r#"data: {"seed":18446744073709551615,"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":255,"completion_tokens":21,"total_tokens":276,"cost":0.0000339}}"#,
+        ),
+        (
+            "anthropic",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":21,"cost":1.5e-5}}"#,
+        ),
+        (
+            "gemini",
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"ok"}],"role":"model"},"avgLogprobs":-0.25,"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":255,"candidatesTokenCount":21,"totalTokenCount":276}}"#,
+        ),
+    ] {
+        let mut state = SseStreamState::default();
+        let shape = shape_for_provider(provider);
+        // Anthropic names each event on its own line; the others ignore it.
+        state.last_event = "message_delta".to_string();
+        let chunks = shape
+            .line_chunks(&mut state, line.as_bytes(), "")
+            .unwrap_or_else(|error| panic!("{provider}: {error}"));
+        assert!(!chunks.is_empty(), "{provider} read nothing");
+        if provider == "openai" {
+            assert!(
+                format!("{chunks:?}").contains("prompt_tokens: 255"),
+                "usage survives: {chunks:?}"
+            );
+        }
+    }
+}
+
+/// Chat completions count cached tokens inside `prompt_tokens`. They move
+/// to the cache counter and the two still add up to the reported prompt.
+#[test]
+fn chat_completions_cached_tokens_leave_the_fresh_count() {
+    let counted = |usage: &str| {
+        let line = format!("data: {{\"choices\":[],\"usage\":{usage}}}");
+        let chunks = shape_for_provider("openai")
+            .line_chunks(&mut SseStreamState::default(), line.as_bytes(), "")
+            .expect("usage line parses");
+        let total = total_usage(&chunks);
+        let cached = chunks
+            .iter()
+            .map(|chunk| match chunk {
+                Chunk::Usage(usage) => usage.cache_read_tokens,
+                _ => 0,
+            })
+            .sum::<u64>();
+        (total.prompt_tokens, cached, total.total_tokens)
+    };
+    assert_eq!(
+        counted(
+            r#"{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105,"prompt_tokens_details":{"cached_tokens":80}}"#
+        ),
+        (20, 80, 105)
+    );
+    assert_eq!(
+        counted(
+            r#"{"prompt_tokens":100,"total_tokens":105,"prompt_cache_hit_tokens":64,"prompt_cache_miss_tokens":36}"#
+        ),
+        (36, 64, 105)
+    );
+    assert_eq!(
+        counted(r#"{"prompt_tokens":100,"total_tokens":105,"prompt_tokens_details":null}"#),
+        (100, 0, 105)
+    );
+    assert_eq!(
+        counted(
+            r#"{"prompt_tokens":10,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":99}}"#
+        ),
+        (0, 10, 15),
+        "a cached count past its prompt cannot invent tokens"
     );
 }

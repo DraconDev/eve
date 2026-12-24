@@ -7,9 +7,10 @@ use std::fmt;
 
 /// Parsed JSON value (duplicate object keys: last wins).
 /// `Float` only appears through [`parse_floats`]: the strict
-/// [`parse`] entry point still rejects non-integers, so provider
-/// and protocol paths keep their exact current behavior and only
-/// registry/metadata parsing opts into decimals.
+/// [`parse`] entry point still rejects non-integers. Everything a
+/// provider sends or a tool declares is read with decimals: gateways
+/// put the price of a reply in its last chunk. A token count is still
+/// a whole number, because [`JVal::as_u64`] never reads a `Float`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JVal {
     Null,
@@ -283,16 +284,18 @@ impl<'a> Parser<'a> {
                     return Err(JsonError("bare control in string".to_string()));
                 }
                 _ => {
-                    // Multi-byte UTF-8: find the char boundary run.
+                    // Everything up to the next quote, escape or control
+                    // byte is one run, checked and copied once. None of
+                    // those bytes can occur inside a multi-byte character.
                     let rest = &self.bytes[self.pos..];
-                    let text = std::str::from_utf8(rest)
+                    let run = rest
+                        .iter()
+                        .position(|b| matches!(b, b'"' | b'\\' | 0x00..=0x1F))
+                        .unwrap_or(rest.len());
+                    let text = std::str::from_utf8(&rest[..run])
                         .map_err(|_| JsonError("bad UTF-8".to_string()))?;
-                    let ch = text
-                        .chars()
-                        .next()
-                        .ok_or_else(|| JsonError("unterminated string".to_string()))?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
+                    out.push_str(text);
+                    self.pos += run;
                 }
             }
         }
@@ -370,10 +373,13 @@ impl<'a> Parser<'a> {
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| JsonError("bad UTF-8".to_string()))?;
         if !is_float {
-            return text
-                .parse::<i64>()
-                .map(JVal::Int)
-                .map_err(|_| JsonError("integer out of range".to_string()));
+            match text.parse::<i64>() {
+                Ok(value) => return Ok(JVal::Int(value)),
+                // With decimals on, a number too large to be a count is
+                // still a number: a seed or a hash must not end a reply.
+                Err(_) if self.floats => {}
+                Err(_) => return Err(JsonError("integer out of range".to_string())),
+            }
         }
         match text.parse::<f64>() {
             Ok(value) if value.is_finite() => Ok(JVal::Float(value)),
@@ -400,8 +406,8 @@ pub fn parse(input: &[u8]) -> Result<JVal, JsonError> {
 
 /// Parses one complete JSON document with decimals enabled
 /// (fractional and exponent numbers decode as [`JVal::Float`]).
-/// Registry/metadata use only: protocol paths stay on the strict
-/// [`parse`] entry point.
+/// For provider replies, tool schemas and arguments, and registry
+/// metadata; Eve's own records stay on the strict [`parse`].
 pub fn parse_floats(input: &[u8]) -> Result<JVal, JsonError> {
     let mut parser = Parser {
         bytes: input,
@@ -442,6 +448,21 @@ pub fn esc(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{parse, parse_floats, JVal};
+
+    /// Each character used to re-check the whole rest of the document, so a
+    /// 1 MB model list took seconds. The bound is loose: linear work takes
+    /// milliseconds here and the old cost took minutes.
+    #[test]
+    fn long_strings_parse_in_linear_time_and_keep_their_text() {
+        let text = "plain é 日本 🦀 ".repeat(200_000);
+        let started = std::time::Instant::now();
+        let parsed = parse(format!("\"{text}\\n\\u00e9{text}\"").as_bytes()).expect("parses");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(parsed, JVal::Str(format!("{text}\né{text}")));
+        assert!(parse(b"\"ok \xff\"").is_err(), "bad UTF-8 is refused");
+        assert!(parse(b"\"a\nb\"").is_err(), "a bare control is refused");
+        assert!(parse("\"open é".as_bytes()).is_err());
+    }
 
     /// The compatibility matrix claims the provider wire refuses
     /// "unknown fields, duplicates, bad values" under an exact struct

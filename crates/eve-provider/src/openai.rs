@@ -17,13 +17,18 @@ use crate::provider::{
 };
 use crate::redact::{token_clean, token_clean_with_key};
 use crate::shapes::{ApiShape, SseStreamState};
-use crate::{parse_json, JVal};
+use crate::{parse_json_floats, JVal};
 
 /// Total response body ceiling (headers excluded).
-pub const MAX_RESPONSE_BYTES: usize = 1 << 20;
+///
+/// This counts wire bytes, not answer text: a stream spends some 300
+/// bytes of framing on each token, so 1 MiB ended an answer after about
+/// 3,500 of them. The parser keeps none of it; what a turn does keep
+/// (text, tool arguments, reasoning) has its own, smaller bounds.
+pub const MAX_RESPONSE_BYTES: usize = 64 << 20;
 /// One SSE line ceiling (the `[DONE]` marker excluded from spirit
 /// but not from the check — anything that long is corrupt).
-pub const MAX_LINE_BYTES: usize = 64 << 10;
+pub const MAX_LINE_BYTES: usize = 4 << 20;
 /// Response header block ceiling.
 pub const MAX_HEADER_BYTES: usize = 16 << 10;
 /// Non-2xx body head kept for diagnostics.
@@ -293,6 +298,36 @@ pub struct OpenAiAdapter {
     shape: ApiShape,
     connect_timeout: Duration,
     idle_timeout: Duration,
+    /// Opaque id of the conversation this adapter serves, for the one
+    /// gateway that asks for it.
+    conversation: String,
+    /// Effort names a model list gave, by model id.
+    efforts: std::collections::BTreeMap<String, crate::EffortNames>,
+    /// Models a model list says take images.
+    sees: std::collections::BTreeSet<String>,
+    /// Reply caps a model list gave, by model id.
+    outputs: std::collections::BTreeMap<String, OutputCap>,
+}
+
+/// The reply cap to ask for, and the field an endpoint takes it in. Some
+/// gateways end a reply after a few thousand tokens when none is named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputCap {
+    pub tokens: u32,
+    /// Send `max_tokens` instead of `max_completion_tokens`.
+    pub old_field: bool,
+}
+
+/// How Eve names itself to a provider: the program and its version, and
+/// nothing about the machine or the operator.
+const USER_AGENT: &str = concat!("eve/", env!("CARGO_PKG_VERSION"));
+
+/// An id no other adapter has, for work that belongs to no saved session.
+fn fresh_conversation() -> String {
+    use std::hash::BuildHasher;
+    // `RandomState` is seeded from the operating system's randomness.
+    let half = |n: u8| std::collections::hash_map::RandomState::new().hash_one(n);
+    format!("eve-{:016x}{:016x}", half(0), half(1))
 }
 
 /// A read failure under a set cancel flag is a cancel. Cancel wins all
@@ -404,7 +439,50 @@ impl OpenAiAdapter {
             shape,
             connect_timeout: config.connect_timeout,
             idle_timeout: config.idle_timeout.min(MAX_IDLE_TIMEOUT),
+            conversation: fresh_conversation(),
+            efforts: std::collections::BTreeMap::new(),
+            sees: std::collections::BTreeSet::new(),
+            outputs: std::collections::BTreeMap::new(),
         })
+    }
+
+    /// Tells the adapter which effort names `model` takes, for a model the
+    /// built-in table does not know.
+    pub fn set_effort_names(&mut self, model: &str, names: crate::EffortNames) {
+        self.efforts.insert(model.to_string(), names);
+    }
+
+    /// Tells the adapter that `model` takes images, for a model the
+    /// built-in table does not know.
+    pub fn set_image_input(&mut self, model: &str) {
+        self.sees.insert(model.to_string());
+    }
+
+    /// Tells the adapter how long a reply `model` may write, for an
+    /// OpenAI-shaped endpoint. Other shapes size their own.
+    pub fn set_output_cap(&mut self, model: &str, cap: OutputCap) {
+        self.outputs.insert(model.to_string(), cap);
+    }
+
+    /// Names the conversation the next requests belong to, so a gateway
+    /// that routes by session keeps one conversation together. The id goes
+    /// into a request head, so anything but letters, digits and `-` is
+    /// ignored and the adapter keeps the id it had.
+    pub fn set_conversation(&mut self, id: &str) {
+        let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+        if !id.is_empty() && id.len() <= 128 && id.bytes().all(plain) {
+            self.conversation = id.to_string();
+        }
+    }
+
+    /// OpenCode asks every client for a stable id per conversation.
+    fn session_header(&self) -> String {
+        let host = &self.target.host;
+        if host == "opencode.ai" || host.ends_with(".opencode.ai") {
+            format!("x-opencode-session: {}\r\n", self.conversation)
+        } else {
+            String::new()
+        }
     }
 
     /// The wire shape this adapter speaks.
@@ -453,7 +531,17 @@ impl OpenAiAdapter {
         on_event: &mut dyn FnMut(ProviderEvent),
     ) -> Result<FinishReason, ProviderError> {
         let model = self.model_for(request)?.to_string();
-        let body = self.shape.chat_body(&model, request)?;
+        let declared = self
+            .efforts
+            .get(&model)
+            .and_then(|names| names.get(request.thinking));
+        let body = self.shape.chat_body_declared(
+            &model,
+            request,
+            declared,
+            self.sees.contains(&model),
+            self.outputs.get(&model).copied(),
+        )?;
         let mut stream = Self::connect(&self.target, self.connect_timeout, self.idle_timeout)?;
         self.send(&mut stream, &model, &body)?;
         let mut conn = Conn::new(stream, self.idle_timeout, cancel, on_event);
@@ -481,7 +569,7 @@ impl OpenAiAdapter {
             format!("{auth}\r\n")
         };
         let head = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\n{}Accept: application/json\r\nConnection: close\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\n{}Accept: application/json\r\nConnection: close\r\n\r\n",
             self.shape.models_path(&self.target.prefix),
             self.target.host,
             auth
@@ -536,7 +624,7 @@ impl OpenAiAdapter {
             format!("{auth}\r\n")
         };
         let head = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
             crate::image_gen::images_path(&self.target.prefix),
             self.target.host,
             auth,
@@ -625,9 +713,10 @@ impl OpenAiAdapter {
             format!("{auth}\r\n")
         };
         let head = format!(
-            "POST {path} HTTP/1.1\r\nHost: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\n{}{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.target.host,
             auth,
+            self.session_header(),
             body.len()
         );
         stream.write_all(head.as_bytes()).map_err(io_error)?;
@@ -1280,7 +1369,7 @@ impl SseProgress {
             if *index != expected as u32 || call.id.is_empty() || call.name.is_empty() {
                 return false;
             }
-            match parse_json(call.arguments.as_bytes()) {
+            match parse_json_floats(call.arguments.as_bytes()) {
                 Ok(JVal::Obj(_)) => {}
                 _ => return false,
             }
@@ -1292,8 +1381,8 @@ impl SseProgress {
 /// The provider-side mirror of the turn-layer assembler's bounds
 /// (`MAX_TOOL_CALLS` / `MAX_TOOL_ARGUMENT_BYTES` in eve-cli): the
 /// close synthesis must not grow memory the caller would refuse.
-const MAX_ASSEMBLED_TOOL_CALLS: usize = 32;
-const MAX_ASSEMBLED_TOOL_ARGUMENT_BYTES: usize = 64 << 10;
+const MAX_ASSEMBLED_TOOL_CALLS: usize = 128;
+const MAX_ASSEMBLED_TOOL_ARGUMENT_BYTES: usize = 256 << 10;
 
 /// One completed HTTP/1.1 exchange: status plus full body bytes.
 /// Non-2xx statuses are data, not errors — OAuth device polling
@@ -1656,12 +1745,21 @@ fn parse_status(line: &str) -> Result<u16, ProviderError> {
 #[derive(Debug)]
 pub struct SseParser {
     buf: Vec<u8>,
+    max_line: usize,
 }
 
 impl SseParser {
     /// Empty parser.
     pub fn new() -> Self {
-        SseParser { buf: Vec::new() }
+        SseParser::with_line_cap(MAX_LINE_BYTES)
+    }
+
+    /// Empty parser that refuses a line longer than `max_line` bytes.
+    pub fn with_line_cap(max_line: usize) -> Self {
+        SseParser {
+            buf: Vec::new(),
+            max_line,
+        }
     }
 
     /// Feeds bytes, returning newly completed lines.
@@ -1674,16 +1772,18 @@ impl SseParser {
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            if line.len() > MAX_LINE_BYTES {
+            if line.len() > self.max_line {
                 return Err(ProviderError::Protocol(format!(
-                    "SSE line exceeds {MAX_LINE_BYTES} bytes"
+                    "SSE line exceeds {} bytes",
+                    self.max_line
                 )));
             }
             lines.push(line);
         }
-        if self.buf.len() > MAX_LINE_BYTES + 1 {
+        if self.buf.len() > self.max_line + 1 {
             return Err(ProviderError::Protocol(format!(
-                "SSE line exceeds {MAX_LINE_BYTES} bytes"
+                "SSE line exceeds {} bytes",
+                self.max_line
             )));
         }
         Ok(lines)
@@ -1814,6 +1914,33 @@ mod redaction_tests {
             "Bearer malformed",
         ] {
             assert_eq!(redact_credentials(text), text, "prose survives: {text}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod conversation_tests {
+    use super::*;
+
+    fn at(url: &str) -> OpenAiAdapter {
+        OpenAiAdapter::new(&ProviderConfig::new(url, "k", "m")).expect("binds")
+    }
+
+    /// One id for every operator made a gateway treat them as one
+    /// conversation, so an adapter starts with an id of its own.
+    #[test]
+    fn only_opencode_is_told_the_conversation_and_no_two_share_one() {
+        assert_eq!(at("https://api.deepseek.com/v1").session_header(), "");
+        assert_eq!(at("https://notopencode.ai/v1").session_header(), "");
+        let mut one = at("https://opencode.ai/inference/go/openai/v1");
+        let two = at("https://opencode.ai/inference/go/openai/v1");
+        assert_ne!(one.session_header(), two.session_header());
+
+        one.set_conversation("eve-0123");
+        assert_eq!(one.session_header(), "x-opencode-session: eve-0123\r\n");
+        for bad in ["", "a b", "a\r\nX-Evil: 1", "/home/me/project"] {
+            one.set_conversation(bad);
+            assert_eq!(one.session_header(), "x-opencode-session: eve-0123\r\n");
         }
     }
 }

@@ -1,4 +1,5 @@
-//! The headless stop flag: Ctrl-C ends a headless command cleanly.
+//! The headless stop flag: Ctrl-C, or a request to end, stops a headless
+//! command cleanly.
 //!
 //! A SIGINT handler that kills the process outright is the wrong shape
 //! for a command that has work to finish: a fan-out with a cancel
@@ -44,17 +45,100 @@ impl StopFlag {
     }
 }
 
-/// Installs the SIGINT handler that raises `stop`.
+/// Whether this process was started with hang-ups ignored, as `nohup`
+/// does. Also true when that cannot be told, so the choice is left alone.
+fn hangup_is_ignored() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            let mask = status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigIgn:"))?;
+            u64::from_str_radix(mask.trim(), 16).ok()
+        })
+        .is_none_or(|mask| mask & (1 << (signal_hook::consts::SIGHUP - 1)) != 0)
+}
+
+/// The signals that ask a headless command to end: Ctrl-C, the plain `kill`
+/// that `timeout`, a CI job and a shutdown send, and a closed terminal.
+/// Dying on any of them would leave a command the agent had started
+/// running on its own.
+pub(crate) fn end_signals() -> Vec<i32> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let mut signals = vec![SIGINT, SIGTERM];
+    if !hangup_is_ignored() {
+        signals.push(SIGHUP);
+    }
+    signals
+}
+
+/// Installs the handler that raises `stop` on each of [`end_signals`].
 ///
 /// The handler raises the flag instead of killing the process, so the
 /// command ends at its next check and exits with the status its own
 /// contract names.
-pub(crate) fn install_sigint(stop: &StopFlag) {
-    if let Err(error) = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.shared()) {
-        eprintln!(
-            "eve: cannot install SIGINT handler: {error}; Ctrl-C will exit the process instead of ending the command cleanly"
-        );
+pub(crate) fn install(stop: &StopFlag) {
+    for signal in end_signals() {
+        if let Err(error) = signal_hook::flag::register(signal, stop.shared()) {
+            eprintln!(
+                "eve: cannot handle signal {signal}: {error}; it will exit the process instead of ending the command cleanly"
+            );
+        }
     }
+}
+
+/// How long a cancelled turn has to stop its command and record that.
+const TURN_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether an interactive session is running a turn right now.
+static WORKING: AtomicBool = AtomicBool::new(false);
+
+/// Marks a turn as running for as long as it is held.
+pub(crate) struct Working(());
+
+impl Working {
+    pub(crate) fn begin() -> Self {
+        WORKING.store(true, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        WORKING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Ends an interactive session properly on a plain `kill` or a closed
+/// terminal. Ctrl-C is left alone: there it is a key.
+///
+/// The returned flag cancels the running turn, so the command the agent had
+/// started stops too. Once the turn has settled, or after [`TURN_GRACE`],
+/// `restore` hands the terminal back and the process ends by that signal.
+pub(crate) fn end_session_on_signal(restore: impl Fn() + Send + 'static) -> StopFlag {
+    let stop = StopFlag::new();
+    let mut wanted = end_signals();
+    wanted.retain(|signal| *signal != signal_hook::consts::SIGINT);
+    match signal_hook::iterator::Signals::new(wanted) {
+        Ok(mut signals) => {
+            let raised = stop.clone();
+            std::thread::spawn(move || {
+                let Some(signal) = signals.forever().next() else {
+                    return;
+                };
+                raised.raise();
+                let deadline = std::time::Instant::now() + TURN_GRACE;
+                while WORKING.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                restore();
+                let _ = signal_hook::low_level::emulate_default_handler(signal);
+                std::process::exit(1);
+            });
+        }
+        Err(error) => eprintln!("eve: cannot handle a request to end: {error}"),
+    }
+    stop
 }
 
 /// Sleeps between polls, in slices, so an interrupt is noticed

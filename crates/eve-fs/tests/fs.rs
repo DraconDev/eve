@@ -5,7 +5,10 @@
 #![allow(clippy::unwrap_used)]
 
 use eve_core::ids::PluginId;
-use eve_fs::{descriptors, manifest, MAX_LIST_ENTRIES, MAX_READ_BYTES, MAX_WRITE_BYTES, METHODS};
+use eve_fs::{
+    descriptors, manifest, MAX_EDIT_FILE_BYTES, MAX_LIST_ENTRIES, MAX_READ_BYTES, MAX_WRITE_BYTES,
+    METHODS,
+};
 use eve_plugin_api::approval::{ApprovalGate, ApprovalPolicy, PolicyRule, ToolCatalog};
 use eve_plugin_api::registry::{Activator, Disposable, Registry};
 use eve_supervise::{CallFailure, SuperviseConfig, Supervisor};
@@ -575,7 +578,7 @@ fn read_windows_large_files() {
 #[test]
 fn edit_refuses_oversize_inputs() {
     let root = workspace("editcap");
-    let mut body = vec![b'y'; MAX_WRITE_BYTES + 1];
+    let mut body = vec![b'y'; MAX_EDIT_FILE_BYTES + 1];
     body[100..107].copy_from_slice(b"needle!");
     std::fs::write(root.join("huge.txt"), &body).unwrap();
     let mut supervised = spawn(&root);
@@ -1022,26 +1025,21 @@ fn a_listing_is_sorted_inclusive_of_the_cap_and_never_recursive() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `fs/write` and `fs/edit` share one byte cap, and `fs/edit`
-/// enforces it three separate times.
+/// The text a call carries and the file it changes have separate caps,
+/// and `fs/edit` enforces three separate conditions with `-32013`:
 ///
-/// The doc's `fs/edit` row says only "`expected` non-empty, exactly
-/// one occurrence or conflict; atomic via temp+rename" — it names no
-/// size bound at all. Three distinct conditions answer `-32013`:
-///
-/// - `replacement` over the cap;
-/// - **the file being edited** over the cap, so a large file cannot be
-///   touched even by a one-byte edit — and that limit is
-///   `MAX_WRITE_BYTES`, not `fs/read`'s smaller window;
-/// - the **edited result** over the cap, so a legal unique edit that
-///   grows the file past the cap is refused.
+/// - `replacement` over `MAX_WRITE_BYTES`;
+/// - **the file being edited** over `MAX_EDIT_FILE_BYTES`, even for a
+///   one-byte edit;
+/// - the **edited result** over `MAX_EDIT_FILE_BYTES`, so a legal unique
+///   edit that grows the file past the cap is refused.
 ///
 /// `limits_and_failures_map_to_taxonomy` proved only that
 /// `content` over the cap is refused. These are the other edges, and
 /// the accepted ones too: exactly the cap writes, and empty content
 /// is a legal zero-byte write.
 #[test]
-fn write_and_edit_enforce_one_cap_at_three_separate_points() {
+fn write_and_edit_enforce_their_caps_at_three_separate_points() {
     let root = workspace("write-edit-cap");
     let mut supervised = spawn(&root);
     let path = |name: &str| root.join(name).display().to_string();
@@ -1081,13 +1079,8 @@ fn write_and_edit_enforce_one_cap_at_three_separate_points() {
         "and it produces an empty file, not an error"
     );
 
-    // `fs/edit`, point 1: the replacement itself is capped. This one
-    // is *dominated* defence-in-depth - a replacement past the cap
-    // makes the result past the cap, so the result check below would
-    // refuse it anyway. Removing the replacement cap changes no
-    // observable behaviour, so this assertion documents the fact
-    // rather than catching a regression; points 2 and 3 are the ones
-    // that discriminate.
+    // `fs/edit`, point 1: the replacement itself is capped, whatever the
+    // size of the result.
     std::fs::write(root.join("small.txt"), b"hello world").expect("fixture");
     assert_eq!(
         call(
@@ -1106,7 +1099,7 @@ fn write_and_edit_enforce_one_cap_at_three_separate_points() {
 
     // Point 2: the file being edited is capped too, so a large file is
     // unreachable regardless of how small the edit is.
-    let big = format!("{}END", "a".repeat(MAX_WRITE_BYTES));
+    let big = format!("{}END", "a".repeat(MAX_EDIT_FILE_BYTES));
     std::fs::write(root.join("big.txt"), &big).expect("fixture");
     assert_eq!(
         call(
@@ -1125,7 +1118,7 @@ fn write_and_edit_enforce_one_cap_at_three_separate_points() {
     // Point 3: a unique, legal edit whose *result* exceeds the cap.
     // The needle must be unique or ambiguity fires first as -32012.
     let mut body = String::from("UNIQ");
-    body.push_str(&"z".repeat(MAX_WRITE_BYTES - 4));
+    body.push_str(&"z".repeat(MAX_EDIT_FILE_BYTES - 4));
     std::fs::write(root.join("grow.txt"), &body).expect("fixture");
     assert_eq!(
         call(
@@ -1134,7 +1127,7 @@ fn write_and_edit_enforce_one_cap_at_three_separate_points() {
             &format!(
                 r#"{{"path": "{}", "expected": "UNIQ", "replacement": "{}"}}"#,
                 path("grow.txt"),
-                "H".repeat(MAX_WRITE_BYTES)
+                "H".repeat(5)
             ),
         )
         .expect_err("an oversize result is refused"),
@@ -1154,6 +1147,74 @@ fn write_and_edit_enforce_one_cap_at_three_separate_points() {
         .is_ok(),
         "a shrinking edit into the same file is fine"
     );
+
+    // A file past the write cap is ordinary: one line in it changes and
+    // every other byte stays.
+    let long: String = (0..9000).map(|n| format!("line {n} of many\n")).collect();
+    assert!(long.len() > 2 * MAX_WRITE_BYTES);
+    std::fs::write(root.join("long.txt"), &long).expect("fixture");
+    call(
+        &mut supervised,
+        "fs/edit",
+        &format!(
+            r#"{{"path": "{}", "expected": "line 7000 of", "replacement": "LINE 7000 of"}}"#,
+            path("long.txt")
+        ),
+    )
+    .expect("a small edit in a long file lands");
+    assert_eq!(
+        std::fs::read_to_string(root.join("long.txt")).expect("read back"),
+        long.replace("line 7000 of", "LINE 7000 of")
+    );
+}
+
+/// `line` reads whole lines from the number a search result gives.
+#[test]
+fn a_read_can_start_at_a_line_number() {
+    let root = workspace("read-line");
+    let long: String = (1..=4000).map(|n| format!("row {n}\n")).collect();
+    std::fs::write(root.join("long.txt"), &long).expect("fixture");
+    std::fs::write(root.join("wide.txt"), "x".repeat(40_000)).expect("fixture");
+    let mut supervised = spawn(&root);
+    let mut read = |name: &str, tail: &str| {
+        let path = root.join(name).display().to_string();
+        call(
+            &mut supervised,
+            "fs/read",
+            &format!(r#"{{"path": "{path}", {tail}}}"#),
+        )
+    };
+    assert_eq!(
+        read("long.txt", r#""line": 3000, "limit": 2"#).expect("reads"),
+        b"row 3000\nrow 3001\n",
+        "with a line, the limit counts lines"
+    );
+    assert_eq!(
+        read("long.txt", r#""line": 3000, "limit": 0"#).expect("reads"),
+        b""
+    );
+    let window = read("long.txt", r#""line": 1"#).expect("reads");
+    assert!(window.len() <= 32768 && window.len() > 32000);
+    assert!(
+        window.ends_with(b"\n") && long.as_bytes().starts_with(&window),
+        "a line the window would cut is left for the next read"
+    );
+    assert_eq!(
+        read("long.txt", r#""line": 4000"#).expect("reads"),
+        b"row 4000\n"
+    );
+    assert_eq!(
+        read("long.txt", r#""line": 4001"#).expect("the end is legal"),
+        b""
+    );
+    assert_eq!(
+        read("wide.txt", r#""line": 1, "limit": 10"#).expect("reads"),
+        "x".repeat(32_768).into_bytes(),
+        "a line longer than the window still makes progress"
+    );
+    assert_eq!(read("long.txt", r#""line": 4002"#), Err(-32013));
+    assert_eq!(read("long.txt", r#""line": 0"#), Err(-32602));
+    assert_eq!(read("long.txt", r#""line": 2, "offset": 5"#), Err(-32602));
 }
 
 /// A replace keeps the mode of the file it replaces.

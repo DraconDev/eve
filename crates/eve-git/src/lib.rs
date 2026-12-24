@@ -255,12 +255,17 @@ impl<'a> Parser<'a> {
                 }
                 0x00..=0x1F => return Err(malformed("raw control in string")),
                 _ => {
+                    // One run up to the next quote, escape or control byte,
+                    // checked once: none of them occurs inside a character.
                     let rest = &self.text[self.pos - 1..];
-                    let text =
-                        std::str::from_utf8(rest).map_err(|_| malformed("params are not UTF-8"))?;
-                    let c = text.chars().next().ok_or_else(|| malformed("params end"))?;
-                    out.push(c);
-                    self.pos += c.len_utf8() - 1;
+                    let run = rest
+                        .iter()
+                        .position(|b| matches!(b, b'"' | b'\\' | 0x00..=0x1F))
+                        .unwrap_or(rest.len());
+                    let text = std::str::from_utf8(&rest[..run])
+                        .map_err(|_| malformed("params are not UTF-8"))?;
+                    out.push_str(text);
+                    self.pos += run - 1;
                 }
             }
         }

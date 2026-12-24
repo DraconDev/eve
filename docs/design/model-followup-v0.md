@@ -27,8 +27,11 @@ driver over the existing adapter, journal, and approval seams.
    `ToolResult { call_id, name, success, output }`, captured at
    dispatch time from the existing verdict (`calls`) plus the
    bounded output already held for display (`shell_output`).
-   Output is capped at `MAX_TOOL_RESULT_BYTES` (8 KiB); over-cap
-   output is truncated with a marker, never dropped silently.
+   Output is capped at `MAX_TOOL_RESULT_BYTES` (40 KiB); over-cap
+   output keeps its start and its end with a marker between, because a
+   failing build or test prints its reason last
+   (`cap_result_output_keeps_the_start_and_the_end`). A `fs/read` that
+   stops before the end of the file says so and names the next offset.
    Refusals and denials yield `success: false` with the reason as
    output, so the model observes the verdict it caused.
    **The verdict must be this plan's.** The executor's `calls` list is
@@ -51,13 +54,24 @@ driver over the existing adapter, journal, and approval seams.
    `ChatMessage` gains `tool_call_id: Option<String>` for tool
    role and `tool_calls: Vec<WireToolCall>` for assistant role;
    the OpenAI renderer emits `tool_call_id` and the assistant
-   `tool_calls` array. Anthropic/Gemini renderers reject the new
-   fields: they never see tool history — a follow-up carrying any
-   to either shape fails loudly before any byte is sent (see non-goals).
-4. **Bounds.** `MAX_FOLLOWUP_ROUNDS = 8` per submitted line; the
-   per-model context budget (`turn::context_budget`) applies to
-   the whole assembled history each round, and a round that
-   exceeds it ends the chain with a visible error. Every round —
+   `tool_calls` array. The Anthropic and Gemini renderers write the
+   same history as their own native blocks
+   (`docs/design/provider-matrix-v0.md`). Images attached to the
+   question stay with it for the whole chain.
+   A live turn with tools opens with one system message, the working
+   brief (`crates/eve-cli/src/brief.rs`): how to work, the project
+   folder, and up to 60 names from its first two levels, unless `fs/list` is
+   denied. The names are read once per open session, so the message is
+   the same on every request.
+4. **Bounds.** `MAX_FOLLOWUP_ROUNDS = 200` per submitted line, which
+   stops a model going in circles and is not a budget for a task; the
+   per-model input budget (`input_budget`: the published window when
+   there is one, else `turn::context_budget`) applies to the whole
+   assembled history each round. A history that outgrows it sheds its
+   oldest tool outputs first, keeps every call and the newest four
+   results, and says so in the transcript
+   (`a_long_chain_sheds_old_output_to_stay_inside_the_window`). Only a
+   history that still does not fit ends the chain with a visible error. Every round —
    round 0 (the submitted line) and each follow-up — journals its
    own `CallUsage` in the same loop run as its text, so a line's
    tokens and cost are the sum of its rounds' records and are never
@@ -87,7 +101,9 @@ driver over the existing adapter, journal, and approval seams.
    restarting at 1. The transcript half of the same survival claim is
    `kill_and_reopen_restores_transcript`; the live-run count is
    `usage_events_journal_billed_facts`. Retries within a round reuse
-   the existing `TurnEvent::Retry` repaint contract.
+   the existing `TurnEvent::Retry` repaint contract. A busy answer
+   (429 or 5xx) is retried for up to about 45 seconds and a dropped
+   connection for about one, and a cancel ends the wait.
 6. **Approvals.** Follow-up rounds never bypass approval: plans
    assembled by round N+1 queue behind the same Ask seam, and a
    pending approval pauses the chain until answered. The seam is the
@@ -104,6 +120,18 @@ driver over the existing adapter, journal, and approval seams.
    documented session-grant rule, not a bypass, so the claim is about
    the seam and not about re-asking for a grant the operator already
    gave.
+
+7. **Outcome.** A failed call fails the run unless the model saw the
+   failure and a later call of the same tool, or of the shell, worked
+   (`a_failure_the_model_fixes_does_not_fail_the_run`). A look that
+   found nothing (a `grep` with no match, a file that is not there)
+   is settled as soon as the model has seen it. Two calls sent
+   together are two jobs: one landing does not excuse the other
+   (`exec_turn_rejects_a_failed_call_before_a_later_success`).
+
+The whole contract is crossed once through the real executable, with a
+slow command, a failing check, a fix and more output than one window
+holds (`a_long_task_survives_slow_commands_failures_and_a_full_window`).
 
 ## Wire shapes (OpenAI)
 
@@ -124,7 +152,9 @@ Result turn per settled plan:
 
 `call_id` is the provider-issued wire id preserved from assembly
 through dispatch; names and ids are re-validated at render time
-(non-empty, bounded, no control bytes).
+(non-empty, bounded, no control bytes). On the wire a tool name's `/`
+is written `__` for every HTTP endpoint, because the large APIs accept
+only letters, digits, `_` and `-`; the turn sees the real name again.
 
 ## Tests (mock-first, no live models)
 
@@ -136,15 +166,13 @@ through dispatch; names and ids are re-validated at render time
 - Round bound: a mock that always emits tool calls stops after
   `MAX_FOLLOWUP_ROUNDS` with a visible error and journaled
   partial history (`followup_round_bound_ends_chain_loudly`).
-- Budget: history exceeding `context_budget` ends the chain loudly.
+- Budget: a history that cannot be trimmed to fit ends the chain loudly.
 - The conversation reaches the model: the second request carries the
   first exchange, a reopened session's request carries it too, and a
   conversation that does not fit drops its oldest exchange whole
   (`the_model_is_given_the_conversation`,
   `a_resumed_session_still_gives_the_model_its_history`,
   `the_conversation_the_model_is_given_is_bounded`).
-- Shape guard: follow-up history to Anthropic/Gemini shapes errors
-  before any byte is sent.
 - Journal replay: a crashed-then-reopened line replays without
   duplicating tool results or losing the usage it journaled
   (`reopening_a_session_never_bills_a_committed_turn_twice`).

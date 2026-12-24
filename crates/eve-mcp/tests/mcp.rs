@@ -830,12 +830,12 @@ fn an_oversize_http_reply_is_refused_before_any_refusal_queue_grows() {
 }
 
 /// One SSE line past the parser's 64 KiB cap is also `Protocol`, with
-/// its own message. That line cap is the provider's `MAX_LINE_BYTES`,
+/// its own message. That line cap is `MAX_SSE_LINE_BYTES`,
 /// which is tighter than the 256 KiB stdio line cap the doc quotes, so
 /// the two refusals are distinguishable rather than both "too big".
 #[test]
 fn an_oversize_http_sse_line_is_protocol_rather_than_a_read_failure() {
-    let huge = "x".repeat(eve_provider::MAX_LINE_BYTES + 1024);
+    let huge = "x".repeat(eve_mcp::MAX_SSE_LINE_BYTES + 1024);
     let event =
         format!("data: {{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"x\",\"p\":\"{huge}\"}}\n\n");
     let sse = format!(

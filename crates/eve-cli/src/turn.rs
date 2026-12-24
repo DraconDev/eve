@@ -48,8 +48,9 @@ impl TurnSource for OpenAiAdapter {
     }
 }
 
-/// Total attempts per turn (1 initial + 2 retries).
-pub const MAX_ATTEMPTS: u32 = 3;
+/// Total attempts per turn. How many of them a failure gets depends on
+/// its kind (see [`retry_wait`]).
+pub const MAX_ATTEMPTS: u32 = 6;
 /// Outbound chat input ceiling per turn: the whole request, the tool
 /// schemas and the conversation's earlier turns together. The ceiling
 /// is a byte count, not the model's real window
@@ -59,10 +60,11 @@ pub const MAX_CHAT_INPUT_BYTES: usize = 1 << 18;
 /// from provider response limits: a provider must not make the loop
 /// allocate an unbounded number of calls or argument strings.
 /// Tool-call assembly bounds (EVE-13): per-slot shape and size.
-pub const MAX_TOOL_CALLS: usize = 32;
+/// Models ask for a folder of files in one reply, one call each.
+pub const MAX_TOOL_CALLS: usize = 128;
 pub const MAX_TOOL_ID_BYTES: usize = eve_core::ids::MAX_ID_LEN;
 pub const MAX_TOOL_NAME_BYTES: usize = 128;
-pub const MAX_TOOL_ARGUMENT_BYTES: usize = 64 << 10;
+pub const MAX_TOOL_ARGUMENT_BYTES: usize = 256 << 10;
 /// Accumulated streamed text cap (EVE-13, text side): one attempt's
 /// text is garbage until the turn completes, so it is bounded while
 /// the stream is still in flight — the tool-call assembly is
@@ -97,8 +99,42 @@ pub fn context_budget(model: &str) -> usize {
         MAX_CHAT_INPUT_BYTES
     }
 }
-/// Backoff sleeps between attempts (attempts 1→2, 2→3).
-pub const BACKOFF_MS: [u64; 2] = [100, 200];
+/// Waits after a busy answer (429 or 5xx). A rate limit clears in
+/// seconds to a minute, and giving up sooner throws away a long task.
+const BUSY_BACKOFF_MS: [u64; 5] = [250, 2_000, 5_000, 12_000, 25_000];
+/// Waits after a dropped, refused or silent connection. An endpoint that
+/// is not there has to be reported soon, so there are only two.
+const DROPPED_BACKOFF_MS: [u64; 2] = [100, 1_000];
+
+/// How long to wait before trying again after `attempt` failed, or `None`
+/// when trying again is pointless.
+fn retry_wait(error: &ProviderError, attempt: u32) -> Option<std::time::Duration> {
+    let waits: &[u64] = match error {
+        ProviderError::Status { .. } => &BUSY_BACKOFF_MS,
+        _ => &DROPPED_BACKOFF_MS,
+    };
+    retryable(error)
+        .then(|| waits.get(attempt as usize - 1).copied())
+        .flatten()
+        .map(std::time::Duration::from_millis)
+}
+
+/// Waits, still answering the caller: the surface repaints, the keyboard
+/// is read, and a cancel ends the wait at once.
+fn wait_to_retry(
+    wait: std::time::Duration,
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(TurnEvent<'_>),
+) {
+    let started = std::time::Instant::now();
+    while let Some(left) = wait.checked_sub(started.elapsed()) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
+        on_event(TurnEvent::Heartbeat);
+    }
+}
 
 /// What one streamed turn produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +145,9 @@ pub struct TurnOutcome {
     pub output_limited: bool,
     /// Complete tool calls assembled from this successful attempt.
     pub tool_calls: Vec<ToolCallPlan>,
+    /// The turn's own content blocks, to be sent back unchanged (see
+    /// [`eve_provider::Chunk::Replay`]).
+    pub replay: Option<String>,
     /// `on_text` invocations (streaming proof: fixtures send >1).
     pub chunks: usize,
     /// Attempts used (1 when the first try succeeds).
@@ -139,7 +178,7 @@ struct PartialToolCall {
 }
 
 fn finish_tool_calls(
-    partial_calls: BTreeMap<u32, PartialToolCall>,
+    mut partial_calls: BTreeMap<u32, PartialToolCall>,
     finish: FinishReason,
     assembly_error: Option<ProviderError>,
 ) -> Result<Vec<ToolCallPlan>, ProviderError> {
@@ -160,10 +199,23 @@ fn finish_tool_calls(
             )),
         };
     }
-    if finish != FinishReason::ToolCalls {
+    if finish == FinishReason::Stop {
         return Err(ProviderError::Protocol(
             "provider emitted tool deltas without a tool_calls finish".to_string(),
         ));
+    }
+    if finish == FinishReason::Length {
+        // The model ran out of room while writing its last call. What came
+        // of it stays in the plan: arguments that stop halfway do not parse,
+        // so the approval gate refuses them and the model is told why. Ones
+        // that never began must not pass for a call without arguments.
+        if let Some(mut last) = partial_calls.last_entry() {
+            if last.get().id.is_empty() || last.get().name.is_empty() {
+                last.remove();
+            } else if last.get().arguments.trim().is_empty() {
+                last.get_mut().arguments = "{".to_string();
+            }
+        }
     }
     let mut plans = Vec::with_capacity(partial_calls.len());
     for (expected, (index, call)) in partial_calls.into_iter().enumerate() {
@@ -182,16 +234,9 @@ fn finish_tool_calls(
                 "tool call index {index} has an invalid id"
             )));
         }
-        let value = eve_provider::parse_json(call.arguments.as_bytes()).map_err(|error| {
-            ProviderError::Protocol(format!(
-                "tool call index {index} arguments are not valid JSON: {error}"
-            ))
-        })?;
-        if !matches!(value, eve_provider::JVal::Obj(_)) {
-            return Err(ProviderError::Protocol(format!(
-                "tool call index {index} arguments are not a JSON object"
-            )));
-        }
+        // Arguments that do not parse stay in the plan as they came. The
+        // approval gate refuses them by reason, so the model reads what was
+        // wrong and can correct it; dropping the reply would tell it nothing.
         if call.name.len() > MAX_TOOL_NAME_BYTES {
             return Err(ProviderError::Protocol(format!(
                 "tool call index {index} name exceeds {MAX_TOOL_NAME_BYTES} bytes"
@@ -211,10 +256,75 @@ fn finish_tool_calls(
         plans.push(ToolCallPlan {
             id: call.id,
             name: call.name,
-            args: call.arguments.into_bytes(),
+            args: tidy_arguments(call.arguments).into_bytes(),
         });
     }
     Ok(plans)
+}
+
+/// Valid arguments on one line, each repeated field said once.
+///
+/// Models lay JSON out over several lines, and some name a field twice with
+/// the same value. Both mean what they say, but tool arguments travel in
+/// one-line frames whose reader refuses either. Text that is not a JSON
+/// object, and a field repeated with two different values, pass unchanged
+/// for the approval gate to refuse.
+fn tidy_arguments(raw: String) -> String {
+    if !matches!(
+        eve_provider::parse_json_floats(raw.as_bytes()),
+        Ok(eve_provider::JVal::Obj(_))
+    ) {
+        return raw;
+    }
+    // Layout is whitespace outside strings. Members are the spans between
+    // the commas of the outermost object.
+    let mut members: Vec<String> = Vec::new();
+    let mut member = String::new();
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for c in raw.chars() {
+        if in_string {
+            member.push(c);
+            in_string = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+            continue;
+        }
+        match c {
+            ' ' | '\t' | '\r' | '\n' => continue,
+            '"' => in_string = true,
+            '{' | '[' => {
+                depth += 1;
+                if depth == 1 {
+                    continue;
+                }
+            }
+            '}' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    continue;
+                }
+            }
+            ',' if depth == 1 => {
+                members.push(std::mem::take(&mut member));
+                continue;
+            }
+            _ => {}
+        }
+        member.push(c);
+    }
+    members.push(member);
+    let mut seen = std::collections::BTreeSet::new();
+    members.retain(|member| seen.insert(member.clone()));
+    format!("{{{}}}", members.join(","))
+}
+
+/// The arguments a call carries when it is sent back as history. A provider
+/// refuses a request whose history holds a call that is not a JSON object, so
+/// a malformed one goes back empty beside the result that says what was wrong.
+pub(crate) fn wire_arguments(args: &[u8]) -> String {
+    match eve_provider::parse_json_floats(args) {
+        Ok(eve_provider::JVal::Obj(_)) => String::from_utf8_lossy(args).into_owned(),
+        _ => "{}".to_string(),
+    }
 }
 
 fn retryable(error: &ProviderError) -> bool {
@@ -335,6 +445,7 @@ pub fn stream_turn_with_tools(
             tool_call_id: None,
             tool_calls: Vec::new(),
             images: Vec::new(),
+            replay: None,
         }],
         tools: tools.to_vec(),
         thinking,
@@ -363,6 +474,7 @@ pub fn history_bytes(messages: &[ChatMessage]) -> usize {
             .saturating_add(escaped_len(&message.content))
             .saturating_add(message.tool_call_id.as_deref().map_or(0, escaped_len))
             .saturating_add(calls)
+            .saturating_add(message.replay.as_deref().map_or(0, str::len))
     })
 }
 
@@ -547,6 +659,7 @@ fn run_turn(
         let mut chunks = 0;
         let mut partial_calls: BTreeMap<u32, PartialToolCall> = BTreeMap::new();
         let mut assembly_error = None;
+        let mut replay = None;
         // A fresh `CancelFlag::new()` per attempt meant nothing could ever
         // set it: neither `/cancel` nor Ctrl-C could interrupt a turn. The
         // caller owns the flag, so the session's cancel reaches the socket.
@@ -634,6 +747,7 @@ fn run_turn(
                         )));
                     }
                 }
+                Chunk::Replay(blocks) => replay = Some(blocks),
                 Chunk::Finish(_) => {}
             },
         });
@@ -645,6 +759,7 @@ fn run_turn(
                     text,
                     output_limited: finish_reason == FinishReason::Length,
                     tool_calls,
+                    replay,
                     chunks,
                     attempts: attempt,
                     usage,
@@ -652,12 +767,15 @@ fn run_turn(
                     elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                 });
             }
-            Err(error) if attempt < max_attempts.min(MAX_ATTEMPTS) && retryable(&error) => {
+            Err(error)
+                if attempt < max_attempts.min(MAX_ATTEMPTS)
+                    && retry_wait(&error, attempt).is_some() =>
+            {
                 accumulate_usage(&mut usage, attempt_usage);
                 usage_reported |= attempt_usage_reported;
-                std::thread::sleep(std::time::Duration::from_millis(
-                    BACKOFF_MS[(attempt - 1) as usize],
-                ));
+                if let Some(wait) = retry_wait(&error, attempt) {
+                    wait_to_retry(wait, cancel, on_event);
+                }
                 on_event(TurnEvent::Retry);
             }
             Err(error) => {
@@ -807,7 +925,18 @@ mod tests {
                             break;
                         }
                         head.extend_from_slice(&piece[..count]);
-                        if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        // The body too: closing with part of it unread
+                        // resets the connection, reply and all.
+                        let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let length = String::from_utf8_lossy(&head[..end])
+                            .to_ascii_lowercase()
+                            .split("content-length:")
+                            .nth(1)
+                            .and_then(|rest| rest.lines().next()?.trim().parse().ok())
+                            .unwrap_or(0usize);
+                        if head.len() >= end + 4 + length {
                             break;
                         }
                     }
@@ -1142,10 +1271,9 @@ mod tests {
 
     #[test]
     fn oversized_delta_stops_later_tool_deltas() {
-        // Keep each SSE line below the transport's 64 KiB line cap;
-        // the second continuation crosses the assembly argument bound.
-        let first_chunk = "a".repeat(40_000);
-        let second_chunk = "b".repeat(30_000);
+        // Each delta is legal alone; the second one crosses the bound.
+        let first_chunk = "a".repeat(MAX_TOOL_ARGUMENT_BYTES - 10);
+        let second_chunk = "b".repeat(20);
         let first = format!(
             r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"call_1","function":{{"name":"fs/read","arguments":"{}"}}}}]}},"finish_reason":null}}]}}"#,
             first_chunk
@@ -1197,7 +1325,11 @@ mod tests {
                 arguments: "not-json".into(),
             },
         )]);
-        assert!(finish_tool_calls(bad_json, FinishReason::ToolCalls, None).is_err());
+        let plans = finish_tool_calls(bad_json, FinishReason::ToolCalls, None)
+            .expect("the approval gate, not the assembler, refuses these");
+        assert_eq!(plans[0].args, b"not-json");
+        assert_eq!(wire_arguments(&plans[0].args), "{}");
+        assert_eq!(wire_arguments(br#"{"a":1.5}"#), r#"{"a":1.5}"#);
         let long_args = "a".repeat(MAX_TOOL_ARGUMENT_BYTES + 1);
         let oversized = BTreeMap::from([(
             0,
@@ -1208,6 +1340,31 @@ mod tests {
             },
         )]);
         assert!(finish_tool_calls(oversized, FinishReason::ToolCalls, None).is_err());
+    }
+
+    /// Live models sent both of these: arguments laid out over several
+    /// lines, and one field named twice with the same value.
+    #[test]
+    fn arguments_are_tidied_without_changing_what_they_say() {
+        for (raw, tidy) in [
+            ("{}", "{}"),
+            (
+                "{\n  \"a\": 1.50,\n\t\"b\": [1, 2]\n}",
+                r#"{"a":1.50,"b":[1,2]}"#,
+            ),
+            (r#"{"p":"x","n":1,"p":"x"}"#, r#"{"p":"x","n":1}"#),
+            // Strings keep their spaces, escapes and punctuation.
+            (
+                r#"{"s": "a, \"b\" \\", "t": "{ }"}"#,
+                r#"{"s":"a, \"b\" \\","t":"{ }"}"#,
+            ),
+            // Two different values, or no object at all: left for the gate.
+            (r#"{"p":"x","p":"y"}"#, r#"{"p":"x","p":"y"}"#),
+            ("[1, 2]", "[1, 2]"),
+            ("not json", "not json"),
+        ] {
+            assert_eq!(tidy_arguments(raw.to_string()), tidy, "{raw}");
+        }
     }
 
     #[test]

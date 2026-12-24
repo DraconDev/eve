@@ -153,8 +153,10 @@ fn open_log(parent: &Path, write: bool) -> std::io::Result<File> {
 fn load(parent: &Path) -> Result<(File, BTreeMap<u64, Task>), Failure> {
     let lock = File::open(parent).map_err(|_| IO)?;
     // Bound contention with the reaper: readers should normally see either
-    // side of a transition, not an intermittent 409 during settlement.
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    // side of a transition, not an intermittent 409 during settlement. The
+    // writer syncs to disk under this lock, which a busy disk can stretch
+    // past half a second.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         match lock.try_lock() {
             Ok(()) => break,

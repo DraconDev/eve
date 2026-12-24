@@ -1,5 +1,6 @@
 //! Provider contracts and the OpenAI-compatible streaming adapter.
 
+mod claude;
 mod cost;
 mod image_gen;
 mod images;
@@ -11,6 +12,7 @@ mod redact;
 mod shapes;
 mod thinking;
 
+pub use claude::thinking_is_tied_to_history;
 pub use cost::{
     cost_estimate_usd_micro, overlay_price, overlay_window, parse_overlay, OverlayRate,
     OverlayWindow, PricingOverlay, PRICING_OVERLAY_VERSION, PRICING_VERSION,
@@ -24,8 +26,8 @@ pub use images::{image_supported, IMAGE_MEDIA_TYPES};
 pub use json::{esc, parse as parse_json, parse_floats as parse_json_floats, JVal, JsonError};
 pub use models::{builtin_model, BuiltinModel, BUILTIN_MODELS};
 pub use openai::{
-    http_get, http_post_form, parse_models, HttpResponse, ModelInfo, OpenAiAdapter, SseParser,
-    MAX_HEADER_BYTES, MAX_HTTP_BODY_BYTES, MAX_LINE_BYTES, MAX_MODELS_BODY_BYTES,
+    http_get, http_post_form, parse_models, HttpResponse, ModelInfo, OpenAiAdapter, OutputCap,
+    SseParser, MAX_HEADER_BYTES, MAX_HTTP_BODY_BYTES, MAX_LINE_BYTES, MAX_MODELS_BODY_BYTES,
     MAX_MODELS_LISTED, MAX_RESPONSE_BYTES,
 };
 pub use provider::{
@@ -38,4 +40,4 @@ pub use shapes::{
     default_base_url, key_optional, known_providers, shape_for_provider, ApiShape, SseStreamState,
     ANTHROPIC_DEFAULT_MAX_TOKENS,
 };
-pub use thinking::{effort_name, thinking_supported, ThinkingLevel};
+pub use thinking::{effort_name, thinking_supported, EffortNames, ThinkingLevel};

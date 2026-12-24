@@ -251,7 +251,9 @@ fn kind_name(kind: ParamKind) -> &'static str {
 /// first offending field as a bounded reason.
 fn validate_args(entry: &CatalogEntry, args: &[u8]) -> Result<(), String> {
     let text = core::str::from_utf8(args).map_err(|_| "args are not UTF-8".to_string())?;
-    let value = parse(text).map_err(|_| "args are not a JSON object".to_string())?;
+    let value = parse(text).map_err(|_| {
+        "args do not parse: send one JSON object, on one line, naming each field once".to_string()
+    })?;
     let Value::Object(object) = value else {
         return Err("args are not a JSON object".to_string());
     };

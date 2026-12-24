@@ -34,7 +34,8 @@ reads instead of the history it summarises, and it is the model's own
 words.
 
 **The two bounds are now one.** The *model's* window is
-`turn::context_budget`, the per-model input ceiling: it covers this
+`input_budget` (the published window when there is one, else
+`turn::context_budget`), the per-model input ceiling: it covers this
 turn's question, the tool schemas and the conversation's earlier turns,
 admitted as a bounded suffix of whole exchanges. The *compaction*
 budget used to be `COMPACT_BUDGET_BYTES`, a fixed byte count over the

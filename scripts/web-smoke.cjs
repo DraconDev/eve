@@ -3,9 +3,15 @@ const {chromium}=require('playwright');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'), os=require('node:os'), path=require('node:path');
 const http=require('node:http');
-const {spawn,execFileSync}=require('node:child_process');
+const {spawn:start,execFileSync}=require('node:child_process');
 const {once}=require('node:events');
 const {runReadingSmoke}=require('./web-smoke-reading.cjs');
+
+// However this script ends, the servers it started end with it.
+const started=[];
+const spawn=(...args)=>{ const child=start(...args); started.push(child); return child; };
+process.on('exit',()=>started.forEach(child=>child.kill()));
+for(const signal of ['SIGINT','SIGTERM','SIGHUP']) process.on(signal,()=>process.exit(1));
 
 const eveBin=path.resolve('target/debug/eve');
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'eve-web-'));
@@ -166,6 +172,22 @@ async function runFolderSmoke(browser){
     await page.click('#menu-folder');
     await page.click('.project-start[title$="Alpha"]');
     assert.equal(await page.inputValue('#prompt'),'alpha draft');
+    // The start page offers what the folder needs: general starters outside
+    // git, the unfinished work inside it, and never Eve's own journals.
+    await page.fill('#prompt','');
+    await page.waitForSelector('#welcome-project:has-text("Alpha")');
+    assert.equal(await page.locator('#suggestions button:has-text("changed files")').count(),0);
+    require('child_process').execFileSync('git',['init','-q','-b','trunk',alpha]);
+    for(const name of ['one.txt','two words.txt']) fs.writeFileSync(path.join(alpha,name),'x');
+    fs.mkdirSync(path.join(alpha,'.eve-chat-x'));
+    fs.writeFileSync(path.join(alpha,'.eve-chat-x','j'),'x');
+    await page.reload();
+    await page.click('#suggestions button:has-text("Review 2 changed files")');
+    fs.rmSync(path.join(alpha,'.eve-chat-x'),{recursive:true});
+    assert.match(await page.textContent('#welcome-note'),/^trunk\s+·\s+2 files changed/);
+    assert.match(await page.inputValue('#prompt'),/uncommitted changes/);
+    await page.setViewportSize({width:390,height:844});
+    assert(await page.evaluate(()=>Math.abs(document.querySelector('#send').getBoundingClientRect().top-document.querySelector('#more').getBoundingClientRect().top)<6),'send stays on the control row');
     assert.deepEqual(launches,[]);
     for(const p of [alpha,beta]) assert(!fs.readdirSync(p).some(n=>n.startsWith('.eve-chat')));
     await page.close();
@@ -213,7 +235,19 @@ async function runMultiProviderGeminiSmoke(browser){
     await page.waitForSelector('#model:has-text("Select model")');
     assert.equal(await page.locator('#model .state-dot.done').count(),0);
     await page.locator('#model').click();
-    await page.waitForSelector('#panel-title:has-text("Models · ChatGPT, Gemini, Claude & Providers")');
+    // The menu stays inside the window, however little room it has.
+    for(const height of [560,700,900]){
+      const size=page.viewportSize();
+      await page.setViewportSize({width:size.width,height});
+      const at=await page.locator('#dock-menu').boundingBox();
+      assert(at.y>=0 && at.y+at.height<=height,`menu ${JSON.stringify(at)} in ${height}`);
+      await page.setViewportSize(size);
+    }
+    // The popover offers connected providers only; the catalog has the rest.
+    await page.waitForSelector('#dock-menu .dock-option:has-text("Gemini 2.5 Flash")');
+    assert.equal(await page.locator('#dock-menu .dock-option:has-text("Claude")').count(),0);
+    await page.click('#dock-menu button:has-text("Browse all models")');
+    await page.waitForSelector('#panel-title:has-text("All models")');
     await page.waitForSelector('#panel .provider-title:has-text("OpenAI")');
     await page.waitForSelector('#panel .provider-title:has-text("Gemini")');
     await page.waitForSelector('#panel .provider-title:has-text("Anthropic (Claude)")');
@@ -224,11 +258,15 @@ async function runMultiProviderGeminiSmoke(browser){
     await page.press('#prompt','Enter');
     await page.waitForSelector('article.assistant:has-text("Gemini routed from Chromium!")');
     await page.waitForSelector('#composer[data-state="completed"]');
+    // The chat still names the model it was sent with.
+    await page.waitForTimeout(600);
+    assert.match(await page.locator('#model').innerText(),/gemini-2\.5-flash/);
     assert(gm.seen.some(u=>u.includes('gemini-2.5-flash:streamGenerateContent')),`expected gemini route, saw ${gm.seen}`);
     fs.mkdirSync(path.join(appDir,'second','.git'),{recursive:true});
     await page.click('#settings');
     await page.fill('input[placeholder^="provider/model"]','gemini/gemini-2.5-flash');
-    await page.click('button:has-text("Save profile")');
+    await page.keyboard.press('Tab');
+    await page.waitForSelector('.profile-form [role=status]:has-text("Saved")');
     await page.waitForSelector('.profile-card.active:has-text("gemini-2.5-flash")');
     await page.reload();
     await openComposerMenu(page);
@@ -236,6 +274,9 @@ async function runMultiProviderGeminiSmoke(browser){
     await page.click('.project-start[title$="second"]');
     await page.reload();
     await page.waitForSelector('#model:has-text("gemini-2.5-flash") .done');
+    // Choosing a model is not choosing a tool mode, so that is still asked.
+    await page.click('#save-mode');
+    await page.waitForSelector('dialog:not([open])',{state:'attached'});
     await page.click('#projects .row:has-text("second") button[aria-label^="Manage"]');
     await page.fill('input[placeholder^="provider/model (e.g."]','openai/gpt-4o-mini');
     await page.click('button:has-text("Save project settings")');
@@ -269,7 +310,11 @@ async function runSubqAndPiBridgeSmoke(browser){
     let body='';
     req.on('data',chunk=>{body+=chunk;});
     req.on('end',()=>{
-      if(req.url.startsWith('/v1/chat/completions')){
+      if(req.url.startsWith('/v1/models')){
+        const known=req.headers['x-api-key']==='sk-ant-smoke-only';
+        res.writeHead(known?200:401,{'Content-Type':'application/json'});
+        res.end(JSON.stringify(known?{data:[{id:'claude-smoke-1',type:'model'}],has_more:false}:{error:{message:'bad key'}}));
+      } else if(req.url.startsWith('/v1/chat/completions')){
         try { seenModels.push(JSON.parse(body).model); } catch {}
         if(turn===0){
           turn+=1;
@@ -329,7 +374,8 @@ async function runSubqAndPiBridgeSmoke(browser){
     await page.goto(origin+'/#'+token);
     await page.waitForSelector('#prompt:enabled');
     await page.locator('#model').click();
-    await page.waitForSelector('#panel-title:has-text("Models · ChatGPT, Gemini, Claude & Providers")');
+    await page.click('#dock-menu button:has-text("Browse all models")');
+    await page.waitForSelector('#panel-title:has-text("All models")');
     await page.waitForSelector('#panel .provider-title:has-text("SubQ (Savant)")');
     await page.waitForSelector('#panel .provider-title:has-text("OpenRouter")');
     await page.waitForSelector('#panel .provider-title:has-text("Anthropic (Claude)")');
@@ -361,16 +407,29 @@ async function runSubqAndPiBridgeSmoke(browser){
     if(process.env.EVE_SCREENSHOTS) await page.screenshot({path:path.join(process.env.EVE_SCREENSHOTS,'error.png')});
     assert.deepEqual(seenModels,['subq-savant-latest','subq-savant-latest']);
     await page.locator('.card.provider-error button:has-text("Configure provider")').first().click();
-    await page.waitForSelector('#panel-title:has-text("Models · ChatGPT, Gemini, Claude & Providers")');
-    await page.locator('#panel .picker-rail-btn:has-text("Anthropic (Claude)")').click();
-    await page.locator('#panel button.picker-connect-btn:has-text("Connect")').click();
-    await page.fill('#panel input[aria-label="Anthropic (Claude) API key"]','sk-ant-smoke-only');
-    await page.locator('#panel button.picker-auth-primary:has-text("Save key")').click();
-    await page.waitForSelector('#panel .provider-group:has-text("Anthropic (Claude)") .pill:has-text("API key")');
+    // The error card opens the provider that failed, not the whole catalog.
+    await page.waitForSelector('#panel-title:has-text("SubQ (Savant)")');
+    await page.click('.connect-actions button:has-text("Back")');
+    await page.click('.connect-tile:has-text("Anthropic (Claude)")');
+    // A refused key is named and never saved; an accepted one is.
+    await page.click('.connect-form summary');
+    await page.fill('input[aria-label="Anthropic (Claude) endpoint URL"]',`http://127.0.0.1:${port}`);
+    await page.fill('input[aria-label="Anthropic (Claude) API key"]','sk-ant-smoke-bad');
+    await page.click('.connect-actions .primary');
+    await page.waitForSelector('.connect-status.bad:has-text("refused this key (HTTP 401). Nothing was saved.")');
+    assert(!fs.readFileSync(credsPath,'utf8').includes('sk-ant-smoke'));
+    await page.fill('input[aria-label="Anthropic (Claude) API key"]','sk-ant-smoke-only');
+    await page.click('.connect-actions .primary');
+    await page.waitForSelector('.connect-models button:has-text("claude-smoke-1")');
+    assert.equal(await page.locator('.connect-models button').count(),1);
     assert(!(await page.content()).includes('sk-ant-smoke-only'));
-    await page.locator('#panel button.picker-connect-btn:has-text("Manage key")').click();
-    await page.locator('#panel button.picker-auth-danger:has-text("Disconnect")').click();
-    await page.waitForSelector('#panel .provider-group:has-text("Anthropic (Claude)") .pill:has-text("Needs login")');
+    await page.click('#close');
+    await page.click('#settings');
+    await page.click('#providers');
+    await page.click('button[aria-label="Manage Anthropic (Claude)"]');
+    await page.click('.connect-actions .danger');
+    await page.waitForSelector('.connect-status:has-text("disconnected")');
+    assert(!fs.readFileSync(credsPath,'utf8').includes('sk-ant-smoke'));
     await page.close();
   } finally {
     webSrv.kill();
@@ -451,7 +510,8 @@ async function runApprovalSmoke(browser){
     await page.waitForResponse(r=>r.url().includes('/api/v0/events?'));
     assert(await allowOnce.evaluate(b=>b.isConnected && document.activeElement===b),'polling replaced the focused approval');
     const cardText=await page.locator('#approval').textContent();
-    assert(cardText.includes('tool/shell') && cardText.includes('chrome_ok'),cardText);
+    assert(cardText.includes('Eve wants to run a command') && cardText.includes('chrome_ok'),cardText);
+    assert.equal(await page.locator('#approval .approval-card b').getAttribute('title'),'tool/shell');
     const overlap=await page.evaluate(()=>{
       const dockRect=document.getElementById('dock').getBoundingClientRect();
       const scrollRect=document.getElementById('scroll').getBoundingClientRect();
@@ -536,7 +596,7 @@ async function runApprovalSmoke(browser){
     if(process.env.EVE_SCREENSHOTS) await page.screenshot({path:path.join(process.env.EVE_SCREENSHOTS,'settings-tools.png')});
     await page.locator('#close').click();
     const summaries=await page.locator('#events details summary').allTextContents();
-    assert(summaries.some(s=>s.includes('tool/shell')),summaries.join('\n'));
+    assert(summaries.some(s=>s.startsWith('Ran')&&s.includes('chrome_ok')),summaries.join('\n'));
 
     await page.click('#timeline button:nth-last-child(2)');
     await page.click('.trace-facts summary');
@@ -579,7 +639,8 @@ async function runApprovalSmoke(browser){
     await page.fill('#prompt','private draft');
     await createProfile('Idle');
     await page.fill('input[placeholder^="provider/model"]','gemini/gemini-2.5-flash');
-    await page.click('button:has-text("Save profile")');
+    await page.keyboard.press('Tab');
+    await page.waitForSelector('.profile-form [role=status]:has-text("Saved")');
     await page.waitForSelector('.profile-card.active:has-text("gemini-2.5-flash")');
     await page.click('.profile-card:has-text("Held") button:has-text("Switch")');
     await page.waitForSelector('.profile-card.active:has-text("Held")');
@@ -597,12 +658,14 @@ async function runApprovalSmoke(browser){
     await page.waitForSelector('#settings[data-policy="allow-explicit"]');
     assert.equal(writes.length,1);
     const original='Historical failure '+ 'long prompt '.repeat(12)+'end';
+    // The turn before this one was stopped, so it reads as failed too: wait
+    // for the new marker, not for any failed one.
+    const failureIndex=await page.locator('#timeline button').count()+1;
+    const failureMark='#timeline button:nth-child('+failureIndex+')';
     await page.fill('#prompt',original);
     await page.press('#prompt','Enter');
+    await page.waitForSelector(failureMark+'[data-state="failed"]');
     await page.waitForSelector('#composer[data-state="failed"]');
-    await page.waitForSelector('#timeline button:last-child[data-state="failed"]');
-    const failureIndex=await page.locator('#timeline button').count();
-    const failureMark='#timeline button:nth-child('+failureIndex+')';
     await page.fill('#prompt','continue with partial reply');
     await page.press('#prompt','Enter');
     await page.waitForSelector('#composer[data-state="partial"]');
@@ -614,12 +677,19 @@ async function runApprovalSmoke(browser){
     await page.waitForSelector('article.assistant:has-text("Partial in Chromium")');
     await page.click('#close');
     await page.fill('#prompt','preserve this draft');
+    // A trace that fails to load once offers another try.
+    await page.route('**/api/v0/trace?*',route=>route.fulfill({status:500,contentType:'application/json',body:'{"error":"trace refused once"}'}),{times:1});
     await page.click(failureMark);
     const action=name=>card.getByRole('button',{name,exact:true});
     assert(await action('Retry prompt').isDisabled());
     assert(await action('Restore prompt').isDisabled());
     await page.click('.trace-facts summary');
-    await page.waitForSelector('.trace-fact:has-text("provider"):has-text("failing")');
+    await card.getByText('trace refused once').waitFor();
+    await action('Try again').click();
+    await page.waitForSelector('.trace-fact:has-text("provider"):has-text("failing")').catch(async error=>{
+      console.error('trace panel showed:',await card.textContent());
+      throw error;
+    });
     assert(!(await card.innerText()).includes('output limit'));
     await page.click('#close');
     assert.equal(await page.inputValue('#prompt'),'preserve this draft');
@@ -737,7 +807,8 @@ async function runCodingSmoke(browser) {
     assert.equal(await page.locator('dialog[open]').count(),0);
     const setup=async value=>{
       await page.click('#settings');
-      await page.click('button:has-text("Run setup wizard")');
+      await page.click('#tools');
+      await page.click('button:has-text("Default for new chats")');
       await page.check('.setup-option input[value="'+value+'"]');
       await page.click('#save-mode');
       await page.waitForSelector('dialog[open]',{state:'detached'});
@@ -1017,11 +1088,19 @@ async function runFirstRunSmoke(browser){
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'eve-firstrun-'));
   const proj=path.join(home,'proj');
   fs.mkdirSync(proj);
-  const creds=path.join(home,'credentials.env');
-  fs.writeFileSync(creds,'',{mode:0o600});
+  const piDir=path.join(home,'.pi','agent');
+  fs.mkdirSync(piDir,{recursive:true});
+  fs.writeFileSync(path.join(piDir,'auth.json'),JSON.stringify({openrouter:{type:'api_key',key:'sk-smoke-pi-home'}}),{mode:0o600});
+  const ocDir=path.join(home,'.local','share','opencode');
+  fs.mkdirSync(ocDir,{recursive:true});
+  fs.writeFileSync(path.join(ocDir,'auth.json'),JSON.stringify({
+    openrouter:{type:'api',key:'sk-smoke-oc-home'},'opencode-go':{type:'api',key:'sk-smoke-oc-home'},
+    openai:{type:'oauth',access:'sk-smoke-oc-home',refresh:'x',expires:4102444800000}}),{mode:0o600});
   const env={...process.env,HOME:home,EVE_NO_OPEN:'1',EVE_CONFIG_FILE:path.join(home,'config'),
-    EVE_PROJECT_CONFIG_FILE:path.join(home,'project-config'),EVE_CREDENTIALS_FILE:creds,
+    EVE_PROJECT_CONFIG_FILE:path.join(home,'project-config'),
     EVE_WEB_STATE_DIR:path.join(home,'web-state')};
+  delete env.EVE_CREDENTIALS_FILE;
+  delete env.XDG_DATA_HOME;
   const srv=spawn(eveBin,['web',proj,'--port','0'],{env,stdio:['ignore','pipe','inherit']});
   try {
     const [line]=await once(srv.stdout,'data');
@@ -1037,9 +1116,31 @@ async function runFirstRunSmoke(browser){
     assert.equal(await page.locator('#welcome-pill').isVisible(),false);
     // And no starter prompts that would fail on send.
     assert.equal(await page.locator('#suggestions').isVisible(),false);
-    await page.locator('#first-run button:has-text("Choose a provider")').click();
-    await page.waitForSelector('#panel .provider-title');
+    await page.locator('#first-run button:has-text("Connect a provider")').click();
+    await page.waitForSelector('.connect-tile:has-text("Ollama")');
+    // A login another tool keeps is offered, never taken: using it is one
+    // click, its key never reaches the page, and it can be dropped again.
+    // Two tools with a login for one provider share its row, and OpenCode's
+    // ChatGPT sign-in is not offered.
+    const shared=page.locator('button[aria-label="Use your Pi login for OpenRouter"]');
+    assert.equal(await shared.count(),1);
+    assert.equal(await page.locator('.shared-row').count(),2);
+    assert.deepEqual(await page.locator('.shared-row:has-text("OpenRouter") button').allInnerTexts(),['Pi','OpenCode']);
+    assert.equal(await page.locator('.connect-shared button:has-text("Use all 2")').count(),1);
+    assert.equal(await page.locator('.connect-tile:has-text("OpenRouter")').count(),0);
+    if(process.env.EVE_SCREENSHOTS) await page.screenshot({path:path.join(process.env.EVE_SCREENSHOTS,'shared-login.png')});
+    await shared.click();
+    await page.waitForSelector('.connect-status:has-text("Eve now uses your Pi login")');
     await page.click('#close');
+    // Connected now, so the card asks for the one thing still missing.
+    await page.waitForSelector('#first-run:has-text("Choose a model to start") button:has-text("Choose a model")');
+    await page.click('#settings');
+    await page.click('#providers');
+    await page.click('.setting-row:has-text("Pi login") button:has-text("Stop using")');
+    await page.waitForSelector('.setting-row:has-text("not used by Eve")');
+    assert(!/sk-smoke-(pi|oc)-home/.test(await page.content()));
+    await page.click('#close');
+    await page.waitForSelector('#first-run:not([hidden])');
     if(process.env.EVE_SCREENSHOTS) await page.screenshot({path:path.join(process.env.EVE_SCREENSHOTS,'first-run.png')});
     await page.close();
   } finally { srv.kill(); fs.rmSync(home,{recursive:true,force:true}); }
@@ -1158,7 +1259,7 @@ async function main(){
     assert.deepEqual(bottomLeftRadii,{btn:'0px',av:'0px'},`bottom-left profile should not be rounded: ${JSON.stringify(bottomLeftRadii)}`);
     await screenshot('welcome');
     assert(await page.locator('body.prism').count());
-    assert.deepEqual(await page.locator('.composer-bar button:visible').evaluateAll(nodes=>nodes.map(n=>n.id)),['more','model','send']);
+    assert.deepEqual(await page.locator('.composer-bar button:visible').evaluateAll(nodes=>nodes.map(n=>n.id)),['more','policy','model','send']);
     await page.click('#projects-toggle');
     assert(await page.locator('#projects').isHidden());
     await page.click('#projects-toggle');
@@ -1222,7 +1323,7 @@ async function main(){
 
     // Model picker truthful demo posture & ChatGPT/Gemini/Claude presence
     await click('#model');
-    await page.waitForSelector('#panel-title:has-text("Models · ChatGPT, Gemini, Claude & Providers")');
+    await page.waitForSelector('#panel-title:has-text("All models")');
     await page.waitForSelector('#panel .provider-title:has-text("OpenAI")');
     await page.waitForSelector('#panel .provider-title:has-text("Gemini")');
     await page.waitForSelector('#panel .provider-title:has-text("Anthropic (Claude)")');

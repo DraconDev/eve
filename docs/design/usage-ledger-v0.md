@@ -91,20 +91,23 @@ output).
 
 ## Pricing
 
-`cost_estimate_usd_micro` prices the v1 table
-(`PRICING_VERSION = 1`): well-known families as micro-USD per
+`cost_estimate_usd_micro` prices the v2 table
+(`PRICING_VERSION = 2`): well-known families as micro-USD per
 million tokens, first substring match wins (specific ids precede
 family prefixes). Unknown models yield `None` — the record still
 journals tokens and latency with cost null, and the summary counts it
 as an unpriced turn — rather than a
-fabricated number. Arithmetic saturates instead of wrapping: the
+fabricated number. Cached input is priced as fresh input except on
+Claude, which publishes a discount for reading its cache and a
+surcharge for writing it
+(`claude_cache_reads_and_writes_are_priced_apart`). Arithmetic saturates instead of wrapping: the
 counters are multiplied in `u128` and clamped to `u64::MAX`, so an
 absurd token count reads as the ceiling instead of a wrapped number
 about a million times too small — a *confident wrong number* is worse
 than the `None` above, so the wide arithmetic is the contract, not an
 optimisation
 (`absurd_token_counts_saturate_instead_of_wrapping_into_a_refund`,
-which pins `PRICING_VERSION = 1` so a v2 table has to break
+which pins `PRICING_VERSION = 2` so a v3 table has to break
 deliberately, anchors the saturation claims to the exact gpt-4o row
 sum, keeps a large-but-finite count exact rather than clipped, and
 requires the estimate never to fall as the counters grow).

@@ -258,6 +258,7 @@ pub fn request(plan: &RecallPlan, model: &str) -> ChatRequest {
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 images: Vec::new(),
+                replay: None,
             },
             ChatMessage {
                 role: ChatRole::User,
@@ -265,6 +266,7 @@ pub fn request(plan: &RecallPlan, model: &str) -> ChatRequest {
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 images: Vec::new(),
+                replay: None,
             },
         ],
         tools: Vec::new(),
@@ -403,6 +405,7 @@ pub fn from_context(system: &str, context: &str, question: &str, model: &str) ->
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 images: Vec::new(),
+                replay: None,
             },
             ChatMessage {
                 role: ChatRole::User,
@@ -410,6 +413,7 @@ pub fn from_context(system: &str, context: &str, question: &str, model: &str) ->
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 images: Vec::new(),
+                replay: None,
             },
             ChatMessage {
                 role: ChatRole::User,
@@ -417,6 +421,7 @@ pub fn from_context(system: &str, context: &str, question: &str, model: &str) ->
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 images: Vec::new(),
+                replay: None,
             },
         ],
         tools: Vec::new(),

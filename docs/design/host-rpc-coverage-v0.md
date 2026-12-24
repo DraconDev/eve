@@ -44,7 +44,7 @@ that has no room for it.
 | 16 | `set_follow_up_mode` | declined | One delivery semantic, no modes to set. |
 | 17 | `compact` | covered | `eve cmd /compact`. No `customInstructions`: Eve's summary prompt is fixed. |
 | 18 | `set_auto_compaction` | declined | Compaction when turns stop fitting is automatic and unconditional — there is no knob because there is no second behavior. |
-| 19 | `set_auto_retry` | declined | Fixed `MAX_ATTEMPTS = 3` on retryable errors, no toggle. |
+| 19 | `set_auto_retry` | declined | Fixed `MAX_ATTEMPTS = 6` on retryable errors, no toggle. |
 | 20 | `abort_retry` | declined | No retry handle outside the turn; subsumed by the `abort` decision (process signal). |
 | 21 | `bash` | partial | No shell proxy: the supervisor runs its own shell (Eve is local-first; proxying `sh` through the agent adds nothing) and feeds output back with `eve steer`. Model-mediated shell is `eve exec` with a turn that calls it. |
 | 22 | `abort_bash` | declined | Subsumed: the supervisor owns the process it spawned. |

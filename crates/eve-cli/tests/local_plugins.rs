@@ -264,7 +264,7 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
         String::from_utf8_lossy(&called.stderr)
     );
     let request_text = requests.try_iter().collect::<Vec<_>>().join("\n");
-    assert!(request_text.contains("fixture/echo"), "{request_text}");
+    assert!(request_text.contains("fixture__echo"), "{request_text}");
     server.join().unwrap().expect("provider fixture");
     assert!(marker_text(&marker).contains("ok:"), "local child started");
 

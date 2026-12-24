@@ -68,6 +68,19 @@ impl eve_loop::Provider for QueueProvider {
 /// tool. It prompts under `Ask`. Exact
 /// names in `policy.deny_tools` take precedence.
 const SHELL_TOOL: &str = "tool/shell";
+/// The coding loadout's own shell (see [`provider_tools`]).
+const BASH_TOOL: &str = "bash/run";
+/// How the tools that only look say "that is not there": no such path, not
+/// a repository, or git's own error. A path outside the project has its own
+/// code, because that is a refusal. See [`ChatSession::call_failure`].
+const NOT_THERE: [&str; 6] = [
+    "fs/read refused: -32010 ",
+    "fs/list refused: -32010 ",
+    "git/status refused: -32010 ",
+    "git/diff refused: -32010 ",
+    "git/log refused: -32010 ",
+    "git/log refused: -32020 ",
+];
 const SEARCH_TOOL: &str = "tool/search";
 /// The exact tool names the host never dispatches.
 ///
@@ -83,6 +96,8 @@ const DEFAULT_TOOL_POLICY: PolicyRule = PolicyRule::Allow;
 /// same gate: the Ask prompt shows the unified diff, the grant
 /// journals it as the call output.
 const EDIT_TOOL: &str = "tool/edit";
+/// The filesystem plugin's edit tool, which does the same job.
+const FS_EDIT_TOOL: &str = "fs/edit";
 
 /// The durable record of the last failed restore, in the session root.
 ///
@@ -233,6 +248,20 @@ fn provider_tools(
     catalog
         .iter()
         .filter(|(name, _)| !deny(name))
+        // Two shells only make the model choose. The host's own keeps a
+        // failing command's whole report, while the plugin's answers a
+        // failure with one line, so the plugin's is offered only when
+        // the host's is not. It stays callable by name either way.
+        .filter(|(name, _)| {
+            name.as_str() != BASH_TOOL || deny(SHELL_TOOL) || catalog.get(SHELL_TOOL).is_none()
+        })
+        // Two edit tools are worse: their argument names differ, and a
+        // model offered both writes one's names into the other. The
+        // host's shows the operator a diff and hands the model one back,
+        // so the plugin's stands in only when the host's is denied.
+        .filter(|(name, _)| {
+            name.as_str() != FS_EDIT_TOOL || deny(EDIT_TOOL) || catalog.get(EDIT_TOOL).is_none()
+        })
         .map(|(_, entry)| {
             let descriptor = &entry.descriptor;
             let mut properties = String::from("{");
@@ -800,7 +829,12 @@ impl ChatExecutor {
                 None
             };
             match loadout.call(&plugin, name, args, live) {
-                Ok(Ok(output)) => {
+                Ok(Ok(mut output)) => {
+                    if name == "fs/read" && plugin.as_str() == "eve-fs" {
+                        if let Some(note) = unread_note(&sandbox.root, args, &output) {
+                            output.extend_from_slice(note.as_bytes());
+                        }
+                    }
                     *self.edit_receipt.borrow_mut() =
                         probe.and_then(crate::recovery::EditProbe::verify);
                     *self.last_output.borrow_mut() = output.clone();
@@ -846,7 +880,7 @@ impl ChatExecutor {
                 }
                 ctx.cancelled()
             };
-            crate::repo::search_text(&sandbox.root, query, MAX_TOOL_RESULT_BYTES - 256, &mut stop)
+            crate::repo::search_text(&sandbox.root, query, MAX_SEARCH_RESULT_BYTES, &mut stop)
                 .map_err(|reason| eve_loop::ToolError::Failed(reason.into_bytes()))?
         } else if name == SHELL_TOOL {
             match decode_command(args) {
@@ -854,7 +888,10 @@ impl ChatExecutor {
                     if let Err(reason) = sandbox.check_shell() {
                         return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
                     }
-                    let limits = *self.limits.borrow();
+                    let mut limits = *self.limits.borrow();
+                    if let Some(timeout) = decode_timeout(args) {
+                        limits.timeout = timeout;
+                    }
                     let mut stop = || {
                         if live() {
                             ctx.cancel();
@@ -869,6 +906,11 @@ impl ChatExecutor {
                         &mut stop,
                     ) {
                         Ok((output, Some(reason))) => {
+                            let reason = if reason == "exit 1" && ends_in_a_search(&command) {
+                                NOTHING_MATCHED.to_string()
+                            } else {
+                                reason
+                            };
                             let output = output.into_bytes();
                             *self.last_output.borrow_mut() = output.clone();
                             return Err(eve_loop::ToolError::FailedWithOutput {
@@ -930,6 +972,69 @@ impl ChatExecutor {
         *self.last_output.borrow_mut() = output.as_bytes().to_vec();
         Ok(output.into_bytes())
     }
+}
+
+/// What to add to a file read that stopped before the end of the file.
+///
+/// The reader returns one bounded window and nothing else, so without
+/// this a long file looks complete to a model that saw only its start.
+fn unread_note(root: &Path, args: &[u8], output: &[u8]) -> Option<String> {
+    let args = eve_provider::parse_json(args).ok()?;
+    let path = args.get("path")?.as_str()?;
+    if let Some(line) = args.get("line").and_then(eve_provider::JVal::as_u64) {
+        // `got` ends with the last whole line, so the next one is known.
+        let next = line.saturating_add(output.split(|byte| *byte == b'\n').count() as u64 - 1);
+        let more = output.ends_with(b"\n") && {
+            let probe = format!(
+                r#"{{"path":{},"line":{next},"limit":1}}"#,
+                eve_provider::esc(path)
+            );
+            eve_fs::dispatch(root, "fs/read", probe.as_bytes()).is_ok_and(|rest| !rest.is_empty())
+        };
+        return more.then(|| format!("\n[lines {line}-{}; read on with line {next}]", next - 1));
+    }
+    let got = output.len();
+    let offset = args
+        .get("offset")
+        .and_then(eve_provider::JVal::as_u64)
+        .unwrap_or(0);
+    let total = std::fs::metadata(root.join(path)).ok()?.len();
+    let end = offset.saturating_add(got as u64);
+    (end < total).then(|| format!("\n[bytes {offset}-{end} of {total}; read on with offset {end}]"))
+}
+
+/// Why a `grep` that found nothing is recorded as a failed call.
+const NOTHING_MATCHED: &str = "exit 1: nothing matched";
+
+/// Whether the last command on this line is a `grep` that prints what it
+/// finds, so its exit 1 means "no match" rather than "went wrong".
+///
+/// `grep -q` prints nothing: it is there to be a check, and stays one.
+fn ends_in_a_search(command: &str) -> bool {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut last = 0;
+    for (at, c) in command.trim_end().char_indices() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match (quote, c) {
+            (Some('\''), '\\') => {}
+            (_, '\\') => escaped = true,
+            (Some(open), _) if open == c => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (None, ';' | '|' | '&' | '\n') => last = at + c.len_utf8(),
+            _ => {}
+        }
+    }
+    let mut words = command[last..].split_whitespace();
+    let short_q = |word: &str| {
+        word.starts_with('-') && !word.starts_with("--") && word.contains('q')
+            || matches!(word, "--quiet" | "--silent")
+    };
+    quote.is_none()
+        && matches!(words.next(), Some("grep" | "egrep" | "fgrep" | "rg"))
+        && !words.any(short_q)
 }
 
 /// The reason a call failed, in the words the failure carries.
@@ -1164,18 +1269,21 @@ fn chat_catalog() -> eve_plugin_api::approval::ToolCatalog {
         vec![
             ToolDescriptor {
                 name: SHELL_TOOL.to_string(),
-                description: "run a shell command with timeout and output caps".to_string(),
+                description: "Run a shell command in the project folder and return its output and exit status. It is stopped after 120 seconds unless timeout_secs asks for more (up to 600). Long output keeps its start and end.".to_string(),
                 params: ParamSchema {
                     required: vec![ParamField {
                         name: "command".to_string(),
                         kind: ParamKind::String,
                     }],
-                    optional: Vec::new(),
+                    optional: vec![ParamField {
+                        name: "timeout_secs".to_string(),
+                        kind: ParamKind::Integer,
+                    }],
                 },
             },
             ToolDescriptor {
                 name: SEARCH_TOOL.to_string(),
-                description: "search project Git files for literal text; returns paths, line numbers and excerpts".to_string(),
+                description: "Search the project's Git files for literal text (not a pattern). Returns paths, line numbers and excerpts.".to_string(),
                 params: ParamSchema {
                     required: vec![ParamField {
                         name: "query".to_string(),
@@ -1186,7 +1294,7 @@ fn chat_catalog() -> eve_plugin_api::approval::ToolCatalog {
             },
             ToolDescriptor {
                 name: EDIT_TOOL.to_string(),
-                description: "replace one unique anchor in a file".to_string(),
+                description: "Replace one exact piece of text in an existing file. `old` must match exactly once, whitespace included; add nearby lines until it is unique.".to_string(),
                 params: ParamSchema {
                     required: vec![
                         ParamField {
@@ -1245,50 +1353,22 @@ struct Edit {
     new: String,
 }
 
-/// Extracts one JSON string field value from `{"k": "v", …}`
-/// args (the gate already enforced object shape and rejected
-/// unknown fields, so this scans for the key and decodes the
-/// string body). `None` on any shape drift — fail closed.
-fn json_string_field(args: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":\"");
-    let start = args.find(&needle)? + needle.len();
-    let mut value = String::new();
-    let mut chars = args[start..].chars();
-    loop {
-        match chars.next()? {
-            '"' => return Some(value),
-            '\\' => match chars.next()? {
-                '"' => value.push('"'),
-                '\\' => value.push('\\'),
-                'n' => value.push('\n'),
-                'r' => value.push('\r'),
-                't' => value.push('\t'),
-                'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    let code = u32::from_str_radix(&hex, 16).ok()?;
-                    value.push(char::from_u32(code)?);
-                }
-                _ => return None,
-            },
-            char => value.push(char),
-        }
-    }
-}
-
-/// Strict `tool/edit` args mirror: exactly the three required
-/// fields, braces present. See [`decode_command`] for why this is
-/// hand-rolled.
+/// Decodes `tool/edit` arguments, fail-closed. The gate has already
+/// checked them against the schema.
 fn decode_edit(args: &[u8]) -> Result<Edit, &'static str> {
-    use std::str::from_utf8;
-    let text = from_utf8(args).map_err(|_| "edit args must be {\"path\": ...}")?;
-    let trimmed = text.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-        return Err("edit args must be {\"path\": ...}");
-    }
+    const SHAPE: &str = "edit args must be {\"path\": ...}";
+    let value = eve_provider::parse_json(args).map_err(|_| SHAPE)?;
+    let field = |name: &str| {
+        value
+            .get(name)
+            .and_then(eve_provider::JVal::as_str)
+            .map(str::to_string)
+            .ok_or(SHAPE)
+    };
     Ok(Edit {
-        path: json_string_field(text, "path").ok_or("edit args must be {\"path\": ...}")?,
-        old: json_string_field(text, "old").ok_or("edit args must be {\"path\": ...}")?,
-        new: json_string_field(text, "new").ok_or("edit args must be {\"path\": ...}")?,
+        path: field("path")?,
+        old: field("old")?,
+        new: field("new")?,
     })
 }
 
@@ -1450,51 +1530,27 @@ struct AppliedEdit {
     after: String,
 }
 
-/// Decodes the executor-side mirror of [`encode_command`]: strict
-/// shape (`{"command": string}`, nothing else), fail-closed.
-/// Hand-written because the workspace ships no JSON dependency to
-/// the CLI crate — and the gate already schema-validates before
-/// the executor ever sees the bytes.
+/// The wall cap one call asked for, held to [`SHELL_TIMEOUT_MAX_SECS`].
+fn decode_timeout(args: &[u8]) -> Option<std::time::Duration> {
+    let seconds = eve_provider::parse_json(args)
+        .ok()?
+        .get("timeout_secs")?
+        .as_u64()?;
+    Some(std::time::Duration::from_secs(
+        seconds.clamp(1, SHELL_TIMEOUT_MAX_SECS),
+    ))
+}
+
+/// Decodes `tool/shell` arguments, fail-closed. The gate has already
+/// checked them against the schema.
 fn decode_command(args: &[u8]) -> Result<String, &'static str> {
-    use std::str::from_utf8;
-    let text = from_utf8(args).map_err(|_| "shell args must be {\"command\": ...}")?;
-    let mut chars = text.chars();
-    if chars.next() != Some('{') {
-        return Err("shell args must be {\"command\": ...}");
-    }
-    let rest: String = chars.collect();
-    let key = "\"command\":\"";
-    let Some(start) = rest.find(key) else {
-        return Err("shell args must be {\"command\": ...}");
-    };
-    let mut value = String::new();
-    let mut chars = rest[start + key.len()..].chars();
-    loop {
-        match chars.next() {
-            None => return Err("shell args must be {\"command\": ...}"),
-            Some('"') => break,
-            Some('\\') => match chars.next() {
-                Some('"') => value.push('"'),
-                Some('\\') => value.push('\\'),
-                Some('n') => value.push('\n'),
-                Some('r') => value.push('\r'),
-                Some('t') => value.push('\t'),
-                Some('u') => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    let code = u32::from_str_radix(&hex, 16)
-                        .map_err(|_| "shell args must be {\"command\": ...}")?;
-                    value
-                        .push(char::from_u32(code).ok_or("shell args must be {\"command\": ...}")?);
-                }
-                _ => return Err("shell args must be {\"command\": ...}"),
-            },
-            Some(char) => value.push(char),
-        }
-    }
-    if chars.next() != Some('}') {
-        return Err("shell args must be {\"command\": ...}");
-    }
-    Ok(value)
+    const SHAPE: &str = "shell args must be {\"command\": ...}";
+    eve_provider::parse_json(args)
+        .map_err(|_| SHAPE)?
+        .get("command")
+        .and_then(eve_provider::JVal::as_str)
+        .map(str::to_string)
+        .ok_or(SHAPE)
 }
 
 /// One settled call: what it was, whether it worked, and how long it
@@ -1568,6 +1624,25 @@ pub(crate) enum LiveSource {
     Virtual,
 }
 
+impl LiveSource {
+    /// Ties an endpoint's requests to the session in `root`. The id is a
+    /// digest, so it names no path and stays the same when the session is
+    /// opened again.
+    fn serve_session(&mut self, root: &Path, session: &eve_core::SessionId) {
+        use std::hash::{Hash, Hasher};
+        let LiveSource::Http(adapter) = self else {
+            return;
+        };
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let half = |n: u8| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            (n, &root, session.as_str()).hash(&mut hasher);
+            hasher.finish()
+        };
+        adapter.set_conversation(&format!("eve-{:016x}{:016x}", half(0), half(1)));
+    }
+}
+
 impl TurnSource for LiveSource {
     fn stream(
         &mut self,
@@ -1577,17 +1652,10 @@ impl TurnSource for LiveSource {
     ) -> Result<eve_provider::FinishReason, eve_provider::ProviderError> {
         match self {
             LiveSource::Http(adapter) => {
-                let sanitize_slash = matches!(
-                    adapter.host(),
-                    "openrouter.ai"
-                        | "api.mistral.ai"
-                        | "generativelanguage.googleapis.com"
-                        | "api.anthropic.com"
-                        | "integrate.api.nvidia.com"
-                );
-                if !sanitize_slash {
-                    return adapter.stream(request, cancel, on_event);
-                }
+                // The big APIs take only letters, digits, `_` and `-` in
+                // a tool name, and Eve's own names carry a slash. No
+                // endpoint needs the slash, so every one gets the plain
+                // form and the turn sees the real name again.
                 let mut wire_to_internal = std::collections::BTreeMap::new();
                 let mut rewritten = request.clone();
                 for tool in &mut rewritten.tools {
@@ -1677,14 +1745,25 @@ struct PendingImport {
     body: Vec<u8>,
 }
 
-/// Cap on one follow-up result's output head (8 KiB). Over-cap
-/// output truncates with a marker, never drops silently, so the
-/// model observes the verdict it caused plus the head.
-pub(crate) const MAX_TOOL_RESULT_BYTES: usize = 8 << 10;
+/// Cap on one follow-up result's output. Over-cap output loses its
+/// middle and says so: the start says what ran, and the end is where a
+/// failing build or test prints its reason. Wide enough for one whole
+/// `fs/read` page and one whole shell report.
+pub(crate) const MAX_TOOL_RESULT_BYTES: usize = 40 << 10;
+/// Cap on one search answer. Many matches mean a query that is too wide,
+/// so a long list costs context without helping.
+const MAX_SEARCH_RESULT_BYTES: usize = 16 << 10;
+/// Newest tool results that keep their full output when a long chain has
+/// to make room (see [`trim_chain_history`]).
+const TRIM_KEEP_RESULTS: usize = 4;
+/// What stands in for an output that was removed to make room.
+const TRIMMED_RESULT: &str =
+    "[older output removed to make room; run the tool again if you need it]";
 /// Follow-up rounds per submitted line (round 0 is the initial
 /// turn). A chain that still emits tool calls past this bound
-/// ends with a visible error and journaled partial history.
-pub(crate) const MAX_FOLLOWUP_ROUNDS: u32 = 8;
+/// ends with a visible error and journaled partial history. This is a
+/// stop for a model that is going in circles, not a budget for a task.
+pub(crate) const MAX_FOLLOWUP_ROUNDS: u32 = 200;
 
 /// One settled model plan observed back to the provider.
 /// Captured at dispatch time from the existing verdict
@@ -1699,21 +1778,85 @@ pub(crate) struct ToolResult {
     pub output: String,
 }
 
-/// Truncates one result output to [`MAX_TOOL_RESULT_BYTES`] on a
-/// char boundary, marking the cut. Under-cap output passes
+/// Bounds one result output to [`MAX_TOOL_RESULT_BYTES`], keeping its
+/// start and its end and marking the cut. Under-cap output passes
 /// through byte-identical.
 pub(crate) fn cap_result_output(output: &str) -> String {
     if output.len() <= MAX_TOOL_RESULT_BYTES {
         return output.to_string();
     }
-    let mut end = MAX_TOOL_RESULT_BYTES;
-    while end > 0 && !output.is_char_boundary(end) {
-        end -= 1;
-    }
+    let half = MAX_TOOL_RESULT_BYTES / 2;
+    let head = utf8_prefix(output, half);
+    let tail = utf8_suffix(output, half);
     format!(
-        "{}\n[truncated: output exceeded {MAX_TOOL_RESULT_BYTES} bytes]",
-        &output[..end]
+        "{head}\n[truncated: output exceeded {MAX_TOOL_RESULT_BYTES} bytes; {} bytes removed here]\n{tail}",
+        output.len() - head.len() - tail.len()
     )
+}
+
+/// The longest suffix of `text` within `max` bytes on a char boundary.
+fn utf8_suffix(text: &str, max: usize) -> &str {
+    let mut start = text.len().saturating_sub(max);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+/// Makes room in a running chain by dropping old tool output.
+///
+/// A long task reads and runs more than one window holds. Ending the
+/// chain there would throw away the work, so the oldest outputs go first
+/// and the newest [`TRIM_KEEP_RESULTS`] stay whole. The calls themselves
+/// stay in place, so the model still knows what it already did. Trimming
+/// goes well below the budget so it does not repeat every round, which
+/// would also defeat the provider's prompt cache. Reasoning kept from
+/// earlier rounds goes before any output does. Returns how many
+/// outputs were dropped; zero when the history already fits.
+fn trim_chain_history(
+    history: &mut [eve_provider::ChatMessage],
+    tools: &[eve_provider::ToolDef],
+    budget: usize,
+) -> usize {
+    if super::turn::check_history_request(history, tools, budget).is_ok() {
+        return 0;
+    }
+    // Reasoning from earlier rounds is the cheapest thing to lose: what it
+    // led to is still there. The newest round keeps its own. Claude's is
+    // left to the caller, which knows when it has to go.
+    let newest = history
+        .iter()
+        .rposition(|message| message.role == eve_provider::ChatRole::Assistant);
+    for (index, message) in history.iter_mut().enumerate() {
+        let unsigned = message
+            .replay
+            .as_ref()
+            .is_some_and(|kept| kept.starts_with('{'));
+        if unsigned && Some(index) != newest {
+            message.replay = None;
+        }
+    }
+    if super::turn::check_history_request(history, tools, budget).is_ok() {
+        return 0;
+    }
+    let results: Vec<usize> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role == eve_provider::ChatRole::Tool)
+        .map(|(index, _)| index)
+        .collect();
+    let target = budget / 4 * 3;
+    let mut dropped = 0;
+    for index in &results[..results.len().saturating_sub(TRIM_KEEP_RESULTS)] {
+        if history[*index].content.len() > TRIMMED_RESULT.len() {
+            history[*index].content = TRIMMED_RESULT.to_string();
+            dropped += 1;
+        }
+        if super::turn::check_history_request(history, tools, target).is_ok() {
+            break;
+        }
+    }
+    dropped
 }
 
 /// In-flight follow-up chain for one submitted line (R1): the
@@ -4066,6 +4209,7 @@ impl ChatSession {
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     images: Vec::new(),
+                    replay: None,
                 });
             }
             self.view.push_user(text);
@@ -4101,6 +4245,7 @@ impl ChatSession {
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     images: Vec::new(),
+                    replay: None,
                 });
             }
             self.view.push_user(&message.text);
@@ -4362,26 +4507,43 @@ struct ProviderLiveness {
     detail: String,
 }
 
+/// What a model reads when its own output limit cut a call short: the
+/// arguments did not parse, and sending the same call again would not help.
+const CUT_OFF_CALL: &str = ". Your reply reached its length limit before this call was complete. \
+     Do the work in smaller calls: write the first part of a file, then add the rest with edits";
+
 /// The human classification of a provider failure — the words the
 /// transcript line carries in place of the raw payload.
 ///
 /// A status code becomes the thing the operator can act on (a rate
 /// limit, a credential rejection, a server error); a transport or
-/// protocol failure becomes a plain phrase. The raw provider body —
+/// protocol failure becomes a plain phrase, followed by the provider's
+/// own one-line reason when it gave one. The raw provider body —
 /// which may be a wall of JSON — is never here: it rides in the
 /// journal and behind the expand chord. The provider's own bounded
 /// head still reaches the operator through that chord, whole.
-fn provider_failure_detail(error: &eve_provider::ProviderError) -> String {
+pub(crate) fn provider_failure_detail(error: &eve_provider::ProviderError) -> String {
     use eve_provider::ProviderError as E;
     match error {
         E::Transport(_) => "connection failed".to_string(),
         E::Timeout => "timed out".to_string(),
-        E::Status { code, .. } => match code {
-            429 => "rate limited (HTTP 429)".to_string(),
-            401 | 403 => format!("credentials rejected (HTTP {code})"),
-            500..=599 => format!("provider server error (HTTP {code})"),
-            _ => format!("HTTP {code}"),
-        },
+        E::Status { code, .. } => {
+            let what = match code {
+                429 => "rate limited (HTTP 429)".to_string(),
+                401 => "credentials rejected (HTTP 401)".to_string(),
+                // The key was read and understood: the plan, the model or
+                // a spending limit is what said no.
+                403 => "access refused (HTTP 403)".to_string(),
+                402 => "account out of credit (HTTP 402)".to_string(),
+                404 => "model or endpoint not found (HTTP 404)".to_string(),
+                500..=599 => format!("provider server error (HTTP {code})"),
+                _ => format!("HTTP {code}"),
+            };
+            match error.reason() {
+                Some(reason) => format!("{what}: {reason}"),
+                None => what,
+            }
+        }
         E::Protocol(_) => "malformed response".to_string(),
         E::Refused { reason, .. } => format!("refused: {reason}"),
         E::Cancelled => "cancelled".to_string(),
@@ -4805,6 +4967,10 @@ pub(crate) struct ChatSession {
     /// one.
     run_failed: bool,
     calls: Rc<RefCell<Vec<CallSummary>>>,
+    /// How many calls had settled each time a follow-up round showed the
+    /// model their results. A later call can only be the answer to a
+    /// failure the model had seen (see [`Self::call_failure`]).
+    seen_calls: Vec<usize>,
     /// The transcript row each dispatched call owns, by durable call
     /// id. Reserved at dispatch, read at settle: the row map is how a
     /// settle joins its row without a shared name.
@@ -4894,6 +5060,8 @@ pub(crate) struct ChatSession {
     /// brief leads the request and its name rides the turn marker.
     /// Session memory — a reopened session reselects.
     current_agent: Option<crate::agents::AgentDef>,
+    /// The project folder's layout as the first turn found it.
+    layout: std::cell::OnceCell<String>,
     draft_image: Option<ImageMention>,
     /// Project-scoped cross-session memory (F9): facts, not
     /// transcripts, read on open and riding every turn's context.
@@ -5268,6 +5436,7 @@ impl ChatSession {
             completion_shown: Vec::new(),
             run_failed: false,
             calls,
+            seen_calls: Vec::new(),
             call_rows,
             root: root.to_path_buf(),
             project_dir,
@@ -5294,6 +5463,7 @@ impl ChatSession {
             contrib,
             agents: crate::agents::AgentIndex::default(),
             current_agent: None,
+            layout: std::cell::OnceCell::new(),
             draft_image: None,
             memory: Err("project memory has not been opened".to_string()),
             loadout_status,
@@ -6391,13 +6561,53 @@ impl ChatSession {
         (!recorded).then(|| "no result recorded; use /help for supported commands".to_string())
     }
 
+    /// Why this run's tool calls make it a failed run, if they do.
+    ///
+    /// A failure the run went on to fix is not the run's outcome: an agent
+    /// that sees a test fail, edits, and sees it pass has done the job. A
+    /// failed call is settled by a later success of the same tool, or of
+    /// the shell, which can stand in for any of them. Only a call made
+    /// after the model saw the failure counts: two edits sent together are
+    /// two separate jobs, and one landing says nothing about the other.
+    /// A call to a tool that does not exist did nothing, so any later
+    /// success settles it.
+    ///
+    /// Looking for something that is not there is not a failure at all once
+    /// the model has seen it: a `grep` with no match, or a path or repository
+    /// that a reading tool could not find. A refusal by policy, a hook, the
+    /// sandbox or the project boundary still counts.
     fn call_failure(&self, first_call: usize) -> Option<String> {
         let calls = self.calls.borrow();
-        let failed = calls[first_call..].iter().find(|call| !call.ok)?;
+        let run = &calls[first_call..];
+        let failed = run.iter().enumerate().find_map(|(index, call)| {
+            let recovered = !call.ok
+                && self
+                    .seen_calls
+                    .iter()
+                    .find(|seen| **seen > first_call + index)
+                    .is_some_and(|seen| {
+                        if call.reason == NOTHING_MATCHED
+                            || NOT_THERE.iter().any(|no| call.reason.starts_with(no))
+                        {
+                            return true;
+                        }
+                        calls[*seen..].iter().any(|later| {
+                            later.ok
+                                && (later.name == call.name
+                                    || self.agent_loop.catalog().get(&call.name).is_none()
+                                    || later.name == SHELL_TOOL
+                                    || later.name == BASH_TOOL)
+                        })
+                    });
+            (!call.ok && !recovered).then_some(call)
+        })?;
         if failed.name == SHELL_TOOL {
             if let Some(output) = failed.row.and_then(|row| self.view.call_result_text(row)) {
                 return Some(crate::plain::printable(output));
             }
+        }
+        if failed.reason.starts_with("denied ") {
+            return Some(failed.reason.clone());
         }
         Some("tool execution failed or was refused".to_string())
     }
@@ -6418,6 +6628,18 @@ impl ChatSession {
         fail_on_partial: bool,
     ) -> Result<String, String> {
         self.exec_turn_with_approvals(text, fail_on_partial, None)
+    }
+
+    /// What the model said after its last call, for a run that failed
+    /// although the model had answered.
+    pub(crate) fn last_word(&self) -> Option<&str> {
+        self.view
+            .lines()
+            .iter()
+            .rev()
+            .take_while(|line| !matches!(line.role, Role::User | Role::Call))
+            .find(|line| line.role == Role::Assistant && !line.text.trim().is_empty())
+            .map(|line| line.text.as_str())
     }
 
     pub(crate) fn preview_live_text(&mut self) {
@@ -6470,6 +6692,33 @@ impl ChatSession {
         self.update_status("startup", "ready");
     }
 
+    /// Sets the thinking level for a run started with `--thinking`.
+    ///
+    /// Refuses where `/thinking` would, so a level is never dropped
+    /// without a word. Unlike `/thinking` it journals no turn: the
+    /// level belongs to this run, not to a change made in the chat.
+    pub(crate) fn apply_explicit_thinking(
+        &mut self,
+        level: eve_provider::ThinkingLevel,
+    ) -> Result<(), String> {
+        if level != eve_provider::ThinkingLevel::Off {
+            let Some(live) = self.live.as_ref() else {
+                return Err("--thinking needs a live provider".to_string());
+            };
+            let contributed = matches!(live.source, LiveSource::Plugin(_));
+            if live.name != "virtual"
+                && (contributed || !crate::external_auth::takes_thinking(&live.name, &live.model))
+            {
+                return Err(format!(
+                    "--thinking {level}: {}/{} takes no thinking level",
+                    live.name, live.model
+                ));
+            }
+        }
+        self.thinking = level;
+        Ok(())
+    }
+
     pub(crate) fn apply_explicit_model_override(
         &mut self,
         provider: Option<&str>,
@@ -6503,6 +6752,11 @@ impl ChatSession {
 
     pub(crate) fn exec_was_cancelled(&self) -> bool {
         matches!(self.view.banner(), Some(Banner::Cancelled(_)))
+    }
+
+    /// True once the process was asked to end.
+    pub(crate) fn asked_to_end(&self) -> bool {
+        self.turn_cancel.is_stopped_from_outside()
     }
 
     pub(crate) fn set_exec_stop(&mut self, stop: &crate::stop::StopFlag) {
@@ -6560,13 +6814,12 @@ impl ChatSession {
         }
     }
 
-    fn wait_exec_ui_answer(&self, qid: &str, secs: u64) -> Result<bool, String> {
+    fn wait_exec_ui_answer(&mut self, qid: &str, secs: u64) -> Result<bool, String> {
         if qid.is_empty() {
             return Err("approval required: could not publish approval request".to_string());
         }
         let path = self.root.join(eve_core::inbox::UI_ANSWER_FILE);
-        let session = self.session_id();
-        let session = session.as_str();
+        let session = self.session_id().as_str().to_string();
         let deadline = std::time::Instant::now()
             .checked_add(std::time::Duration::from_secs(secs))
             .ok_or_else(|| format!("approval wait deadline overflow ({secs}s)"))?;
@@ -6580,6 +6833,12 @@ impl ChatSession {
             offset = next;
             for answer in answers {
                 if answer.session == session && answer.token == qid {
+                    if answer.text.trim() == crate::plain::ALLOW_THE_REST {
+                        // YOLO chosen at an approval: this call and every
+                        // later one in the run.
+                        self.apply_policy_rule(PolicyRule::Allow);
+                        return Ok(true);
+                    }
                     if let Some(allowed) = crate::plain::answer_words(answer.text.trim()) {
                         return Ok(allowed);
                     }
@@ -6853,10 +7112,24 @@ impl ChatSession {
             let human = provider_failure_line(&provider, liveness.class, &liveness.detail);
             self.view.push_provider_error(&human, &raw);
         }
-        self.exec_provider_failure = Some(format!(
-            "provider {provider} {} ({})",
-            liveness.class, liveness.detail
-        ));
+        self.exec_provider_failure = Some(if liveness.class == CREDENTIALS_REJECTED {
+            // The detail already opens with those words.
+            format!("provider {provider}: {}", liveness.detail)
+        } else {
+            // A chat hides the cause behind the expand chord; a headless
+            // run has none, so it reads the cleaned cause here.
+            let cause = match error {
+                eve_provider::ProviderError::Transport(cause)
+                | eve_provider::ProviderError::Protocol(cause) => {
+                    format!(": {}", cause.chars().take(200).collect::<String>())
+                }
+                _ => String::new(),
+            };
+            format!(
+                "provider {provider} {} ({}{cause})",
+                liveness.class, liveness.detail
+            )
+        });
         self.journal_provider_failure(&provider, liveness.class, &liveness.detail, &raw);
         self.live_failure = Some(liveness);
     }
@@ -8601,6 +8874,7 @@ impl ChatSession {
     fn start_estimated_attempt(
         &mut self,
         messages: &[eve_provider::ChatMessage],
+        provider: &str,
         model: &str,
     ) -> Result<(), String> {
         if matches!(self.spend_limit, Some(SpendLimit::StopAfter(_))) {
@@ -8608,7 +8882,7 @@ impl ChatSession {
             super::turn::check_history_request(
                 messages,
                 &self.tool_defs,
-                super::turn::context_budget(model),
+                input_budget(provider, model),
             )
             .map_err(|error| error.to_string())?;
             self.agent_loop
@@ -8693,6 +8967,22 @@ impl ChatSession {
         Ok(())
     }
 
+    /// The standing instructions a live turn opens with, or `None` when
+    /// the model has no tools to work with or is only drafting a plan.
+    fn working_brief(&self) -> Option<String> {
+        if self.live.is_none() || self.drafting || self.tool_defs.is_empty() {
+            return None;
+        }
+        let root = &self.sandbox.borrow().root;
+        // Named only to a model that may list the folder itself.
+        let layout = if self.tool_defs.iter().any(|tool| tool.name == "fs/list") {
+            self.layout.get_or_init(|| crate::brief::layout(root))
+        } else {
+            ""
+        };
+        Some(crate::brief::working_brief(root, layout))
+    }
+
     fn conversation_room(&self, provider: &LiveProvider, context: &str) -> usize {
         let request = eve_provider::ChatMessage {
             role: eve_provider::ChatRole::User,
@@ -8700,12 +8990,23 @@ impl ChatSession {
             tool_call_id: None,
             tool_calls: Vec::new(),
             images: Vec::new(),
+            replay: None,
         };
         // A selected agent's brief rides every request first, so it
         // takes its share of the window before history does — priced
         // as a message, like the question, so the accounting is
         // exact rather than a guess subtracted after.
         let mut priced = vec![request];
+        if let Some(brief) = self.working_brief() {
+            priced.push(eve_provider::ChatMessage {
+                role: eve_provider::ChatRole::System,
+                content: brief,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                images: Vec::new(),
+                replay: None,
+            });
+        }
         if let Some(agent) = self.current_agent.as_ref() {
             priced.push(eve_provider::ChatMessage {
                 role: eve_provider::ChatRole::System,
@@ -8713,10 +9014,11 @@ impl ChatSession {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             });
         }
         super::turn::history_budget(
-            super::turn::context_budget(&provider.model),
+            input_budget(&provider.name, &provider.model),
             &priced,
             &self.tool_defs,
         )
@@ -8942,10 +9244,15 @@ impl ChatSession {
         // what the session continues from, and the model is the one
         // that continues.
         let branch = self.branch_note.take().unwrap_or_default();
+        let done = conversation
+            .as_ref()
+            .map(|conversation| conversation.record_of_work())
+            .unwrap_or_default();
         let context = format!(
-            "{}{}{}{}",
+            "{}{}{}{}{}",
             self.docs_prefix(),
             self.memory_prefix(),
+            done,
             branch,
             request
         );
@@ -9000,6 +9307,7 @@ impl ChatSession {
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     images: Vec::new(),
+                    replay: None,
                 },
             );
         }
@@ -9008,6 +9316,7 @@ impl ChatSession {
                 role: eve_provider::ChatRole::System,
                 content: "Draft an editable proposal only. Use headings Goal, Assumptions, Likely files, Ordered steps, Verification commands. Only fs/read and fs/list may be used. Do not execute the plan.".into(),
                 tool_call_id: None, tool_calls: Vec::new(), images: Vec::new(),
+                replay: None,
             });
         }
         if !self.drafting
@@ -9046,6 +9355,20 @@ impl ChatSession {
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     images: Vec::new(),
+                    replay: None,
+                },
+            );
+        }
+        if let Some(brief) = self.working_brief() {
+            earlier.insert(
+                0,
+                eve_provider::ChatMessage {
+                    role: eve_provider::ChatRole::System,
+                    content: brief,
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    images: Vec::new(),
+                    replay: None,
                 },
             );
         }
@@ -9164,6 +9487,7 @@ impl ChatSession {
             }
         }
         let mut usage_reported = false;
+        let mut replay = None;
         let (reply, billed, tool_calls) = match &mut turn_provider {
             Some((provider, via)) => {
                 let mut messages = earlier.clone();
@@ -9172,20 +9496,26 @@ impl ChatSession {
                     content: context.clone(),
                     tool_call_id: None,
                     tool_calls: Vec::new(),
-                    images: std::mem::take(&mut turn_images),
+                    images: turn_images.clone(),
+                    replay: None,
                 });
-                if let Err(error) = self.start_estimated_attempt(&messages, &provider.model) {
+                if let Err(error) =
+                    self.start_estimated_attempt(&messages, &provider.name, &provider.model)
+                {
                     self.view.show_error(&error);
                     self.clear_activity();
                     return false;
                 }
                 self.view.begin_assistant();
                 self.begin_live_text();
+                provider
+                    .source
+                    .serve_session(&self.root, self.agent_loop.session_id());
                 match super::turn::stream_turn_with_history(
                     &mut provider.source,
                     &provider.model,
                     messages,
-                    super::turn::context_budget(&provider.model),
+                    input_budget(&provider.name, &provider.model),
                     &self.tool_defs,
                     thinking,
                     if self.spend_limit.is_some() {
@@ -9265,6 +9595,7 @@ impl ChatSession {
                 ) {
                     Ok(outcome) => {
                         usage_reported = outcome.usage_reported;
+                        replay = outcome.replay;
                         self.exec_output_limited = outcome.output_limited;
                         // Registry pricing shadows the static table
                         // (see `round_cost_micro`); unknown models
@@ -9403,6 +9734,8 @@ impl ChatSession {
                     &model,
                     via.clone(),
                     earlier,
+                    turn_images,
+                    replay,
                 );
             }
         }
@@ -9431,6 +9764,9 @@ impl ChatSession {
                 // function for every settle path, so a model-turn call
                 // and a host-dispatched call leave the same record.
                 self.sync_tool_strip();
+                if live_selected && tool_calls.is_empty() {
+                    self.note_cut_off();
+                }
                 true
             }
             Ok(report) => {
@@ -9562,7 +9898,11 @@ impl ChatSession {
         // Every catalogued tool follows the same approval policy, including
         // contributed tools whose side effects the host cannot classify.
         let policy_asks = matches!(self.agent_loop.approval_rule(&plan.name), PolicyRule::Ask);
+        // Nobody can judge an edit that does not decode, so none is shown:
+        // the gate refuses it and the model is told why.
+        let undecodable = plan.name == EDIT_TOOL && decode_edit(&plan.args).is_err();
         let needs_prompt = policy_asks
+            && !undecodable
             && !self
                 .agent_loop
                 .session_approvals()
@@ -9766,7 +10106,10 @@ impl ChatSession {
         } else if name == EDIT_TOOL {
             match decode_edit(args) {
                 Ok(edit) => sandbox.checked_edit(&edit).map(|_| ()),
-                Err(reason) => Err(reason.to_string()),
+                // Not a sandbox matter: the approval gate rejects arguments
+                // that do not fit the schema before anything runs, and the
+                // executor refuses to act on what it cannot decode.
+                Err(_) => Ok(()),
             }
         } else {
             sandbox.check_loadout_tool(name)
@@ -10220,6 +10563,30 @@ impl ChatSession {
                     &record.detail,
                 );
                 let line = format!("denied {name} ({:?}): {}", record.decision, record.detail);
+                // It never ran, so the strip must not go on saying it does.
+                self.view
+                    .set_tool_detail(name, ToolStatus::Failed, &subject, "refused");
+                // A policy denial is the operator's word and stays an error.
+                // Arguments that did not parse, or a tool that does not
+                // exist, are the model's own slip: it is told, and a
+                // corrected call settles it like any failure.
+                let slip = matches!(
+                    record.decision,
+                    eve_plugin_api::approval::ApprovalDecision::SchemaRejected
+                        | eve_plugin_api::approval::ApprovalDecision::UnknownTool
+                );
+                if slip {
+                    self.calls.borrow_mut().push(CallSummary {
+                        name: name.to_string(),
+                        ok: false,
+                        took: std::time::Duration::ZERO,
+                        call: None,
+                        subject: String::new(),
+                        arguments: String::new(),
+                        reason: line.clone(),
+                        row: None,
+                    });
+                }
                 self.queue.borrow_mut().extend(
                     vec![ProviderEvent::TextChunk(line.as_bytes().to_vec())]
                         .into_iter()
@@ -10229,7 +10596,9 @@ impl ChatSession {
                     Ok(report) if report.outcome == Some(RunOutcome::Completed) => {
                         self.view.begin_assistant();
                         self.view.append_chunk(&line);
-                        self.view.show_error(&line);
+                        if !slip {
+                            self.view.show_error(&line);
+                        }
                         true
                     }
                     Ok(report) => {
@@ -10274,6 +10643,8 @@ impl ChatSession {
         model: &str,
         via: Option<String>,
         earlier: Vec<eve_provider::ChatMessage>,
+        images: Vec<eve_provider::ChatImage>,
+        replay: Option<String>,
     ) -> bool {
         if self.followup.is_some() {
             return false;
@@ -10283,7 +10654,7 @@ impl ChatSession {
             .map(|plan| eve_provider::WireToolCall {
                 id: plan.id.clone(),
                 name: plan.name.clone(),
-                arguments: String::from_utf8_lossy(&plan.args).into_owned(),
+                arguments: super::turn::wire_arguments(&plan.args),
             })
             .collect();
         // The chain carries the conversation too, not just this turn:
@@ -10296,7 +10667,10 @@ impl ChatSession {
             content: context.to_string(),
             tool_call_id: None,
             tool_calls: Vec::new(),
-            images: Vec::new(),
+            // The picture is part of the question: a model asked to
+            // match a screenshot still needs it after its first edit.
+            images,
+            replay: None,
         });
         history.push(eve_provider::ChatMessage {
             role: eve_provider::ChatRole::Assistant,
@@ -10304,6 +10678,7 @@ impl ChatSession {
             tool_call_id: None,
             tool_calls: calls,
             images: Vec::new(),
+            replay,
         });
         self.followup = Some(FollowupChain {
             rounds: 0,
@@ -10328,6 +10703,7 @@ impl ChatSession {
             tool_call_id: Some(result.call_id),
             tool_calls: Vec::new(),
             images: Vec::new(),
+            replay: None,
         });
     }
 
@@ -10404,7 +10780,27 @@ impl ChatSession {
         // the same cause the operator reads, so it can adapt instead of
         // being told to go and read the journal.
         let reason = self.last_failure.borrow_mut().take();
-        let (success, text) = Self::plan_result(name, &output, verdict, record, reason.as_deref());
+        let unknown = record.as_ref().is_some_and(|record| {
+            record.decision == eve_plugin_api::approval::ApprovalDecision::UnknownTool
+        });
+        let cut_off = self.exec_output_limited
+            && record.as_ref().is_some_and(|record| {
+                record.decision == eve_plugin_api::approval::ApprovalDecision::SchemaRejected
+            });
+        let (success, mut text) =
+            Self::plan_result(name, &output, verdict, record, reason.as_deref());
+        if unknown {
+            // The names as the model was given them, so it can pick one.
+            let names: Vec<String> = self
+                .tool_defs
+                .iter()
+                .map(|tool| tool.name.replace('/', "__"))
+                .collect();
+            text.push_str(&format!(". The tools are: {}", names.join(", ")));
+        }
+        if cut_off {
+            text.push_str(CUT_OFF_CALL);
+        }
         self.push_tool_result(ToolResult {
             call_id: id.to_string(),
             name: name.to_string(),
@@ -10412,6 +10808,16 @@ impl ChatSession {
             output: cap_result_output(&text),
         });
         true
+    }
+
+    /// Says that the reply just shown is not whole, when the model stopped
+    /// at its own length limit: it can end mid-sentence, or be empty.
+    fn note_cut_off(&mut self) {
+        if self.exec_output_limited {
+            self.view.push_system(
+                "the reply was cut off at the model's length limit; send \"continue\" for the rest",
+            );
+        }
     }
 
     /// Ends the follow-up chain. Billing is no longer deferred to
@@ -10485,9 +10891,29 @@ impl ChatSession {
             // Take what the round needs, then release the borrow: the bound
             // and detach paths end the chain, which needs the field itself.
             let rounds = chain.rounds;
-            let history = chain.history.clone();
             let model = chain.model.clone();
             let provider = chain.provider.clone();
+            let budget = input_budget(&provider, &model);
+            let dropped = match self.followup.as_mut() {
+                Some(chain) => trim_chain_history(&mut chain.history, &self.tool_defs, budget),
+                None => 0,
+            };
+            if dropped > 0 {
+                if eve_provider::thinking_is_tied_to_history(&model) {
+                    if let Some(chain) = self.followup.as_mut() {
+                        for message in &mut chain.history {
+                            message.replay = None;
+                        }
+                    }
+                }
+                self.view.push_system(&format!(
+                    "{dropped} older tool outputs left the model's context to make room"
+                ));
+            }
+            let Some(chain) = self.followup.as_ref() else {
+                return;
+            };
+            let history = chain.history.clone();
             let via = chain.via.clone();
             if rounds >= MAX_FOLLOWUP_ROUNDS {
                 // Unreachable in one pass: the bound is checked above
@@ -10565,10 +10991,18 @@ impl ChatSession {
                 self.end_chain();
                 return;
             }
-            if let Err(error) = self.start_estimated_attempt(&history, &model) {
+            if let Err(error) = self.start_estimated_attempt(&history, &provider, &model) {
                 self.view.show_error(&error);
                 self.end_chain();
                 return;
+            }
+            self.seen_calls.push(self.calls.borrow().len());
+            // A person said no, and the model is asked to go on from there:
+            // that is an answer, not how the turn ended.
+            if matches!(self.view.banner(),
+                Some(Banner::Error(text)) if text.starts_with("denied ") && text.contains("(DeniedByAsk)"))
+            {
+                self.view.clear_banner();
             }
             self.update_status("provider", "streaming");
             self.view.begin_assistant();
@@ -10603,11 +11037,12 @@ impl ChatSession {
                 Some(physical) => (&mut physical.source, physical.model.clone()),
                 None => (&mut live.source, live.model.clone()),
             };
+            source.serve_session(&self.root, self.agent_loop.session_id());
             let outcome = super::turn::stream_turn_with_history(
                 source,
                 &wire_model,
                 history,
-                super::turn::context_budget(&wire_model),
+                input_budget(&provider, &wire_model),
                 &self.tool_defs,
                 thinking,
                 if self.spend_limit.is_some() {
@@ -10776,7 +11211,7 @@ impl ChatSession {
                     .map(|plan| eve_provider::WireToolCall {
                         id: plan.id.clone(),
                         name: plan.name.clone(),
-                        arguments: String::from_utf8_lossy(&plan.args).into_owned(),
+                        arguments: super::turn::wire_arguments(&plan.args),
                     })
                     .collect();
                 chain.history.push(eve_provider::ChatMessage {
@@ -10785,10 +11220,12 @@ impl ChatSession {
                     tool_call_id: None,
                     tool_calls: calls,
                     images: Vec::new(),
+                    replay: outcome.replay.clone(),
                 });
             }
             if outcome.tool_calls.is_empty() {
                 self.end_chain();
+                self.note_cut_off();
                 return;
             }
             self.pending_model_calls.extend(outcome.tool_calls);
@@ -12525,6 +12962,7 @@ impl ChatSession {
         self.turn_buffer.clear();
         self.followup = None;
         self.calls.borrow_mut().clear();
+        self.seen_calls.clear();
         self.applied_edits.borrow_mut().clear();
         self.shell_output.borrow_mut().clear();
         self.queue.borrow_mut().clear();
@@ -14352,11 +14790,8 @@ impl ChatSession {
         // provider's own name ("gemini") asked the provider for a model
         // called "gemini". The unset marker says "the request names the
         // model" instead.
-        eve_provider::OpenAiAdapter::with_shape(
-            &eve_provider::ProviderConfig::new(url, &api_key, eve_provider::UNSET_MODEL),
-            eve_provider::shape_for_provider(provider),
-        )
-        .map_err(|error| format!("{provider}: {error}"))
+        crate::external_auth::live_adapter(provider, url, &api_key)
+            .map_err(|error| format!("{provider}: {error}"))
     }
 
     /// One OAuth refresh attempt for a provider whose access token expired.
@@ -14843,14 +15278,13 @@ impl ChatSession {
         // table covers endpoint families only, so the check is the
         // same one `/thinking` runs.
         let level = self.thinking;
-        if level != eve_provider::ThinkingLevel::Off {
-            let shape = eve_provider::shape_for_provider(&provider);
-            if !eve_provider::thinking_supported(shape, id) {
-                self.thinking = eve_provider::ThinkingLevel::Off;
-                self.view.push_system(&format!(
-                    "thinking level {level} dropped: {provider}/{id} takes no thinking level"
-                ));
-            }
+        if level != eve_provider::ThinkingLevel::Off
+            && !crate::external_auth::takes_thinking(&provider, id)
+        {
+            self.thinking = eve_provider::ThinkingLevel::Off;
+            self.view.push_system(&format!(
+                "thinking level {level} dropped: {provider}/{id} takes no thinking level"
+            ));
         }
         // A new model is a new window: the gauge fills against that
         // model's context window, not the one it replaced.
@@ -15040,8 +15474,7 @@ impl ChatSession {
         // input, and resolution clamps it to each landing per turn
         // (Pi's rule).
         if target != eve_provider::ThinkingLevel::Off && provider != "virtual" {
-            let shape = eve_provider::shape_for_provider(&provider);
-            let supported = !contributed && eve_provider::thinking_supported(shape, &model);
+            let supported = !contributed && crate::external_auth::takes_thinking(&provider, &model);
             if !supported {
                 if bare {
                     // A bare cycle that lands nowhere is a notice,
@@ -16613,6 +17046,7 @@ impl ChatSession {
         self.followup = None;
         self.end_chain();
         self.calls.borrow_mut().clear();
+        self.seen_calls.clear();
         self.applied_edits.borrow_mut().clear();
         self.shell_output.borrow_mut().clear();
         self.queue.borrow_mut().clear();
@@ -17480,7 +17914,7 @@ fn call_seq(name: &str) -> Option<u64> {
 /// admission frame. The call id remains the durable identity; the
 /// label is presentation-only, so malformed/empty legacy payloads
 /// safely fall back to that identity.
-fn replay_tool_label(payload: &[u8], call: &str) -> String {
+pub(crate) fn replay_tool_label(payload: &[u8], call: &str) -> String {
     let text = String::from_utf8_lossy(payload);
     // The admission's first line is the tool name; a second line, when
     // the journal carries one, is the call's arguments.
@@ -17495,7 +17929,7 @@ fn replay_tool_label(payload: &[u8], call: &str) -> String {
 /// The arguments an admission frame carries after the tool name, when
 /// the journal has them. Older journals carry the name alone; the
 /// replay then learns the arguments from the settle's run fact.
-fn replay_admission_args(payload: &[u8]) -> Option<&[u8]> {
+pub(crate) fn replay_admission_args(payload: &[u8]) -> Option<&[u8]> {
     let newline = payload.iter().position(|&byte| byte == b'\n')?;
     let rest = &payload[newline + 1..];
     if rest.is_empty() {
@@ -18375,6 +18809,20 @@ pub(crate) fn format_context_fill(used: u64, window: u64) -> String {
     )
 }
 
+/// Request bytes one turn may use on this model.
+///
+/// A published window decides when there is one: a token is at least two
+/// and a half bytes of code or prose, so that many bytes per token stays
+/// inside it. Otherwise the family table answers.
+pub(crate) fn input_budget(provider: &str, model: &str) -> usize {
+    match model_context_window(provider, model) {
+        Some(window) => usize::try_from(window.saturating_mul(5) / 2)
+            .unwrap_or(usize::MAX)
+            .clamp(16 << 10, super::turn::MAX_CHAT_INPUT_BYTES_EXTENDED),
+        None => super::turn::context_budget(model),
+    }
+}
+
 pub(crate) fn model_context_window(provider: &str, model: &str) -> Option<u64> {
     let overlay = read_pricing_overlay(provider);
     let normalized = eve_config::credentials::normalize_provider(provider);
@@ -18428,8 +18876,7 @@ fn clamp_thinking_for_landing(
     if matches!(source, LiveSource::Plugin(_) | LiveSource::Virtual) {
         return eve_provider::ThinkingLevel::Off;
     }
-    let shape = eve_provider::shape_for_provider(provider);
-    if eve_provider::thinking_supported(shape, model) {
+    if crate::external_auth::takes_thinking(provider, model) {
         level
     } else {
         eve_provider::ThinkingLevel::Off
@@ -18458,8 +18905,7 @@ fn check_images_for_landing(
                 .to_string(),
         );
     }
-    let shape = eve_provider::shape_for_provider(provider);
-    if eve_provider::image_supported(shape, model) {
+    if crate::external_auth::takes_images(provider, model) {
         Ok(())
     } else {
         Err(format!(
@@ -18607,12 +19053,19 @@ pub(crate) fn remember_model(root: &std::path::Path, provider: &str, model: &str
     }
 }
 
-/// Wall cap for one `!` shell escape: the child is killed past
-/// this and partial output journals with a timeout note.
-const SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// Output cap for one `!` shell escape: stdout and stderr each
-/// truncate with a marker past this.
-const SHELL_OUTPUT_MAX: usize = 8 << 10;
+/// Wall cap for one shell command unless the call asks for another: the
+/// child is killed past this and partial output journals with a timeout
+/// note. Long enough for an ordinary build or test run.
+const SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// The longest wall cap a call may ask for with `timeout_secs`.
+const SHELL_TIMEOUT_MAX_SECS: u64 = 600;
+/// Output cap for one shell command: stdout and stderr each keep their
+/// start and end, with a marker between, past this.
+const SHELL_OUTPUT_MAX: usize = 16 << 10;
+/// Bytes read from one stream before the pipe closes. A noisy build must
+/// be able to finish, and a command that never stops printing must not
+/// hold the turn for its whole wall cap.
+const SHELL_STREAM_MAX: usize = 16 << 20;
 /// The command excerpt, both streams, and the fixed report labels.
 const SHELL_REPORT_MAX: usize = 2 * SHELL_OUTPUT_MAX + SHELL_COMMAND_EXCERPT * 4 + 256;
 /// Unique handshake suffixes for detecting an `unshare` failure
@@ -18790,7 +19243,7 @@ fn run_shell(
         workspace_sandbox_verdict(
             sandbox_started,
             status.and_then(|exit| exit.code()),
-            &stderr,
+            &stderr.head,
         )?;
     }
     let verdict = match status {
@@ -18812,8 +19265,32 @@ fn run_shell(
 /// direct child exits.
 struct ShellCapture {
     status: Option<std::process::ExitStatus>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    stdout: ShellStream,
+    stderr: ShellStream,
+}
+
+/// The kept start and end of one output stream.
+#[derive(Debug, Default)]
+struct ShellStream {
+    /// The first bytes, up to the output cap.
+    head: Vec<u8>,
+    /// The latest bytes, up to half the output cap.
+    tail: std::collections::VecDeque<u8>,
+    /// Every byte read, kept or not.
+    total: usize,
+}
+
+impl ShellStream {
+    fn push(&mut self, bytes: &[u8], cap: usize) {
+        self.total = self.total.saturating_add(bytes.len());
+        let room = cap.saturating_sub(self.head.len()).min(bytes.len());
+        self.head.extend_from_slice(&bytes[..room]);
+        let half = cap / 2;
+        self.tail
+            .extend(&bytes[bytes.len() - bytes.len().min(half)..]);
+        let extra = self.tail.len().saturating_sub(half);
+        self.tail.drain(..extra);
+    }
 }
 
 fn capture_shell(
@@ -18852,8 +19329,8 @@ fn capture_shell(
 
     let mut stdout = Some(stdout);
     let mut stderr = Some(stderr);
-    let mut out = Vec::new();
-    let mut err = Vec::new();
+    let mut out = ShellStream::default();
+    let mut err = ShellStream::default();
     let started = std::time::Instant::now();
     let status = loop {
         drain_shell_pipe(&mut stdout, &mut out, cap);
@@ -18889,23 +19366,23 @@ fn capture_shell(
     })
 }
 
-fn drain_shell_pipe(pipe: &mut Option<std::io::PipeReader>, retained: &mut Vec<u8>, cap: usize) {
+fn drain_shell_pipe(
+    pipe: &mut Option<std::io::PipeReader>,
+    retained: &mut ShellStream,
+    cap: usize,
+) {
     use std::io::{ErrorKind, Read};
 
     let Some(reader) = pipe.as_mut() else {
         return;
     };
     let mut chunk = [0u8; 8192];
-    // Limit work per tick and keep one extra byte to mark truncation.
+    // Limit work per tick, so a flood cannot starve the stop check.
     for _ in 0..16 {
         match reader.read(&mut chunk) {
             Ok(count) if count > 0 => {
-                let keep = cap
-                    .saturating_add(1)
-                    .saturating_sub(retained.len())
-                    .min(count);
-                retained.extend_from_slice(&chunk[..keep]);
-                if retained.len() <= cap {
+                retained.push(&chunk[..count], cap);
+                if retained.total <= SHELL_STREAM_MAX {
                     continue;
                 }
             }
@@ -18913,7 +19390,7 @@ fn drain_shell_pipe(pipe: &mut Option<std::io::PipeReader>, retained: &mut Vec<u
             Err(error) if error.kind() == ErrorKind::WouldBlock => return,
             _ => {}
         }
-        // Closing at the cap lets a writer that never stops see a broken pipe.
+        // Closing at the limit lets a writer that never stops see a broken pipe.
         *pipe = None;
         return;
     }
@@ -18925,8 +19402,8 @@ fn drain_shell_pipe(pipe: &mut Option<std::io::PipeReader>, retained: &mut Vec<u
 /// within a small multiple of the caps so the journal bound holds.
 fn render_shell_output(
     command: &str,
-    stdout: &[u8],
-    stderr: &[u8],
+    stdout: &ShellStream,
+    stderr: &ShellStream,
     cap: usize,
     verdict: &str,
 ) -> String {
@@ -18939,22 +19416,29 @@ fn render_shell_output(
     }
     let mut text = format!("$ {excerpt}\n");
     push_capped(&mut text, "", stdout, cap);
-    if !stderr.is_empty() {
+    if stderr.total > 0 {
         push_capped(&mut text, "[stderr]\n", stderr, cap);
     }
     text.push_str(&format!("[{verdict}]"));
     text
 }
 
-/// Appends lossy `stream` (after `label`) truncating at `cap`
-/// bytes with a marker.
-fn push_capped(text: &mut String, label: &str, stream: &[u8], cap: usize) {
+/// Appends lossy `stream` (after `label`). Past `cap` bytes only the
+/// start and the end are kept, with a marker where the middle was: a
+/// failing build says why on its last lines.
+fn push_capped(text: &mut String, label: &str, stream: &ShellStream, cap: usize) {
     text.push_str(label);
-    let decoded = String::from_utf8_lossy(&stream[..stream.len().min(cap)]);
-    text.push_str(utf8_prefix(&decoded, cap));
-    if stream.len() > cap || decoded.len() > cap {
-        text.push_str(&format!("\n[…truncated at {cap} bytes]"));
+    let decoded = String::from_utf8_lossy(&stream.head);
+    if stream.total <= cap && decoded.len() <= cap {
+        text.push_str(&decoded);
+        return;
     }
+    let half = cap / 2;
+    let tail: Vec<u8> = stream.tail.iter().copied().collect();
+    let tail = String::from_utf8_lossy(&tail);
+    text.push_str(utf8_prefix(&decoded, half));
+    text.push_str(&format!("\n[…truncated at {cap} bytes; middle removed]\n"));
+    text.push_str(utf8_suffix(&tail, half));
 }
 
 /// Per-file inline cap for `@path` mentions: bigger files
@@ -18981,7 +19465,7 @@ const MAX_IMAGE_TOTAL_BYTES: usize = 8 << 20;
 /// (WebP included): the row draws without dimensions rather than
 /// guessing them. Dependency-free on purpose — three header
 /// shapes, no decoder.
-fn image_dimensions(bytes: &[u8], media_type: &str) -> Option<(u32, u32)> {
+pub(crate) fn image_dimensions(bytes: &[u8], media_type: &str) -> Option<(u32, u32)> {
     match media_type {
         "image/png" => {
             // Signature, then the IHDR chunk: length (8) + "IHDR" +
@@ -19588,77 +20072,49 @@ fn excerpt(text: &str) -> String {
     }
 }
 
-/// The hand-rolled shell args codec is a substring matcher, not a
-/// parser: it refuses a wrong shape but does not require the payload
-/// to be *only* `{"command": ...}`.
-///
-/// The design note says "Args are exactly `{"command": "…"}` ...
-/// Anything else fails closed", and attributes the guarantee to the
-/// gate schema-validating before the executor decodes. Both halves
-/// matter and they are not the same half. The gate does reject a
-/// wrong shape, so in the normal path the codec never sees one — but
-/// "exactly" is not what the codec does, and anyone reading the
-/// codec's own behaviour would be misled.
-///
-/// Concretely it searches for `"command":"` anywhere in the payload
-/// rather than anchoring at the first key, and it checks that the
-/// character after the decoded value is `}` without checking that
-/// nothing follows that brace. Leading keys are ignored; trailing
-/// bytes after the object are ignored.
-///
-/// Trailing bytes are the sharper half. An argument that decodes to
-/// the right command while carrying extra text is not a payload this
-/// codec was asked to accept, and accepting it means a later refactor
-/// that has to preserve the behaviour inherits an accident rather than
-/// a decision.
-///
-/// What the codec *does* refuse is asserted alongside, or this reads
-/// as an excuse: a missing key, a space after the colon, a wrong key,
-/// an unterminated string, and an empty payload all fail closed.
+/// Model arguments are ordinary JSON: any spacing, key order and escape
+/// a provider emits decodes to the same command, and anything that is not
+/// one whole object with a command fails closed.
 #[test]
-fn shell_args_codec_accepts_only_the_command_object_and_not_its_neighbours() {
-    let refuse = |text: &str| {
+fn shell_args_decode_as_json_and_fail_closed() {
+    let accept = |text: &str, command: &str| {
+        assert_eq!(
+            decode_command(text.as_bytes()),
+            Ok(command.to_string()),
+            "{text}"
+        );
+    };
+    accept(r#"{"command":"echo hi"}"#, "echo hi");
+    accept(r#"{ "command" : "echo hi" }"#, "echo hi");
+    accept(r#"{"command":"make","timeout_secs":300}"#, "make");
+    accept(r#"{"timeout_secs":300,"command":"make"}"#, "make");
+    accept(
+        r#"{"command":"echo \"hi\" \/ \ud83d\ude00"}"#,
+        "echo \"hi\" / 😀",
+    );
+
+    for text in [
+        r#"{"other":"x"}"#,
+        r#"{"command":"echo hi"#,
+        r#"command":"echo hi"}"#,
+        r#"{"command":"echo hi"} trailing"#,
+        r#"{"command":7}"#,
+        "",
+    ] {
         assert_eq!(
             decode_command(text.as_bytes()),
             Err("shell args must be {\"command\": ...}"),
             "{text:?} must fail closed"
         );
-    };
+    }
 
-    // The documented shape.
+    let seconds = |text: &str| decode_timeout(text.as_bytes()).map(|limit| limit.as_secs());
+    assert_eq!(seconds(r#"{"command":"x"}"#), None);
+    assert_eq!(seconds(r#"{"command":"x","timeout_secs":300}"#), Some(300));
+    assert_eq!(seconds(r#"{"command":"x","timeout_secs":0}"#), Some(1));
     assert_eq!(
-        decode_command(br#"{"command":"echo hi"}"#),
-        Ok("echo hi".to_string()),
-        "the documented shape decodes"
-    );
-
-    // Refusals the codec genuinely makes.
-    refuse(r#"{"other":"x"}"#);
-    refuse(r#"{"command": "echo hi"}"#); // space after the colon
-    refuse(r#"{"command":"echo hi"#); // unterminated string
-    refuse(r#"command":"echo hi"}"#); // no opening brace
-    refuse(""); // empty payload
-
-    // The two laxities, named rather than glossed.
-    assert_eq!(
-        decode_command(br#"{"x":1,"command":"echo hi"}"#),
-        Ok("echo hi".to_string()),
-        "a leading key is ignored: the search is a substring match, so \
-             'exactly' describes the gate, not this codec"
-    );
-    assert_eq!(
-        decode_command(br#"{"command":"echo hi"} trailing"#),
-        Ok("echo hi".to_string()),
-        "trailing bytes after the closing brace are ignored: the \
-             closing brace is checked, the end of the payload is not"
-    );
-
-    // Escapes work, and this is the case a naive scan would truncate
-    // at: a quote inside the command.
-    assert_eq!(
-        decode_command(br#"{"command":"echo \"hi\""}"#),
-        Ok("echo \"hi\"".to_string()),
-        "an escaped quote stays inside the command"
+        seconds(r#"{"command":"x","timeout_secs":99999}"#),
+        Some(SHELL_TIMEOUT_MAX_SECS)
     );
 }
 
@@ -22643,7 +23099,9 @@ pub(crate) mod tests {
                 &[],
                 "m1",
                 None,
-                Vec::new()
+                Vec::new(),
+                Vec::new(),
+                None
             ),
             "the chain seeds"
         );
@@ -23312,7 +23770,9 @@ pub(crate) mod tests {
                 &[],
                 "m1",
                 None,
-                Vec::new()
+                Vec::new(),
+                Vec::new(),
+                None
             ),
             "the chain seeds"
         );
@@ -23355,6 +23815,76 @@ pub(crate) mod tests {
             spoken.contains(&"stop and do the other thing instead"),
             "the transcript carries the steered message: {spoken:?}"
         );
+    }
+
+    /// YOLO chosen at an approval covers the rest of the run, and the next
+    /// question tells the model what the last turn did: a turn that stopped
+    /// after writing a file never got to say so itself.
+    #[test]
+    fn allowing_the_rest_ends_the_questions_and_the_work_is_remembered() {
+        let dir = scratch();
+        let root = dir.join("chat");
+        std::fs::create_dir_all(&root).expect("chat folder");
+        let call = |id: &str, command: &str| {
+            sse_tool_turn("", id, SHELL_TOOL, &format!(r#"{{"command":"{command}"}}"#))
+        };
+        let (url, bodies, server) = script_server(vec![
+            call("c0", "echo no"),
+            call("c1", "echo one"),
+            call("c2", "echo two"),
+            sse_text_turn("both ran"),
+            sse_text_turn("yes, I did"),
+        ]);
+        let mut chat = session(&root, Some(mock_live_on("m1", &url)));
+        let _project = bare_project(&mut chat);
+        chat.apply_policy_rule(PolicyRule::Ask);
+        let outbox = root.join(eve_core::inbox::UI_FILE);
+        let answers = root.join(eve_core::inbox::UI_ANSWER_FILE);
+        let answering = std::thread::spawn(move || {
+            let mut replies = ["no", crate::plain::ALLOW_THE_REST].into_iter().enumerate();
+            let mut next = replies.next();
+            for _ in 0..400 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                let Ok((asked, _)) = eve_core::inbox::read_ui_from(&outbox, 0) else {
+                    continue;
+                };
+                let Some((nth, reply)) = next else { return };
+                if let Some(request) = asked.get(nth) {
+                    let answer = eve_core::inbox::InboxMessage {
+                        token: request.token.clone(),
+                        session: request.session.clone(),
+                        text: reply.to_string(),
+                    };
+                    eve_core::inbox::append_ui_answer(&answers, &answer).expect("answered");
+                    next = replies.next();
+                }
+            }
+            panic!("nothing was asked");
+        });
+        let outcome = chat.exec_turn_with_approvals("go", true, Some(10));
+        answering.join().expect("answered once");
+        assert_eq!(outcome, Ok("both ran".to_string()));
+        assert_eq!(chat.policy_rule, PolicyRule::Allow, "and it is kept");
+        let (asked, _) =
+            eve_core::inbox::read_ui_from(&root.join(eve_core::inbox::UI_FILE), 0).expect("outbox");
+        let confirms = asked.iter().filter(|r| r.text.starts_with("confirm"));
+        assert_eq!(confirms.count(), 2, "the third call was not asked about");
+
+        chat.journal_session_phase(SessionPhase::Failed)
+            .expect("the turn is marked stopped");
+        chat.exec_turn("did you run both?").expect("answers");
+        server.join().expect("server drains");
+        let bodies = bodies.lock().expect("bodies");
+        assert!(!bodies[0].contains("earlier-tool-calls"), "nothing yet");
+        let last = &bodies[4];
+        for expected in [
+            "echo no: refused by the user",
+            "echo one: done",
+            "echo two: done",
+            "stopped or failed",
+        ] {
+            assert!(last.contains(expected), "{expected}: {last}");
+        }
     }
 
     /// The model is given the conversation, not one line at a time.
@@ -23623,7 +24153,9 @@ pub(crate) mod tests {
                 &[],
                 "m1",
                 None,
-                Vec::new()
+                Vec::new(),
+                Vec::new(),
+                None
             ),
             "the chain seeds"
         );
@@ -33635,6 +34167,20 @@ pub(crate) mod tests {
         );
     }
 
+    /// A read by line says where to go on, in lines, and only when there
+    /// is more.
+    #[test]
+    fn a_read_by_line_reports_the_next_line() {
+        let dir = scratch();
+        std::fs::write(dir.join("rows.txt"), "one\ntwo\nthree\n").expect("fixture");
+        let note = |args: &str, output: &str| unread_note(&dir, args.as_bytes(), output.as_bytes());
+        assert_eq!(
+            note(r#"{"path":"rows.txt","line":1}"#, "one\ntwo\n").as_deref(),
+            Some("\n[lines 1-2; read on with line 3]")
+        );
+        assert_eq!(note(r#"{"path":"rows.txt","line":3}"#, "three\n"), None);
+    }
+
     /// The four `goal/*` descriptors stay unwired, per
     /// `docs/design/goal-ledger-v0.md`. This is the host half of that
     /// decision: no catalog a session can offer a model carries a goal
@@ -35690,6 +36236,10 @@ pub(crate) mod tests {
             text.contains("truncated at 64 bytes"),
             "cap marker present: {text:?}"
         );
+        assert!(
+            text.contains("$ seq 1 100\n1\n2\n") && text.contains("99\n100\n[exit 0]"),
+            "the start and the end both survive: {text:?}"
+        );
     }
 
     /// An *infinite* emitter is truncated at the cap, and the wall clock
@@ -35736,20 +36286,20 @@ pub(crate) mod tests {
             "the command is echoed first: {text:?}"
         );
         let payload = &text[head.len()..];
-        let marker = "[\u{2026}truncated at 64 bytes]";
+        let marker = "\n[\u{2026}truncated at 64 bytes; middle removed]\n";
         let cut = payload
             .find(marker)
             .unwrap_or_else(|| panic!("the truncation marker is present: {payload:?}"));
         assert_eq!(
-            &payload[..64],
-            "y\n".repeat(32),
-            "exactly 64 bytes of output precede the marker, whatever the \
-             reader happened to buffer"
+            &payload[..cut],
+            "y\n".repeat(16),
+            "half the cap precedes the marker, whatever the reader buffered"
         );
-        assert_eq!(
-            &payload[64..cut],
-            "\n",
-            "and only the separator newline sits between payload and marker"
+        let tail = &payload[cut + marker.len()..];
+        let (kept, _) = tail.split_at(32);
+        assert!(
+            kept.chars().all(|c| c == 'y' || c == '\n') && tail[32..].starts_with('['),
+            "and the other half follows it: {tail:?}"
         );
     }
 
@@ -36021,9 +36571,9 @@ pub(crate) mod tests {
         let dir = scratch();
         let mut session = session(&dir, None);
         session.apply_policy_rule(PolicyRule::Allow);
-        // `seq 1 2000` is ~9.9 KiB: past one 8 KiB cap, under the
+        // `seq 1 5000` is ~23 KiB: past one 16 KiB cap, under the
         // 2 * cap + 2048 admission bound. No cap is lowered here.
-        type_line(&mut session, "!seq 1 2000");
+        type_line(&mut session, "!seq 1 5000");
         // The executor's own output, whole: the row draws it
         // collapsed, and the marker is at the end of it.
         let text = session
@@ -36039,8 +36589,8 @@ pub(crate) mod tests {
             "a call the admission bound was sized for must not be refused by it: {text:?}"
         );
         assert!(
-            text.contains("2000"),
-            "the tail of the output survived, so the cap kept the head: {text:?}"
+            text.contains("\n5000\n"),
+            "the tail of the output survived the cap: {text:?}"
         );
     }
 
@@ -36069,7 +36619,8 @@ pub(crate) mod tests {
     #[test]
     fn shell_report_stays_within_the_journal_bound_after_utf8_replacement() {
         let command = "😀".repeat(SHELL_COMMAND_EXCERPT + 1);
-        let bytes = vec![0xff; SHELL_OUTPUT_MAX];
+        let mut bytes = ShellStream::default();
+        bytes.push(&vec![0xff; SHELL_OUTPUT_MAX], SHELL_OUTPUT_MAX);
         let report = render_shell_output(&command, &bytes, &bytes, SHELL_OUTPUT_MAX, "exit 7");
         assert!(report.len() <= SHELL_REPORT_MAX);
         assert_eq!(report.matches("truncated at").count(), 2);
@@ -36924,6 +37475,245 @@ pub(crate) mod tests {
                 (EDIT_TOOL.to_string(), true)
             ]
         );
+    }
+
+    /// A failure the model saw and then fixed is part of the work, not
+    /// the run's outcome; one it never got past still fails the run.
+    #[test]
+    fn a_malformed_call_the_model_corrects_does_not_fail_the_run() {
+        let run = |turns: Vec<String>| {
+            let dir = scratch();
+            let (base_url, bodies, server) = script_server(turns);
+            let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+            let _project = bare_project(&mut live);
+            live.apply_policy_rule(PolicyRule::Allow);
+            let outcome = live.exec_turn("go");
+            server.join().expect("server drains");
+            let bodies = bodies.lock().expect("bodies").clone();
+            (outcome, bodies)
+        };
+        let (fixed, bodies) = run(vec![
+            sse_tool_turn("", "call_1", SHELL_TOOL, "not json"),
+            sse_tool_turn("", "call_2", SHELL_TOOL, r#"{"command":"true"}"#),
+            sse_text_turn("fixed"),
+        ]);
+        assert_eq!(fixed, Ok("fixed".to_string()));
+        assert!(
+            bodies[1].contains("args do not parse"),
+            "the model is told what was wrong: {}",
+            bodies[1]
+        );
+        let (fixed, _) = run(vec![
+            sse_tool_turn("", "call_1", EDIT_TOOL, r#"{"path":"a","old_string":"x"}"#),
+            sse_tool_turn("", "call_2", SHELL_TOOL, "{\n  \"command\": \"true\"\n}"),
+            sse_text_turn("fixed"),
+        ]);
+        assert_eq!(fixed, Ok("fixed".to_string()));
+        let (broken, _) = run(vec![
+            sse_tool_turn("", "call_1", SHELL_TOOL, "not json"),
+            sse_text_turn("gave up"),
+        ]);
+        let error = broken.expect_err("nothing replaced the malformed call");
+        assert!(error.contains("args do not parse"), "{error}");
+
+        // A call the model's own output limit cut short is not a broken
+        // reply: the model hears that it was too long and splits it.
+        for half in [r#"{"command":"tru"#, ""] {
+            let cut = sse_tool_turn("", "call_1", SHELL_TOOL, half)
+                .replace("\"tool_calls\"}]", "\"length\"}]");
+            let (fixed, bodies) = run(vec![
+                cut,
+                sse_tool_turn("", "call_2", SHELL_TOOL, r#"{"command":"true"}"#),
+                sse_text_turn("fixed"),
+            ]);
+            assert_eq!(fixed, Ok("fixed".to_string()));
+            assert!(bodies[1].contains("reached its length limit"), "{half:?}");
+            assert!(!bodies[2].contains("tru\\\""), "{}", bodies[2]);
+        }
+
+        // A model may ask for a whole folder in one reply, one call a file.
+        let deltas: Vec<String> = (0..48)
+            .map(|i| {
+                format!(
+                    r#"{{"index":{i},"id":"c{i}","function":{{"name":"{SHELL_TOOL}","arguments":"{{\"command\":\"echo n{i}\"}}"}}}}"#
+                )
+            })
+            .collect();
+        let many = format!(
+            "{}{}data: [DONE]\n\n",
+            sse_json(&format!(
+                r#"{{"choices":[{{"delta":{{"tool_calls":[{}]}},"finish_reason":null}}]}}"#,
+                deltas.join(",")
+            )),
+            sse_json(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#)
+        );
+        let (fixed, bodies) = run(vec![many, sse_text_turn("read all")]);
+        assert_eq!(fixed, Ok("read all".to_string()));
+        assert_eq!(bodies[1].matches("\"role\":\"tool\"").count(), 48);
+
+        // A call can carry a long script or a whole source file.
+        let long = format!(
+            r#"{{"command":"echo ran # {}"}}"#,
+            "0123456789abcdef".repeat(6_000)
+        );
+        let (fixed, bodies) = run(vec![
+            sse_tool_turn("", "call_1", SHELL_TOOL, &long),
+            sse_text_turn("written"),
+        ]);
+        assert_eq!(fixed, Ok("written".to_string()));
+        assert!(bodies[1].contains("ran\\n"), "the call ran");
+
+        // A made-up tool did nothing, so any later success settles it.
+        let made_up = || sse_tool_turn("", "call_1", "tool__read", r#"{"path":"a"}"#);
+        let (fixed, bodies) = run(vec![
+            made_up(),
+            sse_tool_turn("", "call_2", "tool/search", r#"{"query":"x"}"#),
+            sse_text_turn("fixed"),
+        ]);
+        assert_eq!(fixed, Ok("fixed".to_string()));
+        assert!(
+            bodies[1].contains("no catalog entry. The tools are: ")
+                && bodies[1].contains("tool__shell"),
+            "{}",
+            bodies[1]
+        );
+        let (broken, _) = run(vec![made_up(), sse_text_turn("gave up")]);
+        assert!(broken.expect_err("nothing ran").contains("tool__read"));
+    }
+
+    #[test]
+    fn a_failure_the_model_fixes_does_not_fail_the_run() {
+        let shell = |command: &str, id: &str| {
+            sse_tool_turn(
+                "",
+                id,
+                SHELL_TOOL,
+                &format!("{{\"command\":\"{command}\"}}"),
+            )
+        };
+        let run = |turns: Vec<String>| {
+            let dir = scratch();
+            let (base_url, _bodies, server) = script_server(turns);
+            let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+            let _project = bare_project(&mut live);
+            live.apply_policy_rule(PolicyRule::Allow);
+            let outcome = live.exec_turn("go");
+            server.join().expect("server drains");
+            outcome
+        };
+        let fixed = run(vec![
+            shell("exit 1", "call_1"),
+            shell("true", "call_2"),
+            sse_text_turn("fixed"),
+        ]);
+        assert_eq!(fixed, Ok("fixed".to_string()));
+        let broken = run(vec![
+            shell("true", "call_1"),
+            shell("exit 1", "call_2"),
+            sse_text_turn("still broken"),
+        ]);
+        assert!(broken.is_err(), "the last check failed: {broken:?}");
+
+        // It still said something, and that is worth reading.
+        let dir = scratch();
+        let (base_url, _bodies, server) = script_server(vec![
+            sse_tool_turn("checking", "c", SHELL_TOOL, r#"{"command":"exit 1"}"#),
+            sse_text_turn("still broken"),
+        ]);
+        let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut live);
+        live.apply_policy_rule(PolicyRule::Allow);
+        assert!(live.exec_turn("go").is_err());
+        server.join().expect("server drains");
+        assert_eq!(live.last_word(), Some("still broken"));
+
+        // Finding nothing is an answer, not a failure.
+        let looked = run(vec![
+            shell("echo a; grep -c zzz /dev/null", "call_1"),
+            sse_text_turn("no errors"),
+        ]);
+        assert_eq!(looked, Ok("no errors".to_string()));
+        let checked = run(vec![
+            shell("grep -q zzz /dev/null", "call_1"),
+            sse_text_turn("not there"),
+        ]);
+        assert!(checked.is_err(), "a quiet grep is a check: {checked:?}");
+    }
+
+    #[test]
+    fn a_search_is_known_by_the_last_command_on_the_line() {
+        for yes in [
+            "grep x f",
+            "ls; grep -c 'a;b|c' f",
+            "cat f | grep -v \"it's; fine\"",
+            "cd d && rg x\n",
+        ] {
+            assert!(ends_in_a_search(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "false",
+            "grep x f; false",
+            "grep x f | head",
+            "echo 'x; grep y'",
+            "echo \\; grep x",
+            "grep -qi x f",
+            "grep --quiet x f",
+            "echo 'open; grep x",
+        ] {
+            assert!(!ends_in_a_search(no), "{no}");
+        }
+    }
+
+    /// A chain that outgrows its window sheds its oldest outputs and
+    /// keeps every call, the question and the newest results.
+    #[test]
+    fn a_long_chain_sheds_old_output_to_stay_inside_the_window() {
+        let message = |role, content: String| eve_provider::ChatMessage {
+            role,
+            content,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            images: Vec::new(),
+            replay: None,
+        };
+        let mut history = vec![message(eve_provider::ChatRole::User, "the task".into())];
+        for round in 0..20 {
+            history.push(message(
+                eve_provider::ChatRole::Assistant,
+                format!("step {round}"),
+            ));
+            history.push(message(eve_provider::ChatRole::Tool, "x".repeat(10_000)));
+        }
+        let before = history.len();
+        assert_eq!(trim_chain_history(&mut history, &[], 1 << 20), 0);
+        let dropped = trim_chain_history(&mut history, &[], 100_000);
+        assert!(dropped > 0);
+        assert_eq!(history.len(), before, "no message is removed");
+        assert_eq!(history[0].content, "the task");
+        assert_eq!(history[2].content, TRIMMED_RESULT);
+        for kept in history.iter().rev().step_by(2).take(TRIM_KEEP_RESULTS) {
+            assert_eq!(kept.content.len(), 10_000, "the newest results stay whole");
+        }
+        assert!(super::super::turn::check_history_request(&history, &[], 100_000).is_ok());
+        assert_eq!(
+            trim_chain_history(&mut history, &[], 100_000),
+            0,
+            "one trim leaves room, so the next round changes nothing"
+        );
+
+        for turn in history.iter_mut().skip(1).step_by(2) {
+            turn.replay = Some(format!(r#"{{"reasoning":"{}"}}"#, "y".repeat(10_000)));
+        }
+        let outputs: Vec<String> = history.iter().map(|m| m.content.clone()).collect();
+        assert_eq!(
+            trim_chain_history(&mut history, &[], 100_000),
+            0,
+            "old reasoning goes before any output"
+        );
+        assert!(history.iter().map(|m| &m.content).eq(outputs.iter()));
+        assert_eq!(history.iter().filter(|m| m.replay.is_some()).count(), 1);
+        assert!(history[before - 2].replay.is_some(), "the newest stays");
     }
 
     /// `/policy` reports the mutable default; hard denies remain separate.
@@ -38161,6 +38951,13 @@ pub(crate) mod tests {
             std::fs::read_to_string(&file).expect("reads"),
             "before\n",
             "refused means unapplied"
+        );
+        assert!(
+            chat.view.tools().iter().any(|row| row.name == EDIT_TOOL
+                && row.status == ToolStatus::Failed
+                && row.reason == "refused"),
+            "a refused call does not go on running: {:?}",
+            chat.view.tools()
         );
         // The explicit Ask default is decided by the answer: `n`
         // denies, and the session remains in Ask for later calls.
@@ -39902,11 +40699,20 @@ pub(crate) mod tests {
             .expect("messages head")
             .0;
         let tail = bodies[0].split_once("],\"tools\":").expect("tools tail").1;
+        let system = bodies[0]
+            .split_once("\"messages\":[")
+            .and_then(|(_, rest)| rest.split_once(user0))
+            .expect("the brief opens the history")
+            .0;
+        assert!(
+            system.starts_with("{\"role\":\"system\",\"content\":\"You are Eve"),
+            "a live turn opens with the working brief: {system}"
+        );
         let expected = format!(
-            "{head}\"messages\":[{user0},\
+            "{head}\"messages\":[{system}{user0},\
              {{\"role\":\"assistant\",\"content\":\"on it\",\
              \"tool_calls\":[{{\"id\":\"call_1\",\"type\":\"function\",\
-             \"function\":{{\"name\":\"tool/shell\",\
+             \"function\":{{\"name\":\"tool__shell\",\
              \"arguments\":\"{{\\\"command\\\":\\\"printf hi\\\"}}\"}}}}]}},\
              {{\"role\":\"tool\",\"content\":\"$ printf hi\\nhi[exit 0]\",\"tool_call_id\":\"call_1\"}}],\
              \"tools\":{tail}"
@@ -40068,7 +40874,7 @@ pub(crate) mod tests {
         let bodies = bodies.lock().expect("reads");
         assert_eq!(bodies.len(), 1, "one shaped round");
         assert!(
-            bodies[0].contains("\"max_tokens\":4096"),
+            bodies[0].contains("\"max_tokens\":16384"),
             "the Messages body carries the documented cap: {}",
             bodies[0]
         );
@@ -40524,7 +41330,7 @@ pub(crate) mod tests {
             "round 0 plus exactly {MAX_FOLLOWUP_ROUNDS} follow-ups"
         );
         assert!(
-            banner_text(&live).contains("follow-up bound reached (8 rounds)"),
+            banner_text(&live).contains("follow-up bound reached (200 rounds)"),
             "bound is visible: {:?}",
             live.view.banner()
         );
@@ -40840,6 +41646,7 @@ pub(crate) mod tests {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
+                replay: None,
             }],
             provider: "mock".to_string(),
             model: "m1".to_string(),
@@ -40887,14 +41694,15 @@ pub(crate) mod tests {
             "ok",
             "call_1",
             SHELL_TOOL,
-            "{\"command\":\"printf '%3000s' x\"}",
+            "{\"command\":\"printf '%12000s' x\"}",
         )]);
         let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
         let _project = bare_project(&mut session);
         session.apply_policy_rule(PolicyRule::Allow);
-        // 260_000 streams (under the 256 KiB standard budget) but
-        // the ~3 KiB result pushes the follow-up history over it.
-        let big = "a".repeat(260_000);
+        // 252_000 streams (under the 256 KiB standard budget, with
+        // room for the brief and tools) but the ~12 KiB result
+        // pushes the follow-up history over it.
+        let big = "a".repeat(252_000);
         type_line(&mut session, &big);
         server.join().expect("server drains");
         let bodies = bodies.lock().expect("reads");
@@ -41203,30 +42011,27 @@ pub(crate) mod tests {
     /// byte-identical, over-cap truncates on a char boundary with
     /// a marker (never a silent drop).
     #[test]
-    fn cap_result_output_truncates_with_marker() {
+    fn cap_result_output_keeps_the_start_and_the_end() {
         assert_eq!(cap_result_output("hi"), "hi");
         let exact = "a".repeat(MAX_TOOL_RESULT_BYTES);
         assert_eq!(cap_result_output(&exact), exact);
-        let over = "a".repeat(MAX_TOOL_RESULT_BYTES + 1);
-        let capped = cap_result_output(&over);
+        let long = format!(
+            "first{}error: the reason",
+            "é".repeat(MAX_TOOL_RESULT_BYTES)
+        );
+        let capped = cap_result_output(&long);
+        assert!(capped.starts_with("first"), "the start is kept");
         assert!(
-            capped.starts_with(&exact),
-            "head kept byte-identical: {}",
-            capped.len()
+            capped.ends_with("error: the reason"),
+            "a failure prints its reason last, so the end is kept"
         );
         assert!(
-            capped.contains("[truncated: output exceeded 8192 bytes]"),
-            "cut is marked: {capped:?}"
+            capped.contains(&format!(
+                "[truncated: output exceeded {MAX_TOOL_RESULT_BYTES} bytes; "
+            )),
+            "the cut is marked"
         );
-        let mut wide = "a".repeat(MAX_TOOL_RESULT_BYTES - 1);
-        wide.push('é');
-        wide.push('é');
-        let capped = cap_result_output(&wide);
-        assert!(
-            capped.starts_with(&"a".repeat(MAX_TOOL_RESULT_BYTES - 1)),
-            "multibyte cut stays on a boundary"
-        );
-        assert!(capped.contains("[truncated:"), "marked: {capped:?}");
+        assert!(capped.len() <= MAX_TOOL_RESULT_BYTES + 100);
     }
 
     /// Three *full* files do not fit the total budget.

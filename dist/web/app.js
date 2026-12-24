@@ -65,6 +65,8 @@ async function api(path, query = {}, body) {
 }
 
 let workspace, view, modelsData = null, canvasState = null;
+// The provider list could not be loaded, so the setup card may show without it.
+let modelsFailed = false;
 let archived = false, sending = false, approvalBusy = false;
 
 const keyFor = (...parts) => JSON.stringify(['eve', workspace.root, ...parts]);
@@ -308,21 +310,22 @@ function renderModelUI() {
   btn.replaceChildren();
   const dot = element('span', null, 'state-dot ' + (active.configured ? 'done' : 'waiting'));
   btn.append(dot, element('span', active.label));
-  if (active.info?.image_input) btn.append(element('span', 'Vision', 'cap-pill teal'));
-  if (active.info?.thinking) btn.append(element('span', 'Reasoning', 'cap-pill'));
   btn.append(svgEl('0 0 20 20', 13, 13, [
     {d: 'M5.5 7.5L10 12l4.5-4.5', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round', 'stroke-linejoin': 'round'}
   ]));
 
+  renderRunControls(view);
+
   const wp = $('welcome-pill');
   wp.replaceChildren();
-  wp.onclick = () => openModelPicker();
-  // The card and the pill say the same thing; only one may speak.
-  wp.hidden = (active.configured && !workspace.demo) || !$('first-run').hidden;
+  wp.onclick = () => openModels();
   wp.title = active.pill;
   wp.append(eveAvatar(16), element('span', workspace.demo ? active.pill :
     modelsData?.providers?.some(pr => pr.configured) ? 'Choose a model to start →' : 'Connect a provider →'));
   firstRun(active);
+  // The card and the pill say the same thing; only one may speak, and
+  // neither before Eve knows what is connected.
+  wp.hidden = !(modelsData || modelsFailed) || (active.configured && !workspace.demo) || !$('first-run').hidden;
 }
 
 /**
@@ -337,19 +340,27 @@ function renderModelUI() {
 function firstRun(active) {
   const box = $('first-run');
   if (!box) return;
-  const showIt = !active.configured && !workspace.demo && view?.s.key === 'new';
+  const showIt = (modelsData || modelsFailed) && !active.configured && !workspace.demo && view?.s.key === 'new';
   box.replaceChildren();
   box.hidden = !showIt;
   if (!showIt) return;
+  if (modelsData?.providers?.some(pr => pr.configured)) {
+    const actions = element('div', null, 'actions');
+    actions.append(button('Choose a model', () => openModels()), button('What runs locally?', () => openAbout()));
+    box.append(element('b', 'Choose a model to start'),
+      element('p', 'You have a provider connected. Pick the model this project should use; you can change it in any chat.', 'meta'), actions);
+    controls();
+    return;
+  }
   const anyProvider = Boolean(modelsData?.providers?.length);
   box.append(
-    element('b', anyProvider ? 'Connect a provider to start' : 'No provider configured yet'),
+    element('b', 'Connect a provider to start'),
     element('p', anyProvider
       ? 'Eve runs locally; the model call is the only thing that leaves this machine, and the key is stored at ~/.config/eve/credentials.env (mode 0600).'
       : 'Eve ships the client, not the model. Add a provider key or point one at a local server — nothing else in the app needs the network.', 'meta')
   );
   const actions = element('div', null, 'actions');
-  actions.append(button('Choose a provider', () => openModelPicker(), 'Open the model and provider picker'));
+  actions.append(button('Connect a provider', () => openConnect()));
   actions.append(button('What runs locally?', () => openAbout()));
   box.append(actions);
   controls();
@@ -368,6 +379,7 @@ async function refreshModels(v = view) {
     renderModelUI();
     maybeOfferSetup();
   } catch {
+    modelsFailed = true;
     if (view === v) renderModelUI();
   }
 }
@@ -413,6 +425,8 @@ function openPanel(title, mode = false) {
   dialog.classList.toggle('palette', mode === 'palette');
   dialog.classList.toggle('hub', mode === 'hub');
   dialog.classList.toggle('setup', mode === 'setup');
+  dialog.classList.toggle('connect', mode === 'connect');
+  closeDockMenu();
   panel.scrollTop = 0;
   if (!dialog.open) dialog.showModal();
   dialog.scrollTop = 0;
@@ -439,6 +453,7 @@ function toggleMoreMenu(open) {
   const btn = $('more');
   if (!menu || !btn) return;
   const next = open === undefined ? menu.hidden : Boolean(open);
+  if (next) closeDockMenu();
   menu.hidden = !next;
   btn.setAttribute('aria-expanded', String(next));
 }
@@ -753,7 +768,7 @@ function customize(p, s) {
     panel.append(element('h3', 'Project defaults'));
     defaultModel = element('input');
     defaultModel.type = 'text'; defaultModel.maxLength = 120;
-    defaultModel.placeholder = 'provider/model (e.g. openai/gpt-5.4, gemini/gemini-2.5-pro, anthropic/claude-sonnet-4-6)';
+    defaultModel.placeholder = 'provider/model (e.g. openai/gpt-5.4, gemini/gemini-2.5-pro, anthropic/claude-opus-5-6)';
     defaultModel.value = pref.default_model || '';
     const quickRow = element('div');
     if (modelsData?.providers) {
@@ -805,7 +820,165 @@ function theme(value) {
   const normalized = Object.hasOwn(THEME_LABELS, value) ? value : 'eclipse';
   for (const style of Object.keys(THEME_LABELS)) document.body.classList.toggle(style, normalized === style);
   sessionStorage.setItem('eve.theme', normalized);
+  signal.repaint();
 }
+
+/**
+ * Eve's mark, drawn live. One loop paints two places: the start page, where
+ * the line answers typing and the pointer, and the turn in flight, where its
+ * height follows the text that is really arriving.
+ *
+ * It costs nothing at rest: the loop stops when neither place is on screen,
+ * when the tab is hidden, and once the start page has been left alone. With
+ * reduced motion each place gets a single still frame.
+ */
+const signal = (() => {
+  const still = matchMedia('(prefers-reduced-motion: reduce)');
+  const REST_MS = 30000, FRAME_MS = 30;
+  const bumps = [];
+  let frame = 0, last = 0, clock = 0, touched = performance.now();
+  let pointer = null, lift = 0, energy = 0, mode = 'thinking', colours = null;
+
+  const field = () => !dialog.open && $('stage').classList.contains('empty') && !document.body.classList.contains('quiet') ? $('signal-field') : null;
+  const strip = () => $('live-turn').hidden ? null : document.querySelector('.live-wave');
+
+  function fit(canvas) {
+    const scale = Math.min(devicePixelRatio || 1, 2), w = canvas.clientWidth, h = canvas.clientHeight;
+    if (canvas.width !== Math.round(w * scale) || canvas.height !== Math.round(h * scale)) {
+      canvas.width = Math.round(w * scale);
+      canvas.height = Math.round(h * scale);
+    }
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    return {ctx, w, h};
+  }
+  function ink(ctx, w) {
+    if (!colours) {
+      const style = getComputedStyle(document.body);
+      colours = ['--signal-a', '--signal-b', '--signal-c'].map(name => style.getPropertyValue(name).trim());
+    }
+    const gradient = ctx.createLinearGradient(0, 0, w, 0);
+    colours.forEach((colour, i) => gradient.addColorStop([0, .42, 1][i], colour));
+    return gradient;
+  }
+  function trace(ctx, w, step, y) {
+    ctx.beginPath();
+    for (let x = 0; x <= w + step; x += step) ctx.lineTo(x, y(x));
+    ctx.stroke();
+  }
+
+  function drawField(canvas, now) {
+    const {ctx, w, h} = fit(canvas);
+    if (!w || !h) return;
+    ctx.strokeStyle = ink(ctx, w);
+    ctx.lineJoin = 'round';
+    for (let layer = 3; layer >= 0; layer--) {
+      ctx.globalAlpha = [.85, .3, .17, .09][layer];
+      ctx.lineWidth = layer ? 1 : 1.75;
+      const t = clock * (.5 - layer * .07) - layer * .55;
+      trace(ctx, w, 5, x => {
+        const u = x / 210;
+        let y = Math.sin(u + t) * .5 + Math.sin(u * 2.3 - t * 1.4) * .26 + Math.sin(u * 4.9 + t * 2.1) * .1;
+        for (const bump of bumps) {
+          const age = (now - bump.at) / 1000;
+          const away = Math.abs(x - bump.x) - age * 520;
+          y += Math.exp(-away * away / 2600) * Math.exp(-age * 1.9) * bump.size;
+        }
+        if (pointer !== null) y += Math.exp(-((x - pointer) ** 2) / 16000) * lift * .8;
+        // The mark climbs from left to right, and so does the line.
+        return h * (.74 - .2 * x / w) + layer * 13 - y * h * .17;
+      });
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawStrip(canvas) {
+    const {ctx, w, h} = fit(canvas);
+    if (!w || !h) return;
+    ctx.strokeStyle = ink(ctx, w);
+    ctx.lineJoin = 'round';
+    const beat = mode === 'running';
+    for (const echo of [1, 0]) {
+      ctx.globalAlpha = echo ? .28 : .95;
+      ctx.lineWidth = echo ? 1 : 1.5;
+      const t = clock * (beat ? 1 : 2.4) - echo * .35;
+      trace(ctx, w, 2, x => {
+        let y;
+        if (beat) {
+          // One sharp beat every 150px, travelling right.
+          const at = ((x - t * 90) % 150 + 150) % 150 - 75;
+          y = Math.exp(-at * at / 26) - .55 * Math.exp(-((at - 9) ** 2) / 22);
+        } else {
+          y = (Math.sin(x / 19 - t * 1.5) * .6 + Math.sin(x / 7.5 - t * 2.6) * .4 * energy) * (.24 + energy * .76);
+        }
+        return h / 2 - y * (h / 2 - 2) * Math.min(1, x / 24, (w - x) / 24);
+      });
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function paint(now) {
+    const a = field(), b = strip();
+    if (a) drawField(a, now);
+    if (b) drawStrip(b);
+    return {a, b};
+  }
+  function tick(now) {
+    frame = 0;
+    if (document.hidden || still.matches) return;
+    if (now - last >= FRAME_MS) {
+      const dt = Math.min(.1, (now - last) / 1000);
+      last = now;
+      clock += dt;
+      energy *= Math.exp(-dt * .8);
+      lift += ((pointer === null ? 0 : 1) - lift) * Math.min(1, dt * 5);
+      while (bumps.length && now - bumps[0].at > 3000) bumps.shift();
+      const {a, b} = paint(now);
+      if (!b && (!a || now - touched > REST_MS)) return;
+    }
+    frame = requestAnimationFrame(tick);
+  }
+  function wake() {
+    if (frame || document.hidden) return;
+    if (still.matches) { paint(performance.now()); return; }
+    last = performance.now();
+    frame = requestAnimationFrame(tick);
+  }
+  const touch = () => { touched = performance.now(); wake(); };
+
+  document.addEventListener('visibilitychange', wake);
+  dialog.addEventListener('close', () => touch());
+  still.addEventListener('change', wake);
+  addEventListener('resize', touch);
+  $('stage').addEventListener('pointermove', event => {
+    if (!field() || event.pointerType === 'touch') return;
+    pointer = event.clientX - $('stage').getBoundingClientRect().left;
+    touch();
+  });
+  $('stage').addEventListener('pointerleave', () => { pointer = null; });
+
+  return {
+    still: () => still.matches,
+    moving: () => frame !== 0,
+    wake: touch,
+    repaint() { colours = null; touch(); },
+    /** A keystroke, or a message leaving: a ripple out from the composer. */
+    bump(size = .55) {
+      if (!field()) return;
+      const w = $('signal-field').clientWidth;
+      bumps.push({at: performance.now(), x: w * (.3 + .4 * Math.min(1, input.value.length / 90)), size});
+      if (bumps.length > 8) bumps.shift();
+      touch();
+    },
+    /** What the run is doing, and how much text just arrived. */
+    run(next, arrived = 0) {
+      mode = next;
+      if (arrived > 0) energy = Math.min(1, energy + .25 + arrived / 160);
+      wake();
+    }
+  };
+})();
 theme(sessionStorage.getItem('eve.theme') || 'prism');
 
 async function mutateProfiles(payload) {
@@ -926,15 +1099,101 @@ $('choose-art').onclick = () => {
   }
 };
 
+/**
+ * What git says about this folder, from the same read the Changes view
+ * uses: `{branch, files}`, or null where there is no repository.
+ */
+function readStatus(text) {
+  const lines = text.split('\n\nX = staged')[0].split('\nX = staged')[0].split('\n').filter(Boolean);
+  if (!lines[0]?.startsWith('## ')) return null;
+  const head = lines[0].slice(3).replace(/^No commits yet on /, '');
+  return {
+    born: !lines[0].startsWith('## No commits yet'),
+    branch: head.startsWith('HEAD (') ? 'detached HEAD' : head.split('...')[0],
+    // Eve's own journals are not the user's work.
+    files: lines.slice(1).map(line => line.slice(3).split(' -> ').pop().replace(/^"|"$/g, ''))
+      .filter(name => !name.startsWith('.eve-chat'))
+  };
+}
+
+const STARTER_ICONS = {
+  explore: 'M2 5H8L10 7H18V16H2ZM2 9H18',
+  review: 'M6 4V16M3 7L6 4L9 7M14 16V4M11 13L14 16L17 13',
+  run: 'M5 3L16 10L5 17Z',
+  bug: 'M13 8A5 5 0 1 1 3 8A5 5 0 1 1 13 8M12 12L17 17',
+  resume: 'M3 10H17M11 4L17 10L11 16'
+};
+
+/** First messages that fit the folder: unfinished work when there is any. */
+function starters(git) {
+  const n = git?.files.length;
+  const bug = ['bug', 'Track down a bug', 'Help me diagnose this issue:\n'];
+  const tests = ['run', 'Run the tests and explain failures', 'Find how this project runs its tests, run them, and explain any failures.'];
+  if (n) return [
+    ['review', n === 1 ? 'Review ' + git.files[0].split('/').pop() : `Review ${n} changed files`, 'Review my uncommitted changes for bugs and missing tests.'],
+    ['resume', 'Pick up where I left off', 'Read my uncommitted changes, work out what I was in the middle of, and list what is left to finish.'],
+    tests, bug
+  ];
+  return [
+    ...(git?.born ? [['review', 'Review the last commit', 'Review the most recent commit for bugs and missing tests.']] : []),
+    ['explore', 'Explain this project', 'Explain the structure of this project, how the main parts fit together, and where to start.'],
+    tests, bug
+  ];
+}
+
+function renderStart(v) {
+  const git = v.git;
+  $('welcome-project').textContent = label(v.p);
+  $('welcome-note').textContent = [git?.branch,
+    git && (git.files.length ? git.files.length + (git.files.length === 1 ? ' file changed' : ' files changed') : 'no uncommitted changes'),
+    v.p.root].filter(Boolean).join('  ·  ');
+  $('welcome-note').title = v.p.root;
+  $('suggestions').replaceChildren(element('h3', 'Start with'));
+  for (const [icon, name, prompt] of starters(git)) {
+    const item = button(null, () => insert(prompt));
+    item.append(svgEl('0 0 20 20', 15, 15, [{d: STARTER_ICONS[icon], fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5}]), element('span', name));
+    $('suggestions').append(item);
+  }
+}
+
+/** Draw the start page at once, then again when git has answered. */
+async function openStart(v) {
+  renderStart(v);
+  try {
+    const data = await api('changes', {project: v.p.id, view: 'status'});
+    if (view !== v) return;
+    v.git = readStatus(data.text);
+    renderStart(v);
+  } catch { /* Not a repository, or git is missing: the general starters stand. */ }
+}
+$('welcome-project').onclick = () => openHub();
+
+/** The last few chats here, so a new chat is not the only way forward. */
+function renderContinue(v) {
+  const box = $('continue');
+  const chats = v.s.key === 'new' && !input.value
+    ? [...v.p.sessions].filter(s => !prefs(v.p, s).archived).sort((a, b) => b.modified - a.modified).slice(0, 4) : [];
+  box.hidden = !chats.length;
+  const key = JSON.stringify([v.p.id, chats.map(s => [s.key, s.id, label(v.p, s)])]);
+  if (box.dataset.shown === key) return;
+  box.dataset.shown = key;
+  box.replaceChildren(element('h3', 'Continue'));
+  for (const s of chats) {
+    const item = button(null, () => { if (!sending) select(v.p, s.key); });
+    item.append(element('span', label(v.p, s)), element('small', new Date(s.modified * 1000).toLocaleDateString(undefined, {month: 'short', day: 'numeric'})));
+    box.append(item);
+  }
+}
+
 function openProfilesAndSettings() {
-  openSettings('profiles', 'Profiles & workspace');
+  openSettings('profiles', 'General');
   const data = workspace?.profiles || {active_id: 'default', items: []};
   const prof = activeProfile() || data.items[0];
-  panel.append(button('Run setup wizard', openSetupWizard));
-
   panel.append(element('h3', 'Profiles'));
   const grid = element('div', null, 'profile-grid');
-  for (const item of data.items) {
+  const drawGrid = () => {
+  grid.replaceChildren();
+  for (const item of (workspace?.profiles || data).items) {
     const isActive = prof && item.id === prof.id;
     const card = element('div', null, isActive ? 'profile-card active' : 'profile-card');
     if (isActive && item.accent) card.style.borderLeftColor = item.accent;
@@ -967,6 +1226,8 @@ function openProfilesAndSettings() {
     card.append(head, element('div', metaText, 'profile-card-meta'), action);
     grid.append(card);
   }
+  };
+  drawGrid();
   panel.append(grid);
 
   const createRow = element('div', null, 'line');
@@ -1039,7 +1300,6 @@ function openProfilesAndSettings() {
       if ((prof.theme || 'eclipse') === val) opt.selected = true;
       artSelect.append(opt);
     }
-    artSelect.onchange = () => theme(artSelect.value);
     labelled(artRow, artSelect);
 
     const policyRow = element('div', null, 'profile-row');
@@ -1057,35 +1317,38 @@ function openProfilesAndSettings() {
     modelRow.append(element('label', 'Preferred model'));
     const modelInput = element('input');
     modelInput.type = 'text';
-    modelInput.placeholder = 'provider/model (optional, e.g. openai/gpt-5.4)';
+    modelInput.placeholder = 'provider/model (optional)';
     modelInput.value = prof.default_model || '';
+    const known = element('datalist');
+    known.id = 'known-models';
+    for (const pr of modelsData?.providers || []) if (pr.configured) {
+      for (const m of pr.models) known.append(new Option(m.label || m.id, pr.id + '/' + m.id));
+    }
+    modelInput.setAttribute('list', known.id);
+    modelRow.append(known);
     labelled(modelRow, modelInput);
 
     const formMsg = element('small', '');
     const actions = element('div', null, 'line');
-    const saveBtn = button('Save profile', async () => {
-      saveBtn.disabled = true;
-      formMsg.textContent = '';
+    // Each control saves itself, in order, so a slow save cannot land on
+    // top of a later one. A refused value stays put beside the reason.
+    formMsg.setAttribute('role', 'status');
+    let saves = Promise.resolve();
+    const keep = change => saves = saves.then(async () => {
+      formMsg.textContent = 'Saving…';
       try {
-        await mutateProfiles(
-          {
-            op: 'update',
-            id: prof.id,
-            name: nameInput.value.trim(),
-            accent: chosenAccent,
-            theme: artSelect.value,
-            approval_policy: policySelect.value,
-            default_model: modelInput.value.trim()
-          }
-        );
-        openProfilesAndSettings();
+        await mutateProfiles({op: 'update', id: prof.id, ...change});
+        formMsg.textContent = 'Saved';
+        drawGrid();
       } catch (err) {
-        formMsg.textContent = err.message;
-        saveBtn.disabled = false;
+        formMsg.textContent = err.message + ' Not saved.';
       }
     });
-    saveBtn.classList.add('primary');
-    actions.append(saveBtn);
+    nameInput.onchange = () => keep({name: nameInput.value.trim()});
+    artSelect.onchange = () => keep({theme: artSelect.value});
+    policySelect.onchange = () => keep({approval_policy: policySelect.value});
+    modelInput.onchange = () => keep({default_model: modelInput.value.trim()});
+    swatches.addEventListener('click', e => { if (e.target !== swatches) keep({accent: chosenAccent}); });
 
     if (data.items.length > 1 && prof.id !== 'default') {
       const delBtn = button('Delete profile', async () => {
@@ -1101,23 +1364,65 @@ function openProfilesAndSettings() {
       actions.append(delBtn);
     }
 
-    form.append(nameRow, accentRow, artRow, policyRow, modelRow, actions, formMsg);
+    form.append(nameRow, accentRow, artRow, policyRow, modelRow,
+      element('small', 'Tool policy and preferred model apply to new chats. Changes save as you make them.'), formMsg);
+    if (actions.childElementCount) form.append(actions);
     panel.append(form);
   }
 
-  panel.append(element('h3', 'Projects'), element('p', workspace.root));
-  if (!direct(view.p) || view.p.id !== '.') panel.append(button('＋ New project', openCreateProject));
-  const recents = [...workspace.projects].sort((a, b) => (prefs(b).visited || 0) - (prefs(a).visited || 0));
-  for (const p of recents) {
-    const pPref = prefs(p);
-    const card = element('div', null, 'line');
-    const titleBtn = button((pPref.icon || '◇') + ' ' + label(p) + (pPref.hidden ? ' · hidden' : ''), () => customize(p));
-    card.append(titleBtn);
-    if (pPref.hidden) card.append(button('Show', () => { persistPref(p, null, {hidden: false}); dialog.close(); rail(); }));
-    panel.append(card);
-  }
-  panel.append(element('h3', 'Keyboard'), element('p', 'Enter / Ctrl+Enter to send · Shift+Enter for a new line · Ctrl/⌘+K to search · Esc to close panes'));
 }
+
+/** Which models Eve can reach, and the one place their keys are managed. */
+async function openProviders() {
+  openSettings('providers', 'Models & providers');
+  const v = view;
+  const here = () => view === v && dialog.open && $('providers').hasAttribute('aria-current');
+  if (!modelsData) {
+    panel.append(element('p', 'Loading providers…'));
+    await refreshModels(v);
+    if (!here()) return;
+    panel.replaceChildren();
+  }
+  const active = resolvedActiveModel(v);
+  const now = element('div', null, 'setting-row');
+  const text = element('div');
+  text.append(element('b', active.configured ? active.label : 'No model chosen'),
+    element('small', v.s.key === 'new' ? 'Used by your next chat' : 'Used by this chat'));
+  now.append(text, button('Browse models', () => openModelPicker()));
+  panel.append(now);
+  const section = (title, list, empty) => {
+    panel.append(element('h3', title));
+    if (!list.length) panel.append(element('p', empty));
+    for (const pr of list) {
+      const row = element('div', null, 'setting-row');
+      const about = element('div');
+      const count = pr.models?.length || 0;
+      about.append(element('b', pr.display_name), element('small', pr.configured
+        ? (pr.auth_source === 'external' && pr.shared_in_use ? pr.shared_in_use + ' login' : authPostureLabel(pr.auth_source).text) + (count ? ' · ' + count + (count === 1 ? ' model' : ' models') : '')
+        : pr.auth_source === 'expired' || pr.auth_source === 'error' ? pr.status_note || authPostureLabel(pr.auth_source).text
+        : pr.keyless_supported ? 'Runs on this computer' : pr.shared_from.length ? 'Signed in with ' + pr.shared_from.join(' and ') + ' · not used by Eve' : 'Needs an API key'));
+      row.append(element('span', providerInitial(pr), 'provider-mark'), about);
+      if (!pr.configured || pr.file_stored) row.append(button(pr.configured ? 'Manage' : 'Connect', () => openConnect(pr.id), (pr.configured ? 'Manage ' : 'Connect ') + pr.display_name));
+      if (pr.auth_source === 'external' && pr.shared_in_use) {
+        const stop = button('Stop using', async () => {
+          stop.disabled = true;
+          try {
+            await api('provider', {}, JSON.stringify({op: 'unshare', provider: pr.id}));
+            await refreshModels(v);
+            rail();
+            if (here()) openProviders();
+          } catch (err) { stop.disabled = false; about.querySelector('small').textContent = err.message; }
+        }, 'Stop using the ' + pr.shared_in_use + ' login for ' + pr.display_name);
+        row.append(stop);
+      }
+      panel.append(row);
+    }
+  };
+  const providers = modelsData?.providers || [];
+  section('Connected', providers.filter(pr => pr.configured), 'Nothing connected yet. Pick one below to start.');
+  section('Available', providers.filter(pr => !pr.configured), 'Every provider Eve knows is connected.');
+}
+$('providers').onclick = openProviders;
 
 $('profiles').onclick = $('settings').onclick = $('open-settings').onclick = openProfilesAndSettings;
 
@@ -1146,11 +1451,86 @@ async function attachTextFile(file) {
   }
 }
 
+// Images. A pasted picture is saved in the project and the message mentions
+// it, so the text stays the one record of what will be sent: the thumbnails
+// are drawn from the mentions, and removing one removes the other.
+const IMAGE_LIMIT = 8 << 20;
+const IMAGE_MENTION = /(^|\s)@(\.eve-images\/[\w.]+)/g;
+const withoutImages = text => text.replace(IMAGE_MENTION, '').trim();
+const pictures = new Map();
+let picturesShown = '';
+
+function drawPicture(bitmap, width, height) {
+  const canvas = element('canvas');
+  const scale = Math.min(1, width / bitmap.width, height / bitmap.height);
+  const ratio = Math.min(devicePixelRatio || 1, 1 / scale);
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale * ratio));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale * ratio));
+  canvas.style.width = Math.max(1, Math.round(bitmap.width * scale)) + 'px';
+  canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
+function showPictures() {
+  const paths = [...new Set([...input.value.matchAll(IMAGE_MENTION)].map(match => match[2]))];
+  const key = paths.join('\n');
+  if (key === picturesShown) return;
+  picturesShown = key;
+  $('pictures').hidden = !paths.length;
+  $('pictures').replaceChildren(...paths.map((path, index) => {
+    const card = element('div', null, 'picture');
+    const bitmap = pictures.get(path);
+    card.append(bitmap ? drawPicture(bitmap, 96, 56) : element('span', 'Image ' + (index + 1)));
+    card.append(button('×', () => {
+      input.value = input.value.replace(IMAGE_MENTION, (all, before, found) => found === path ? '' : all);
+      input.dispatchEvent(new Event('input'));
+      input.focus();
+    }, 'Remove image ' + (index + 1)));
+    return card;
+  }));
+}
+
+async function attachImage(file) {
+  const origin = view;
+  if (!origin || input.disabled) return;
+  try {
+    if (file.size > IMAGE_LIMIT) throw new Error('Choose an image under 8 MB.');
+    const bitmap = await createImageBitmap(file).catch(() => { throw new Error('That image could not be read.'); });
+    const {path} = await api('image', {project: origin.p.id}, file);
+    pictures.set(path, bitmap);
+    if (origin !== view) return;
+    // It goes on a line of its own at the end, and typing carries on where it was.
+    if (!input.value.includes('@' + path)) {
+      const {selectionStart, selectionEnd} = input;
+      input.setSelectionRange(input.value.length, input.value.length);
+      const added = insert('\n@' + path);
+      input.setSelectionRange(selectionStart, selectionEnd);
+      if (!added) return;
+    }
+    const {info, model} = resolvedActiveModel(origin);
+    if (info && !info.image_input) notice((info.label || model) + ' cannot see images. Pick a model marked Vision before sending.');
+  } catch (err) {
+    if (origin === view) fail(err.message);
+  }
+}
+
+async function attachFiles(files) {
+  for (const file of files) await (file.type.startsWith('image/') && file.type !== 'image/svg+xml' ? attachImage(file) : attachTextFile(file));
+}
+
+input.addEventListener('paste', e => {
+  const images = [...e.clipboardData?.files || []].filter(file => file.type.startsWith('image/'));
+  // Copying from a document can bring its picture along with the words.
+  if (!images.length || e.clipboardData.getData('text/plain')) return;
+  e.preventDefault();
+  attachFiles(images);
+});
+
 $('attach').onclick = () => { toggleMoreMenu(false); $('file').click(); };
 $('file').onchange = async () => {
-  const file = $('file').files[0];
+  const files = [...$('file').files];
   $('file').value = '';
-  await attachTextFile(file);
+  await attachFiles(files);
 };
 
 $('composer').addEventListener('dragenter', e => {
@@ -1170,11 +1550,26 @@ $('composer').addEventListener('dragleave', e => {
 });
 $('composer').addEventListener('drop', async e => {
   $('composer').classList.remove('drag-over');
-  const file = e.dataTransfer?.files?.[0];
-  if (!file) return;
+  const files = [...e.dataTransfer?.files || []];
+  if (!files.length) return;
   e.preventDefault();
-  await attachTextFile(file);
+  await attachFiles(files);
 });
+
+/** Every project here, including hidden ones, and the way to add another. */
+function projectList() {
+  panel.append(element('h3', 'Projects'), element('p', workspace.root));
+  if (!direct(view.p) || view.p.id !== '.') panel.append(button('＋ New project', openCreateProject));
+  const recents = [...workspace.projects].sort((a, b) => (prefs(b).visited || 0) - (prefs(a).visited || 0));
+  for (const p of recents) {
+    const pPref = prefs(p);
+    const card = element('div', null, 'line');
+    const titleBtn = button((pPref.icon || '◇') + ' ' + label(p) + (pPref.hidden ? ' · hidden' : ''), () => customize(p));
+    card.append(titleBtn);
+    if (pPref.hidden) card.append(button('Show', () => { persistPref(p, null, {hidden: false}); dialog.close(); rail(); }));
+    panel.append(card);
+  }
+}
 
 async function openProjectFile(p, filename) {
   try {
@@ -1195,7 +1590,7 @@ async function openProjectFile(p, filename) {
 
 async function context() {
   const {p, s} = view;
-  openSettings('context', 'Project context & sources');
+  openSettings('context', 'Project');
   const active = resolvedActiveModel(view);
   const summary = element('div');
   summary.append(
@@ -1295,6 +1690,7 @@ async function context() {
   } catch (err) {
     dynamic.replaceChildren(element('p', err.message));
   }
+  if (dynamic.isConnected) projectList();
   dynamic.append(button('Refresh workspace', () => load(history.state)));
 }
 $('context').onclick = () => { toggleMoreMenu(false); context(); };
@@ -1316,7 +1712,7 @@ async function openModelPicker(initialOptions) {
   const pickerOpts = (initialOptions && typeof initialOptions === 'object' && !('target' in initialOptions))
     ? initialOptions
     : {};
-  const pickerTitle = 'Models · ChatGPT, Gemini, Claude & Providers';
+  const pickerTitle = 'All models';
   openPanel(pickerTitle, 'palette');
 
   const topBar = element('div', null, 'picker-top');
@@ -1351,7 +1747,6 @@ async function openModelPicker(initialOptions) {
   const favoriteCount = element('span', '', 'picker-rail-count');
   const favoriteTab = button('', () => {
     selectedProvider = favoritesOnly;
-    editingAuthProvider = null;
     renderPickerBody();
     favoriteTab.focus();
   });
@@ -1400,7 +1795,6 @@ async function openModelPicker(initialOptions) {
     return star;
   }
   let selectedProvider = typeof pickerOpts.provider === 'string' && pickerOpts.provider ? pickerOpts.provider : 'all';
-  let editingAuthProvider = pickerOpts.editAuth && selectedProvider !== 'all' ? selectedProvider : null;
 
   function showPickerNotice(msg, isWarn = true) {
     pickerNotice.hidden = !msg;
@@ -1409,43 +1803,8 @@ async function openModelPicker(initialOptions) {
   }
 
   async function selectModel(pInfo, modelId) {
-    if (workspace.demo) {
-      showPickerNotice('Demo mode (--demo) runs local echo only. Restart eve web without --demo to use ' + pInfo.display_name + ' (' + modelId + ').');
-      return;
-    }
-    if (!pInfo.configured) {
-      showPickerNotice(pInfo.display_name + ' is not configured (' + pInfo.auth_source + '). Run `' + pInfo.setup_hint + '` first.');
-      return;
-    }
-    if (isRunning(originView)) {
-      showPickerNotice('Wait for the active run to finish before switching models.');
-      return;
-    }
-    if (originView.s.key !== 'new' && originView.s.id !== 'chat') {
-      showPickerNotice('Read-only journal cannot switch models.');
-      return;
-    }
     try {
-      if (originView.s.key === 'new') {
-        if (saveDefaultCheck.checked) {
-          await api('model', {project: originView.p.id, key: 'new', session: 'new'},
-            JSON.stringify({provider: pInfo.id, model: modelId, save_project_default: true}));
-          originView.p.prefs = originView.p.prefs || {};
-          originView.p.prefs.default_model = pInfo.id + '/' + modelId;
-        }
-        setPendingModel(originView.p, {provider: pInfo.id, model: modelId});
-      } else {
-        await api('model', {project: originView.p.id, key: originView.s.key, session: originView.s.id},
-          JSON.stringify({provider: pInfo.id, model: modelId, save_project_default: saveDefaultCheck.checked}));
-        originView.s.provider = pInfo.id;
-        originView.s.model = modelId;
-        if (saveDefaultCheck.checked) {
-          originView.p.prefs = originView.p.prefs || {};
-          originView.p.prefs.default_model = pInfo.id + '/' + modelId;
-        }
-      }
-      await refreshModels(originView);
-      rail();
+      await chooseModel(originView, pInfo, modelId, saveDefaultCheck.checked);
       dialog.close();
     } catch (err) {
       showPickerNotice(err.message);
@@ -1520,7 +1879,6 @@ async function openModelPicker(initialOptions) {
 
     const allBtn = button('', () => {
       selectedProvider = 'all';
-      editingAuthProvider = null;
       renderPickerBody();
     });
     allBtn.className = 'picker-rail-btn' + (selectedProvider === 'all' ? ' selected' : '');
@@ -1544,7 +1902,6 @@ async function openModelPicker(initialOptions) {
         const isActProv = !workspace.demo && active.provider === pInfo.id;
         const btn = button('', () => {
           selectedProvider = pInfo.id;
-          if (editingAuthProvider && editingAuthProvider !== pInfo.id) editingAuthProvider = null;
           renderPickerBody();
         });
         btn.className = 'picker-rail-btn' + (isSel ? ' selected' : '');
@@ -1581,130 +1938,14 @@ async function openModelPicker(initialOptions) {
       const badge = authPostureLabel(pInfo.auth_source);
       rightHead.append(element('span', badge.text, badge.cls));
       if (!pInfo.configured || pInfo.file_stored) {
-        const isEditing = editingAuthProvider === pInfo.id;
-        const authBtnLabel = isEditing ? 'Close' : (pInfo.configured ? 'Manage key' : 'Connect');
-        const authBtn = button(authBtnLabel, () => {
-          editingAuthProvider = isEditing ? null : pInfo.id;
-          selectedProvider = pInfo.id;
-          renderPickerBody();
-        });
+        const authBtn = button(pInfo.configured ? 'Manage key' : 'Connect', () => openConnect(pInfo.id));
         authBtn.className = 'picker-connect-btn' + (pInfo.configured ? ' subtle' : '');
         rightHead.append(authBtn);
       }
       head.append(leftHead, rightHead);
       group.append(head);
 
-      if (editingAuthProvider === pInfo.id) {
-        const authBox = element('div', null, 'picker-auth-box');
-        const noteText = pInfo.file_stored && pInfo.external_available
-          ? 'API key stored in credentials.env (0600). Disconnecting it lets Pi / external auth handle ' + pInfo.display_name + '.'
-          : 'Stored locally with 0600 permissions in credentials.env. Keys stay on your machine and are never echoed back.';
-        authBox.append(element('div', noteText, 'picker-group-sub'));
-
-        const keyRow = element('div', null, 'picker-auth-row');
-        const keyInput = element('input');
-        keyInput.type = 'password';
-        keyInput.autocomplete = 'off';
-        keyInput.placeholder = pInfo.keyless_supported
-          ? 'Optional API key for ' + pInfo.display_name
-          : 'Paste ' + pInfo.display_name + ' API key…';
-        keyInput.setAttribute('aria-label', pInfo.display_name + ' API key');
-
-        const urlInput = element('input');
-        urlInput.type = 'url';
-        urlInput.autocomplete = 'off';
-        urlInput.placeholder = pInfo.default_base_url
-          ? 'Endpoint URL override (' + pInfo.default_base_url + ')'
-          : 'Endpoint URL (https://... or http://...)';
-        urlInput.setAttribute('aria-label', pInfo.display_name + ' endpoint URL');
-
-        const submitKey = async () => {
-          const apiKey = keyInput.value.trim();
-          const baseUrl = urlInput.value.trim();
-          if (!apiKey) {
-            showPickerNotice('Paste an API key for ' + pInfo.display_name + ' first.');
-            return;
-          }
-          try {
-            const res = await api('provider', {}, JSON.stringify({
-              op: 'connect',
-              provider: pInfo.id,
-              api_key: apiKey,
-              base_url: baseUrl
-            }));
-            keyInput.value = '';
-            editingAuthProvider = null;
-            await refreshModels(originView);
-            rail();
-            renderPickerBody();
-            showPickerNotice(res.status_note || (pInfo.display_name + ' connected.'), false);
-          } catch (err) {
-            showPickerNotice(err.message);
-          }
-        };
-        keyInput.onkeydown = e => {
-          if (e.key === 'Enter') { e.preventDefault(); submitKey(); }
-        };
-        const saveKeyBtn = button('Save key', submitKey);
-        saveKeyBtn.className = 'picker-auth-primary';
-        keyRow.append(keyInput, urlInput, saveKeyBtn);
-        authBox.append(keyRow);
-
-        const extraRow = element('div', null, 'picker-auth-row');
-        if (pInfo.keyless_supported) {
-          const keylessBtn = button('Use keyless local endpoint', async () => {
-            try {
-              const res = await api('provider', {}, JSON.stringify({
-                op: 'connect',
-                provider: pInfo.id,
-                keyless: true,
-                base_url: urlInput.value.trim()
-              }));
-              editingAuthProvider = null;
-              await refreshModels(originView);
-              rail();
-              renderPickerBody();
-              showPickerNotice(res.status_note || (pInfo.display_name + ' local endpoint saved.'), false);
-            } catch (err) {
-              showPickerNotice(err.message);
-            }
-          });
-          extraRow.append(keylessBtn);
-        }
-        if (pInfo.file_stored) {
-          const removeLabel = pInfo.external_available
-            ? 'Disconnect credentials.env (use Pi auth)'
-            : 'Disconnect stored key';
-          const disconnectBtn = button(removeLabel, async () => {
-            try {
-              const res = await api('provider', {}, JSON.stringify({
-                op: 'disconnect',
-                provider: pInfo.id
-              }));
-              editingAuthProvider = null;
-              await refreshModels(originView);
-              rail();
-              renderPickerBody();
-              showPickerNotice(
-                res.configured
-                  ? (pInfo.display_name + ' now uses ' + (res.status_note || res.auth_source) + '.')
-                  : (pInfo.display_name + ' disconnected.'),
-                false
-              );
-            } catch (err) {
-              showPickerNotice(err.message);
-            }
-          });
-          disconnectBtn.className = 'picker-auth-danger';
-          extraRow.append(disconnectBtn);
-        }
-        if (extraRow.childElementCount) authBox.append(extraRow);
-        group.append(authBox);
-      }
-
-      if (!pInfo.configured && pInfo.setup_hint) {
-        group.append(element('div', 'CLI option: ' + pInfo.setup_hint, 'picker-group-sub'));
-      } else if (pInfo.auth_source === 'error' && pInfo.status_note) {
+      if (pInfo.auth_source === 'error' && pInfo.status_note) {
         group.append(element('div', pInfo.status_note, 'picker-group-sub'));
       }
 
@@ -1802,7 +2043,458 @@ async function openModelPicker(initialOptions) {
     renderPickerBody();
   }
 }
-$('model').onclick = openModelPicker;
+$('model').onclick = () => openModels();
+
+// Everything that says "models" comes through here. With nothing connected
+// a list of models is a list of dead ends, so the first stop is a key.
+function openModels() {
+  if (workspace.demo) return openModelPicker();
+  if (modelsData && !modelsData.providers.some(pr => pr.configured)) return openConnect();
+  openDockMenu('model');
+}
+
+async function chooseModel(v, provider, modelId, saveDefault = false) {
+  if (workspace.demo) throw new Error('Demo mode (--demo) runs local echo only. Restart eve web without --demo to use ' + provider.display_name + ' (' + modelId + ').');
+  if (!provider.configured) throw new Error('Connect ' + provider.display_name + ' first to use this model.');
+  if (isRunning(v)) throw new Error('Wait for the active run to finish before switching models.');
+  if (v.s.key !== 'new' && v.s.id !== 'chat') throw new Error('Read-only journal cannot switch models.');
+  const fresh = v.s.key === 'new';
+  if (!fresh || saveDefault) {
+    await api('model', {project: v.p.id, key: v.s.key, session: fresh ? 'new' : v.s.id},
+      JSON.stringify({provider: provider.id, model: modelId, save_project_default: saveDefault}));
+  }
+  if (fresh) setPendingModel(v.p, {provider: provider.id, model: modelId});
+  else { v.s.provider = provider.id; v.s.model = modelId; }
+  if (saveDefault) {
+    v.p.prefs = v.p.prefs || {};
+    v.p.prefs.default_model = provider.id + '/' + modelId;
+  }
+  await refreshModels(v);
+  rail();
+}
+
+const THINKING = [
+  ['off', 'Off', 'The model decides for itself'],
+  ['low', 'Low', 'Quick edits and questions'],
+  ['medium', 'Medium', 'Everyday work'],
+  ['high', 'High', 'Harder bugs and designs'],
+  ['max', 'Max', 'Slowest and most expensive']
+];
+const pendingThinkingKey = p => keyFor('selectedThinking', p.id, 'new', activeProfile()?.id);
+function sessionThinking(v = view) {
+  return (v.s.key === 'new' ? sessionStorage.getItem(pendingThinkingKey(v.p)) : prefs(v.p, v.s).thinking) || 'off';
+}
+async function setThinking(v, level) {
+  if (v.s.key === 'new') return sessionStorage.setItem(pendingThinkingKey(v.p), level);
+  await api('prefs', {project: v.p.id, key: v.s.key}, JSON.stringify({thinking: level}));
+  save({...prefs(v.p, v.s), thinking: level}, 'prefs', v.p.id, v.s.key);
+}
+
+// The two run controls beside the model. A level the model cannot take has
+// no control at all, rather than one that does nothing.
+function renderRunControls(v) {
+  const caret = () => svgEl('0 0 20 20', 12, 12, [{d:'M5.5 7.5L10 12l4.5-4.5', fill:'none', stroke:'currentColor', 'stroke-width':1.8}]);
+  const writable = ['new', 'chat'].includes(v.s.id);
+  const paint = (node, key, parts) => {
+    if (node.dataset.shown === key) return;
+    node.dataset.shown = key;
+    node.replaceChildren(...parts(), caret());
+  };
+  const level = sessionThinking(v), think = $('thinking');
+  think.hidden = !writable || !resolvedActiveModel(v).info?.thinking_levels;
+  const name = level[0].toUpperCase() + level.slice(1);
+  think.setAttribute('aria-label', 'Thinking · ' + name);
+  paint(think, level, () => [element('span', 'Thinking', 'control-name'), element('span', name)]);
+  const meta = policyMeta(sessionPolicy(v)), policy = $('policy');
+  policy.hidden = !writable;
+  policy.dataset.mode = meta.code;
+  policy.setAttribute('aria-label', 'Tool permission · ' + meta.shortLabel);
+  paint(policy, meta.code, () => [element('span', null, 'policy-mark'), element('span', meta.shortLabel)]);
+}
+
+let dockMenu = null;
+function closeDockMenu(refocus) {
+  if (!dockMenu) return;
+  const anchor = $(dockMenu);
+  dockMenu = null;
+  $('dock-menu').hidden = true;
+  anchor.setAttribute('aria-expanded', 'false');
+  if (refocus) anchor.focus({preventScroll: true});
+}
+
+/** The one popover the message box owns: model, thinking or permission. */
+/** Keep the open menu inside the window: above the message box when it
+ *  fits there, below it when that side has more room. */
+function fitDockMenu() {
+  const menu = $('dock-menu');
+  if (menu.hidden || !menu.offsetParent) return;
+  const box = menu.offsetParent.getBoundingClientRect();
+  const above = box.top - 14, below = innerHeight - box.bottom - 14;
+  const side = above < 300 && below > above ? 'below' : 'above';
+  menu.dataset.side = side;
+  menu.style.setProperty('--room', Math.max(140, side === 'above' ? above : below) + 'px');
+}
+addEventListener('resize', fitDockMenu);
+
+function openDockMenu(kind) {
+  if (dockMenu === kind) return closeDockMenu(true);
+  closeDockMenu();
+  toggleMoreMenu(false);
+  const v = view, menu = $('dock-menu');
+  dockMenu = kind;
+  menu.dataset.kind = kind;
+  menu.setAttribute('aria-label', {model: 'Choose a model', thinking: 'Thinking level', policy: 'Tool permission'}[kind]);
+  $(kind).setAttribute('aria-expanded', 'true');
+  menu.replaceChildren();
+  menu.hidden = false;
+  fitDockMenu();
+  const failed = element('p', null, 'dock-error');
+  failed.setAttribute('role', 'alert');
+  const option = (title, detail, selected, action) => {
+    const item = button(null, async () => {
+      if (view !== v) return closeDockMenu();
+      item.disabled = true;
+      try {
+        await action();
+        if (dockMenu === kind) closeDockMenu(true);
+        if (view === v) controls();
+      } catch (err) {
+        failed.textContent = err.message;
+        item.disabled = false;
+      }
+    });
+    item.className = 'dock-option';
+    item.setAttribute('aria-pressed', String(Boolean(selected)));
+    item.append(element('b', title));
+    if (detail) item.append(element('small', detail));
+    return item;
+  };
+
+  if (kind === 'thinking') {
+    const now = sessionThinking(v);
+    menu.append(element('h4', 'Thinking'));
+    for (const [level, title, detail] of THINKING) {
+      menu.append(option(title, detail, level === now, () => setThinking(v, level)));
+    }
+    if (isRunning(v)) menu.append(element('p', 'Applies from your next message.'));
+  } else if (kind === 'policy') {
+    const now = sessionPolicy(v);
+    menu.append(element('h4', 'When Eve wants to run a tool'));
+    for (const [code, title, detail] of [
+      ['allow-explicit', 'Run it · YOLO', 'Commands and edits run without asking'],
+      ['ask', 'Ask me first', 'You approve or decline each one'],
+      ['deny', 'Never', 'Chat only, no commands or edits']
+    ]) {
+      const item = option(title, detail, code === now, () => code === now ? null : applySessionPolicy(v, code));
+      item.disabled = approvalBusy || sending || v.run.state === 'stopping';
+      menu.append(item);
+    }
+    menu.append(element('p', isRunning(v)
+      ? 'Choosing Ask or Never stops this run. YOLO also approves the current request.'
+      : 'Tools use your account permissions and are not sandboxed.'));
+  } else {
+    const active = resolvedActiveModel(v);
+    const favorites = new Set(activeProfile()?.favorites);
+    const ready = (modelsData?.providers || []).filter(pr => pr.configured);
+    const all = ready.flatMap(pr => (pr.models || []).map(m => ({pr, m, key: pr.id + '/' + m.id})));
+    const isActive = item => item.pr.id === active.provider && item.m.id === active.model;
+    const find = element('input');
+    find.type = 'search';
+    find.placeholder = 'Search your models…';
+    find.setAttribute('aria-label', 'Search connected models');
+    const list = element('div', null, 'dock-list');
+    const draw = () => {
+      list.replaceChildren();
+      const query = find.value.trim().toLowerCase();
+      const hits = all.filter(({pr, m}) => !query || [pr.display_name, m.id, m.label].join(' ').toLowerCase().includes(query));
+      const group = (title, items) => {
+        if (!items.length) return;
+        list.append(element('h4', title));
+        for (const item of items) {
+          const row = option(item.m.label || item.m.id, title === 'Favorites' ? providerShort(item.pr.id) : item.m.label !== item.m.id ? item.m.id : null,
+            isActive(item), () => chooseModel(v, item.pr, item.m.id));
+          row.title = item.key;
+          list.append(row);
+        }
+      };
+      group('Favorites', hits.filter(item => favorites.has(item.key)));
+      for (const pr of ready) {
+        const own = hits.filter(item => item.pr === pr && !favorites.has(item.key));
+        const shown = query ? own.slice(0, 30) : own.slice(0, 6);
+        // The model in use is always in sight, however long the list.
+        const current = own.find(isActive);
+        if (current && !shown.includes(current)) shown.unshift(current);
+        group(pr.display_name, shown);
+      }
+      if (!list.childElementCount) list.append(element('p', query ? 'No connected model matches. Browse all models to enter an id.' : 'Loading models…'));
+    };
+    find.oninput = draw;
+    const foot = element('div', null, 'dock-foot');
+    foot.append(button('Browse all models', () => { closeDockMenu(); openModelPicker(); }),
+      button('Connect a provider', () => { closeDockMenu(); openConnect(); }));
+    menu.append(find, list, foot);
+    draw();
+  }
+  menu.append(failed);
+  const right = $('composer').getBoundingClientRect().right - $(kind).getBoundingClientRect().right;
+  menu.style.right = (mobile.matches ? 0 : Math.max(0, right)) + 'px';
+  (menu.querySelector('input') || menu.querySelector('[aria-pressed="true"]') || menu.querySelector('button')).focus({preventScroll: true});
+  menu.querySelector('[aria-pressed="true"]')?.scrollIntoView({block: 'nearest'});
+}
+$('thinking').onclick = () => openDockMenu('thinking');
+$('policy').onclick = () => openDockMenu('policy');
+$('dock-menu').onkeydown = e => {
+  const items = [...$('dock-menu').querySelectorAll('button:enabled')];
+  const index = items.indexOf(document.activeElement);
+  if (e.key === 'Escape') {
+    e.preventDefault(); e.stopPropagation();
+    closeDockMenu(true);
+  } else if (e.key === 'Enter' && e.target.matches('input')) {
+    // Enter here picks a model. It must never send the draft behind it.
+    e.preventDefault();
+    $('dock-menu').querySelector('.dock-option')?.click();
+  } else if (['ArrowDown', 'ArrowUp'].includes(e.key) && items.length) {
+    e.preventDefault();
+    items[index < 0 ? (e.key === 'ArrowDown' ? 0 : items.length - 1)
+      : (index + (e.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length].focus();
+  }
+};
+document.addEventListener('pointerdown', e => {
+  if (dockMenu && !$('dock-menu').contains(e.target) && !$(dockMenu).contains(e.target)) closeDockMenu();
+});
+
+const providerInitial = pr => pr.display_name[0].toUpperCase();
+
+const KEY_PAGES = {
+  anthropic: 'https://platform.claude.com/settings/keys',
+  openai: 'https://platform.openai.com/api-keys',
+  gemini: 'https://aistudio.google.com/apikey',
+  xai: 'https://console.x.ai',
+  deepseek: 'https://platform.deepseek.com/api_keys'
+};
+
+/**
+ * Connect a provider: pick one, prove the key, pick a model.
+ *
+ * One decision per step. The key is checked against the provider's own
+ * model list before it is saved, so a typo is caught here instead of in
+ * the first message.
+ */
+async function openConnect(providerId) {
+  const v = view;
+  openPanel('Connect a provider', 'connect');
+  const current = () => dialog.open && dialog.classList.contains('connect') && view === v;
+  if (!modelsData) {
+    panel.append(element('p', 'Loading providers…', 'meta'));
+    await refreshModels(v);
+    if (!current()) return;
+    if (!modelsData) {
+      panel.replaceChildren(element('p', 'Providers could not be loaded.'), button('Try again', () => openConnect(providerId)));
+      return;
+    }
+  }
+  const mark = pr => element('span', providerInitial(pr), 'provider-mark');
+
+  function choose() {
+    $('panel-title').textContent = 'Connect a provider';
+    panel.replaceChildren(element('p', 'Eve needs one model to work with. Use an API key, or a model server already running on this computer.', 'meta'));
+    const section = (title, list) => {
+      if (!list.length) return;
+      const grid = element('div', null, 'connect-grid');
+      for (const pr of list) {
+        const tile = button(null, () => form(pr));
+        tile.className = 'connect-tile';
+        const copy = element('span');
+        copy.append(element('b', pr.id === 'loopback' ? 'Another local server' : pr.display_name.replace(/ \(Local\)$/, '')),
+          element('small', pr.configured ? 'Connected' : pr.keyless_supported ? 'No key needed' : 'API key'));
+        if (pr.configured) tile.dataset.ready = '';
+        tile.append(mark(pr), copy);
+        grid.append(tile);
+      }
+      panel.append(element('h3', title), grid);
+    };
+    offerShared();
+    // What is offered above is not listed twice; settings takes a key for it.
+    const offered = sharedOffers();
+    const local = modelsData.providers.filter(pr => pr.keyless_supported);
+    section('Cloud', modelsData.providers.filter(pr => !pr.keyless_supported && !offered.includes(pr)));
+    section('On this computer', local);
+    panel.querySelector('.connect-shared .shared-row button, .connect-tile')?.focus({preventScroll: true});
+  }
+
+  /** Providers another tool is signed in to and Eve could use. */
+  const sharedOffers = () => workspace.demo ? [] :
+    modelsData.providers.filter(pr => pr.shared_from.length && !pr.shared_in_use && !pr.configured);
+
+  /** Logins other tools keep here: offered, never taken. */
+  function offerShared() {
+    const found = sharedOffers();
+    if (!found.length) return;
+    const box = element('div', null, 'connect-shared');
+    const from = [...new Set(found.flatMap(pr => pr.shared_from))].join(' and ');
+    const said = element('p', null, 'connect-status');
+    said.setAttribute('role', 'status');
+    const use = async list => {
+      for (const b of box.querySelectorAll('button')) b.disabled = true;
+      try {
+        for (const [pr, tool] of list) await api('provider', {}, JSON.stringify({op: 'share', provider: pr.id, source: tool}));
+        await refreshModels(v);
+        rail();
+        if (!current()) return;
+        const [pr, tool] = list[0];
+        if (list.length === 1) done(modelsData.providers.find(p => p.id === pr.id) || pr, false, tool);
+        else openProviders();
+      } catch (err) {
+        said.textContent = err.message;
+        said.classList.add('bad');
+        for (const b of box.querySelectorAll('button')) b.disabled = false;
+      }
+    };
+    const grid = element('div', null, 'connect-grid');
+    for (const pr of found) {
+      // One row per provider. When two tools have a login for it, the
+      // operator picks the tool: either key may be the one that still works.
+      const row = element('div', null, 'shared-row');
+      row.append(mark(pr), element('b', pr.display_name));
+      for (const tool of pr.shared_from) {
+        row.append(button(tool, () => use([[pr, tool]]), 'Use your ' + tool + ' login for ' + pr.display_name));
+      }
+      grid.append(row);
+    }
+    const head = element('div', null, 'line');
+    head.append(element('h3', 'Already signed in with ' + from));
+    if (found.length > 1) head.append(button('Use all ' + found.length, () => use(found.map(pr => [pr, pr.shared_from[0]]))));
+    box.append(head, grid, said, element('small', 'Eve reads the login when it needs it and copies nothing. Stop any time in settings.'));
+    panel.append(box);
+  }
+
+  function form(pr) {
+    const name = pr.display_name, local = pr.keyless_supported;
+    $('panel-title').textContent = (pr.file_stored ? 'Manage ' : 'Connect ') + name;
+    const box = element('form', null, 'connect-form');
+    const field = (caption, input, hint) => {
+      const row = element('label');
+      row.append(element('span', caption), input);
+      if (hint) row.append(element('small', hint));
+      return row;
+    };
+    const key = element('input');
+    key.type = 'password';
+    key.autocomplete = 'off';
+    key.setAttribute('aria-label', name + ' API key');
+    key.placeholder = local ? 'Leave empty if your server has no key' : 'Paste your key';
+    const url = element('input');
+    url.type = 'url';
+    url.autocomplete = 'off';
+    url.setAttribute('aria-label', name + ' endpoint URL');
+    url.placeholder = pr.default_base_url || 'http://127.0.0.1:8080/v1';
+    const more = element('details');
+    more.append(element('summary', 'Advanced'), field('Endpoint URL', url, 'Only for a proxy or a compatible service.'));
+    const status = element('p', null, 'connect-status');
+    status.setAttribute('role', 'status');
+    const submit = button(pr.file_stored ? 'Replace key' : 'Connect', () => {});
+    submit.type = 'submit';
+    submit.className = 'primary';
+    const back = button('Back', choose);
+    const actions = element('div', null, 'connect-actions');
+    actions.append(submit, back);
+
+    const say = (text, bad) => { status.textContent = text; status.classList.toggle('bad', Boolean(bad)); };
+    const send = async check => {
+      const secret = key.value.trim();
+      if (!secret && !local) { say('Paste your ' + name + ' key first.', true); key.focus(); return; }
+      for (const b of box.querySelectorAll('button, input')) b.disabled = true;
+      say(check ? 'Checking with ' + name + '…' : 'Saving…');
+      const request = {op: 'connect', provider: pr.id, base_url: url.value.trim(), check};
+      if (secret) request.api_key = secret; else request.keyless = true;
+      try {
+        const saved = await api('provider', {}, JSON.stringify(request));
+        key.value = '';
+        await refreshModels(v);
+        rail();
+        if (current()) done(modelsData?.providers.find(p => p.id === pr.id) || pr, saved.checked);
+      } catch (err) {
+        if (!box.isConnected) return;
+        for (const b of box.querySelectorAll('button, input')) b.disabled = false;
+        say(err.message, true);
+        // Offline is not a bad key. Say so and let the person decide.
+        actions.querySelector('.unchecked')?.remove();
+        if (err.status === 424) {
+          const skip = button('Save without checking', () => send(false));
+          skip.className = 'unchecked';
+          actions.append(skip);
+        }
+        (secret ? key : submit).focus();
+      }
+    };
+    box.onsubmit = e => { e.preventDefault(); send(!workspace.demo); };
+
+    if (local) {
+      box.append(field('Server address', url, 'Start the server first. Eve asks it for its models.'), field('API key (optional)', key));
+    } else {
+      box.append(field('API key', key), more);
+      if (!pr.default_base_url) more.open = true;
+    }
+    const note = element('small', 'Checked with ' + name + ', then stored on this computer in credentials.env, readable only by you. Checking does not use tokens.', 'connect-note');
+    box.append(status, actions, note);
+    if (KEY_PAGES[pr.id]) {
+      const link = element('a', 'Get a key at ' + new URL(KEY_PAGES[pr.id]).host + ' ↗');
+      link.href = KEY_PAGES[pr.id];
+      link.target = '_blank';
+      link.rel = 'noreferrer noopener';
+      note.before(link);
+    }
+    if (pr.file_stored) {
+      const remove = button('Disconnect', async () => {
+        remove.disabled = true;
+        try {
+          const result = await api('provider', {}, JSON.stringify({op: 'disconnect', provider: pr.id}));
+          await refreshModels(v);
+          rail();
+          if (!current()) return;
+          choose();
+          panel.prepend(element('p', result.configured ? name + ' now uses ' + (result.status_note || result.auth_source) + '.' : name + ' disconnected.', 'connect-status'));
+        } catch (err) { say(err.message, true); remove.disabled = false; }
+      });
+      remove.className = 'danger';
+      actions.append(remove);
+    }
+    panel.replaceChildren(box);
+    (local ? url : key).focus({preventScroll: true});
+  }
+
+  function done(pr, checked, sharedFrom) {
+    $('panel-title').textContent = pr.display_name + ' connected';
+    const said = element('p', checked ? '✓ ' + pr.display_name + ' answered. Choose a model to start with.' : sharedFrom ? 'Eve now uses your ' + sharedFrom + ' login. Choose a model to start with.' : 'Saved, but this provider did not confirm the key. Choose a model to start with.', 'connect-status good');
+    const list = element('div', null, 'connect-models');
+    // Offer what the provider just said it has, not what Eve guesses it has.
+    const own = (pr.models || []).filter(m => m.cached);
+    for (const m of (checked && own.length ? own : pr.models || []).slice(0, 8)) {
+      const item = button(null, async () => {
+        for (const b of list.children) b.disabled = true;
+        try {
+          await chooseModel(v, pr, m.id);
+          dialog.close();
+          input.focus();
+        } catch (err) {
+          said.textContent = err.message;
+          said.className = 'connect-status bad';
+          for (const b of list.children) b.disabled = false;
+        }
+      });
+      item.className = 'dock-option';
+      item.append(element('b', m.label || m.id));
+      if (m.label && m.label !== m.id) item.append(element('small', m.id));
+      list.append(item);
+    }
+    const all = button('Browse all models', () => openModelPicker({provider: pr.id}));
+    panel.replaceChildren(said, list, all);
+    (list.querySelector('button') || all).focus({preventScroll: true});
+  }
+
+  const wanted = modelsData.providers.find(pr => pr.id === providerId);
+  if (wanted) form(wanted); else choose();
+}
 
 // Treat every journal string as text. Markdown is deliberately limited to
 // structural elements built with textContent: no HTML and no remote image
@@ -2155,21 +2847,130 @@ const decisionLabel = decision => decision === 'AllowedByAsk' ? 'Approved when a
   : decision === 'AllowedBySession' ? 'Allowed for this session'
   : String(decision).replace(/([a-z])([A-Z])/g, (_, a, b) => a + ' ' + b.toLowerCase());
 
+// A call that has started names its tool and arguments, but no result yet.
+function startedCall({raw}) {
+  const [head, ...rest] = raw.split('\n');
+  const tool = head.startsWith('tool=') ? head.slice(5) : '';
+  let subject = '';
+  try {
+    const args = JSON.parse(rest.join('\n'));
+    subject = [args.command, args.path, args.file, args.pattern, args.query, ...Object.values(args)]
+      .find(value => typeof value === 'string' && value) || '';
+  } catch { /* Arguments that are not JSON stay in the expanded record. */ }
+  return {tool, subject: subject.replace(/\s+/g, ' ').slice(0, 200)};
+}
+
+// What a tool does, while it runs and once it has. Other tools keep their name.
+const TOOL_VERBS = {
+  'tool/shell': ['Running', 'Ran'], 'bash/run': ['Running', 'Ran'],
+  'fs/read': ['Reading', 'Read'], 'fs/write': ['Writing', 'Wrote'],
+  'tool/edit': ['Editing', 'Edited'], 'fs/edit': ['Editing', 'Edited'],
+  'fs/list': ['Listing', 'Listed'], 'tool/search': ['Searching', 'Searched'],
+  'git/status': ['Checking git status', 'Checked git status'],
+  'git/diff': ['Reading the diff', 'Read the diff'],
+  'git/log': ['Reading git history', 'Read git history']
+};
+// The same tools as a request, for the approval card.
+const TOOL_ASKS = {
+  'tool/shell': 'run a command', 'bash/run': 'run a command',
+  'fs/read': 'read a file', 'fs/write': 'write a file', 'fs/list': 'list a folder',
+  'tool/edit': 'edit a file', 'fs/edit': 'edit a file', 'tool/search': 'search the project',
+  'git/status': 'check git status', 'git/diff': 'read the diff', 'git/log': 'read git history'
+};
+const toolVerb = (tool, done) => TOOL_VERBS[tool]?.[done ? 1 : 0] || (done ? tool : 'Running ' + tool);
+const SHELLS = ['tool/shell', 'bash/run'];
+const EDITS = ['tool/edit', 'fs/edit', 'fs/write'];
+
+const spent = ms => ms < 1000 ? ms + ' ms' : ms < 59950 ? (ms / 1000).toFixed(1) + ' s'
+  : Math.floor(Math.round(ms / 1000) / 60) + 'm ' + String(Math.round(ms / 1000) % 60).padStart(2, '0') + 's';
+
+function callHead(summary, tool, subject, done, dot) {
+  const verb = element('span', toolVerb(tool, done), 'row-verb');
+  verb.title = tool;
+  summary.replaceChildren(element('span', null, dot), verb);
+  if (!subject) return;
+  const shell = SHELLS.includes(tool);
+  const words = element('span', shell ? withoutFolder(subject) : subject, 'row-subject' + (shell ? ' command' : ''));
+  if (words.textContent !== subject) words.title = subject;
+  summary.append(words);
+}
+
+// Commands already start in the project folder. Models often say so again, and
+// on a phone "cd /the/whole/path &&" was all a row had room for.
+function withoutFolder(command) {
+  const root = view?.p.root;
+  if (!root) return command;
+  for (const path of [root, `'${root}'`, `"${root}"`]) {
+    for (const joint of [' && ', '; ', ' ; ']) {
+      const lead = 'cd ' + path + joint;
+      if (command.startsWith(lead) && command.length > lead.length) return command.slice(lead.length);
+    }
+  }
+  return command;
+}
+
 // The row for one tool call: what ran, on what, and how it went.
 function callSummary(summary, item) {
   const {fact} = item;
-  if (fact?.kind !== 'call') { summary.textContent = describe(item); return; }
+  if (item.event.kind === 'call-admitted') {
+    const {tool, subject} = startedCall(item);
+    if (tool) {
+      summary.parentElement.dataset.tool = tool;
+      callHead(summary, tool, subject, false, 'state-dot');
+      return;
+    }
+  }
+  // The settled fact that follows says more than the records before it.
+  if (fact?.kind !== 'call') { if (!summary.firstElementChild) summary.textContent = describe(item); return; }
   const status = activityStatus(item);
-  summary.replaceChildren(element('span', null, 'state-dot ' + status), element('code', fact.tool));
-  if (fact.subject) summary.append(element('span', fact.subject, 'row-subject'));
-  summary.append(element('span', (status === 'done' ? '' : fact.status + ' · ') + fact.took_ms + ' ms', 'row-meta'));
+  summary.parentElement.settledBy = item;
+  summary.parentElement.dataset.tool = fact.tool;
+  callHead(summary, fact.tool, fact.subject, true, 'state-dot ' + status);
+  // A time too short to notice says nothing; the record inside keeps it.
+  const meta = [status === 'done' ? '' : fact.status, summary.parentElement.dataset.allowed === 'asked' ? 'you approved' : '', fact.took_ms >= 100 ? spent(fact.took_ms) : ''].filter(Boolean).join(' · ');
+  if (meta) summary.append(element('span', meta, 'row-meta'));
+}
+
+// Calls that never got a result: their run was stopped, or died. Recovery
+// closes such a call with a bare settled record, which is no result either.
+function stopCalls(v) {
+  for (const group of v.calls.values()) {
+    if (!('inflight' in group.dataset)) continue;
+    delete group.dataset.inflight;
+    group.firstChild.firstElementChild?.classList.remove('running');
+    const verb = group.querySelector('summary > .row-verb');
+    if (verb) verb.textContent = 'Stopped';
+  }
+}
+
+// A call the standing policy let through needs no row of its own: the record
+// joins the call it allowed. A decision somebody made keeps its row. An edit's
+// receipt joins the edit.
+function callItBelongsTo(v, {fact, tag}) {
+  if (tag === 'eve/edit-receipt-v0') return [...v.calls.values()].findLast(group => EDITS.includes(group.dataset.tool)) || null;
+  if (fact?.kind !== 'approval' || !['AllowedByPolicy', 'AllowedBySession', 'AllowedByAsk'].includes(fact.decision)) return null;
+  const call = [...v.calls.values()].findLast(group => group.dataset.tool === fact.tool && !('allowed' in group.dataset));
+  if (call) {
+    call.dataset.allowed = fact.decision === 'AllowedByAsk' ? 'asked' : '';
+    // A quick call is over before its approval is on record.
+    if (call.settledBy) callSummary(call.firstChild, call.settledBy);
+  }
+  return call || null;
+}
+
+// What a refused or pending call was about: the scope holds its arguments.
+function approvalSubject(fact) {
+  try {
+    const args = JSON.parse(fact.scope);
+    return withoutFolder(String(args.command || args.path || args.query || '').replace(/\s+/g, ' ').slice(0, 200));
+  } catch { return ''; }
 }
 
 function describe({event, tag, fact}) {
   if (tag === 'eve/provider-failure-v0' && fact) {
     return 'Provider error · ' + (fact.provider || 'provider') + ' · ' + (fact.detail || fact.class || 'failed');
   }
-  if (fact?.kind === 'approval') return decisionLabel(fact.decision) + ' · ' + fact.tool;
+  if (fact?.kind === 'approval') return [decisionLabel(fact.decision), fact.tool, approvalSubject(fact)].filter(Boolean).join(' · ');
   if (fact?.kind === 'call') return [fact.tool, fact.status, fact.took_ms + ' ms'].join(' · ');
   if (fact?.phase) return PHASE_LABELS[fact.phase] || fact.phase;
   if (event.kind === 'recovered-tail') return 'Recovered journal tail';
@@ -2206,10 +3007,18 @@ function activity(item, raw = false) {
   return details;
 }
 
-async function applySessionPolicy(v, nextPolicy, expected) {
-  if (!v || !['new', 'chat'].includes(v.s.id)) return;
+// A choice still being saved: whether it was. A message sent meanwhile would
+// run under the old policy, so sending waits for this.
+let policySave = null;
+function applySessionPolicy(v, nextPolicy, expected) {
+  if (!v || !['new', 'chat'].includes(v.s.id) || approvalBusy) return;
+  const save = savePolicy(v, nextPolicy, expected);
+  policySave = save;
+  return save.finally(() => { if (policySave === save) policySave = null; });
+}
+
+async function savePolicy(v, nextPolicy, expected) {
   const canonical = normalizePolicy(nextPolicy);
-  if (approvalBusy) return;
   approvalBusy = true;
   try {
     const query = {project: v.p.id, key: v.s.key, session: v.s.id};
@@ -2223,7 +3032,7 @@ async function applySessionPolicy(v, nextPolicy, expected) {
     }
     const meta = policyMeta(canonical);
     v.flash = change.next_policy ? '' : meta.fullLabel + ' active';
-    if (v !== view) return;
+    if (v !== view) return true;
     if (canonical === 'allow-explicit' && v.run?.pending_approval) {
       v.run.pending_approval = null;
       renderApprovalDock(v);
@@ -2232,8 +3041,10 @@ async function applySessionPolicy(v, nextPolicy, expected) {
     showState(v);
     if (dialog.open && $('panel-title').textContent.startsWith('Tools')) dialog.close();
     if (v.s.key !== 'new') follow(v);
+    return true;
   } catch (err) {
     fail(err.message);
+    return false;
   } finally {
     approvalBusy = false;
     controls();
@@ -2245,7 +3056,9 @@ function renderApprovalCard(container, v, compact, decide = null) {
   if (!pending) return;
   const card = element('div', null, 'card approval-card');
   const head = element('div', null, 'line');
-  head.append(element('b', 'Approval required · ' + pending.tool));
+  const title = element('b', TOOL_ASKS[pending.tool] ? 'Eve wants to ' + TOOL_ASKS[pending.tool] : 'Eve wants to use ' + pending.tool);
+  title.title = pending.tool;
+  head.append(title);
   const badges = element('span', null, 'line');
   badges.append(element('span', pending.scope, 'pill warn'));
   if (pending.destructive) badges.append(element('span', 'Destructive', 'pill off'));
@@ -2373,7 +3186,7 @@ function enqueue(){
   input.value='';input.dispatchEvent(new Event('input'));
 }
 async function drainQueue(v) {
-  if(v!==view || sending || !v.ready || v.run.state!=='completed' || dialog.open) return;
+  if(v!==view || sending || policySave || !v.ready || v.run.state!=='completed' || dialog.open) return;
   const list=queued(v), item=list[0];
   if(!item || item.state) return;
   // Assign an identity to older queue entries before sending. The current
@@ -2549,7 +3362,7 @@ function tracePanel(card, turn) {
       if (!box.isConnected) return;
       summary.textContent = 'Recorded trace · unavailable';
       count.textContent = '';
-      rows.replaceChildren(element('div', err.message, 'meta'));
+      rows.replaceChildren(element('div', err.message, 'meta'), button('Try again', load));
     }
   };
 
@@ -2650,7 +3463,7 @@ function inspect(tools, selectedTurn = null) {
     panel.append(policyCard);
 
     if (view.run?.pending_approval) renderApprovalCard(panel, view, false);
-    panel.append(button('View activity →', () => inspect(false)));
+    panel.append(button('Default for new chats', openSetupWizard), button('View activity →', () => inspect(false)));
     return;
   }
   const approval = element('div', null, 'activity-approval');
@@ -2859,7 +3672,8 @@ function openAbout() {
     a.target = '_blank';
     links.append(a);
   }
-  panel.append(links);
+  panel.append(links, element('h3', 'Keyboard'),
+    element('p', 'Enter / Ctrl+Enter to send · Shift+Enter for a new line · Ctrl/⌘+K to search · Esc to close panes'));
 }
 
 $('board').onclick = () => openBoard();
@@ -3275,6 +4089,34 @@ function precedingUserPrompt(v, beforeSeq) {
   return latest;
 }
 
+// An image sent with a prompt, from the copy kept with the chat.
+function sentPicture(v, {event, text}) {
+  let image = {};
+  try { image = JSON.parse(text); } catch { /* The row still says an image was sent. */ }
+  const name = String(image.stored || '').split('/').pop();
+  const figure = element('figure', null, 'sent-picture');
+  figure.dataset.seq = String(event.sequence || 0);
+  const size = image.width && image.height ? image.width + ' × ' + image.height : '';
+  const caption = element('figcaption', ['Image', size].filter(Boolean).join(' · '));
+  figure.append(caption);
+  const query = new URLSearchParams({project: v.p.id, key: v.s.key, session: v.s.id, name});
+  fetch('/api/v0/image?' + query, {headers: {'X-Eve-Token': token || ''}, redirect: 'error'})
+    .then(response => response.ok ? response.blob() : Promise.reject(new Error()))
+    .then(createImageBitmap)
+    .then(bitmap => {
+      let large = false;
+      const view = button(null, () => {
+        large = !large;
+        view.replaceChildren(drawPicture(bitmap, large ? 1200 : 320, large ? 800 : 180));
+        view.setAttribute('aria-label', large ? 'Shrink image' : 'Enlarge image');
+      }, 'Enlarge image');
+      view.append(drawPicture(bitmap, 320, 180));
+      figure.prepend(view);
+    })
+    .catch(() => { caption.textContent = 'Image no longer available'; });
+  return figure;
+}
+
 function appendEvent(v, event) {
   if (event.sequence && event.sequence <= v.after) return;
   if (!event.sequence) {
@@ -3301,10 +4143,16 @@ function appendEvent(v, event) {
     return;
   }
   if (tag === 'eve/loop-turn-v0' || tag === 'eve/turn-provider-v0' || event.kind === 'usage') return;
+  if (tag === 'eve/image-attached-v0') { $('events').append(sentPicture(v, item)); return; }
   const user = tag === 'eve/chat-user-v0' || tag === 'eve/chat-steer-v0';
+  // A new question starts after the last run ended, so nothing is in flight.
+  if (tag === 'eve/chat-user-v0') stopCalls(v);
   if (user || (event.kind === 'message' && !event.call)) {
     const body = tag === 'eve/chat-steer-v0' ? text.slice(text.indexOf('\n') + 1) : text;
-    if (!user && !body.trim()) {
+    // A refused call has its own row, which says this in plain words.
+    const refusal = !user && /^denied \S+ \([A-Z]\w+\): /.test(body) && v.refused;
+    if (refusal) v.refused = false;
+    if (!user && (!body.trim() || refusal)) {
       $('stage').classList.remove('empty');
       updateJumpBottom();
       return;
@@ -3316,7 +4164,7 @@ function appendEvent(v, event) {
     article.setAttribute('aria-label', user ? 'You' : 'Eve');
     if (user) {
       const meta = element('div', null, 'turn-meta');
-      v.turns.push({node:meta, sequence:event.sequence || 0, text:body.replace(/\s+/g,' ').trim().slice(0,100), state:'prompt', number:v.turns.length + 1});
+      v.turns.push({node:meta, sequence:event.sequence || 0, text:(withoutImages(body) || 'Image').replace(/\s+/g,' ').slice(0,100), state:'prompt', number:v.turns.length + 1});
       // Colour is the identity: the square carries the speaker, the number
       // is what the timeline needs. A second word repeating "You" is noise.
       const who = element('span', null, 'turn-who user');
@@ -3335,10 +4183,11 @@ function appendEvent(v, event) {
       meta.append(who, metaBtns);
       $('events').append(meta);
       // Preserve exact article.user.textContent contract.
-      article.textContent = body;
+      // A pasted image shows as itself below, so its file name stays out.
+      article.textContent = withoutImages(body) === body.trim() ? body : withoutImages(body) || 'Image';
       $('events').append(article);
       if (!prefs(v.p, v.s).name && /^chat(-\d+)?$/.test(v.s.title)) {
-        persistPref(v.p, v.s, {name: body.trim().split('\n')[0].slice(0, 54)});
+        persistPref(v.p, v.s, {name: (withoutImages(body) || 'Image').split('\n')[0].slice(0, 54)});
       }
     } else {
       const head = element('div', null, 'turn-head');
@@ -3407,10 +4256,9 @@ function appendEvent(v, event) {
         card.append(rawDetails);
       }
       const actions = element('div', null, 'actions');
-      const cfgOpts = fact.provider ? {provider: fact.provider, editAuth: true} : {};
       actions.append(
-        button('Configure provider', () => openModelPicker(cfgOpts)),
-        button('Switch model', () => openModelPicker()),
+        button('Configure provider', () => openConnect(fact.provider)),
+        button('Switch model', () => openModels()),
         copy(fact.raw || detailText)
       );
       card.append(actions);
@@ -3426,11 +4274,15 @@ function appendEvent(v, event) {
       const status = activityStatus(item);
       if (status) group.dataset.status = status;
       callSummary(group.firstChild, item);
+      if (event.kind === 'call-admitted') group.dataset.inflight = '';
+      else if (fact?.kind === 'call') delete group.dataset.inflight;
       group.append(activity(item));
     } else {
+      if (fact?.kind === 'approval') v.refused = !String(fact.decision).startsWith('Allowed');
+      const call = callItBelongsTo(v, item);
       const node = activity(item);
       node.dataset.seq = String(event.sequence || 0);
-      $('events').append(node);
+      (call || $('events')).append(node);
     }
   }
   $('stage').classList.remove('empty');
@@ -3465,6 +4317,7 @@ function updateSettingsPolicy(v) {
   $('settings').title = 'Settings · ' + meta.fullLabel;
   $('tools').dataset.mode = meta.shortLabel;
   $('tools').setAttribute('aria-label', 'Tools & approvals · ' + meta.shortLabel);
+  renderRunControls(v);
 }
 
 // One stop per submitted prompt. Keep button nodes stable while following a run.
@@ -3556,6 +4409,8 @@ timeline.onkeydown = e => {
 const mapResize = new ResizeObserver(queueMap);
 mapResize.observe(historyPane);
 mapResize.observe($('events'));
+// Turning a phone or dragging the window keeps the newest message in sight.
+new ResizeObserver(() => scrollToBottom()).observe($('scroll'));
 
 function updateJumpBottom() {
   queueMap();
@@ -3620,31 +4475,62 @@ function renderLiveTurn(v) {
     const line = element('div', null, 'live-line');
     const clock = element('span', '', 'live-clock');
     clock.setAttribute('aria-hidden', 'true');
-    line.append(element('span', null, 'state-dot running'), element('span', '', 'live-label'), clock);
+    const wave = element('canvas', null, 'live-wave');
+    wave.setAttribute('aria-hidden', 'true');
+    line.append(element('span', null, 'state-dot running'), element('span', '', 'live-label'), wave, clock);
     strip.append(element('div', null, 'live-text'), line);
     box.append(strip);
   }
   const live = v.run.live;
   const text = live && v.lastReply <= live.after ? live.text : '';
   const body = box.querySelector('.live-text');
-  if (body.dataset.text !== text) {
-    body.dataset.text = text;
-    body.replaceChildren();
-    if (text) {
-      if (live.clipped) body.append(element('p', '… earlier text appears when the reply settles', 'meta'));
-      markdown(body, text, false);
-    }
-  }
-  let doing = text ? 'Writing…' : 'Thinking…';
+  const arrived = Math.max(0, text.length - (v.liveTarget || '').length);
+  v.liveTarget = text;
+  v.liveClipped = Boolean(live?.clipped);
+  flowLiveText(v, body);
+  let doing = text ? 'Writing…' : 'Thinking…', mode = 'thinking';
   for (const group of v.calls.values()) {
-    if (group.dataset.status === 'running' && group.firstChild?.textContent) doing = 'Running ' + group.firstChild.textContent;
+    if ('inflight' in group.dataset && group.firstChild?.textContent) {
+      doing = [...group.firstChild.children].map(part => part.textContent).filter(Boolean).join(' ');
+      mode = 'running';
+    }
   }
   if (v.run.state === 'stopping') doing = 'Stopping…';
   const labelNode = box.querySelector('.live-label');
   if (labelNode.textContent !== doing) labelNode.textContent = doing;
   tickClock();
   box.hidden = false;
+  signal.run(mode, arrived);
   if (wasHidden) scrollToBottom(v);
+}
+
+/**
+ * Text arrives in one lump per poll. Let it out over the time until the
+ * next one, so it reads as writing. Never behind by more than a poll, and
+ * long replies, whose every redraw costs more, skip the effect.
+ */
+function flowLiveText(v, body) {
+  clearTimeout(v.flow);
+  if (v !== view || !body.isConnected) return;
+  const target = v.liveTarget, shown = body.dataset.text || '';
+  if (shown === target) return;
+  let next = target;
+  if (target.startsWith(shown) && target.length < 8000 && !signal.still() && !document.hidden) {
+    v.flowStep = Math.max(v.flowStep || 0, Math.ceil((target.length - shown.length) / 5));
+    let end = shown.length + v.flowStep;
+    // Do not cut a surrogate pair in half.
+    if (/[\uD800-\uDBFF]/.test(target[end - 1] || '')) end++;
+    next = target.slice(0, end);
+  }
+  body.dataset.text = next;
+  body.replaceChildren();
+  if (next) {
+    if (v.liveClipped) body.append(element('p', '… earlier text appears when the reply settles', 'meta'));
+    markdown(body, next, false);
+  }
+  scrollToBottom(v);
+  if (next === target) v.flowStep = 0;
+  else v.flow = setTimeout(() => flowLiveText(v, body), 45);
 }
 
 function tickClock() {
@@ -3654,10 +4540,25 @@ function tickClock() {
 setInterval(tickClock, 1000);
 
 function controls() {
+  showPictures();
   if (!view) return;
   const v = view, running = isRunning(v), readonly = !['new', 'chat'].includes(v.s.id);
   const disabled = readonly || sending || v.discovering;
-  $('composer').dataset.state = composerState(v);
+  const before = $('composer').dataset.state, now = composerState(v);
+  $('composer').dataset.state = now;
+  // Only a run seen finishing earns the sweep, not a finished chat reopened.
+  if (v.wasRunning && before === 'running' && now === 'completed') {
+    $('composer').classList.add('settled');
+    setTimeout(() => $('composer').classList.remove('settled'), 1000);
+  }
+  v.wasRunning = running;
+  // A started call is only running while its run is: one left behind by a
+  // run that died must not blink for ever.
+  if (running) {
+    for (const group of v.calls.values()) {
+      if ('inflight' in group.dataset) group.firstChild.firstElementChild?.classList.add('running');
+    }
+  } else stopCalls(v);
   $('queue-next').hidden=!running;
   $('steer-now').hidden=!running || workspace.demo;
   $('queue-next').disabled=disabled || !input.value.trim() || queued(v).length>=8;
@@ -3678,6 +4579,7 @@ function controls() {
   // Starter prompts without a provider are four dead ends; the first-run
   // card is the only useful thing on the screen until a model exists.
   $('suggestions').hidden = disabled || !!input.value || !$('first-run').hidden;
+  renderContinue(v);
   updateByteMeter();
   updateSettingsPolicy(v);
   renderLiveTurn(v);
@@ -3732,6 +4634,10 @@ function schedule(v, ms) {
   if (view === v) v.timer = setTimeout(() => follow(v), ms);
 }
 
+// The chat whose first message was just accepted: its run is known to exist
+// before any poll has been able to say so.
+let justSent = '';
+
 async function follow(v) {
   if (view !== v || v.s.key === 'new') return;
   const epoch = ++v.epoch;
@@ -3750,7 +4656,13 @@ async function follow(v) {
       const fresh = await api('workspace');
       if (stale()) return;
       const project = fresh.projects.find(p => p.id === v.p.id);
-      if (project?.sessions.some(s => s.key === v.s.key)) {
+      const found = project?.sessions.find(s => s.key === v.s.key);
+      if (found) {
+        // The first turn saves the chat's settings when it ends. Until then
+        // the page is the one that knows what it was sent with.
+        if (!found.provider && v.s.provider) {
+          Object.assign(found, {provider: v.s.provider, model: v.s.model, approval: v.s.approval || found.approval});
+        }
         workspace = fresh;
         select(project, v.s.key, 'replaceState');
         return;
@@ -3768,8 +4680,17 @@ async function follow(v) {
     if (v.after) query.after = v.after;
     const data = await api('events', query);
     if (stale()) return;
-    const start = v.items.length;
+    v.early = 0;
+    const start = v.items.length, drawn = $('events').childElementCount;
     for (const event of data.events) appendEvent(v, event);
+    // History appears at once; only what happens while you watch moves. A
+    // reply takes the place of its own preview, so it must not fade in.
+    if (v.watched) {
+      for (const node of [...$('events').children].slice(drawn)) {
+        if (!node.matches('article.assistant, .turn-head')) node.classList.add('arrive');
+      }
+    }
+    v.watched = !data.truncated;
     const state = v.run.pending_approval ? 'waiting' : isRunning(v) ? run.state : ['failed','partial','interrupted'].includes(run.state) ? run.state : v.phase?.toLowerCase().replaceAll('_', ' ');
     if (prefs(v.p, v.s).state !== state || v.items.length !== start) {
       v.s.high_water = v.after;
@@ -3788,6 +4709,15 @@ async function follow(v) {
     if (stale()) return;
     v.ready = false; controls();
     if (err.status === 404 && err.message === 'Project unavailable') return load(history.state);
+    // The journal is read while the run writes it: a new chat is listed a
+    // moment before it can be opened, and a half-written record asks for
+    // recovery. With the run alive that is only too early, so look again
+    // soon; if it lasts, say so as before.
+    if ((err.status === 404 || err.status >= 500) && (isRunning(v) || (justSent === v.s.key && !v.after)) && (v.early = (v.early || 0) + 1) <= 20) {
+      if (!v.after) notice('Opening journal…');
+      schedule(v, 150);
+      return;
+    }
     notice(err.message, () => follow(v));
     schedule(v, 4000);
   }
@@ -3799,6 +4729,7 @@ function select(p, key, method = 'pushState', focusSeq = 0) {
   $('close').disabled = false;
   dialog.oncancel = null;
   if (view) { clearTimeout(view.timer); view.epoch++; }
+  closeDockMenu();
   toggleMoreMenu(false);
   if (dialog.open) dialog.close();
   if (mobile.matches) navigation(false);
@@ -3841,6 +4772,8 @@ function select(p, key, method = 'pushState', focusSeq = 0) {
   refreshModels(view);
   if (!view.ready) follow(view);
   else {
+    openStart(view);
+    signal.wake();
     maybeOfferSetup();
     if (!mobile.matches) input.focus();
   }
@@ -3850,6 +4783,7 @@ $('menu-folder').onclick = () => { toggleMoreMenu(false); openHub(); };
 $('new-session').onclick = () => { select(view.p, 'new'); if (!dialog.open) input.focus(); };
 
 input.oninput = () => {
+  signal.bump();
   if (view) view.flash = '';
   sessionStorage.setItem(draft(view), input.value);
   controls();
@@ -4026,23 +4960,6 @@ input.onkeydown = e => {
   }
 };
 
-for (const [name, prompt] of [
-  ['Explore project', 'Explain the structure of this project and where to start.'],
-  ['Review changes', 'Review my current changes for bugs and missing tests.'],
-  ['Find a bug', 'Help me diagnose this issue:\n'],
-  ['Summarize architecture', 'Summarize the key architecture, modules, and data flow here.']
-]) {
-  const shortcut = button(name, () => insert(prompt));
-  const icon = {
-    'Explore project':'M2 5H8L10 7H18V16H2ZM2 9H18',
-    'Review changes':'M6 4V16M3 7L6 4L9 7M14 16V4M11 13L14 16L17 13',
-    'Find a bug':'M13 8A5 5 0 1 1 3 8A5 5 0 1 1 13 8M12 12L17 17',
-    'Summarize architecture':'M7 2H13V7H7ZM10 7V10M4 13V10H16V13M2 13H6V17H2ZM14 13H18V17H14Z'
-  }[name];
-  shortcut.prepend(svgEl('0 0 20 20', 17, 17, [{d:icon, fill:'none', stroke:'currentColor','stroke-width':1.45}]));
-  $('suggestions').append(shortcut);
-}
-
 $('composer').addEventListener('click', e => {
   if (e.target.matches('#composer, .composer-bar')) input.focus();
 });
@@ -4050,13 +4967,17 @@ $('composer').addEventListener('click', e => {
 $('composer').onsubmit = async e => {
   e.preventDefault();
   if ($('send').disabled) return;
+  if (policySave && !isRunning(view)) {
+    const asked = view;
+    if (!await policySave || view !== asked || $('send').disabled) return;
+  }
   closeMentions();
   const v = view, text = input.value, stop = isRunning(v);
   v.flash = '';
   const query = {project: v.p.id, key: v.s.key, session: v.s.id};
   const pendingModel = (!stop && v.s.key === 'new' && !workspace.demo) ? resolvedActiveModel(v) : null;
   if (pendingModel && (!pendingModel.configured || !pendingModel.provider || !pendingModel.model)) {
-    await openModelPicker();
+    openModels();
     return;
   }
   if (pendingModel) {
@@ -4067,6 +4988,8 @@ $('composer').onsubmit = async e => {
   if (pendingPolicy) {
     query.policy = pendingPolicy;
   }
+  const thinking = !stop && v.s.key === 'new' && resolvedActiveModel(v).info?.thinking_levels ? sessionThinking(v) : 'off';
+  if (thinking !== 'off') query.thinking = thinking;
   clearTimeout(v.timer); v.epoch++;
   sending = true; controls(); notice(stop ? 'Stopping…' : 'Sending…');
   let error;
@@ -4076,7 +4999,9 @@ $('composer').onsubmit = async e => {
     } else {
       v.autoScroll = true;
       const result = await api('prompt', query, text);
+      justSent = result.key;
       sessionStorage.setItem(keyFor('last', v.p.id, result.key), text);
+      if (thinking !== 'off') save({...read('prefs', v.p.id, result.key), thinking}, 'prefs', v.p.id, result.key);
       if (sessionStorage.getItem(draft(v)) === text) sessionStorage.removeItem(draft(v));
       if (pendingModel) setPendingModel(v.p, null);
       if (view === v) {
@@ -4115,7 +5040,7 @@ $('composer').onsubmit = async e => {
           await load(history.state);
         } else if (error.status === 422 && error.message.includes('Open Models')) {
           notice(said);
-          await openModelPicker();
+          openModels();
         } else notice(said, () => { input.focus(); follow(v); });
         if (v.s.key !== 'new') schedule(v, 4000);
       } else {

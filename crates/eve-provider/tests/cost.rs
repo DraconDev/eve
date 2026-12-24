@@ -63,14 +63,22 @@ fn a_specific_model_id_outranks_the_family_prefix_it_contains() {
     );
     assert_eq!(
         cost("claude-haiku-4-5"),
-        Some(4_800_000),
-        "and a haiku id at the haiku row (800k + 4.8M)"
+        Some(6_000_000),
+        "and a haiku id at its generation's row (1M + 5M)"
     );
     assert_eq!(
         cost("claude-opus-4-1"),
         Some(90_000_000),
         "and opus at its own row (15M + 75M)"
     );
+
+    // Claude prices moved between generations, so a current id must not
+    // fall through to the oldest family row.
+    assert_eq!(cost("claude-opus-5-6"), Some(24_000_000), "4M + 20M");
+    assert_eq!(cost("claude-opus-5"), Some(30_000_000), "5M + 25M");
+    assert_eq!(cost("claude-opus-4.8"), Some(30_000_000), "a dotted id too");
+    assert_eq!(cost("claude-sonnet-5-6"), Some(12_000_000), "2M + 10M");
+    assert_eq!(cost("claude-fable-5-2"), Some(48_000_000), "8M + 40M");
 
     // The patterns are literal substrings, so Anthropic's other common
     // id shape is not priced at all: `claude-3-5-sonnet` does not
@@ -212,7 +220,7 @@ fn the_registry_overlay_shadows_the_static_table_and_matches_exactly() {
 }
 
 /// The pricing section says the table is the v1 one
-/// (`PRICING_VERSION = 1`) and that "arithmetic saturates instead of
+/// (`PRICING_VERSION = 2`) and that "arithmetic saturates instead of
 /// wrapping". The saturation half had no test anywhere: the arithmetic
 /// runs in `u128` and clamps to `u64::MAX`, and the source says why —
 /// "absurd counters must not wrap into a refund" — but nothing in the
@@ -232,8 +240,8 @@ fn absurd_token_counts_saturate_instead_of_wrapping_into_a_refund() {
     // later: the point of journalling a version is that a reader can
     // tell which prices produced a number.
     assert_eq!(
-        PRICING_VERSION, 1,
-        "docs/design/usage-ledger-v0.md: the v1 table, `PRICING_VERSION = 1`"
+        PRICING_VERSION, 2,
+        "docs/design/usage-ledger-v0.md: the v2 table, `PRICING_VERSION = 2`"
     );
 
     // The anchor: a real million each, at the documented gpt-4o row
@@ -334,4 +342,25 @@ fn cached_input_costs_the_prompt_rate_not_zero() {
         split, folded,
         "1M fresh + 2M read + 3M written costs what 6M folded prompt cost"
     );
+}
+
+/// Claude publishes its own cache prices, and a long task is mostly
+/// cached input, so pricing it as fresh would overstate the bill many
+/// times over.
+#[test]
+fn claude_cache_reads_and_writes_are_priced_apart() {
+    let one = |read, write| {
+        cost_estimate_usd_micro(
+            "claude-opus-5",
+            &Usage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                cache_read_tokens: read,
+                cache_write_tokens: write,
+            },
+        )
+    };
+    assert_eq!(one(1_000_000, 0), Some(500_000), "a tenth of the 5M rate");
+    assert_eq!(one(0, 1_000_000), Some(6_250_000), "a quarter more than it");
 }

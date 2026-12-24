@@ -8,7 +8,8 @@ prints on stdout, and the exit code says what happened.
 
 - Exit 0: the turn completed (reply on stdout)
   (`exec_turn_prints_reply_and_exits_zero`).
-- Exit 1: the turn was refused or failed (reason on stderr) —
+- Exit 1: the turn was refused or failed (reason on stderr, and the
+  model's answer on stdout if it gave one) —
   unknown slashes (`exec_unknown_slash_exits_one`), mention refusals,
   sandbox denials, provider failures, or a stuck Ask approval (no
   keyboard exists to answer it, so pending approval fails the run
@@ -24,6 +25,13 @@ prints on stdout, and the exit code says what happened.
   message check and silently discard the approval
   (`a_headless_turn_with_an_approval_pending_fails_instead_of_waiting`). A failed call does not poison the next turn
   (`exec_turn_rejects_a_failed_call_before_a_later_success`).
+- Ctrl-C, a plain `kill` (which is what `timeout`, a CI job and a
+  shutdown send) and a closed terminal all end the run the same way: the
+  command the agent had started is stopped with it, the journal records
+  the cancellation, and the exit code is 1
+  (`a_request_to_end_stops_the_running_command_too`). A run started under
+  `nohup` keeps ignoring hang-ups. `kill -9` cannot be handled, so a
+  command it interrupts may run on.
 - Exit 2: CLI usage (no prompt, unknown flag, bad sandbox name)
   (`exec_without_prompt_exits_two`); each test gets its own session
   root, so the runs are independent (`exec_roots_are_unique_per_test`).

@@ -19,7 +19,7 @@
 //!   in the session's own root, and this command touches nothing
 //!   else.
 
-use crate::stop::{install_sigint, nap, StopFlag};
+use crate::stop::{install, nap, StopFlag};
 use eve_core::inbox::{self, InboxMessage};
 use eve_core::SessionId;
 use std::path::PathBuf;
@@ -161,7 +161,7 @@ pub(crate) fn run(args: Vec<String>) -> ! {
     };
     let path = plan.dir.join(inbox::UI_FILE);
     let stop = StopFlag::new();
-    install_sigint(&stop);
+    install(&stop);
     let mut offset = 0u64;
     loop {
         let (requests, next) = match inbox::read_ui_from(&path, offset) {

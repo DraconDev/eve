@@ -47,8 +47,9 @@ no binary). Two layers:
   documented as operator choice), `Content-Length` request,
   response accepts `Content-Length`, `Transfer-Encoding:
   chunked`, or close-delimited bodies.
-- Caps: `MAX_RESPONSE_BYTES = 1 MiB` total, `MAX_LINE_BYTES =
-  64 KiB` per SSE line, connect+send deadline and idle-read
+- Caps: `MAX_RESPONSE_BYTES = 64 MiB` total (wire bytes: a token costs
+  about 300 of them, and a turn keeps far less), `MAX_LINE_BYTES =
+  4 MiB` per SSE line (a gateway may send a whole file as one), connect+send deadline and idle-read
   deadline from config (default 30 s / 300 s max). Both are the bounds
   between a broken or hostile server and the host's memory, on the only
   path where a server chooses how much to send, and both are pinned by

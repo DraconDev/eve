@@ -971,7 +971,7 @@ fn a_terminal_login_masks_the_key_and_completes_on_enter() {
     let mut keys = key.as_bytes().to_vec();
     keys.push(b'\n');
     let (status, out) = run_on_a_terminal_expecting(
-        &["login", "mock"],
+        &["login", "mock", "http://127.0.0.1:9/v1"],
         dir.path(),
         "paste the mock API key",
         &keys,

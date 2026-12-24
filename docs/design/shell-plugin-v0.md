@@ -8,6 +8,9 @@ gate before dispatch. The manifest advertises exactly that one method
 protocol conformance suite alongside the other first-party plugins
 (`shared_conformance_suite`).
 
+Eve offers a model its own `tool/shell` instead of this method unless
+the operator denies `tool/shell`; the method stays callable by name.
+
 ## Method
 
 `bash/run {command, timeout_ms?, workdir?} -> stdout bytes`

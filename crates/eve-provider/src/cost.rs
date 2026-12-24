@@ -12,7 +12,7 @@ use crate::{builtin_model, Usage};
 
 /// Version of the estimate table below. Journaled with every cost
 /// so readers can tell which prices produced a number.
-pub const PRICING_VERSION: u32 = 1;
+pub const PRICING_VERSION: u32 = 2;
 
 /// Micro-USD per million tokens: `(prompt, completion)`. Values
 /// are list-price approximations, not quotes.
@@ -25,7 +25,7 @@ struct Rate {
     completion_per_million_micro: u64,
 }
 
-/// v1 estimate table. Ordered: specific ids before family
+/// v2 estimate table. Ordered: specific ids before family
 /// prefixes (`gpt-4o-mini` must precede `gpt-4o`).
 const RATES: &[Rate] = &[
     Rate {
@@ -37,6 +37,76 @@ const RATES: &[Rate] = &[
         pattern: "gpt-4o",
         prompt_per_million_micro: 2_500_000,
         completion_per_million_micro: 10_000_000,
+    },
+    Rate {
+        pattern: "claude-fable-5-2",
+        prompt_per_million_micro: 8_000_000,
+        completion_per_million_micro: 40_000_000,
+    },
+    Rate {
+        pattern: "claude-mythos-5-2",
+        prompt_per_million_micro: 8_000_000,
+        completion_per_million_micro: 40_000_000,
+    },
+    Rate {
+        pattern: "claude-fable",
+        prompt_per_million_micro: 10_000_000,
+        completion_per_million_micro: 50_000_000,
+    },
+    Rate {
+        pattern: "claude-mythos",
+        prompt_per_million_micro: 10_000_000,
+        completion_per_million_micro: 50_000_000,
+    },
+    Rate {
+        pattern: "claude-opus-5-5",
+        prompt_per_million_micro: 4_000_000,
+        completion_per_million_micro: 20_000_000,
+    },
+    Rate {
+        pattern: "claude-opus-5-6",
+        prompt_per_million_micro: 4_000_000,
+        completion_per_million_micro: 20_000_000,
+    },
+    Rate {
+        pattern: "claude-opus-5",
+        prompt_per_million_micro: 5_000_000,
+        completion_per_million_micro: 25_000_000,
+    },
+    Rate {
+        pattern: "claude-opus-4-5",
+        prompt_per_million_micro: 5_000_000,
+        completion_per_million_micro: 25_000_000,
+    },
+    Rate {
+        pattern: "claude-opus-4-6",
+        prompt_per_million_micro: 5_000_000,
+        completion_per_million_micro: 25_000_000,
+    },
+    Rate {
+        pattern: "claude-opus-4-7",
+        prompt_per_million_micro: 5_000_000,
+        completion_per_million_micro: 25_000_000,
+    },
+    Rate {
+        pattern: "claude-opus-4-8",
+        prompt_per_million_micro: 5_000_000,
+        completion_per_million_micro: 25_000_000,
+    },
+    Rate {
+        pattern: "claude-sonnet-5",
+        prompt_per_million_micro: 2_000_000,
+        completion_per_million_micro: 10_000_000,
+    },
+    Rate {
+        pattern: "claude-haiku-5",
+        prompt_per_million_micro: 100_000,
+        completion_per_million_micro: 500_000,
+    },
+    Rate {
+        pattern: "claude-haiku-4",
+        prompt_per_million_micro: 1_000_000,
+        completion_per_million_micro: 5_000_000,
     },
     Rate {
         pattern: "claude-opus",
@@ -81,7 +151,7 @@ const RATES: &[Rate] = &[
 ];
 
 /// Estimates the turn cost in micro-USD, or `None` when the model
-/// is not in the v1 table. Arithmetic runs in `u128` and saturates
+/// is not in the table. Arithmetic runs in `u128` and saturates
 /// at `u64::MAX` — absurd counters must not wrap into a refund.
 pub fn cost_estimate_usd_micro(model: &str, usage: &Usage) -> Option<u64> {
     // A free built-in is zero before any substring rate can match it:
@@ -90,30 +160,65 @@ pub fn cost_estimate_usd_micro(model: &str, usage: &Usage) -> Option<u64> {
     if builtin_model(model).is_some_and(|builtin| builtin.free) {
         return Some(0);
     }
-    let lower = model.to_lowercase();
+    let mut lower = model.to_lowercase();
+    if lower.contains("claude") {
+        // Some hosts write the version with a dot.
+        lower = lower.replace('.', "-");
+    }
     let rate = RATES.iter().find(|rate| lower.contains(rate.pattern))?;
-    Some(apply_rate(
-        usage,
-        rate.prompt_per_million_micro,
-        rate.completion_per_million_micro,
-    ))
+    let mut prompt = rate.prompt_per_million_micro;
+    let mut completion = rate.completion_per_million_micro;
+    if rate.pattern == "claude-haiku-5" && prompt_side_tokens(usage) > 100_000 {
+        // Published at five times the price past 100K prompt tokens.
+        prompt *= 5;
+        completion *= 5;
+    }
+    Some(apply_rate(&lower, usage, prompt, completion))
+}
+
+fn prompt_side_tokens(usage: &Usage) -> u64 {
+    usage
+        .prompt_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_write_tokens)
+}
+
+/// What cached input costs against fresh input, in thousandths:
+/// `(read, write)`. Claude publishes a discount for reading its cache and
+/// a surcharge for writing it; everything else is priced as fresh input,
+/// which can only overstate the bill.
+fn cache_permille(model: &str) -> (u128, u128) {
+    if !model.contains("claude") {
+        return (1_000, 1_000);
+    }
+    let read = if ["fable-5-2", "mythos-5-2"]
+        .iter()
+        .any(|id| model.contains(id))
+    {
+        25
+    } else if ["opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6"]
+        .iter()
+        .any(|id| model.contains(id))
+    {
+        50
+    } else {
+        100
+    };
+    (read, 1_250)
 }
 
 fn apply_rate(
+    model: &str,
     usage: &Usage,
     prompt_per_million_micro: u64,
     completion_per_million_micro: u64,
 ) -> u64 {
-    // Cache is priced at the prompt rate: the provider still bills
-    // cached input, and the rate table carries no cache rows yet.
-    // Pricing it at zero would have made the cache split silently
-    // cheapen every cached turn; pricing it here keeps the billed
-    // total exactly what the folded prompt count used to produce.
-    let input = usage
-        .prompt_tokens
-        .saturating_add(usage.cache_read_tokens)
-        .saturating_add(usage.cache_write_tokens);
-    let prompt = input as u128 * prompt_per_million_micro as u128 / 1_000_000;
+    // Cached input is still billed, so it is never priced at zero.
+    let (read, write) = cache_permille(model);
+    let input_milli = usage.prompt_tokens as u128 * 1_000
+        + usage.cache_read_tokens as u128 * read
+        + usage.cache_write_tokens as u128 * write;
+    let prompt = (input_milli / 1_000).saturating_mul(prompt_per_million_micro as u128) / 1_000_000;
     let completion =
         usage.completion_tokens as u128 * completion_per_million_micro as u128 / 1_000_000;
     prompt.saturating_add(completion).min(u64::MAX as u128) as u64
@@ -122,7 +227,8 @@ fn apply_rate(
 /// Pricing version journaled when the number came from a
 /// registry overlay (`pricing-<provider>.json`) rather than the
 /// static table: `0` means overlay (the file carries source and
-/// fetch time), `1` ([`PRICING_VERSION`]) means static rows.
+/// fetch time); any other number is the [`PRICING_VERSION`] of the
+/// static rows that priced it.
 pub const PRICING_OVERLAY_VERSION: u32 = 0;
 
 /// One registry-supplied price row: an exact model id with
@@ -236,6 +342,7 @@ pub fn overlay_price(model: &str, usage: &Usage, overlay: &PricingOverlay) -> Op
         .iter()
         .find(|rate| rate.id.eq_ignore_ascii_case(model))?;
     Some(apply_rate(
+        &model.to_ascii_lowercase().replace('.', "-"),
         usage,
         rate.prompt_per_million_micro,
         rate.completion_per_million_micro,

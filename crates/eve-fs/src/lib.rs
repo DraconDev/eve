@@ -18,6 +18,9 @@ use std::path::{Component, Path, PathBuf};
 pub const MAX_READ_BYTES: usize = 32 * 1024;
 /// Per-write content cap.
 pub const MAX_WRITE_BYTES: usize = 64 * 1024;
+/// Largest file an edit may change or a search may look through. The text
+/// an edit carries is still bounded by [`MAX_WRITE_BYTES`].
+pub const MAX_EDIT_FILE_BYTES: usize = 1 << 20;
 /// Per-list entry cap.
 pub const MAX_LIST_ENTRIES: usize = 1024;
 
@@ -132,6 +135,21 @@ impl Params {
         }
     }
 
+    fn has(&self, name: &str) -> bool {
+        self.fields.contains_key(name)
+    }
+
+    /// The 1-based `line` to read from, when the caller gave one.
+    fn get_line(&self) -> Result<Option<u64>, RpcError> {
+        if !self.has("line") {
+            return Ok(None);
+        }
+        match self.get_int("line", 1)? {
+            line if line >= 1 => Ok(Some(line as u64)),
+            _ => Err(malformed("line counts from 1")),
+        }
+    }
+
     fn get_int(&self, name: &str, default: i64) -> Result<i64, RpcError> {
         match self.fields.get(name) {
             None => Ok(default),
@@ -241,12 +259,17 @@ impl<'a> Parser<'a> {
                 }
                 0x00..=0x1F => return Err(malformed("raw control in string")),
                 _ => {
+                    // One run up to the next quote, escape or control byte,
+                    // checked once: none of them occurs inside a character.
                     let rest = &self.text[self.pos - 1..];
-                    let text =
-                        std::str::from_utf8(rest).map_err(|_| malformed("params are not UTF-8"))?;
-                    let c = text.chars().next().ok_or_else(|| malformed("params end"))?;
-                    out.push(c);
-                    self.pos += c.len_utf8() - 1;
+                    let run = rest
+                        .iter()
+                        .position(|b| matches!(b, b'"' | b'\\' | 0x00..=0x1F))
+                        .unwrap_or(rest.len());
+                    let text = std::str::from_utf8(&rest[..run])
+                        .map_err(|_| malformed("params are not UTF-8"))?;
+                    out.push_str(text);
+                    self.pos += run - 1;
                 }
             }
         }
@@ -335,7 +358,7 @@ pub fn parse_params(raw: &[u8]) -> Result<Params, RpcError> {
 ///
 /// * a path **relative to the root** — `README.md`, `src/main.rs`.
 ///   This is the form a model naturally writes, and the form the tool
-///   descriptions promise ("a file under the plugin root").
+///   descriptions promise ("a file in the project folder").
 /// * an **absolute** path already inside the root.
 ///
 /// A relative path is joined, never canonicalized here: the join keeps
@@ -621,6 +644,12 @@ fn op_read(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
     if !meta.is_file() {
         return Err(wrong_type("not-a-file"));
     }
+    if let Some(line) = params.get_line()? {
+        if params.has("offset") {
+            return Err(malformed("give line or offset, not both"));
+        }
+        return read_from_line(file, line, limit as usize);
+    }
     // Bounded window read: seek plus take, so a multi-gigabyte file
     // costs the window, never the file. The whole-file read it
     // replaces OOM-killed the plugin on large inputs.
@@ -633,6 +662,46 @@ fn op_read(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
     file.take(limit as u64)
         .read_to_end(&mut window)
         .map_err(io)?;
+    Ok(window)
+}
+
+/// At most `limit` whole lines from the 1-based `line`, in one read window. A
+/// single line longer than the window comes back cut, so a read always
+/// makes progress. Skipping costs time but no memory.
+fn read_from_line(file: std::fs::File, line: u64, limit: usize) -> Result<Vec<u8>, RpcError> {
+    use std::io::BufRead as _;
+    let mut reader = std::io::BufReader::new(file);
+    let mut skip = line - 1;
+    while skip > 0 {
+        let chunk = reader.fill_buf().map_err(io)?;
+        if chunk.is_empty() {
+            return Err(too_large("line past end of file"));
+        }
+        let used = match chunk.iter().position(|byte| *byte == b'\n') {
+            Some(at) => {
+                skip -= 1;
+                at + 1
+            }
+            None => chunk.len(),
+        };
+        reader.consume(used);
+    }
+    let mut window = Vec::new();
+    reader
+        .take(MAX_READ_BYTES as u64)
+        .read_to_end(&mut window)
+        .map_err(io)?;
+    if window.len() == MAX_READ_BYTES {
+        if let Some(end) = window.iter().rposition(|byte| *byte == b'\n') {
+            window.truncate(end + 1);
+        }
+    }
+    let wanted: usize = window
+        .split_inclusive(|byte| *byte == b'\n')
+        .take(limit)
+        .map(<[u8]>::len)
+        .sum();
+    window.truncate(wanted);
     Ok(window)
 }
 
@@ -833,15 +902,15 @@ fn read_edit_image(file: std::fs::File) -> Result<Vec<u8>, RpcError> {
     if !meta.is_file() {
         return Err(wrong_type("not-a-file"));
     }
-    if meta.len() > MAX_WRITE_BYTES as u64 {
-        return Err(too_large(format!("file over {MAX_WRITE_BYTES}")));
+    if meta.len() > MAX_EDIT_FILE_BYTES as u64 {
+        return Err(too_large(format!("file over {MAX_EDIT_FILE_BYTES}")));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_WRITE_BYTES as u64 + 1)
+    file.take(MAX_EDIT_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(io)?;
-    if bytes.len() > MAX_WRITE_BYTES {
-        return Err(too_large(format!("file over {MAX_WRITE_BYTES}")));
+    if bytes.len() > MAX_EDIT_FILE_BYTES {
+        return Err(too_large(format!("file over {MAX_EDIT_FILE_BYTES}")));
     }
     Ok(bytes)
 }
@@ -881,8 +950,8 @@ fn op_edit(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
             next.extend_from_slice(&bytes[..at]);
             next.extend_from_slice(replacement.as_bytes());
             next.extend_from_slice(&bytes[at + needle.len()..]);
-            if next.len() > MAX_WRITE_BYTES {
-                return Err(too_large(format!("edited file over {MAX_WRITE_BYTES}")));
+            if next.len() > MAX_EDIT_FILE_BYTES {
+                return Err(too_large(format!("edited file over {MAX_EDIT_FILE_BYTES}")));
             }
             #[cfg(target_os = "linux")]
             ScopedRoot::open(root)?.place_atomic(&relative, &next, Some(&bytes))?;
@@ -937,10 +1006,11 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
     vec![
         ToolDescriptor {
             name: "fs/read".to_string(),
-            description: "read a byte range of a file under the plugin root".to_string(),
+            description: "Read a file in the project folder. Returns up to 32768 bytes from byte `offset` (default 0), or whole lines from line number `line` (first line is 1), which is how search results count. `limit` counts lines when `line` is given and bytes otherwise; leave it out to read as much as fits.".to_string(),
             params: ParamSchema {
                 required: vec![field("path", ParamKind::String)],
                 optional: vec![
+                    field("line", ParamKind::Integer),
                     field("offset", ParamKind::Integer),
                     field("limit", ParamKind::Integer),
                 ],
@@ -948,7 +1018,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         },
         ToolDescriptor {
             name: "fs/list".to_string(),
-            description: "list entry names of a directory under the plugin root".to_string(),
+            description: "List the names in one folder of the project. Use \".\" for the project folder itself.".to_string(),
             params: ParamSchema {
                 required: vec![field("path", ParamKind::String)],
                 optional: vec![],
@@ -956,7 +1026,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         },
         ToolDescriptor {
             name: "fs/write".to_string(),
-            description: "create or replace a whole file under the plugin root".to_string(),
+            description: "Create a file, or replace the whole content of one, in the project folder. Up to 65536 bytes; the parent folder must exist. To change part of a file, edit it instead.".to_string(),
             params: ParamSchema {
                 required: vec![
                     field("path", ParamKind::String),
@@ -967,7 +1037,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         },
         ToolDescriptor {
             name: "fs/edit".to_string(),
-            description: "replace the single occurrence of expected text".to_string(),
+            description: "Replace one exact piece of text in a project file of up to 1 MiB. `expected` must match exactly once, whitespace included; add nearby lines until it is unique.".to_string(),
             params: ParamSchema {
                 required: vec![
                     field("path", ParamKind::String),

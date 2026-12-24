@@ -171,7 +171,7 @@ guesses that a dead fan-out's worker is still working.
   never a fabricated success. Cancellation is the trigger (the retired
   workbench's Cancel button raised it; the session `Esc` key and the
   `/cancel` slash command raise it now, and the headless `eve fanout`
-  CLI installs a SIGINT handler that does the same): a fan-out owns
+  CLI does the same on Ctrl-C or a plain `kill`): a fan-out owns
   its session for the whole run, so the route raises the run's stop
   handle before it tries the session lock. (Ctrl-C in an interactive
   session still always quits, the same way it does in every other

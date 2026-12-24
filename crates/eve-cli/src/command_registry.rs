@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// Command-specific exec usage shared by help and the argv parser.
-pub const EXEC_USAGE: &str = "eve exec [--session-root <path>] [--provider <name>] [--model <id>] [--demo] [--sandbox off|workspace|read-only] [--max-budget-usd <n> | --stop-after-budget-usd <n>] [--format text|json|final-json] [--] <prompt...>";
+pub const EXEC_USAGE: &str = "eve exec [--session-root <path>] [--provider <name>] [--model <id>] [--thinking <level>] [--demo] [--sandbox off|workspace|read-only] [--max-budget-usd <n> | --stop-after-budget-usd <n>] [--format text|json|final-json] [--] <prompt...>";
 
 /// User-facing command families. The categories are part of the
 /// command contract and are used by generated help and discovery.

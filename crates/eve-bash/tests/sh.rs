@@ -537,7 +537,10 @@ fn cancel_kills_inflight_call_and_plugin_survives() {
     // Sync on the shell itself: the pid file proves the in-flight
     // call reached the plugin before the cancel is sent. Bounded
     // `yield_now` watch, never sleep.
-    while !root.join("pid.txt").exists() {
+    // The shell creates the file before it writes the number, so an
+    // existing file is not enough: a cancel in that gap leaves it empty,
+    // and no process can ever be seen to exit under an empty name.
+    while !std::fs::read_to_string(root.join("pid.txt")).is_ok_and(|pid| pid.ends_with('\n')) {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "in-flight call starts"

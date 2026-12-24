@@ -43,6 +43,7 @@ fn one_live_openai_compatible_request() {
             tool_call_id: None,
             tool_calls: Vec::new(),
             images: Vec::new(),
+            replay: None,
         }],
         tools: Vec::new(),
         thinking: eve_provider::ThinkingLevel::Off,

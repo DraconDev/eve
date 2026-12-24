@@ -40,6 +40,9 @@ pub(crate) struct StoredSessionPrefs {
     pub(crate) name: Option<String>,
     pub(crate) pin: bool,
     pub(crate) archived: bool,
+    /// Thinking level this chat's turns ask for; `None` sends no
+    /// thinking parameter.
+    pub(crate) thinking: Option<eve_provider::ThinkingLevel>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +165,10 @@ pub(crate) fn load_project_data(project_dir: &Path) -> StoredProjectData {
                     name: value.get("name").and_then(JVal::as_str).map(str::to_owned),
                     pin: jval_bool(value.get("pin")).unwrap_or(false),
                     archived: jval_bool(value.get("archived")).unwrap_or(false),
+                    thinking: value
+                        .get("thinking")
+                        .and_then(JVal::as_str)
+                        .and_then(stored_thinking),
                 },
             );
         }
@@ -237,11 +244,12 @@ pub(crate) fn session_prefs_json(map: &BTreeMap<String, StoredSessionPrefs>) -> 
         .iter()
         .map(|(key, value)| {
             format!(
-                r#"{}:{{"name":{},"pin":{},"archived":{}}}"#,
+                r#"{}:{{"name":{},"pin":{},"archived":{},"thinking":{}}}"#,
                 json_string(key),
                 opt_json(&value.name),
                 value.pin,
-                value.archived
+                value.archived,
+                opt_json(&value.thinking.map(|level| level.to_string()))
             )
         })
         .collect::<Vec<_>>()
@@ -299,6 +307,24 @@ fn valid_color(raw: &str) -> bool {
             && raw[1..].bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// A stored or requested level, with `off` and unknown names read as
+/// "send no thinking parameter".
+fn stored_thinking(raw: &str) -> Option<eve_provider::ThinkingLevel> {
+    eve_provider::ThinkingLevel::parse(raw)
+        .filter(|level| *level != eve_provider::ThinkingLevel::Off)
+}
+
+/// The level one chat's turns ask for.
+pub(crate) fn session_thinking(
+    project_dir: &Path,
+    key: &str,
+) -> Option<eve_provider::ThinkingLevel> {
+    load_project_data(project_dir)
+        .sessions
+        .get(key)
+        .and_then(|prefs| prefs.thinking)
+}
+
 pub(crate) fn update_prefs(
     project_dir: &Path,
     session_key: Option<&str>,
@@ -323,6 +349,17 @@ pub(crate) fn update_prefs(
         }
         if let Some(archived) = jval_bool(doc.get("archived")) {
             entry.archived = archived;
+        }
+        if let Some(val) = doc.get("thinking") {
+            entry.thinking = match val {
+                JVal::Null => None,
+                JVal::Str(s) => {
+                    let level = eve_provider::ThinkingLevel::parse(s)
+                        .ok_or((400, "Invalid thinking level"))?;
+                    (level != eve_provider::ThinkingLevel::Off).then_some(level)
+                }
+                _ => return Err((400, "Invalid thinking level")),
+            };
         }
     } else {
         if let Some(val) = doc.get("name") {
@@ -1148,11 +1185,12 @@ const GEMINI_PRESETS: &[(&str, &str)] = &[
 ];
 
 const ANTHROPIC_PRESETS: &[(&str, &str)] = &[
+    ("claude-opus-5-6", "Claude Opus 5.6"),
+    ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
+    ("claude-haiku-5-5", "Claude Haiku 5.5"),
+    ("claude-fable-5-2", "Claude Fable 5.2"),
     ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
     ("claude-opus-4-6", "Claude Opus 4.6"),
-    ("claude-haiku-4-5", "Claude Haiku 4.5"),
-    ("claude-sonnet-4-5", "Claude Sonnet 4.5"),
-    ("claude-opus-4-5", "Claude Opus 4.5"),
 ];
 
 const SUBQ_PRESETS: &[(&str, &str)] = &[
@@ -1246,9 +1284,9 @@ fn inspect_provider_auth_offline(
                     configured: true,
                     auth_source: "external",
                     status_note: if id == "subq" {
-                        "Bridged read-only from ~/.config/subq/key (or SUBQ_API_KEY)".to_string()
+                        "Using your SubQ key from ~/.config/subq/key or SUBQ_API_KEY".to_string()
                     } else {
-                        "Bridged read-only from Pi / external harness auth".to_string()
+                        "Using the login saved in Pi, read from its file".to_string()
                     },
                 },
                 AuthSource::Keyless => OfflineProviderAuth {
@@ -1336,6 +1374,7 @@ fn provider_display_name(id: &str) -> String {
         "qwen" => "Qwen".to_string(),
         "zai" => "ZAI".to_string(),
         "nvidia" => "NVIDIA NIM".to_string(),
+        "opendesign" => "Open Design".to_string(),
         other => other.to_string(),
     }
 }
@@ -1393,6 +1432,9 @@ struct ModelEntryView {
     cached: bool,
     image_input: bool,
     thinking: bool,
+    /// Whether Eve can set a thinking level on this model. Narrower
+    /// than `thinking`, which also repeats another catalog's claim.
+    thinking_levels: bool,
     context_tokens: Option<u64>,
     destructive: bool,
 }
@@ -1407,6 +1449,8 @@ struct ProviderEntryView {
     setup_hint: String,
     file_stored: bool,
     external_available: bool,
+    /// Other tools whose login Eve could use here, and whether it may.
+    shared_logins: Vec<(&'static str, bool)>,
     keyless_supported: bool,
     default_base_url: Option<&'static str>,
     catalog_ids: Vec<String>,
@@ -1455,6 +1499,10 @@ fn build_provider_entries(
     for id in crate::external_auth::providers() {
         push_id(&id);
     }
+    let shared = crate::external_auth::shared_logins();
+    for login in &shared {
+        push_id(&login.provider);
+    }
     for id in keyless_providers(entries)
         .into_iter()
         .filter(|name| eve_provider::key_optional(name))
@@ -1492,6 +1540,7 @@ fn build_provider_entries(
                         cached: catalog_set.contains(*preset_id),
                         image_input: eve_provider::image_supported(shape, preset_id),
                         thinking: eve_provider::thinking_supported(shape, preset_id),
+                        thinking_levels: eve_provider::thinking_supported(shape, preset_id),
                         context_tokens: crate::session::model_context_window(&id, preset_id),
                         destructive: destructive_set.contains(*preset_id),
                     });
@@ -1512,6 +1561,8 @@ fn build_provider_entries(
                         cached: catalog_set.contains(&pm.id),
                         image_input: pm.image_input || eve_provider::image_supported(shape, &pm.id),
                         thinking: pm.reasoning || eve_provider::thinking_supported(shape, &pm.id),
+                        thinking_levels: pm.efforts.is_some()
+                            || eve_provider::thinking_supported(shape, &pm.id),
                         context_tokens: pm
                             .context_tokens
                             .or_else(|| crate::session::model_context_window(&id, &pm.id)),
@@ -1535,6 +1586,7 @@ fn build_provider_entries(
                         cached: true,
                         image_input: eve_provider::image_supported(shape, cat_id),
                         thinking: eve_provider::thinking_supported(shape, cat_id),
+                        thinking_levels: eve_provider::thinking_supported(shape, cat_id),
                         context_tokens: crate::session::model_context_window(&id, cat_id),
                         destructive: destructive_set.contains(cat_id),
                     });
@@ -1557,6 +1609,11 @@ fn build_provider_entries(
                 status_note: auth.status_note,
                 file_stored,
                 external_available,
+                shared_logins: shared
+                    .iter()
+                    .filter(|login| login.provider == id)
+                    .map(|login| (login.source, login.allowed))
+                    .collect(),
                 keyless_supported: eve_provider::key_optional(&id),
                 default_base_url: eve_provider::default_base_url(&id),
                 catalog_ids,
@@ -1828,13 +1885,14 @@ pub(crate) fn models_json(
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| "null".to_string());
                     format!(
-                        r#"{{"id":{},"label":{},"preset":{},"cached":{},"image_input":{},"thinking":{},"context_tokens":{},"destructive":{}}}"#,
+                        r#"{{"id":{},"label":{},"preset":{},"cached":{},"image_input":{},"thinking":{},"thinking_levels":{},"context_tokens":{},"destructive":{}}}"#,
                         json_string(&m.id),
                         json_string(&m.label),
                         m.preset,
                         m.cached,
                         m.image_input,
                         m.thinking,
+                        m.thinking_levels,
                         ctx,
                         m.destructive
                     )
@@ -1846,7 +1904,7 @@ pub(crate) fn models_json(
                 .map(json_string)
                 .unwrap_or_else(|| "null".to_string());
             format!(
-                r#"{{"id":{},"display_name":{},"family":{},"configured":{},"auth_source":{},"status_note":{},"setup_hint":{},"file_stored":{},"external_available":{},"keyless_supported":{},"default_base_url":{},"has_catalog":{},"models":[{}]}}"#,
+                r#"{{"id":{},"display_name":{},"family":{},"configured":{},"auth_source":{},"status_note":{},"setup_hint":{},"file_stored":{},"external_available":{},"shared_from":[{}],"shared_in_use":{},"keyless_supported":{},"default_base_url":{},"has_catalog":{},"models":[{}]}}"#,
                 json_string(&p.id),
                 json_string(&p.display_name),
                 json_string(p.family),
@@ -1856,6 +1914,15 @@ pub(crate) fn models_json(
                 json_string(&p.setup_hint),
                 p.file_stored,
                 p.external_available,
+                p.shared_logins
+                    .iter()
+                    .map(|(source, _)| json_string(source))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                p.shared_logins
+                    .iter()
+                    .find(|(_, allowed)| *allowed)
+                    .map_or_else(|| "null".to_string(), |(source, _)| json_string(source)),
                 p.keyless_supported,
                 default_url_json,
                 !p.catalog_ids.is_empty(),
@@ -2485,6 +2552,74 @@ fn validate_provider_base_url(raw: &str) -> Result<String, (u16, String)> {
     Ok(trimmed.to_string())
 }
 
+/// How long a "check this key" click may hold the page.
+const CHECK_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const CHECK_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// What asking the provider for its model list proved.
+enum KeyCheck {
+    /// The endpoint answered with its models.
+    Listed(Vec<String>),
+    /// The endpoint answered but keeps no model list, so the key is
+    /// neither proved nor refused.
+    NoList,
+}
+
+/// Asks the provider for its model list with a key that is not saved
+/// yet. The list is free to read, so nothing is billed; the key is in
+/// the request's auth header and nowhere in the error.
+fn check_provider_key(
+    provider: &str,
+    api_key: &str,
+    base_url: &str,
+) -> Result<KeyCheck, (u16, String)> {
+    let name = provider_display_name(provider);
+    let url = if base_url.is_empty() {
+        eve_provider::default_base_url(provider)
+            .ok_or_else(|| (400, format!("Endpoint URL is required for {name}")))?
+    } else {
+        base_url
+    };
+    let mut config = eve_provider::ProviderConfig::new(url, api_key, "models");
+    config.connect_timeout = CHECK_CONNECT_TIMEOUT;
+    config.idle_timeout = CHECK_IDLE_TIMEOUT;
+    let adapter = eve_provider::OpenAiAdapter::with_shape(
+        &config,
+        eve_provider::shape_for_provider(provider),
+    )
+    .map_err(|_| (400, format!("{name} cannot use that endpoint URL")))?;
+    match adapter.list_models() {
+        Ok(models) if models.is_empty() => Ok(KeyCheck::NoList),
+        Ok(models) => Ok(KeyCheck::Listed(
+            models.into_iter().map(|model| model.id).collect(),
+        )),
+        Err(error) => match error {
+            // Gemini answers a bad key with 400, not 401.
+            eve_provider::ProviderError::Status { code, .. }
+                if matches!(code, 401 | 403)
+                    || (code == 400 && matches!(provider, "gemini" | "google")) =>
+            {
+                Err((
+                    422,
+                    format!("{name} refused this key (HTTP {code}). Nothing was saved."),
+                ))
+            }
+            eve_provider::ProviderError::Status {
+                code: 404 | 405 | 501,
+                ..
+            } => Ok(KeyCheck::NoList),
+            eve_provider::ProviderError::Status { code, .. } => Err((
+                424,
+                format!("{name} answered HTTP {code}, so the key was not checked or saved."),
+            )),
+            _ => Err((
+                424,
+                format!("Could not reach {name}, so the key was not checked or saved."),
+            )),
+        },
+    }
+}
+
 pub(crate) fn configure_provider(body: &str) -> Result<String, (u16, String)> {
     let doc = parse_json(body.as_bytes())
         .map_err(|_| (400, "Invalid provider configuration JSON".to_string()))?;
@@ -2504,6 +2639,25 @@ pub(crate) fn configure_provider(body: &str) -> Result<String, (u16, String)> {
         .map_err(|err| (500, format!("Cannot resolve credentials path: {err}")))?;
 
     match op {
+        // The other tool keeps the key. Eve records only that it may read it.
+        "share" | "unshare" => {
+            if op == "share" {
+                let source = doc.get("source").and_then(JVal::as_str);
+                crate::external_auth::allow_shared_login(&provider, source)
+                    .map_err(|error| (404, error))?;
+            } else {
+                crate::external_auth::stop_shared_login(&provider).map_err(|error| (500, error))?;
+            }
+            let (entries, store_err) = load_credentials_offline();
+            let auth = inspect_provider_auth_offline(&provider, &entries, store_err.as_deref());
+            Ok(format!(
+                r#"{{"saved":true,"provider":{},"configured":{},"auth_source":{},"status_note":{}}}"#,
+                json_string(&provider),
+                auth.configured,
+                json_string(auth.auth_source),
+                json_string(&auth.status_note),
+            ))
+        }
         "disconnect" | "remove" => {
             match eve_config::credentials::remove(&creds_path, &provider) {
                 Ok(()) => {}
@@ -2541,6 +2695,12 @@ pub(crate) fn configure_provider(body: &str) -> Result<String, (u16, String)> {
                 Some(JVal::Str(url)) => validate_provider_base_url(url)?,
                 Some(_) => return Err((400, "Invalid base_url value".to_string())),
             };
+            let check = match doc.get("check") {
+                None => false,
+                Some(JVal::Bool(flag)) => *flag,
+                Some(_) => return Err((400, "Invalid check flag".to_string())),
+            };
+            let mut checked = None;
             if keyless {
                 if !eve_provider::key_optional(&provider) {
                     return Err((
@@ -2560,6 +2720,9 @@ pub(crate) fn configure_provider(body: &str) -> Result<String, (u16, String)> {
                 } else {
                     base_url
                 };
+                if check {
+                    checked = Some(check_provider_key(&provider, "", &effective_url)?);
+                }
                 eve_config::credentials::store_keyless(&creds_path, &provider, &effective_url)
                     .map_err(|err| (500, format!("Cannot save endpoint for {provider}: {err}")))?;
             } else {
@@ -2577,13 +2740,28 @@ pub(crate) fn configure_provider(body: &str) -> Result<String, (u16, String)> {
                 if base_url.is_empty() && eve_provider::default_base_url(&provider).is_none() {
                     return Err((400, format!("Custom base URL is required for {provider}")));
                 }
+                if check {
+                    checked = Some(check_provider_key(&provider, api_key, &base_url)?);
+                }
                 eve_config::credentials::store(&creds_path, &provider, api_key, &base_url)
                     .map_err(|err| (500, format!("Cannot save API key for {provider}: {err}")))?;
             }
             let (entries, store_err) = load_credentials_offline();
             let auth = inspect_provider_auth_offline(&provider, &entries, store_err.as_deref());
+            // The list just read is the catalog `eve models` would
+            // fetch. Losing the cache costs a list, not the key.
+            if let Some(KeyCheck::Listed(ids)) = &checked {
+                if crate::session::write_model_cache(&provider, ids).is_ok() {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_secs())
+                        .unwrap_or(0);
+                    crate::session::write_catalog_meta(&provider, now, "vendor");
+                }
+            }
             Ok(format!(
-                r#"{{"saved":true,"removed":false,"provider":{},"configured":{},"auth_source":{},"status_note":{}}}"#,
+                r#"{{"saved":true,"removed":false,"checked":{},"provider":{},"configured":{},"auth_source":{},"status_note":{}}}"#,
+                matches!(checked, Some(KeyCheck::Listed(_))),
                 json_string(&provider),
                 auth.configured,
                 json_string(auth.auth_source),

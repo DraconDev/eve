@@ -35,16 +35,15 @@ pub fn image_supported(shape: ApiShape, model: &str) -> bool {
         "gpt-4-vision",
         "gpt-5",
     ];
-    const ANTHROPIC_FAMILIES: &[&str] = &[
-        "claude-3",
-        "claude-sonnet-4",
-        "claude-opus-4",
-        "claude-haiku-4",
-    ];
     const GEMINI_FAMILIES: &[&str] = &["gemini-1.5", "gemini-2.0", "gemini-2.5"];
     let families = match shape {
         ApiShape::OpenAi => OPENAI_FAMILIES,
-        ApiShape::Anthropic => ANTHROPIC_FAMILIES,
+        // Every Claude from 3 on reads images; an id without a version
+        // is not one this table can vouch for.
+        ApiShape::Anthropic => {
+            return crate::claude::ClaudeModel::parse(model)
+                .is_some_and(crate::claude::ClaudeModel::sees)
+        }
         ApiShape::Gemini => GEMINI_FAMILIES,
     };
     let lower = model.to_lowercase();

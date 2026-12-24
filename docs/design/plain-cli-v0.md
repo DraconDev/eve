@@ -15,16 +15,21 @@ tests, captures, and design artifacts remain recorded under
 
 ## Supported interaction
 
+- `eve exec --model provider/id` picks that provider when it is set up and
+  the selected one does not list the whole name as an id of its own.
 - `eve chat [session-root]` and a bare `eve` without a terminal share the
   same session loop. Each ordinary input line submits one prompt; slash
   commands remain session commands; EOF and `/quit` leave cleanly.
   Intermediate model fragments update session state but are not printed.
   The answer and settled tool results print once, with actionable errors
-  on refusal or failure. No alternate screen or fullscreen repaint path is
-  active on this surface; a bare `eve` on a terminal starts the browser
+  on refusal or failure. On a terminal a `working…` line stands while a turn
+  runs and is erased before a question or the result; pipes never see it.
+  No alternate screen or fullscreen repaint path is active on this surface; a bare `eve` on a terminal starts the browser
   companion, while `eve tui` is the explicit fullscreen surface.
 - When stdin and stderr are terminals, the prompt has a byte-wise editor
-  with Tab completion, bounded history, and the word-wise motions and
+  with Tab completion, bounded history, rows for lines wider than the
+  window, lines typed while a turn runs (each is sent when the prompt
+  returns), and the word-wise motions and
   kills an operator's fingers reach for: `Alt-B`/`Alt-F` and
   `Ctrl-Left`/`Ctrl-Right` move by word, `Ctrl-W` and `Alt-Backspace`
   kill the word before the caret, and `Alt-D` kills the word after it.
@@ -108,6 +113,11 @@ tests, captures, and design artifacts remain recorded under
   gate treats like any cataloged tool. `tool/shell` and `bash/run` carry
   no built-in hard denial. The default `Allow` policy runs tools without prompts.
   `/policy ask` requests permission for one call at a time. `policy.deny_tools` can deny either name.
+  A model is offered one shell, `tool/shell`, because it reports a
+  failing command's output whole; `bash/run` is offered only when
+  `tool/shell` is denied, and stays callable by name. One edit tool is
+  offered the same way: `tool/edit`, which shows the operator a diff and
+  returns it to the model, with `fs/edit` standing in when it is denied.
   A nonzero child exit or timeout records a failed call with its bounded
   output. The line interface and text-mode exec print the failed result
   to stderr and exit with status 1. JSON-mode exec sends journal events
@@ -122,6 +132,12 @@ tests, captures, and design artifacts remain recorded under
   belong to the prompt. The legacy `eve exec ROOT -- PROMPT` syntax is
   accepted. Use the named flag when updating scripts that used a root
   without the separator.
+- `--thinking <level>` sets the thinking level for that run: `off`,
+  `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. A model that
+  takes no level fails the run before anything is sent. A model Eve
+  does not know takes the levels Pi's `models.json` gives it, when that
+  list says it accepts `reasoning_effort`. The level is
+  not journaled and does not carry into the next `exec`.
 - A prompt with no selected provider returns exit 1 and an actionable
   diagnostic. With `--format json`, the receipt contains a failed phase
   and no assistant message. Add `--demo` to run a local echo explicitly.
@@ -252,7 +268,10 @@ lock. Events from a subsequent writer are outside that range.
 `outcome` is `completed`, `failed`, `partial`, or `cancelled`.
 The `demo` boolean identifies explicit demo runs. A completed run
 carries `reply`. If the provider reaches its output limit, the typed
-result carries the committed reply, reports `partial`, and exits 1.
+result carries the committed reply, reports `partial`, and exits 1. The
+text and `json` formats exit 1 too and say so on standard error, since a
+reply cut short can look whole, or be empty. A chat prints the same
+notice under the reply.
 An interrupted stream reports `cancelled`, exits 1, and discards
 uncommitted text. Both outcomes use the existing failed journal phase.
 A failed or cancelled run carries `error`. The `provider` and `model`
@@ -392,3 +411,34 @@ restored golden frames and terminal-boundary gate (`tui-return-v0.md`), and
 the existing `eve-frontend` compatibility suite. Run the bounded workspace
 quality gate and negative controls after changes: `bash scripts/verify.sh`
 and `bash scripts/test-gates.sh`.
+
+## Being asked to end
+
+A plain `kill`, a shutdown, or closing the terminal window ends
+`eve chat` and `eve tui` in order. The running turn is cancelled, so a
+command it had started stops too, the cancellation is recorded, and the
+terminal gets its own settings back
+(`a_kill_stops_the_running_command_and_hands_the_terminal_back`). A turn
+has two seconds for this. `kill -9` cannot be handled.
+
+## Recovered calls and the exit status
+
+A tool call that failed does not fail `eve exec` when the model saw the
+failure and a later call to the same tool, or to the shell, succeeded.
+That includes a call whose arguments did not parse. A call refused by
+policy is the operator's decision and still fails the run.
+
+Finding nothing is an answer, not a failure. A command that ends in a
+`grep` with no match does not fail the run once the model has seen it,
+and neither does a file read, folder listing, `git/status`, `git/diff` or
+`git/log` call for a path or repository that is not there. A path outside
+the project is a refusal, so it still counts. So does `grep -q`, which is
+a check, and any other command that fails last.
+
+When a run does fail after the model gave its answer, `eve exec` prints
+the answer on stdout as well, with the reason on stderr and exit code 1.
+
+A call can also stop halfway because the model reached its own output
+limit while writing it, usually a long file. Eve does not run it. The
+model is told its reply was too long and to work in smaller calls, and the
+turn goes on. Calls it finished before that one still run.

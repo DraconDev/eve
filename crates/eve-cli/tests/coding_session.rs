@@ -52,24 +52,17 @@ fn final_json_distinguishes_partial_and_interrupted_provider_runs() {
         r#"{"ids":["mock-model"],"fetched_at":1,"source":"loopback"}"#,
     )
     .unwrap();
-    let args = [
-        "exec",
-        "--format",
-        "final-json",
-        "--session-root",
-        journal.to_str().unwrap(),
-        "--",
-        "test provider outcomes",
-    ];
     let (endpoint, requests, server) = start_fixture_server(vec![
         text_response("partial answer").replace("\"stop\"", "\"length\""),
         text_response("later complete answer"),
+        text_response("half a sent").replace("\"stop\"", "\"length\""),
     ]);
-    let command = |endpoint: &str| {
+    let command_as = |endpoint: &str, format: &str| {
         let mut command = Command::new(EVE_BIN);
         command
             .current_dir(root)
-            .args(args)
+            .args(["exec", "--format", format, "--session-root"])
+            .args([journal.to_str().unwrap(), "--", "test provider outcomes"])
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", root)
@@ -82,6 +75,7 @@ fn final_json_distinguishes_partial_and_interrupted_provider_runs() {
             .stderr(Stdio::piped());
         command
     };
+    let command = |endpoint: &str| command_as(endpoint, "final-json");
     let partial = command(&endpoint).output().unwrap();
     assert_eq!(partial.status.code(), Some(1), "{partial:?}");
     let partial = parse_json(&partial.stdout).unwrap();
@@ -148,6 +142,11 @@ fn final_json_distinguishes_partial_and_interrupted_provider_runs() {
         resumed.get("outcome").and_then(JVal::as_str),
         Some("completed")
     );
+    // Plain text says so too: the reply alone would pass for a whole one.
+    let text = command_as(&endpoint, "text").output().unwrap();
+    assert_eq!(text.status.code(), Some(1), "{text:?}");
+    assert_eq!(text.stdout, b"half a sent\n");
+    assert!(String::from_utf8_lossy(&text.stderr).contains("the reply is not complete"));
     assert_eq!(resumed.get("event_start"), cancelled.get("event_end"));
     server.join().unwrap().unwrap();
     let resumed_request = requests.try_iter().last().unwrap();
@@ -161,7 +160,9 @@ fn final_json_distinguishes_partial_and_interrupted_provider_runs() {
             SessionPhase::Running,
             SessionPhase::Failed,
             SessionPhase::Running,
-            SessionPhase::Done
+            SessionPhase::Done,
+            SessionPhase::Running,
+            SessionPhase::Failed
         ]
     );
 }
@@ -225,6 +226,130 @@ fn a_direct_edit_is_recoverable_after_reopen_without_touching_the_index() {
     run("/recover apply call-1");
     assert_eq!(fs::read_to_string(&file).unwrap(), "before\nkept\n");
     assert_eq!(fs::read(project.join(".git/index")).unwrap(), index);
+}
+
+/// A whole task the way a model works through one: look, run a slow check
+/// that fails, read why, fix it, see it pass, and keep going well past
+/// what one window holds. Every limit that used to end such a task early
+/// is crossed here through the real executable.
+#[test]
+#[cfg(unix)]
+fn a_long_task_survives_slow_commands_failures_and_a_full_window() {
+    use eve_provider::{parse_json, JVal};
+
+    ensure_loadout_binaries();
+    let temp = TempDir::new("eve-long-task");
+    let root = temp.path();
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(
+        root.join("catalog-mock.json"),
+        r#"{"ids":["mock-model"],"fetched_at":1,"source":"loopback"}"#,
+    )
+    .unwrap();
+    fs::write(project.join("total.txt"), "41\n").unwrap();
+    // The reason comes last, after far more output than one result keeps.
+    fs::write(
+        project.join("check.sh"),
+        "i=0; while [ $i -lt 3000 ]; do echo \"case $i ok, nothing to see\"; i=$((i+1)); done\n\
+         [ \"$(cat total.txt)\" = 42 ] || { echo 'FAIL: total is not 42'; exit 1; }\necho all-green\n",
+    )
+    .unwrap();
+    fs::write(project.join("long.txt"), "x".repeat(40_000)).unwrap();
+
+    let shell = |id: &str, command: &str| {
+        single_tool_response(
+            id,
+            "tool__shell",
+            &format!(
+                r#"{{"command": {}, "timeout_secs": 60}}"#,
+                json_string(command)
+            ),
+        )
+    };
+    let mut responses = vec![
+        single_tool_response("look", "fs__read", r#"{"path":"long.txt"}"#),
+        shell("slow", "sleep 11 && echo slow-build-done"),
+        shell("red", "sh check.sh"),
+        single_tool_response(
+            "fix",
+            "tool__edit",
+            &format!(
+                r#"{{"path":{},"old":"41","new":"42"}}"#,
+                json_string(&project.join("total.txt").to_string_lossy())
+            ),
+        ),
+        shell("green", "sh check.sh"),
+    ];
+    for round in 0..16 {
+        responses.push(shell(
+            &format!("more-{round}"),
+            &format!("echo start-{round}; cat long.txt"),
+        ));
+    }
+    responses.push(text_response("The total is fixed and the check passes."));
+    let expected = responses.len();
+    let (endpoint, requests, server) = start_fixture_server(responses);
+    let output = Command::new(EVE_BIN)
+        .current_dir(&project)
+        .args([
+            "exec",
+            "--format",
+            "final-json",
+            "--session-root",
+            root.join("session").to_str().unwrap(),
+            "--",
+            "make the check pass",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", root)
+        .env("EVE_CONFIG_FILE", root.join("config"))
+        .env("EVE_CREDENTIALS_FILE", root.join("credentials"))
+        .env("EVE_TRUST_FILE", root.join("trust"))
+        .env("EVE_PROVIDER_MOCK_API_KEY", "loopback-key")
+        .env("EVE_PROVIDER_MOCK_BASE_URL", endpoint)
+        .output()
+        .unwrap();
+    assert_success("a long task", &output);
+    server.join().unwrap().unwrap();
+    let result = parse_json(&output.stdout).unwrap();
+    assert_eq!(
+        result.get("outcome").and_then(JVal::as_str),
+        Some("completed"),
+        "a failure the task fixed is not its outcome"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("total.txt")).unwrap(),
+        "42\n"
+    );
+
+    let requests: Vec<String> = requests.try_iter().collect();
+    assert_eq!(requests.len(), expected, "every round ran");
+    // The fixture server records requests in lower case.
+    let has = |index: usize, text: &str| {
+        assert!(
+            requests[index].contains(&text.to_ascii_lowercase()),
+            "request {index} should carry {text:?}"
+        );
+    };
+    has(0, "You are Eve, a coding agent");
+    has(
+        0,
+        "Its first two levels when this run started (including files made earlier in this chat): ",
+    );
+    has(1, "[bytes 0-32768 of 40000; read on with offset 32768]");
+    has(2, "slow-build-done");
+    has(3, "FAIL: total is not 42");
+    has(5, "all-green");
+    let last = expected - 1;
+    has(last, "older output removed to make room");
+    has(last, "make the check pass");
+    has(last, "start-15");
+    assert!(
+        !requests[last].contains("fail: total is not 42"),
+        "the oldest outputs made room for the newest"
+    );
 }
 
 fn coding_journey(binary: &Path) {
@@ -372,18 +497,18 @@ fn coding_journey(binary: &Path) {
         "the server sees every planned round and the resumed turn"
     );
     assert!(
-        requests[0].contains("fs/read"),
+        requests[0].contains("fs__read"),
         "request tools: {}",
         requests[0]
     );
     assert!(
-        requests[0].contains("fs/edit"),
-        "request tools: {}",
+        requests[0].contains("tool__edit") && !requests[0].contains("fs__edit"),
+        "one edit tool is offered, the one that shows a diff: {}",
         requests[0]
     );
     assert!(
-        requests[0].contains("bash/run"),
-        "the executor is an ordinary offered tool — nothing denies it: {}",
+        requests[0].contains("tool__shell") && !requests[0].contains("bash__run"),
+        "one shell is offered, the one that reports failures whole: {}",
         requests[0]
     );
     assert!(
@@ -405,14 +530,14 @@ fn coding_journey(binary: &Path) {
         requests
             .last()
             .expect("resumed request")
-            .contains("fs/edit"),
+            .contains("tool__edit"),
         "resumed request omits the edit tool: {requests:?}"
     );
 
     #[cfg(unix)]
     {
         let verification = &requests[2];
-        assert!(requests[0].contains("\"name\":\"tool/search\""));
+        assert!(requests[0].contains("\"name\":\"tool__search\""));
         let wire = eve_provider::parse_json(verification.as_bytes()).unwrap();
         let eve_provider::JVal::Arr(messages) = wire.get("messages").unwrap() else {
             panic!("provider messages must be an array");
@@ -679,7 +804,7 @@ fn a_denied_bash_run_is_blocked_with_the_executor_available() {
         "initial call plus denied-result follow-up"
     );
     assert!(
-        !requests[0].contains("bash/run"),
+        !requests[0].contains("bash__run"),
         "the denied executor is not offered — the call comes from the scripted fixture, not the schema"
     );
     assert!(
@@ -892,6 +1017,161 @@ fn an_outside_root_path_is_refused_with_an_actionable_hint() {
     );
 }
 
+/// Looking for something that is not there is an answer: the model has
+/// seen it and replied, so the run is a success.
+#[test]
+fn a_look_that_finds_nothing_does_not_fail_the_run() {
+    let temp = TempDir::new("eve-not-there");
+    let project = temp.path().join("project");
+    let session_root = temp.path().join("session");
+    let home = temp.path().join("home");
+    let credentials = temp.path().join("credentials.json");
+    let catalog = temp.path().join("catalog-mock.json");
+    let config = temp.path().join("config.toml");
+    let trust = temp.path().join("trust");
+    fs::create_dir_all(&project).expect("create project");
+    fs::create_dir_all(&home).expect("create home");
+    fs::create_dir_all(&session_root).expect("create session root");
+    fs::write(project.join("note.txt"), "inside-the-project\n").expect("write project file");
+    fs::write(&credentials, "").expect("write credentials");
+    fs::write(
+        &catalog,
+        r#"{"ids":["mock-model"],"fetched_at":1,"source":"loopback"}"#,
+    )
+    .expect("write model catalog");
+    fs::write(&config, "").expect("write config");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600))
+            .expect("protect credentials file");
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))
+            .expect("protect config file");
+    }
+    eve_core::session_state::save(
+        &session_root,
+        &eve_core::session_state::SessionState {
+            approval_default: "allow-explicit".to_string(),
+            ..Default::default()
+        },
+    )
+    .expect("save explicit tool policy");
+    ensure_loadout_binaries();
+
+    let (base_url, _requests, server_thread) = start_fixture_server(vec![
+        single_tool_response("call-missing", "fs/read", r#"{"path":"nope.txt"}"#),
+        single_tool_response("call-diff", "git/diff", "{}"),
+        text_response("neither is there"),
+    ]);
+    let result = run_eve(
+        &project,
+        &home,
+        &credentials,
+        &config,
+        &trust,
+        &base_url,
+        &[
+            "exec",
+            session_root.to_str().expect("utf-8 session root"),
+            "--",
+            "look",
+        ],
+    );
+    server_thread
+        .join()
+        .expect("loopback provider thread")
+        .expect("serve the provider request");
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout).trim(),
+        "neither is there"
+    );
+}
+
+/// A request to end stops the command the agent had started, as Ctrl-C
+/// does, instead of leaving it to run on its own. The command sends the
+/// signal itself, so it is certain to be running when it lands.
+#[test]
+fn a_request_to_end_stops_the_running_command_too() {
+    let temp = TempDir::new("eve-end-signal");
+    let project = temp.path().join("project");
+    let session_root = temp.path().join("session");
+    let home = temp.path().join("home");
+    let credentials = temp.path().join("credentials.json");
+    let catalog = temp.path().join("catalog-mock.json");
+    let config = temp.path().join("config.toml");
+    let trust = temp.path().join("trust");
+    fs::create_dir_all(&project).expect("create project");
+    fs::create_dir_all(&home).expect("create home");
+    fs::create_dir_all(&session_root).expect("create session root");
+    fs::write(project.join("note.txt"), "inside-the-project\n").expect("write project file");
+    fs::write(&credentials, "").expect("write credentials");
+    fs::write(
+        &catalog,
+        r#"{"ids":["mock-model"],"fetched_at":1,"source":"loopback"}"#,
+    )
+    .expect("write model catalog");
+    fs::write(&config, "").expect("write config");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600))
+            .expect("protect credentials file");
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))
+            .expect("protect config file");
+    }
+    eve_core::session_state::save(
+        &session_root,
+        &eve_core::session_state::SessionState {
+            approval_default: "allow-explicit".to_string(),
+            ..Default::default()
+        },
+    )
+    .expect("save explicit tool policy");
+    ensure_loadout_binaries();
+
+    for signal in ["TERM", "HUP"] {
+        let command =
+            format!(r#"{{"command":"kill -{signal} $PPID; sleep 3; touch outlived-{signal}"}}"#);
+        let (base_url, _requests, server_thread) =
+            start_fixture_server(vec![single_tool_response(
+                &format!("call-{signal}"),
+                "tool/shell",
+                &command,
+            )]);
+        let result = run_eve(
+            &project,
+            &home,
+            &credentials,
+            &config,
+            &trust,
+            &base_url,
+            &[
+                "exec",
+                session_root.to_str().expect("utf-8 session root"),
+                "--",
+                "do the long job",
+            ],
+        );
+        server_thread
+            .join()
+            .expect("loopback provider thread")
+            .expect("serve the provider request");
+        assert_eq!(result.status.code(), Some(1), "{signal}: {result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("cancelled"),
+            "{signal}: {result:?}"
+        );
+    }
+    thread::sleep(Duration::from_secs(4));
+    for signal in ["TERM", "HUP"] {
+        assert!(
+            !project.join(format!("outlived-{signal}")).exists(),
+            "{signal} left the command running"
+        );
+    }
+}
+
 #[test]
 fn exec_with_ask_fails_before_an_unapproved_edit_dispatches() {
     let temp = TempDir::new("eve-headless-ask");
@@ -962,7 +1242,7 @@ fn exec_with_ask_fails_before_an_unapproved_edit_dispatches() {
     let requests: Vec<String> = requests_rx.try_iter().collect();
     assert_eq!(requests.len(), 1, "the pending Ask stops before follow-up");
     assert!(
-        requests[0].contains("fs/edit"),
+        requests[0].contains("tool__edit"),
         "the ordinary tool was offered"
     );
     let stderr = String::from_utf8_lossy(&result.stderr);
@@ -1047,7 +1327,7 @@ fn configured_deny_tools_blocks_a_valid_edit_without_dispatch() {
         "initial call plus denied-result follow-up"
     );
     assert!(
-        !requests[0].contains("fs/edit"),
+        !requests[0].contains("fs__edit"),
         "the configured-denied tool is not offered"
     );
     assert!(
@@ -1064,6 +1344,63 @@ fn configured_deny_tools_blocks_a_valid_edit_without_dispatch() {
         fs::read_to_string(&edit_path).expect("read project file"),
         "before\n",
         "the denied edit never reaches the executor"
+    );
+}
+
+#[test]
+fn denying_the_host_edit_offers_the_plugin_edit() {
+    let temp = TempDir::new("eve-deny-host-edit");
+    let project = temp.path().join("project");
+    let session_root = temp.path().join("session");
+    let home = temp.path().join("home");
+    let credentials = temp.path().join("credentials.json");
+    let catalog = temp.path().join("catalog-mock.json");
+    let config = temp.path().join("config.toml");
+    let trust = temp.path().join("trust");
+    fs::create_dir_all(&project).expect("create project");
+    fs::create_dir_all(&home).expect("create home");
+    fs::write(&credentials, "").expect("write credentials");
+    fs::write(
+        &catalog,
+        r#"{"ids":["mock-model"],"fetched_at":1,"source":"loopback"}"#,
+    )
+    .expect("write model catalog");
+    fs::write(&config, "policy.deny_tools = tool/edit\n").expect("write restrictive config");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600))
+            .expect("protect credentials file");
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))
+            .expect("protect config file");
+    }
+    ensure_loadout_binaries();
+
+    let (base_url, requests_rx, server_thread) =
+        start_fixture_server(vec![text_response("nothing to do")]);
+    let result = run_eve(
+        &project,
+        &home,
+        &credentials,
+        &config,
+        &trust,
+        &base_url,
+        &[
+            "exec",
+            session_root.to_str().expect("utf-8 session root"),
+            "--",
+            "hello",
+        ],
+    );
+    assert!(result.status.success());
+    server_thread
+        .join()
+        .expect("loopback provider thread")
+        .expect("serve the provider request");
+    let request = requests_rx.recv().expect("one request");
+    assert!(
+        request.contains("fs__edit") && !request.contains("tool__edit"),
+        "the plugin's edit stands in for the denied one: {request}"
     );
 }
 

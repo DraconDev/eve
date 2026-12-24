@@ -16,7 +16,7 @@ chat time (`eve_provider::shape_for_provider`).
 | xAI Grok (`xai`, `grok`) | OpenAi | Bearer | same (`{p}` = `/v1`) | same |
 | Groq, Mistral, Cerebras, Fireworks, Together, OpenRouter, Moonshot/Kimi, MiniMax, Qwen, ZAI, NVIDIA NIM | OpenAi | Bearer | same (each vendor's `{p}`, see Default endpoints) | same |
 | Ollama, LM Studio, llama.cpp | OpenAi | Bearer (dummy key accepted) | same (loopback `{p}`) | same |
-| Anthropic | Anthropic | `x-api-key` + `anthropic-version: 2023-06-01` | `POST {p}/v1/messages`, `max_tokens: 4096`, `stream:true` | `GET {p}/v1/models`, `data[].id` |
+| Anthropic | Anthropic | `x-api-key` + `anthropic-version: 2023-06-01` | `POST {p}/v1/messages`, `max_tokens` (see below), `stream:true` | `GET {p}/v1/models`, `data[].id` |
 | MiniMax Token Plan (`minimax-coding-plan`) | Anthropic | `x-api-key` (key bridged read-only from the local harness auth file) | `POST {p}/v1/messages` (`{p}` = `/anthropic`), `stream:true` | `GET {p}/v1/models`, `data[].id` |
 | Gemini (`gemini`, `google`) | Gemini | `x-goog-api-key` | `POST {p}/v1beta/models/{model}:streamGenerateContent?alt=sse` | `GET {p}/v1beta/models`, `models[].name` (`models/` stripped) |
 | anything else | OpenAi | Bearer | OpenAI-compatible custom endpoint | `data[].id` |
@@ -29,9 +29,27 @@ loudly if the guess is wrong.
 
 - Anthropic: `system` role messages fold into the top-level
   `system` string; `user`/`assistant` roles pass through; at
-  least one non-system message is required. `max_tokens` is the
-  documented v0 constant `ANTHROPIC_DEFAULT_MAX_TOKENS = 4096`.
-  **Tool messages are not mapped to plain `user` text.** Correlated
+  least one non-system message is required. `max_tokens` is
+  32000 for Claude 3.7 and later, 4096 for earlier Claude models, and
+  16384 for other models that speak this shape, or the model's own
+  published cap when Eve ships one. Claude 4.6 and later get
+  `thinking: {type: "adaptive"}` with `output_config: {effort}` for a
+  thinking level, since most of them refuse a token budget; earlier ones
+  get `budget_tokens`. Claude requests also carry a top-level
+  `cache_control`, so each round of a task reuses what the last one
+  already sent
+  (`current_claude_models_get_effort_long_replies_and_caching`).
+  A reply that reasoned and then called a tool is sent back word for
+  word, because its reasoning is signed
+  (`claude_reasoning_is_sent_back_unchanged_with_the_tool_result`).
+- OpenAI shape: an endpoint that streams reasoning beside the answer
+  (`reasoning_content`, `reasoning` or `reasoning_text`) gets it back in
+  the same field with the tool results of the same task, up to 256 KiB a
+  round. It is never shown or journaled, a new message starts without
+  it, and a task that runs out of room loses old reasoning before any
+  tool output
+  (`chat_completions_reasoning_goes_back_with_the_tool_result`).
+- **Tool messages are not mapped to plain `user` text.** Correlated
   tool history renders as native blocks: assistant calls become
   `tool_use`, tool results become `tool_result`. `validate_tool_history`
   runs before the message loop and refuses any tool message whose
@@ -51,8 +69,9 @@ loudly if the guess is wrong.
   `{"inline_data":{"mime_type":…,"data":…}}`. Media allowlist is
   `png`/`jpeg`/`gif`/`webp`, matched by extension at the mention
   and re-checked at the wire; payloads must be base64 text. A
-  model outside the `image_supported` family table — or an
-  unknown id — refuses before any byte is sent, and a request
+  model outside the `image_supported` family table that Pi's
+  `models.json` does not list as taking images — or an unknown
+  id — refuses before any byte is sent, and a request
   without images renders byte-identical bodies to before
   (`image_parts_render_per_shape_and_incapable_models_refuse`).
 - Gemini: roles map `user`→`user`, `assistant`→`model`;
@@ -98,7 +117,11 @@ by `documented_blocked_finish_reasons_are_refused_not_protocol`,
   `event:`/`id:`/`retry:` lines ignored. `finish_reason`:
   `stop`→`Stop`, `length`→`Length`, `tool_calls`→`ToolCalls`,
   `content_filter`→`Refused`, anything *undocumented*
-  →`Protocol`.
+  →`Protocol`. `prompt_tokens` counts cached input, so
+  `prompt_tokens_details.cached_tokens` (or DeepSeek's
+  `prompt_cache_hit_tokens`) moves out of it into
+  `Usage::cache_read_tokens`, held to the prompt it belongs to
+  (`chat_completions_cached_tokens_leave_the_fresh_count`).
 - Anthropic: typed events dispatched on the last `event:`
   value — `message_start` (carries `message.usage.input_tokens`
   and the prompt-cache fields `cache_creation_input_tokens` /
@@ -106,11 +129,11 @@ by `documented_blocked_finish_reasons_are_refused_not_protocol`,
   `Usage::prompt_tokens`, and the cache fields land in
   `Usage::cache_read_tokens` / `Usage::cache_write_tokens` —
   a cache read is reported as cache, not as fresh prompt input;
-  billing prices all three at the prompt rate, so the billed
-  total is unchanged),
+  Claude's cache is billed at its own published rates, see
+  `docs/design/usage-ledger-v0.md`),
   `content_block_delta` (`text_delta.text` → text),
   `message_delta` (`stop_reason`: `end_turn`/`stop_sequence`→
-  `Stop`, `max_tokens`→`Length`, `tool_use`→`ToolCalls`;
+  `Stop`, `max_tokens`/`model_context_window_exceeded`→`Length`, `tool_use`→`ToolCalls`;
   `refusal`/`pause_turn`→`Refused`; anything *undocumented*
   →`Protocol`; `usage.output_tokens` → `Usage::completion_tokens`),
   `message_stop` ends the turn (cancel wins ties, matching
@@ -259,3 +282,56 @@ Anthropic wire. Other MiniMax plan models are not registered.
   refusal).
 - Per-model chat input budgets still follow the EVE-53 table;
   server-side context windows are not modeled.
+
+## What Eve tells a provider about itself
+
+Each model request carries `User-Agent: eve/<version>` and nothing about
+the machine or the operator. OpenCode's gateway also asks for a stable id
+per conversation, so requests to `opencode.ai` carry `x-opencode-session`:
+a digest of the session's folder and id, the same each time that session is
+opened. No other provider receives it.
+
+When a provider refuses a request, Eve shows the status and the provider's
+own reason from `message` in the body: one line, at most 160 characters,
+ending before any link. The whole body stays in the journal and behind the
+expand chord.
+
+## Logins other tools keep
+
+Eve needs no other tool. When Pi (`~/.pi/agent/auth.json`), OpenCode
+(`~/.local/share/opencode/auth.json`, or under `XDG_DATA_HOME`) or SubQ
+(`~/.config/subq/key`) already holds a login on this machine, Eve offers
+it and uses it only after a yes:
+
+- `eve login --reuse` lists what was found, by provider and tool.
+- `eve login --reuse <provider>` allows one. When two tools have it,
+  `eve login --reuse opencode/openrouter` picks the tool. The browser's
+  Connect dialog offers the same choice.
+- `eve logout <provider>` stops using it, as does **Stop using** in
+  Models & providers.
+
+The yes is a line in `shared-logins`, beside `credentials.env`, naming the
+provider and the tool. It covers that tool's login only. From OpenCode, Eve
+offers API keys for services it knows the address of, and leaves
+subscription sign-ins alone.
+The key is not copied: Eve reads it from the other tool's file when it
+needs it, so a login refreshed there stays current here. To make the
+offer, Eve reads those files locally; it sends nothing. An expired login
+is not offered. A provider set up in Pi's `models.json` with an `apiKey` is
+offered too, at the address written there. Where that `apiKey` is a command,
+Eve does not run it: it reads the file or variable named by a plain
+`cat <file>` or `printenv <NAME>`, and offers nothing for any other command. A key stored in Eve wins over a borrowed one.
+`EVE_PI_AUTH_FILE` and `EVE_SUBQ_KEY_FILE` name a source file directly,
+which counts as the yes; setting either to an empty value turns that
+source off. Setting `EVE_OPENCODE_AUTH_FILE`, even to an empty value,
+replaces the OpenCode lookup with the narrower bridge described above.
+
+### How long a reply may be
+
+Some gateways end a reply after 4,096 tokens when the request names no
+limit, which is less than one source file. For an OpenAI-shaped model that
+Pi's `models.json` describes, Eve sends its `maxTokens`, held to a quarter
+of its `contextWindow`, as `max_completion_tokens` (or `max_tokens` where
+`compat.maxTokensField` or the host asks for it). A model with no
+`maxTokens` gets no field, as before. One reply may hold up to 128 tool
+calls of up to 256 KiB each.

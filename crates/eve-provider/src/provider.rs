@@ -60,7 +60,7 @@ pub const MAX_WIRE_TOOL_ID_BYTES: usize = 128;
 /// Render-time bound for echoed tool-call names.
 pub const MAX_WIRE_TOOL_NAME_BYTES: usize = 128;
 /// Render-time bound for echoed tool-call arguments.
-pub const MAX_WIRE_TOOL_ARGUMENT_BYTES: usize = 64 << 10;
+pub const MAX_WIRE_TOOL_ARGUMENT_BYTES: usize = 256 << 10;
 /// Cap on listed model ids (catalogs beyond this are truncated).
 /// Single source of truth: the OpenAI parser, the shape parsers,
 /// and the pricing overlay all share this bound.
@@ -109,6 +109,12 @@ pub struct ChatMessage {
     /// builders refuse. Empty renders byte-identical bodies to a
     /// request without images.
     pub images: Vec<ChatImage>,
+    /// What the provider sent with an assistant turn and wants back (see
+    /// [`Chunk::Replay`]). A JSON array holds Anthropic content blocks and
+    /// goes back word for word in place of `content` and `tool_calls`. A
+    /// JSON object holds the OpenAI shape's reasoning field, which goes
+    /// back beside them. Any other shape ignores it.
+    pub replay: Option<String>,
 }
 
 /// A callable tool advertised to the provider. `parameters_json` is
@@ -159,6 +165,14 @@ pub enum Chunk {
     },
     /// Billing counters reported by the provider.
     Usage(Usage),
+    /// A turn's reasoning, to be returned unchanged with the next round.
+    /// Emitted once, before the finish, when a turn that called tools
+    /// also carried reasoning. On the Anthropic shape it is a JSON array of
+    /// every content block, because the reasoning is signed; on the OpenAI
+    /// shape it is an object with the one field the reasoning came in.
+    /// Without it a model starts each round having forgotten why it made
+    /// its last call.
+    Replay(String),
     /// `finish_reason` translated; also the stream's return value.
     Finish(FinishReason),
 }
@@ -196,20 +210,17 @@ pub enum FinishReason {
 /// Billing counters. Missing fields decode as zero, never an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Usage {
-    /// Fresh prompt tokens consumed, excluding cache below. Only the
-    /// Anthropic path populates the cache split today: its wire
-    /// reports `input_tokens` apart from the cache fields, so the
-    /// split cannot double-count. OpenAI and Gemini report their
-    /// cached tokens inside the prompt count, and Eve carries that
-    /// count whole until their inclusion semantics get conformance
-    /// coverage of their own.
+    /// Fresh prompt tokens consumed, excluding cache below. Anthropic
+    /// reports the two apart. The chat-completions wire counts cached
+    /// tokens inside the prompt, so they are taken out there. Gemini's
+    /// count is still carried whole.
     pub prompt_tokens: u64,
     /// Completion tokens generated.
     pub completion_tokens: u64,
     /// Provider-reported total (not recomputed).
     pub total_tokens: u64,
     /// Prompt tokens served from the provider's cache (Anthropic
-    /// `cache_read_input_tokens`).
+    /// `cache_read_input_tokens`, chat completions `cached_tokens`).
     pub cache_read_tokens: u64,
     /// Prompt tokens written to the provider's cache (Anthropic
     /// `cache_creation_input_tokens`).
@@ -242,6 +253,13 @@ impl CancelFlag {
             external: Some(stop),
             ..Self::new()
         }
+    }
+
+    /// Whether the process stop latch, not a turn's own cancel, was raised.
+    pub fn is_stopped_from_outside(&self) -> bool {
+        self.external
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::SeqCst))
     }
 
     /// Set the flag (idempotent).
@@ -327,6 +345,46 @@ pub enum ProviderError {
     /// Cancel flag observed mid-stream. The caller decides whether
     /// to retry; the adapter never retries on its own.
     Cancelled,
+}
+
+impl ProviderError {
+    /// The provider's own reason for an HTTP failure, when its body carries
+    /// one: "subscription has ended" helps where "HTTP 403" does not.
+    ///
+    /// Peer text, so it is one bounded printable line, and it stops before
+    /// any link: a link here is an account page or an advert.
+    pub fn reason(&self) -> Option<String> {
+        let ProviderError::Status { head, .. } = self else {
+            return None;
+        };
+        // Scanned, not parsed: the head is cut at a cap, and the credential
+        // filter has already turned `"` into `'` and `\\` into `/`. A quote
+        // ends the text only where JSON could end it, so "You're" survives.
+        let rest = head.split_once("'message'")?.1.trim_start();
+        let rest = rest.strip_prefix(':')?.trim_start().strip_prefix('\'')?;
+        let end = rest
+            .match_indices('\'')
+            .find(|(at, _)| {
+                let next = rest[at + 1..].trim_start().chars().next();
+                !rest[..*at].ends_with('/') && matches!(next, None | Some(',' | '}'))
+            })
+            .map_or(rest.len(), |(at, _)| at);
+        let text = rest[..end].replace("/'", "'").replace("/n", " ");
+        let shown = match text.find("http") {
+            // Whole sentences before the link, or the words before it.
+            Some(at) => {
+                let before = &text[..at];
+                before.rfind(". ").map_or(before, |end| &before[..end])
+            }
+            None => text.as_str(),
+        };
+        let line = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = line.trim_end_matches(['.', ':', '(', ' ']);
+        if line.is_empty() {
+            return None;
+        }
+        Some(line.chars().take(160).collect())
+    }
 }
 
 impl fmt::Display for ProviderError {
