@@ -1046,6 +1046,94 @@ fn load_contrib_fixture() -> Vec<ContribFixtureEntry> {
         .collect()
 }
 
+/// The saved tool servers as one project sees them, with the ones Pi has.
+/// Arguments stay out: a server may take a password on its command line.
+pub(crate) fn servers_json(project_dir: &Path) -> Result<String, (u16, String)> {
+    use crate::servers::{self, json_list, Choice};
+    let saved = servers::load().map_err(|error| (500, error))?;
+    let key = servers::project_key(project_dir).map_err(|error| (500, error))?;
+    let rows: Vec<String> = saved
+        .iter()
+        .map(|server| {
+            format!(
+                r#"{{"name":{},"program":{},"on":{},"choice":{},"used":{},"offered":{}}}"#,
+                json_string(&server.name),
+                json_string(&server.command),
+                server.is_on(&key),
+                match server.choice {
+                    Choice::Usual => r#""usual""#,
+                    Choice::All => r#""all""#,
+                    Choice::Only(_) => r#""chosen""#,
+                },
+                json_list(server.used()),
+                json_list(server.offered.iter().map(String::as_str)),
+            )
+        })
+        .collect();
+    let found: Vec<String> = servers::found_in_pi(&saved)
+        .iter()
+        .map(|found| {
+            format!(
+                r#"{{"name":{},"blocked":{}}}"#,
+                json_string(&found.name),
+                found.blocked.map_or("null".to_string(), json_string),
+            )
+        })
+        .collect();
+    Ok(format!(
+        r#"{{"servers":[{}],"found":[{}]}}"#,
+        rows.join(","),
+        found.join(",")
+    ))
+}
+
+/// One change to the saved tool servers, answered with the new list.
+pub(crate) fn servers_action(project_dir: &Path, body: &str) -> Result<String, (u16, String)> {
+    use crate::servers::{self, Choice};
+    let bad = |text: &str| (400, text.to_string());
+    let doc = parse_json(body.as_bytes()).map_err(|_| bad("Invalid tool server request"))?;
+    let text = |key: &str| doc.get(key).and_then(JVal::as_str);
+    let list = |key: &str| -> Result<Vec<String>, (u16, String)> {
+        match doc.get(key) {
+            None => Ok(Vec::new()),
+            Some(JVal::Arr(items)) => items
+                .iter()
+                .map(|item| item.as_str().map(str::to_string))
+                .collect::<Option<_>>()
+                .ok_or_else(|| bad("Expected a list of text")),
+            Some(_) => Err(bad("Expected a list of text")),
+        }
+    };
+    let name = text("name").ok_or_else(|| bad("A tool server name is required"))?;
+    let done = match text("op") {
+        Some("add") => servers::add(
+            name,
+            text("program").ok_or_else(|| bad("A program is required"))?,
+            list("args")?,
+            Choice::Usual,
+        )
+        .and_then(|_| servers::switch(name, project_dir, true))
+        .map(drop),
+        Some("import") => servers::import(name)
+            .and_then(|_| servers::switch(name, project_dir, true))
+            .map(drop),
+        Some("on") => servers::switch(name, project_dir, true).map(drop),
+        Some("off") => servers::switch(name, project_dir, false).map(drop),
+        Some("remove") => servers::remove(name),
+        Some("choose") => {
+            let choice = match text("choice") {
+                Some("all") => Choice::All,
+                Some("usual") => Choice::Usual,
+                _ => Choice::Only(list("tools")?.into_iter().collect()),
+            };
+            servers::choose(name, choice).map(drop)
+        }
+        _ => return Err(bad("Unknown tool server request")),
+    };
+    done.map_err(|error| (422, error))?;
+    servers_json(project_dir)
+}
+
 pub(crate) fn extensions_json(project_dir: &Path) -> String {
     let trust = project_trust(project_dir);
     let granted = ["ui.panel", "ui.status-item"];
@@ -1763,6 +1851,27 @@ fn resolve_active_model(
                 provider: Some(provider),
                 model: Some(model),
                 note: "Profile default model".to_string(),
+            };
+        }
+        // What `eve default` saved for this folder, or what was last used in
+        // it. Without this a new chat took whichever model its provider lists
+        // first, which can be the most expensive one.
+        let remembered = project_dir
+            .and_then(|dir| crate::session::recall_model(&dir.join(".eve-chat")))
+            .and_then(|(provider, model)| {
+                Some((
+                    eve_config::credentials::normalize_provider(&provider)?,
+                    model,
+                ))
+            })
+            .filter(|(provider, _)| is_provider_configured(provider));
+        if let Some((provider, model)) = remembered {
+            return ActiveModelView {
+                source: "remembered",
+                provider: Some(provider),
+                model: Some(model),
+                configured: true,
+                note: "Last used in this folder".to_string(),
             };
         }
     }

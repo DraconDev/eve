@@ -89,6 +89,38 @@ line-oriented prompt loop.
 
 `eve --help` shows the main commands, and `eve help --all` lists every one.
 
+## Let Eve use your browser
+
+Eve can work with tool servers (MCP), such as a relay that controls the
+browser you are signed in to. Save one, then turn it on in a project:
+
+```sh
+eve mcp add browser -- /full/path/to/node /full/path/to/server.mjs
+eve mcp on browser
+```
+
+Or open **Settings → Browser & tool servers**, which also lists servers you
+already use in Pi. A server runs with your permissions and is off until you
+turn it on for a project.
+
+## Work toward a goal
+
+Tell Eve what should be true when it is done, and it keeps going until that
+holds. In the browser, open **+ → Work toward a goal**. In a terminal:
+
+```sh
+eve exec --goal "Make the parser accept empty files.
+Check: cargo test -p parser"
+```
+
+Each time Eve stops, it runs your check command and a separate read-only
+session compares the goal with the files. If something is missing, Eve goes
+back to work, for up to 8 rounds per message. It pauses when it needs you.
+
+In any chat, Eve can also send up to four read-only helpers to search at the
+same time, and in the browser it can ask you to pick between answers.
+[Goals, helpers and questions](docs/design/goals-helpers-questions-v0.md)
+
 ## Recall
 
 ```sh

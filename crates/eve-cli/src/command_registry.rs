@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// Command-specific exec usage shared by help and the argv parser.
-pub const EXEC_USAGE: &str = "eve exec [--session-root <path>] [--provider <name>] [--model <id>] [--thinking <level>] [--demo] [--sandbox off|workspace|read-only] [--max-budget-usd <n> | --stop-after-budget-usd <n>] [--format text|json|final-json] [--] <prompt...>";
+pub const EXEC_USAGE: &str = "eve exec [--session-root <path>] [--provider <name>] [--model <id>] [--thinking <level>] [--goal] [--demo] [--sandbox off|workspace|read-only] [--max-budget-usd <n> | --stop-after-budget-usd <n>] [--format text|json|final-json] [--] <prompt...>";
 
 /// User-facing command families. The categories are part of the
 /// command contract and are used by generated help and discovery.
@@ -1521,8 +1521,8 @@ fn builtin_specs() -> Vec<CommandSpec> {
             // session verbs never spawn silently — connect names its
             // binary the way the probe does.
             CommandSurface::Both,
-            "probe a stdio MCP server; connect one into this session",
-            "eve mcp probe [--call <tool> [--args <json>]] -- <binary> [args...]; /mcp connect -- <binary> [args...] | /mcp list | /mcp disconnect <server>",
+            "save tool servers and turn them on per project; probe one; connect one into this session",
+            "eve mcp list|add|import|on|off|tools|remove ...; eve mcp probe [--call <tool> [--args <json>]] -- <binary> [args...]; /mcp connect -- <binary> [args...] | /mcp list | /mcp disconnect <server>",
         ),
         spec(
             CommandId::Share,
@@ -1724,7 +1724,7 @@ fn spec(
         // Builtin, and not destructive: the probe only talks to a
         // server the operator named on the command line, and without
         // `--call` it invokes nothing at all.
-        CommandId::Mcp => ("probe -- <binary> [args...]", CommandTrust::Builtin, false),
+        CommandId::Mcp => ("<list|add|import|on|off|tools|remove|probe>", CommandTrust::Builtin, false),
         CommandId::Share => ("export|import|verify <file>", CommandTrust::Builtin, false),
         // Builtin, and not destructive: the repair renames the ledger aside
         // and keeps every byte, so it destroys nothing and needs no approval

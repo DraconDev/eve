@@ -1187,6 +1187,7 @@ function renderContinue(v) {
 
 function openProfilesAndSettings() {
   openSettings('profiles', 'General');
+  panel.append(element('h3', 'Alerts'), alertSettings());
   const data = workspace?.profiles || {active_id: 'default', items: []};
   const prof = activeProfile() || data.items[0];
   panel.append(element('h3', 'Profiles'));
@@ -2854,6 +2855,9 @@ function startedCall({raw}) {
   let subject = '';
   try {
     const args = JSON.parse(rest.join('\n'));
+    if (tool === 'tool/helpers' && typeof args.tasks === 'string') {
+      try { args.tasks = [].concat(JSON.parse(args.tasks)).join(' · '); } catch { /* One task, sent as plain text. */ }
+    }
     subject = [args.command, args.path, args.file, args.pattern, args.query, ...Object.values(args)]
       .find(value => typeof value === 'string' && value) || '';
   } catch { /* Arguments that are not JSON stay in the expanded record. */ }
@@ -2866,6 +2870,8 @@ const TOOL_VERBS = {
   'fs/read': ['Reading', 'Read'], 'fs/write': ['Writing', 'Wrote'],
   'tool/edit': ['Editing', 'Edited'], 'fs/edit': ['Editing', 'Edited'],
   'fs/list': ['Listing', 'Listed'], 'tool/search': ['Searching', 'Searched'],
+  'tool/helpers': ['Helpers working on', 'Helpers looked into'],
+  'tool/ask_user': ['Asking you', 'Asked you'],
   'git/status': ['Checking git status', 'Checked git status'],
   'git/diff': ['Reading the diff', 'Read the diff'],
   'git/log': ['Reading git history', 'Read git history']
@@ -2875,6 +2881,8 @@ const TOOL_ASKS = {
   'tool/shell': 'run a command', 'bash/run': 'run a command',
   'fs/read': 'read a file', 'fs/write': 'write a file', 'fs/list': 'list a folder',
   'tool/edit': 'edit a file', 'fs/edit': 'edit a file', 'tool/search': 'search the project',
+  'tool/helpers': 'start helpers that can only read',
+  'tool/ask_user': 'ask you a question',
   'git/status': 'check git status', 'git/diff': 'read the diff', 'git/log': 'read git history'
 };
 const toolVerb = (tool, done) => TOOL_VERBS[tool]?.[done ? 1 : 0] || (done ? tool : 'Running ' + tool);
@@ -3108,6 +3116,8 @@ async function answerApproval(v, qid, decision) {
 function renderApprovalDock(v) {
   const box = $('approval');
   if (v !== view) return;
+  const asked = v?.run?.pending_question;
+  if (asked) return renderQuestion(box, v, asked);
   if (!v?.run?.pending_approval) {
     v.approvalKey = null;
     box.hidden = true;
@@ -3128,6 +3138,175 @@ function renderApprovalDock(v) {
     scroll.scrollTop = scroll.scrollHeight;
   }
   updateJumpBottom();
+}
+
+// A question Eve asked in the middle of its work. Redrawn only when the
+// question changes, so an answer being typed is never lost to a poll.
+function renderQuestion(box, v, {qid, ask}) {
+  const closed = v.run.state === 'stopping';
+  const key = 'ask ' + qid + closed;
+  if (!box.hidden && v.approvalKey === key) return;
+  v.approvalKey = key;
+  const card = element('div', null, 'card approval-card question-card');
+  card.append(element('b', ask.question));
+  const send = async text => {
+    if (!text.trim()) return;
+    for (const node of card.querySelectorAll('button, input')) node.disabled = true;
+    try {
+      await api('answer', {project: v.p.id, key: v.s.key, session: v.s.id, qid}, text);
+      notice('Answered · resuming…');
+    } catch (err) {
+      v.approvalKey = null;
+      fail(err.message);
+    }
+    follow(v);
+  };
+  const choices = element('div', null, 'question-choices');
+  for (const option of ask.options) choices.append(button(option, () => send(option)));
+  const own = element('form', null, 'line');
+  const box2 = element('input');
+  box2.type = 'text';
+  box2.maxLength = 1000;
+  box2.placeholder = 'Or write your own answer';
+  box2.setAttribute('aria-label', 'Your own answer');
+  const reply = button('Answer', null);
+  reply.type = 'submit';
+  own.append(box2, reply);
+  own.onsubmit = e => { e.preventDefault(); send(box2.value); };
+  card.append(choices, own);
+  for (const node of card.querySelectorAll('button, input')) node.disabled = closed;
+  box.hidden = false;
+  box.replaceChildren(card);
+  scrollToBottom(v);
+  updateJumpBottom();
+}
+
+// Work toward a goal: rounds of work, each checked by a session of its own.
+let nextIsGoal = false;
+function openGoalForm() {
+  toggleMoreMenu(false);
+  const v = view;
+  openPanel('Work toward a goal', 'setup');
+  panel.append(element('p', 'Eve keeps working by itself until the goal is met. Each time it stops, a separate check reads the files and sends it back if something is missing. It pauses when it needs you, and after ' + 8 + ' rounds.'));
+  const field = (text, node, hint) => {
+    const wrap = element('label', text, 'field');
+    node.placeholder = hint;
+    wrap.append(node);
+    panel.append(wrap);
+    return node;
+  };
+  const area = rows => { const node = element('textarea'); node.rows = rows; return node; };
+  const task = field('What should be done?', area(4), 'Add a dark mode to the settings page');
+  task.value = input.value;
+  const done = field('How will you know it is done? (optional)', area(2), 'The switch works, is remembered, and every page follows it');
+  const check = field('A command that must succeed (optional)', element('input'), 'npm test');
+  check.type = 'text';
+  check.spellcheck = false;
+  const said = element('p', '', 'warn');
+  said.setAttribute('role', 'alert');
+  const running = isRunning(v);
+  const start = button(running ? 'Queue this goal' : 'Start', () => {
+    if (view !== v) return;
+    const text = [task.value.trim(), done.value.trim() && 'Done when: ' + done.value.trim().replace(/\s*\n\s*/g, ' '),
+      check.value.trim() && 'Check: ' + check.value.trim()].filter(Boolean).join('\n');
+    if (!task.value.trim()) { said.textContent = 'Say what should be done.'; return; }
+    if (bytes(text) > 4000) { said.textContent = 'A goal can be up to 4,000 characters. Put longer notes in a file and name it.'; return; }
+    if (/^[/!]/.test(text)) { said.textContent = 'A goal is a task in plain words, not a command.'; return; }
+    dialog.close();
+    input.value = text;
+    input.dispatchEvent(new Event('input'));
+    nextIsGoal = true;
+    if (isRunning(v)) enqueue();
+    else if (!$('send').disabled) $('composer').requestSubmit();
+    else nextIsGoal = false;
+  });
+  start.className = 'primary';
+  const actions = element('div', null, 'actions');
+  actions.append(start);
+  panel.append(said, actions);
+  task.focus();
+}
+$('start-goal').onclick = openGoalForm;
+
+function goalRow(title, detail, kind) {
+  const row = element('details', null, 'goal-row ' + kind);
+  row.append(element('summary', title));
+  if (detail) row.append(element('p', detail));
+  else row.classList.add('bare');
+  $('events').append(row);
+}
+function goalFact(v, {kind, detail}) {
+  v.checking = kind === 'goal-checking';
+  if (kind === 'goal-done') goalRow('Goal met · checked separately', detail, 'done');
+  if (kind === 'goal-waiting') goalRow('Paused · waiting for you', detail, 'wait');
+  if (kind === 'goal-paused') goalRow('Paused · ' + detail, '', 'wait');
+}
+function renderGoal(v) {
+  const box = $('goal'), goal = v.run?.goal;
+  const running = isRunning(v);
+  const key = goal ? JSON.stringify([goal, running, v.checking]) : '';
+  if (box.dataset.shown === key) return;
+  box.dataset.shown = key;
+  box.hidden = !goal;
+  box.replaceChildren();
+  if (!goal) return;
+  const line = element('div', null, 'line');
+  const text = element('span', goal.objective.split('\n')[0], 'goal-text');
+  text.title = goal.objective;
+  line.append(element('b', 'Goal'), text, element('span', running ? v.checking ? 'Checking the work…' : 'Working…' + (goal.current ? ' · ' + goal.current : '') : (goal.current || 'Paused') + ' · your next message goes on with it', 'meta'));
+  const stop = button('Give up goal', async () => {
+    stop.disabled = true;
+    try {
+      await api('goal', {project: v.p.id, key: v.s.key, session: v.s.id}, 'stop');
+      notice('Goal given up. The files stay as they are.');
+    } catch (err) { stop.disabled = false; fail(err.message); }
+    follow(v);
+  });
+  stop.disabled = running;
+  if (running) stop.title = 'Stop the run first';
+  line.append(stop);
+  box.append(line);
+}
+
+// Tell a user who is looking elsewhere that Eve finished or needs them.
+const ALERTS = 'eve-alerts';
+const PAGE_TITLE = document.title;
+const alertsOn = () => localStorage.getItem(ALERTS) === 'on' && globalThis.Notification?.permission === 'granted';
+function alertUser(v, before, after) {
+  if (!document.hidden || !before) return;
+  const active = run => ['running', 'stopping'].includes(run?.state);
+  let said = '';
+  if (after.pending_question && after.pending_question.qid !== before.pending_question?.qid) said = 'Eve has a question for you';
+  else if (after.pending_approval && after.pending_approval.qid !== before.pending_approval?.qid) said = 'Eve is waiting for your approval';
+  else if (active(before) && !active(after)) said = after.state === 'completed' ? after.goal ? 'Eve needs your answer to go on' : 'Eve has finished' : 'Eve stopped before it was done';
+  if (!said) return;
+  document.title = '● ' + said;
+  if (!alertsOn()) return;
+  // Chat text stays out: a notification can show on a locked screen.
+  const note = new Notification(said, {body: label(v.p), tag: 'eve-' + v.p.id + v.s.key});
+  note.onclick = () => { window.focus(); note.close(); };
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) document.title = PAGE_TITLE; });
+function alertSettings() {
+  const row = element('div', null, 'setting-row');
+  const about = element('div');
+  const small = element('small');
+  about.append(element('b', 'Tell me when Eve finishes or needs me'), small);
+  const flip = button('', async () => {
+    if (alertsOn()) localStorage.setItem(ALERTS, 'off');
+    else if (await Notification.requestPermission() === 'granted') localStorage.setItem(ALERTS, 'on');
+    draw();
+  });
+  const draw = () => {
+    const blocked = !globalThis.Notification || Notification.permission === 'denied';
+    flip.disabled = blocked;
+    flip.textContent = alertsOn() ? 'Turn off' : 'Turn on';
+    small.textContent = blocked ? 'Your browser blocks notifications from this page. The tab title still changes.'
+      : alertsOn() ? 'On, for the open chat while you are in another tab or window.' : 'Off. The tab title still changes.';
+  };
+  draw();
+  row.append(about, flip);
+  return row;
 }
 
 // Only the host's verified edit receipts establish authorship. Never
@@ -3167,7 +3346,7 @@ function renderQueue(v) {
   box.hidden=!list.length;
   for(const [index,item] of list.entries()){
     const row=element('div',null,'line');
-    row.append(element('span',(item.state || 'Next')+' · '+item.text,'meta'));
+    row.append(element('span',(item.state || (item.goal ? 'Next goal' : 'Next'))+' · '+item.text,'meta'));
     const remove=()=>saveQueue(v,list.filter((_,i)=>i!==index));
     row.append(button('Recall',()=>{
       if(input.value) {notice('Clear your composer before recalling a message.');return;}
@@ -3181,7 +3360,8 @@ function renderQueue(v) {
 function enqueue(){
   const v=view, text=input.value, list=queued(v);
   if(!text.trim() || bytes(text)>PROMPT_LIMIT || list.length>=8 || !isRunning(v)) return;
-  list.push({id: crypto.randomUUID(), text});
+  list.push({id: crypto.randomUUID(), text, goal: nextIsGoal || undefined});
+  nextIsGoal = false;
   saveQueue(v,list);
   input.value='';input.dispatchEvent(new Event('input'));
 }
@@ -3189,6 +3369,8 @@ async function drainQueue(v) {
   if(v!==view || sending || policySave || !v.ready || v.run.state!=='completed' || dialog.open) return;
   const list=queued(v), item=list[0];
   if(!item || item.state) return;
+  // Next in line waits until the open goal is met or given up.
+  if (v.run.goal) return;
   // Assign an identity to older queue entries before sending. The current
   // queue must be re-read after the request because the user can remove or
   // edit another queued entry while the prompt is in flight.
@@ -3201,7 +3383,7 @@ async function drainQueue(v) {
   saveQueue(v,list);
   sending=true; controls();
   try {
-    const result=await api('prompt',{project:v.p.id,key:v.s.key,session:v.s.id},item.text);
+    const result=await api('prompt',{project:v.p.id,key:v.s.key,session:v.s.id,...(item.goal ? {goal:'1'} : {})},item.text);
     sessionStorage.setItem(keyFor('last', v.p.id, v.s.key), item.text);
     const current = queued(v);
     saveQueue(v, current.filter(entry => entry.id !== itemId));
@@ -3906,6 +4088,120 @@ async function fixturePanel(parent, project) {
   await update();
 }
 
+// Tool servers are programs saved once and turned on per project. The
+// browser relay is the one most people want, so it is said in those words.
+async function openServers() {
+  const v = view;
+  openSettings('servers', 'Browser & tool servers');
+  const title = $('panel-title');
+  const here = () => dialog.open && title.textContent === 'Browser & tool servers' && view === v;
+  const isBrowser = s => s.offered.includes('chrome_tab') && s.offered.includes('chrome_snapshot');
+  const problem = element('p', '', 'warn');
+  problem.setAttribute('role', 'alert');
+  const query = {project: v.p.id};
+  const change = async (from, busy, request) => {
+    const was = from.textContent;
+    from.disabled = true;
+    from.textContent = busy;
+    problem.textContent = '';
+    try {
+      const data = await api('servers', query, JSON.stringify(request));
+      if (here()) draw(data);
+    } catch (err) {
+      from.disabled = false;
+      from.textContent = was;
+      problem.textContent = err.name === 'TimeoutError' ? 'The server took too long to start.' : err.message;
+    }
+  };
+  const chooser = s => {
+    const box = element('details', null, 'server-tools');
+    box.append(element('summary', s.used.length === s.offered.length ? 'All ' + s.offered.length + ' tools in use' : s.used.length + ' of ' + s.offered.length + ' tools in use'));
+    box.append(element('p', 'Every tool in use is described to the model with each message, so fewer is quicker and cheaper.', 'meta'));
+    const grid = element('div', null, 'server-tool-grid');
+    const used = new Set(s.used);
+    for (const name of s.offered) {
+      const line = element('label');
+      const tick = element('input');
+      tick.type = 'checkbox';
+      tick.value = name;
+      tick.checked = used.has(name);
+      line.append(tick, element('span', name));
+      grid.append(line);
+    }
+    const save = button('Save choice', () => change(save, 'Saving…', {op: 'choose', name: s.name, choice: 'chosen',
+      tools: [...grid.querySelectorAll('input:checked')].map(tick => tick.value)}));
+    const usual = button('Usual choice', () => change(usual, 'Saving…', {op: 'choose', name: s.name, choice: 'usual'}));
+    const actions = element('div', null, 'actions');
+    actions.append(save, usual);
+    box.append(grid, actions);
+    return box;
+  };
+  const draw = data => {
+    panel.replaceChildren(
+      element('p', 'Tool servers are separate programs that give Eve more tools, such as control of your own browser. They run with your permissions, and each one stays off until you turn it on for a project.'),
+      problem);
+    panel.append(element('h3', 'Saved'));
+    if (!data.servers.length) panel.append(element('p', data.found.length ? 'None yet. Eve found one you already use below.' : 'None yet.'));
+    for (const s of data.servers) {
+      const row = element('div', null, 'setting-row');
+      const about = element('div');
+      about.append(element('b', s.name), element('small', (isBrowser(s) ? 'Controls your browser, signed in as you · ' : '') + (s.on ? 'On in this project' : 'Off in this project')));
+      const flip = button(s.on ? 'Turn off' : 'Turn on', () => change(flip, s.on ? 'Turning off…' : 'Starting…', {op: s.on ? 'off' : 'on', name: s.name}),
+        (s.on ? 'Turn off ' : 'Turn on ') + s.name);
+      const drop = button('Remove', () => {
+        if (drop.dataset.sure) return change(drop, 'Removing…', {op: 'remove', name: s.name});
+        drop.dataset.sure = '1';
+        drop.textContent = 'Remove everywhere?';
+      }, 'Remove ' + s.name);
+      row.append(element('span', s.on ? 'On' : 'Off', s.on ? 'pill ok' : 'pill'), about, flip, drop);
+      panel.append(row, chooser(s));
+    }
+    if (data.found.length) {
+      panel.append(element('h3', 'Found in Pi'));
+      for (const f of data.found) {
+        const row = element('div', null, 'setting-row');
+        const about = element('div');
+        about.append(element('b', f.name), element('small', f.blocked ? 'Eve cannot use it: ' + f.blocked : 'Copies its command. Pi keeps its own setup.'));
+        row.append(about);
+        if (!f.blocked) {
+          const use = button('Use in this project', () => change(use, 'Starting…', {op: 'import', name: f.name}), 'Use ' + f.name + ' in this project');
+          row.append(use);
+        }
+        panel.append(row);
+      }
+    }
+    const form = element('details', null, 'server-add');
+    form.append(element('summary', 'Add another server'));
+    const field = (text, hint) => {
+      const wrap = element('label', text, 'field');
+      const box = element('input');
+      box.type = 'text';
+      box.placeholder = hint;
+      box.spellcheck = false;
+      wrap.append(box);
+      form.append(wrap);
+      return box;
+    };
+    const name = field('Name', 'my-server');
+    const line = field('Command, starting with the full path of the program', '/usr/bin/node /home/me/server.mjs');
+    const add = button('Add and turn on', () => {
+      const words = (line.value.match(/"[^"]*"|\S+/g) || []).map(word => word.replace(/^"(.*)"$/, '$1'));
+      if (!name.value.trim() || !words.length) { problem.textContent = 'Give the server a name and a command.'; return; }
+      change(add, 'Starting…', {op: 'add', name: name.value.trim(), program: words[0], args: words.slice(1)});
+    });
+    form.append(add);
+    panel.append(form);
+  };
+  panel.append(element('p', 'Loading tool servers…'));
+  try {
+    const data = await api('servers', query);
+    if (here()) draw(data);
+  } catch (err) {
+    if (here()) panel.replaceChildren(element('p', err.message));
+  }
+}
+$('servers').onclick = openServers;
+
 async function openExtensions() {
   const {p, s} = view;
   openSettings('extensions', 'Extensions');
@@ -4139,6 +4435,7 @@ function appendEvent(v, event) {
     try {
       const fact=JSON.parse(text);
       if(fact.kind==='refused') $('events').append(element('p','Draft refused · '+fact.detail,'meta'));
+      if (fact.kind?.startsWith('goal-')) goalFact(v, fact);
     } catch {}
     return;
   }
@@ -4147,6 +4444,13 @@ function appendEvent(v, event) {
   const user = tag === 'eve/chat-user-v0' || tag === 'eve/chat-steer-v0';
   // A new question starts after the last run ended, so nothing is in flight.
   if (tag === 'eve/chat-user-v0') stopCalls(v);
+  // Eve sent the chat back to work. That is not something you said.
+  const sentBack = tag === 'eve/chat-user-v0' && /^\[Goal check (\d+)\] Not done yet\.\s*([\s\S]*?)\s*Keep going until the goal is met\.$/.exec(text);
+  if (sentBack) {
+    v.checking = false;
+    goalRow('Checked · not done yet', sentBack[2], 'more');
+    return;
+  }
   if (user || (event.kind === 'message' && !event.call)) {
     const body = tag === 'eve/chat-steer-v0' ? text.slice(text.indexOf('\n') + 1) : text;
     // A refused call has its own row, which says this in plain words.
@@ -4564,6 +4868,7 @@ function controls() {
   $('queue-next').disabled=disabled || !input.value.trim() || queued(v).length>=8;
   input.disabled = disabled;
   $('attach').disabled = disabled;
+  $('start-goal').disabled = disabled || workspace.demo || Boolean(v.run?.goal);
   input.placeholder = running ? 'Queue a follow-up…' : readonly ? 'Read-only journal'
     : mobile.matches ? 'Message Eve' : 'Message Eve · @ for files';
   const sendBtn = $('send');
@@ -4599,6 +4904,7 @@ function failureMessage(run) {
     session_locked: 'Another Eve process is writing this journal · nothing was sent · close the other window, then retry.',
     provider: 'The provider refused the turn · the prompt was kept, not spent · check the key and model under Models.',
     startup: 'This journal could not be opened · nothing was sent · check the folder still exists, then reopen the chat.',
+    goal: 'The goal is not met yet · send a message to go on, or stop the goal below.',
     execution: 'A tool call failed and the run stopped there · earlier calls stand · review Activity before rerunning.',
     policy_save: 'The approval policy did not save · the previous policy is still in force · set it again before sending.',
     output_limit: 'The reply hit the output limit · it is partial, not complete · review the changes, then continue.'
@@ -4611,7 +4917,7 @@ function showState(v) {
   if (v.run.next_policy && isRunning(v)) return notice(
     (v.run.state === 'stopping' ? 'Stopping…' : 'Working…') + ' · Next turn: ' + policyMeta(v.run.next_policy).shortLabel);
   if (v.run.state === 'stopping') return notice('Stopping…');
-  if (v.run?.pending_approval) return notice();
+  if (v.run?.pending_approval || v.run?.pending_question) return notice();
   if (v.run.state === 'running') return notice('Working…');
   if (v.discovering) return notice('Opening journal…');
   if (v.s.id !== 'chat' && v.s.key !== 'new') return notice('Read-only journal');
@@ -4646,12 +4952,14 @@ async function follow(v) {
   try {
     const run = await api('run', query);
     if (stale()) return;
+    alertUser(v, v.run, run);
     v.run = run;
+    renderGoal(v);
     v.startedAt = run.elapsed_ms == null ? 0 : performance.now() - run.elapsed_ms;
     if (run.active_policy) v.s.approval = run.active_policy;
     renderApprovalDock(v);
     // Publish a held approval and the waiting state in the same paint.
-    if (run.pending_approval) controls();
+    if (run.pending_approval || run.pending_question) controls();
     if (v.discovering) {
       const fresh = await api('workspace');
       if (stale()) return;
@@ -4691,13 +4999,14 @@ async function follow(v) {
       }
     }
     v.watched = !data.truncated;
-    const state = v.run.pending_approval ? 'waiting' : isRunning(v) ? run.state : ['failed','partial','interrupted'].includes(run.state) ? run.state : v.phase?.toLowerCase().replaceAll('_', ' ');
+    const state = v.run.pending_approval || v.run.pending_question ? 'waiting' : isRunning(v) ? run.state : ['failed','partial','interrupted'].includes(run.state) ? run.state : v.phase?.toLowerCase().replaceAll('_', ' ');
     if (prefs(v.p, v.s).state !== state || v.items.length !== start) {
       v.s.high_water = v.after;
       save({...prefs(v.p, v.s), state}, 'prefs', v.p.id, v.s.key);
       rail();
     }
     v.ready = !data.truncated;
+    renderGoal(v);
     refreshActivityApproval(v);
     controls(); showState(v);
     await drainQueue(v);
@@ -4990,6 +5299,8 @@ $('composer').onsubmit = async e => {
   }
   const thinking = !stop && v.s.key === 'new' && resolvedActiveModel(v).info?.thinking_levels ? sessionThinking(v) : 'off';
   if (thinking !== 'off') query.thinking = thinking;
+  if (!stop && nextIsGoal) query.goal = '1';
+  nextIsGoal = false;
   clearTimeout(v.timer); v.epoch++;
   sending = true; controls(); notice(stop ? 'Stopping…' : 'Sending…');
   let error;

@@ -145,8 +145,24 @@ pub fn probe(
 /// `eve eval run`; anything else is a usage error.
 pub fn run(argv: Vec<String>) -> ! {
     let mut argv = argv;
+    if let Some(done) = crate::servers::command(&argv) {
+        match done {
+            Ok(text) => println!("{text}"),
+            Err(error) if error.starts_with("usage:") => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+            Err(error) => {
+                eprintln!("eve mcp: {error}");
+                std::process::exit(1);
+            }
+        }
+        std::process::exit(0);
+    }
     if argv.first().map(String::as_str) != Some("probe") {
-        eprintln!("eve mcp probe: expected the `probe` verb");
+        eprintln!(
+            "eve mcp: expected list, add, import, on, off, tools, remove, or the `probe` verb"
+        );
         eprintln!("usage: eve mcp probe [--call <tool> [--args <json>]] -- <binary> [args...]");
         std::process::exit(2);
     }

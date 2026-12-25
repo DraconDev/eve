@@ -87,8 +87,16 @@ pub(crate) fn subject(name: &str, args: &[u8]) -> String {
         fields.get(&PATH_KEYS)
     } else if name == "bash/run" || name == "tool/shell" {
         fields.get(&COMMAND_KEYS)
+    } else if name == crate::ask::TOOL {
+        fields.get(&["question"])
     } else if name == "tool/search" {
         fields.get(&["query"])
+    } else if name == crate::helpers::TOOL {
+        // The gate carries the list as text.
+        return match crate::helpers::tasks(args) {
+            Ok(tasks) => truncate(&flatten(&tasks.join(" · ")), SUBJECT_MAX),
+            Err(_) => String::new(),
+        };
     } else if name.starts_with("git/") {
         fields.get(&PATH_KEYS).or_else(|| fields.get(&REPO_KEYS))
     } else {

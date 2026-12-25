@@ -391,6 +391,11 @@ under "The adjustment: scale first, not ergonomics".
   full budget up front, refuses an over-budget batch before anything is
   journaled, reconciles measured spend at settle, and charges a dead
   worker in full (see `docs/design/orchestration-v0.md`).
+- Goals the host keeps working on until a separate check passes, helpers
+  the model starts itself for reading work, and questions to the user in
+  the middle of a turn. Helpers cannot write, and questions are
+  browser-only.
+  [Goals, helpers and questions](design/goals-helpers-questions-v0.md)
 - Headless queue runs over ordered work (see
   `docs/design/headless-queue-run-v0.md`): `eve queue run` drives a
   queue file through the existing headless turn — one turn per item in

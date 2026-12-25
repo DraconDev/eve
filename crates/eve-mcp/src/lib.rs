@@ -62,7 +62,12 @@ pub enum McpError {
     Timeout(String),
     Negotiate(String),
     Protocol(String),
-    Server { code: i64, message: String },
+    Server {
+        code: i64,
+        message: String,
+    },
+    /// The tool ran and reported a failure, in its own words.
+    Tool(String),
 }
 
 impl fmt::Display for McpError {
@@ -75,6 +80,7 @@ impl fmt::Display for McpError {
             McpError::Server { code, message } => {
                 write!(f, "mcp server error {code}: {message}")
             }
+            McpError::Tool(message) => f.write_str(message),
         }
     }
 }
@@ -174,12 +180,7 @@ pub fn descriptor(server: &str, tool: &McpTool) -> ToolDescriptor {
         .map(|items| items.iter().filter_map(JVal::as_str).collect())
         .unwrap_or_default();
     for (name, field_schema) in properties {
-        let kind = match field_schema.get("type").and_then(JVal::as_str) {
-            Some("integer") => ParamKind::Integer,
-            Some("number") => ParamKind::Number,
-            Some("boolean") => ParamKind::Boolean,
-            _ => ParamKind::String,
-        };
+        let kind = field_kind(field_schema);
         let field = ParamField {
             name: name.clone(),
             kind,
@@ -223,6 +224,79 @@ pub fn descriptor(server: &str, tool: &McpTool) -> ToolDescriptor {
         },
         params: ParamSchema { required, optional },
     }
+}
+
+/// The kind the approval gate checks one argument against. The gate knows
+/// four scalar kinds; everything else travels through it as text.
+fn field_kind(schema: &JVal) -> ParamKind {
+    match schema.get("type").and_then(JVal::as_str) {
+        Some("integer") => ParamKind::Integer,
+        Some("number") => ParamKind::Number,
+        Some("boolean") => ParamKind::Boolean,
+        _ => ParamKind::String,
+    }
+}
+
+/// Whether the gate's text stands for a value the server wants in another
+/// shape: a list, an object, or one of several kinds.
+fn carried_as_text(schema: &JVal) -> bool {
+    schema.get("type").and_then(JVal::as_str) != Some("string")
+        && field_kind(schema) == ParamKind::String
+}
+
+/// Rewrites the declared arguments of one call. An unknown argument is left
+/// alone so the gate can refuse it by name.
+fn rewrite_args(
+    tool: &McpTool,
+    args_json: &str,
+    rewrite: impl Fn(&JVal, JVal) -> Option<JVal>,
+) -> String {
+    let Ok(JVal::Obj(pairs)) = eve_provider::parse_json_floats(args_json.as_bytes()) else {
+        return args_json.to_string();
+    };
+    let properties = tool.schema.get("properties");
+    let pairs = pairs
+        .into_iter()
+        .filter_map(
+            |(name, value)| match properties.and_then(|all| all.get(&name)) {
+                Some(schema) => rewrite(schema, value).map(|value| (name, value)),
+                None => Some((name, value)),
+            },
+        )
+        .collect();
+    render_json(&JVal::Obj(pairs))
+}
+
+/// A call's arguments in the shape the approval gate checks: lists, objects
+/// and mixed kinds become their JSON text. [`server_args`] undoes it exactly.
+pub fn gate_args(tool: &McpTool, args_json: &str) -> String {
+    rewrite_args(tool, args_json, |schema, value| {
+        if !carried_as_text(schema) {
+            // Models send null for "not given" where the server never
+            // offered null.
+            return (!matches!(value, JVal::Null)).then_some(value);
+        }
+        Some(match value {
+            // Text that happens to read as JSON ("12") is quoted, so it
+            // comes back as text and not as a number.
+            JVal::Str(text) if eve_provider::parse_json_floats(text.as_bytes()).is_err() => {
+                JVal::Str(text)
+            }
+            other => JVal::Str(render_json(&other)),
+        })
+    })
+}
+
+/// The arguments as the server declared them, from what [`gate_args`] made.
+pub fn server_args(tool: &McpTool, args_json: &str) -> String {
+    rewrite_args(tool, args_json, |schema, value| {
+        Some(match value {
+            JVal::Str(text) if carried_as_text(schema) => {
+                eve_provider::parse_json_floats(text.as_bytes()).unwrap_or(JVal::Str(text))
+            }
+            other => other,
+        })
+    })
 }
 
 /// Serialize one JSON value (for surfacing schemas to hosts;
@@ -559,7 +633,7 @@ impl McpClient {
     /// retried (no replay of non-idempotent calls).
     pub fn call_tool(&mut self, name: &str, args_json: &str) -> Result<Vec<u8>, McpError> {
         self.require("tools/call", "tools", self.caps.tools)?;
-        let parsed = eve_provider::parse_json(args_json.as_bytes()).map_err(|error| {
+        let parsed = eve_provider::parse_json_floats(args_json.as_bytes()).map_err(|error| {
             McpError::Protocol(format!(
                 "{} tools/call: args are not a JSON object: {error}",
                 self.transport()
@@ -574,7 +648,14 @@ impl McpClient {
         let params = format!("{{\"name\":{},\"arguments\":{args_json}}}", esc(name));
         let deadline = self.config.op_deadline;
         let reply = self.round_trip("tools/call", &params, deadline)?;
-        extract_content(&reply, self.transport())
+        let content = extract_content(&reply, self.transport())?;
+        // A tool that failed says so in its result, not as an error reply.
+        if matches!(reply.get("isError"), Some(JVal::Bool(true))) {
+            return Err(McpError::Tool(
+                String::from_utf8_lossy(&content).into_owned(),
+            ));
+        }
+        Ok(content)
     }
 
     /// Read one resource by URI.
@@ -736,6 +817,41 @@ pub fn refuse_line(id_json: &str, method: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever the model sends passes the gate, and the server gets
+    /// exactly what was sent.
+    #[test]
+    fn arguments_reach_the_server_as_the_model_wrote_them() {
+        let schema = br#"{"type":"object","properties":{
+            "id":{"anyOf":[{"type":"integer"},{"type":"string"}]},
+            "keys":{"type":"array"},"where":{"type":"object"},"any":{},
+            "x":{"type":"number"},"text":{"type":"string"}}}"#;
+        let tool = McpTool {
+            name: "t".to_string(),
+            description: "d".to_string(),
+            schema: eve_provider::parse_json(schema).expect("schema"),
+        };
+        let sent = r#"{"id":12,"keys":["a",{"b":1.5}],"where":{"y":true},"any":"12","x":0.5,"text":"[1]"}"#;
+        let gated = gate_args(&tool, sent);
+        let read = eve_provider::parse_json_floats(gated.as_bytes()).expect("json");
+        for name in ["id", "keys", "where", "any", "text"] {
+            assert!(
+                matches!(read.get(name), Some(JVal::Str(_))),
+                "{name}: {gated}"
+            );
+        }
+        assert_eq!(server_args(&tool, &gated), sent);
+        // Text stays text, whatever it looks like.
+        for value in [r#""12""#, r#""plain""#, r#""\"quoted\"""#, "null"] {
+            let sent = format!("{{\"id\":{value}}}");
+            assert_eq!(server_args(&tool, &gate_args(&tool, &sent)), sent);
+        }
+        // "Not given" is left out where the server never offered null.
+        assert_eq!(gate_args(&tool, r#"{"x":null}"#), "{}");
+        // An unknown name is the gate's to refuse, and broken text too.
+        assert_eq!(gate_args(&tool, r#"{"zz":[1]}"#), r#"{"zz":[1]}"#);
+        assert_eq!(gate_args(&tool, "{oops"), "{oops");
+    }
 
     /// A long non-ASCII description stays a valid descriptor.
     ///

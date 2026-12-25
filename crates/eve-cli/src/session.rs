@@ -82,6 +82,17 @@ const NOT_THERE: [&str; 6] = [
     "git/log refused: -32020 ",
 ];
 const SEARCH_TOOL: &str = "tool/search";
+use crate::ask::TOOL as ASK_TOOL;
+use crate::helpers::TOOL as HELPERS_TOOL;
+
+/// A host tool whose arguments are richer than the catalog's four kinds.
+fn rich_host_tool(name: &str) -> Option<eve_mcp::McpTool> {
+    match name {
+        HELPERS_TOOL => Some(crate::helpers::tool()),
+        ASK_TOOL => Some(crate::ask::tool()),
+        _ => None,
+    }
+}
 /// The exact tool names the host never dispatches.
 ///
 /// The shipped list is **empty**. Eve supplies no name of its own:
@@ -495,6 +506,14 @@ pub(crate) struct McpConn {
     tools: Vec<eve_mcp::McpTool>,
 }
 
+impl McpConn {
+    /// The tool a `<server>/<tool>` name stands for.
+    fn tool(&self, rest: &str) -> Option<&eve_mcp::McpTool> {
+        let (_, bare) = rest.split_once('/')?;
+        self.tools.iter().find(|tool| tool.name == bare)
+    }
+}
+
 /// Verified shared tools staged this session, shared with the executor:
 /// name → envelope entry. The executor refuses them when no local
 /// implementation owns the name (after the loadout arm, so a peer
@@ -572,6 +591,12 @@ pub(crate) struct ChatExecutor {
     /// be the same pattern with a worse name.
     applied_edits: AppliedEdits,
     edit_receipt: RefCell<Option<crate::recovery::EditReceipt>>,
+    /// What the session lends the helpers of the call about to run, and
+    /// what they were billed once it has.
+    helper_setup: RefCell<Option<crate::helpers::Setup>>,
+    helper_usage: RefCell<Vec<CallUsage>>,
+    /// Where the question about to be asked goes.
+    ask_channel: RefCell<Option<crate::ask::Channel>>,
     sandbox: Rc<RefCell<Sandbox>>,
     loadout_catalog: ToolCatalog,
     loadout: Option<ActiveLoadout>,
@@ -655,7 +680,7 @@ impl ChatExecutor {
         let row = ctx
             .call()
             .and_then(|call| self.rows.borrow_mut().remove(call.as_str()));
-        if matches!(name, SHELL_TOOL | SEARCH_TOOL) && ctx.cancelled() {
+        if matches!(name, SHELL_TOOL | SEARCH_TOOL | HELPERS_TOOL | ASK_TOOL) && ctx.cancelled() {
             return outcome;
         }
         self.calls.borrow_mut().push(CallSummary {
@@ -775,6 +800,14 @@ impl ChatExecutor {
         // like any cataloged tool), but no loadout owns them.
         if let Some(rest) = name.strip_prefix("mcp/") {
             let server = rest.split('/').next().unwrap_or_default();
+            // A tool server runs outside Eve with the user's authority, so a
+            // limited session cannot promise anything about what it does.
+            if self.sandbox.borrow().level != SandboxLevel::Off {
+                return Err(eve_loop::ToolError::Failed(
+                    format!("sandbox: tool servers are disabled, so {name} was not run")
+                        .into_bytes(),
+                ));
+            }
             let mut conns = self.mcp.borrow_mut();
             let Some(conn) = conns.get_mut(server) else {
                 // Unreachable through the loop (the gate denies
@@ -786,7 +819,11 @@ impl ChatExecutor {
             };
             let args_text = std::str::from_utf8(args)
                 .map_err(|_| eve_loop::ToolError::Failed(b"args not UTF-8".to_vec()))?;
-            match conn.client.execute(name, args_text) {
+            let sent = match conn.tool(rest) {
+                Some(tool) => eve_mcp::server_args(tool, args_text),
+                None => args_text.to_string(),
+            };
+            match conn.client.execute(name, &sent) {
                 Ok(output) => {
                     *self.last_output.borrow_mut() = output.clone();
                     return Ok(output);
@@ -796,8 +833,10 @@ impl ChatExecutor {
                 }
             }
         }
-        if !matches!(name, SHELL_TOOL | EDIT_TOOL | SEARCH_TOOL)
-            && self.loadout_catalog.get(name).is_none()
+        if !matches!(
+            name,
+            SHELL_TOOL | EDIT_TOOL | SEARCH_TOOL | HELPERS_TOOL | ASK_TOOL
+        ) && self.loadout_catalog.get(name).is_none()
         {
             return Err(eve_loop::ToolError::Unavailable(
                 "chat catalogs only the active coding loadout tools",
@@ -882,6 +921,52 @@ impl ChatExecutor {
             };
             crate::repo::search_text(&sandbox.root, query, MAX_SEARCH_RESULT_BYTES, &mut stop)
                 .map_err(|reason| eve_loop::ToolError::Failed(reason.into_bytes()))?
+        } else if name == ASK_TOOL {
+            let failed = |reason: String| eve_loop::ToolError::Failed(reason.into_bytes());
+            let Some(channel) = self
+                .ask_channel
+                .borrow_mut()
+                .take()
+                .filter(|_| crate::ask::can_ask())
+            else {
+                return Err(eve_loop::ToolError::Unavailable(
+                    "nobody can answer here: end your reply with the question instead",
+                ));
+            };
+            let question = crate::ask::Question::parse(args).map_err(failed)?;
+            let mut stop = || {
+                if live() {
+                    ctx.cancel();
+                }
+                ctx.cancelled()
+            };
+            crate::ask::ask(&channel, &question, &mut stop).map_err(failed)?
+        } else if name == HELPERS_TOOL {
+            let failed = |reason: String| eve_loop::ToolError::Failed(reason.into_bytes());
+            let Some(setup) = self.helper_setup.borrow_mut().take() else {
+                return Err(eve_loop::ToolError::Unavailable(
+                    "helpers need a model to work with",
+                ));
+            };
+            if sandbox.level != SandboxLevel::Off || crate::helpers::is_helper() {
+                return Err(eve_loop::ToolError::Unavailable(
+                    "this session starts no helpers",
+                ));
+            }
+            let tasks = crate::helpers::tasks(args).map_err(failed)?;
+            let mut stop = || {
+                if live() {
+                    ctx.cancel();
+                }
+                ctx.cancelled()
+            };
+            let answer =
+                crate::helpers::run(&setup, &sandbox.root, &tasks, &mut stop).map_err(failed)?;
+            *self.helper_usage.borrow_mut() = answer.usage;
+            if answer.failed {
+                return Err(failed(answer.text));
+            }
+            answer.text
         } else if name == SHELL_TOOL {
             match decode_command(args) {
                 Ok(command) => {
@@ -1242,7 +1327,9 @@ fn chat_catalog() -> eve_plugin_api::approval::ToolCatalog {
             Ok(())
         }
     }
-    let names = [SHELL_TOOL, EDIT_TOOL, SEARCH_TOOL];
+    let helpers = crate::helpers::tool();
+    let ask = crate::ask::tool();
+    let names = [SHELL_TOOL, EDIT_TOOL, SEARCH_TOOL, HELPERS_TOOL, ASK_TOOL];
     let activate = |_| -> Activator {
         Box::new(|| Ok(Box::new(HostTool) as Box<dyn eve_plugin_api::registry::Disposable>))
     };
@@ -1267,6 +1354,30 @@ fn chat_catalog() -> eve_plugin_api::approval::ToolCatalog {
     eve_plugin_api::approval::ToolCatalog::build(
         &registry,
         vec![
+            ToolDescriptor {
+                name: ask.name,
+                description: ask.description,
+                params: ParamSchema {
+                    required: ["question", "options"]
+                        .map(|name| ParamField {
+                            name: name.to_string(),
+                            kind: ParamKind::String,
+                        })
+                        .to_vec(),
+                    optional: Vec::new(),
+                },
+            },
+            ToolDescriptor {
+                name: helpers.name,
+                description: helpers.description,
+                params: ParamSchema {
+                    required: vec![ParamField {
+                        name: "tasks".to_string(),
+                        kind: ParamKind::String,
+                    }],
+                    optional: Vec::new(),
+                },
+            },
             ToolDescriptor {
                 name: SHELL_TOOL.to_string(),
                 description: "Run a shell command in the project folder and return its output and exit status. It is stopped after 120 seconds unless timeout_secs asks for more (up to 600). Long output keeps its start and end.".to_string(),
@@ -5125,6 +5236,10 @@ pub(crate) struct ChatSession {
     /// passed to the durable approval gate.
     drafting: bool,
     tool_defs: Vec<eve_provider::ToolDef>,
+    /// What the standing instructions say about the saved tool servers.
+    servers_note: String,
+    /// The goal being worked on, for the standing instructions.
+    goal_note: String,
     /// MCP servers connected this session, shared with the executor
     /// (see [`SharedMcp`]): `/mcp connect` stages them, every loop
     /// open merges their tools into the gated catalog.
@@ -5329,11 +5444,29 @@ impl ChatSession {
                     "test host catalog; subprocess activation is exercised by the production gate"
                         .to_string(),
             });
-        // No servers are connected at open; the map starts empty and
-        // `/mcp connect` fills it, with every later loop open merging
-        // whatever it holds. Same for verified shared tools: empty
-        // until `/share import` stages them.
-        let mcp: SharedMcp = Rc::new(RefCell::new(BTreeMap::new()));
+        // The saved servers that are on for this project start here, and
+        // `/mcp connect` can add more; every later loop open merges
+        // whatever the map holds. A session with no model has nobody to
+        // use them. Verified shared tools stay empty until
+        // `/share import` stages them.
+        let connected = if cfg!(test) || live.is_none() || crate::helpers::is_helper() {
+            None
+        } else {
+            Some(crate::servers::connect(&project_dir))
+        };
+        let servers_note = connected
+            .as_ref()
+            .map(crate::servers::note)
+            .unwrap_or_default();
+        let (saved_servers, server_problems) = connected
+            .map(|connected| (connected.servers, connected.problems))
+            .unwrap_or_default();
+        let mcp: SharedMcp = Rc::new(RefCell::new(
+            saved_servers
+                .into_iter()
+                .map(|(name, client, tools)| (name, McpConn { client, tools }))
+                .collect(),
+        ));
         let share: SharedShare = Rc::new(RefCell::new(BTreeMap::new()));
         // The live provider, shared with the compaction policy: the
         // summary is written by the model that reads it back.
@@ -5479,6 +5612,8 @@ impl ChatSession {
             find: None,
             drafting: false,
             tool_defs,
+            servers_note,
+            goal_note: String::new(),
             mcp,
             share,
             followup: None,
@@ -5501,6 +5636,10 @@ impl ChatSession {
             #[cfg(test)]
             restore_fallback_failures: 0,
         };
+        session.refresh_tool_defs();
+        for problem in &server_problems {
+            session.view.push_system(problem);
+        }
         if let Some(notice) = policy_notice {
             session.view.push_system(&notice);
         }
@@ -6077,10 +6216,327 @@ impl ChatSession {
                     .clone()
             }),
         );
-        self.tool_defs = provider_tools(self.agent_loop.catalog(), &|name: &str| {
+        self.refresh_tool_defs();
+    }
+
+    /// Rebuilds what the model is offered from the catalog and the
+    /// session's limits.
+    fn refresh_tool_defs(&mut self) {
+        let sandbox = self.sandbox.borrow().clone();
+        let limited = sandbox.level != SandboxLevel::Off;
+        let no_helpers = limited || crate::helpers::is_helper();
+        let mut defs = provider_tools(self.agent_loop.catalog(), &|name: &str| {
             self.agent_loop.approval_rule(name) == PolicyRule::Deny
                 || (self.drafting && !self.draft_tool(name))
+                || (limited && name.starts_with("mcp/"))
+                || (no_helpers && name == HELPERS_TOOL)
+                || (name == ASK_TOOL && !crate::ask::can_ask())
+                // A model offered a tool that only refuses spends its
+                // rounds finding that out.
+                || (sandbox.level == SandboxLevel::ReadOnly
+                    && (matches!(name, SHELL_TOOL | EDIT_TOOL)
+                        || sandbox.check_loadout_tool(name).is_err()))
         });
+        // The catalog knows four kinds of value. A server's own schema also
+        // says which words are allowed and what a list holds, and a model
+        // that is not told has to guess.
+        let conns = self.mcp.borrow();
+        for def in &mut defs {
+            let own = def.name.strip_prefix("mcp/").and_then(|rest| {
+                let (server, _) = rest.split_once('/')?;
+                conns.get(server)?.tool(rest)
+            });
+            if let Some(tool) = rich_host_tool(&def.name) {
+                def.parameters_json = eve_mcp::render_json(&tool.schema);
+            } else if let Some(tool) = own {
+                if matches!(
+                    tool.schema.get("properties"),
+                    Some(eve_provider::JVal::Obj(_))
+                ) {
+                    def.parameters_json = eve_mcp::render_json(&tool.schema);
+                }
+            }
+        }
+        drop(conns);
+        self.tool_defs = defs;
+    }
+
+    /// What this session lends the fresh ones it asks.
+    fn helper_setup(&self) -> Option<crate::helpers::Setup> {
+        self.live.as_ref().map(|live| crate::helpers::Setup {
+            session_root: self.root.clone(),
+            provider: live.name.clone(),
+            model: live.model.clone(),
+            thinking: self.thinking,
+            budget: self.spend_limit.map(|limit| {
+                let flag = match limit {
+                    SpendLimit::Maximum(_) => "--max-budget-usd",
+                    SpendLimit::StopAfter(_) => "--stop-after-budget-usd",
+                };
+                (flag, limit.micro().saturating_sub(self.usage.cost_micro))
+            }),
+        })
+    }
+
+    fn bill_helpers(&mut self, records: Vec<CallUsage>) {
+        for record in records {
+            // They read their own context, not this chat's.
+            let context_used = self.usage.context_used;
+            self.usage.add(&record);
+            self.usage.context_used = context_used;
+            if let Err(error) = self.agent_loop.append_usage(&record) {
+                self.view
+                    .push_system(&format!("Could not record what helpers cost: {error}"));
+            }
+        }
+    }
+
+    /// Works toward a goal: rounds of work, each checked, until it is met,
+    /// the user is needed, or the rounds run out.
+    ///
+    /// The text opens a goal, or is the user's next word on the one already
+    /// open. Only a goal that is met, or that waits for the user, is `Ok`.
+    pub(crate) fn exec_goal(
+        &mut self,
+        text: &str,
+        wait_ui_secs: Option<u64>,
+    ) -> Result<String, String> {
+        self.exec_output_limited = false;
+        self.exec_provider_failure = None;
+        self.exec_provider = None;
+        self.journal_session_phase(SessionPhase::Running)?;
+        let result = self.goal_rounds(text, wait_ui_secs);
+        self.goal_note.clear();
+        let phase = if result.is_ok() {
+            SessionPhase::Done
+        } else {
+            SessionPhase::Failed
+        };
+        self.journal_session_phase(phase)?;
+        result
+    }
+
+    fn goal_rounds(&mut self, text: &str, wait_ui_secs: Option<u64>) -> Result<String, String> {
+        use crate::goal_run::{self, Goal, Verdict};
+        if command_line(text).starts_with(['/', '!']) {
+            return Err("a goal is a task in plain words, not a command".to_string());
+        }
+        if self.goals.is_none() {
+            return Err(GOALS_DETACHED.to_string());
+        }
+        let open = self.goals_mut().active().cloned();
+        let resumed = open
+            .as_ref()
+            .filter(|open| goal_run::marked(&self.root).as_deref() == Some(open.goal.as_str()));
+        let goal = match (&open, resumed) {
+            (_, Some(open)) => Goal::parse(&String::from_utf8_lossy(&open.objective)),
+            (Some(open), None) => {
+                return Err(format!(
+                    "this chat already keeps a goal of its own ({}). Close it with /goal done or /goal block first",
+                    open.goal.as_str()
+                ));
+            }
+            (None, None) => {
+                let goal = Goal::parse(text);
+                let id = self
+                    .goals_mut()
+                    .open_goal(&goal.text)
+                    .map_err(|error| format!("the goal could not be saved: {error}"))?;
+                goal_run::mark(&self.root, Some(id.as_str()))?;
+                self.record_harness("goal-open", "");
+                goal
+            }
+        };
+        self.goal_note = goal.note();
+        let mut prompt = text.to_string();
+        let mut idle = 0;
+        for round in 1..=goal_run::MAX_ROUNDS {
+            let first_call = self.calls.borrow().len();
+            let turn = self.exec_turn_inner(&prompt, wait_ui_secs);
+            let reply = match turn {
+                Ok(reply) => reply,
+                // Work that ends on a failed call, or that ran out of its
+                // rounds, is unfinished and not broken: the check says what
+                // is left.
+                Err(error)
+                    if !self.exec_was_cancelled()
+                        && !error.starts_with("denied ")
+                        && (self.call_failure(first_call).as_ref() == Some(&error)
+                            || error.starts_with("follow-up bound reached")) =>
+                {
+                    format!(
+                        "{}\n\n(This round ended early: {})",
+                        self.last_word().unwrap_or_default(),
+                        error.lines().next().unwrap_or_default()
+                    )
+                }
+                Err(error) => return Err(error),
+            };
+            let ran: Vec<goal_run::Ran> = self.calls.borrow()[first_call..]
+                .iter()
+                .filter(|call| matches!(call.name.as_str(), SHELL_TOOL | BASH_TOOL))
+                .map(|call| goal_run::Ran {
+                    command: call.subject.clone(),
+                    failed: if call.ok {
+                        String::new()
+                    } else {
+                        call.reason.lines().next().unwrap_or("failed").to_string()
+                    },
+                })
+                .collect();
+            let worked = self.calls.borrow()[first_call..].iter().any(|call| call.ok);
+            idle = if worked { 0 } else { idle + 1 };
+            self.record_harness("goal-checking", &round.to_string());
+            let checked = self.run_goal_check(&goal)?;
+            let verdict = goal_run::settle(
+                self.ask_goal_checker(&goal, &reply, &ran, checked.as_ref())?,
+                checked.as_ref(),
+            );
+            match verdict {
+                Verdict::Done(why) => {
+                    self.goals_mut()
+                        .complete()
+                        .map_err(|error| format!("the goal could not be closed: {error}"))?;
+                    goal_run::mark(&self.root, None)?;
+                    self.record_harness("goal-done", &why);
+                    return Ok(format!("{reply}\n\nGoal met, checked separately. {why}"));
+                }
+                Verdict::Waiting(why) => {
+                    self.report_goal(round, "waiting for you", &why);
+                    self.record_harness("goal-waiting", &why);
+                    return Ok(reply);
+                }
+                Verdict::NotDone(why) => {
+                    self.report_goal(round, "not done yet", &why);
+                    self.record_harness("goal-not-done", &why);
+                    // Two rounds of talk and no work: more of the same
+                    // would only cost money.
+                    if idle >= 2 {
+                        let error = format!(
+                            "the goal is not met and work has stopped. What is missing: {why}"
+                        );
+                        self.record_harness("goal-paused", "It stopped making progress.");
+                        return Err(error);
+                    }
+                    if round == goal_run::MAX_ROUNDS {
+                        self.record_harness(
+                            "goal-paused",
+                            &format!("Still not done after {round} rounds."),
+                        );
+                        return Err(format!(
+                            "the goal is not met after {round} rounds. Send a message to go on. What is missing: {why}"
+                        ));
+                    }
+                    prompt = goal_run::send_back(round, &why);
+                }
+            }
+        }
+        unreachable!("the last round returns")
+    }
+
+    fn report_goal(&mut self, round: usize, state: &str, why: &str) {
+        let short: String = why.split_whitespace().collect::<Vec<_>>().join(" ");
+        let short: String = short.chars().take(240).collect();
+        let current = format!("Round {round}: {state}");
+        if let Err(error) = self.goals_mut().report(0, &current, &short, None) {
+            self.view
+                .push_system(&format!("Could not record the goal's progress: {error}"));
+        }
+    }
+
+    /// Runs the user's own check command, in the same shell and under the
+    /// same limits as the model's commands.
+    fn run_goal_check(
+        &mut self,
+        goal: &crate::goal_run::Goal,
+    ) -> Result<Option<crate::goal_run::Checked>, String> {
+        let Some(command) = goal.check.clone() else {
+            return Ok(None);
+        };
+        let sandbox = self.sandbox.borrow().clone();
+        sandbox.check_shell()?;
+        let cancel = Rc::clone(&self.turn_cancel);
+        let ran = run_shell(
+            &command,
+            crate::goal_run::CHECK_TIMEOUT,
+            SHELL_OUTPUT_MAX,
+            sandbox.workdir(),
+            &mut || cancel.is_cancelled(),
+        );
+        if self.turn_cancel.is_cancelled() {
+            self.view.show_cancelled("stopped while checking the goal");
+            return Err("stopped while checking the goal".to_string());
+        }
+        let (output, failure) = ran?;
+        Ok(Some(crate::goal_run::Checked {
+            command,
+            passed: failure.is_none(),
+            output,
+        }))
+    }
+
+    /// Asks a fresh session whether the goal is met. An answer that is no
+    /// clear verdict is asked for once more, and then the goal stays open.
+    fn ask_goal_checker(
+        &mut self,
+        goal: &crate::goal_run::Goal,
+        reply: &str,
+        ran: &[crate::goal_run::Ran],
+        checked: Option<&crate::goal_run::Checked>,
+    ) -> Result<crate::goal_run::Verdict, String> {
+        let question = crate::goal_run::question(goal, reply, ran, checked);
+        let project = self.sandbox.borrow().root.clone();
+        let mut trouble = String::new();
+        for _ in 0..2 {
+            self.check_spend_cap()?;
+            let setup = self
+                .helper_setup()
+                .ok_or("a goal needs a model to work with")?;
+            let cancel = Rc::clone(&self.turn_cancel);
+            let replies = crate::helpers::ask(
+                &setup,
+                &project,
+                std::slice::from_ref(&question),
+                &mut || cancel.is_cancelled(),
+            )?;
+            self.bill_helpers(replies.usage);
+            if replies.stopped {
+                self.view.show_cancelled("stopped while checking the goal");
+                return Err("stopped while checking the goal".to_string());
+            }
+            let said = replies.said.into_iter().next();
+            match said
+                .unwrap_or_else(|| Err("no checker ran".to_string()))
+                .and_then(|answer| crate::goal_run::verdict(&answer))
+            {
+                Ok(verdict) => return Ok(verdict),
+                Err(error) => trouble = error,
+            }
+        }
+        self.record_harness(
+            "goal-paused",
+            &format!("It could not be checked: {trouble}"),
+        );
+        Err(format!(
+            "the work could not be checked, so the goal stays open: {trouble}"
+        ))
+    }
+
+    /// A call's arguments as the approval gate reads them.
+    fn gate_args(&self, name: &str, args: &[u8]) -> Vec<u8> {
+        if let Some(tool) = rich_host_tool(name) {
+            return std::str::from_utf8(args).map_or_else(
+                |_| args.to_vec(),
+                |args| eve_mcp::gate_args(&tool, args).into_bytes(),
+            );
+        }
+        let gated = name.strip_prefix("mcp/").and_then(|rest| {
+            let (server, _) = rest.split_once('/')?;
+            let conns = self.mcp.borrow();
+            let tool = conns.get(server)?.tool(rest)?;
+            Some(eve_mcp::gate_args(tool, std::str::from_utf8(args).ok()?))
+        });
+        gated.map_or_else(|| args.to_vec(), String::into_bytes)
     }
 
     /// Applies the stored project-trust decision to the loaded docs:
@@ -6356,6 +6812,7 @@ impl ChatSession {
         let root =
             std::fs::canonicalize(&self.project_dir).unwrap_or_else(|_| self.project_dir.clone());
         *self.sandbox.borrow_mut() = Sandbox { level, root };
+        self.refresh_tool_defs();
     }
 
     /// Execute one plain-CLI input, exposing only necessary questions
@@ -8015,6 +8472,9 @@ impl ChatSession {
                 applied_edits: Rc::clone(applied_edits),
                 edit_receipt: RefCell::new(None),
                 sandbox: Rc::clone(sandbox),
+                helper_setup: RefCell::new(None),
+                helper_usage: RefCell::new(Vec::new()),
+                ask_channel: RefCell::new(None),
                 loadout_catalog: loadout_catalog.clone(),
                 loadout,
                 mcp: Rc::clone(mcp),
@@ -8039,6 +8499,11 @@ impl ChatSession {
             Box::new(crate::summary::ModelPolicy::new(Rc::clone(live_handle))),
         )
         .map_err(|error| format!("compaction attach failed: {error}"))?;
+        // A question asks for the user already: approving it first would ask
+        // them twice.
+        if crate::ask::can_ask() {
+            loop_.set_approval_tool_rule(ASK_TOOL, PolicyRule::Allow);
+        }
         loop_.set_approval_hard_denies(hard_deny_tools.iter().cloned());
         Ok(loop_)
     }
@@ -8980,7 +9445,16 @@ impl ChatSession {
         } else {
             ""
         };
-        Some(crate::brief::working_brief(root, layout))
+        let mut brief = crate::brief::working_brief(root, layout);
+        if !self.servers_note.is_empty() && self.sandbox.borrow().level == SandboxLevel::Off {
+            brief.push('\n');
+            brief.push_str(self.servers_note.trim_end());
+        }
+        if !self.goal_note.is_empty() {
+            brief.push_str("\n\n");
+            brief.push_str(&self.goal_note);
+        }
+        Some(brief)
     }
 
     fn conversation_room(&self, provider: &LiveProvider, context: &str) -> usize {
@@ -10390,6 +10864,16 @@ impl ChatSession {
             self.record_harness("refused", name);
             return false;
         }
+        if name == HELPERS_TOOL {
+            *self.agent_loop.executor().helper_setup.borrow_mut() = self.helper_setup();
+        } else if name == ASK_TOOL {
+            *self.agent_loop.executor().ask_channel.borrow_mut() = Some(crate::ask::Channel {
+                root: self.root.clone(),
+                session: self.agent_loop.session_id().as_str().to_string(),
+            });
+        }
+        let gated = self.gate_args(name, args);
+        let args = gated.as_slice();
         // Approval records are session-global and have no call-id field;
         // snapshot the log so this dispatch can only attribute the
         // record it actually causes.  A cancelled/failed run must not
@@ -10456,6 +10940,9 @@ impl ChatSession {
             );
             self.agent_loop.run_with_live(now_ms(), &mut live)
         };
+        // Helpers bill this session, however their call ended.
+        let helped = std::mem::take(&mut *self.agent_loop.executor().helper_usage.borrow_mut());
+        self.bill_helpers(helped);
         let report = match report {
             Ok(report) if report.outcome == Some(RunOutcome::Completed) => report,
             Ok(report) if report.outcome == Some(RunOutcome::Cancelled) => {
@@ -25398,6 +25885,64 @@ pub(crate) mod tests {
         );
     }
 
+    /// The model reads a server's own schema, its arguments arrive as it
+    /// wrote them, a failed tool is a failed call, and a limited session
+    /// neither offers nor runs any of it.
+    #[test]
+    fn a_tool_server_gets_what_the_model_wrote_and_nothing_when_limited() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session.apply_policy_rule(PolicyRule::Allow);
+        let fixture = eve_test_support::binaries::sibling_bin("fixture-mcp");
+        let receipt = dir.join("receipt");
+        type_line(
+            &mut session,
+            &format!(
+                "/mcp connect -- {} rich --receipt {}",
+                fixture.display(),
+                receipt.display()
+            ),
+        );
+        let pick = |session: &ChatSession| {
+            session
+                .tool_defs
+                .iter()
+                .find(|def| def.name == "mcp/fixture-mcp/pick")
+                .map(|def| def.parameters_json.clone())
+        };
+        let schema = pick(&session).expect("offered");
+        assert!(schema.contains(r#""enum":["near","far"]"#), "{schema}");
+        assert!(schema.contains("anyOf"), "{schema}");
+
+        let sent = r#"{"id":12,"mode":"far","keys":["Shift",1]}"#;
+        let call = |session: &mut ChatSession, id: &str| {
+            session.dispatch_tool_with_id(
+                id,
+                "mcp/fixture-mcp/pick",
+                sent.as_bytes(),
+                &mut |_: &ChatView| {},
+                &mut NullPump,
+            );
+            session.last_failure.borrow_mut().take().unwrap_or_default()
+        };
+        let _ = call(&mut session, "one");
+        let calls = std::fs::read_to_string(&receipt).expect("the server was called");
+        assert!(calls.contains(sent), "{calls}");
+        assert!(
+            session.calls.borrow().last().is_some_and(|call| !call.ok),
+            "a tool that says it failed is a failed call"
+        );
+
+        session.set_sandbox(SandboxLevel::ReadOnly);
+        assert!(pick(&session).is_none(), "not offered when limited");
+        let _ = call(&mut session, "two");
+        assert_eq!(
+            std::fs::read_to_string(&receipt).expect("receipt"),
+            calls,
+            "and never sent"
+        );
+    }
+
     /// `/mcp` drives a real server end to end inside the session:
     /// connect negotiates fixture-mcp and stages its tools, a model
     /// turn calling `mcp/fixture-mcp/echo` settles through the same
@@ -34237,6 +34782,9 @@ pub(crate) mod tests {
                 level: SandboxLevel::Off,
                 root: dir.to_path_buf(),
             })),
+            helper_setup: RefCell::new(None),
+            helper_usage: RefCell::new(Vec::new()),
+            ask_channel: RefCell::new(None),
             loadout_catalog: ToolCatalog::default(),
             loadout: None,
             mcp: Rc::new(RefCell::new(BTreeMap::new())),

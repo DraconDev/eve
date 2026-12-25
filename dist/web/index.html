@@ -108,6 +108,7 @@
             <span>Latest</span>
           </button>
           <div id="approval" hidden aria-live="polite"></div>
+          <div id="goal" hidden></div>
           <div id="queued" hidden></div>
           <form id="composer" data-state="idle">
             <div id="more-menu" class="more-menu" hidden role="menu" aria-label="Chat and project tools">
@@ -121,6 +122,10 @@
               <button id="attach" type="button" role="menuitem" title="Add images, or insert a UTF-8 text file">
                 <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M16 9l-7 7a4 4 0 0 1-6-6l8-8a3 3 0 0 1 4 4l-8 8a1.5 1.5 0 0 1-2-2l7-7"/></svg>
                 Attach image or text file
+              </button>
+              <button id="start-goal" type="button" role="menuitem" title="Eve keeps working until a separate check agrees it is done">
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M5 18V3h9l-2 3.5L14 10H5"/></svg>
+                Work toward a goal…
               </button>
               <button id="steer-now" type="button" role="menuitem" hidden>Steer this run</button>
               <button id="queue-next" type="button" role="menuitem" hidden>Queue next ↵</button>
@@ -191,6 +196,7 @@
       <button type="button" id="profiles">General</button>
       <button type="button" id="providers">Models &amp; providers</button>
       <button type="button" id="tools">Tools &amp; approvals</button>
+      <button type="button" id="servers">Browser &amp; tool servers</button>
       <button type="button" id="context">Project</button>
       <button type="button" id="extensions">Extensions</button>
       <small>Workspace</small>

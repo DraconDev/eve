@@ -14,6 +14,7 @@
 mod agents;
 mod answer;
 mod argv_spec;
+mod ask;
 mod branch;
 mod brief;
 mod callargs;
@@ -29,7 +30,9 @@ mod external_editor;
 mod fanout;
 mod find;
 mod fleet;
+mod goal_run;
 mod goals;
+mod helpers;
 mod history;
 mod keybindings;
 mod live_text;
@@ -46,6 +49,7 @@ mod recall;
 mod recovery;
 mod repo;
 mod report;
+mod servers;
 mod session;
 mod share;
 mod steer;
@@ -136,6 +140,7 @@ fn usage() -> ! {
     eprintln!("       eve resume --headless <session-root> <session-id>");
     eprintln!("       eve eval run <fixtures-dir>");
     eprintln!("       eve mcp probe [--call <tool> [--args <json>]] -- <binary> [args...]");
+    eprintln!("       eve mcp list|add|import|on|off|tools|remove ...");
     eprintln!("       eve share keygen|export|verify|import|trust-add|trust-list|trust-remove ...");
     eprintln!("       eve goals status [session-root] [--json]");
     eprintln!("       eve goals progress [session-root] [--json]");
@@ -547,6 +552,12 @@ fn main() {
                     );
                     println!("  --demo                    labeled local echo");
                     println!(
+                        "  --goal                    keep working until a separate checker agrees it is done"
+                    );
+                    println!(
+                        "                            (a line `Check: <command>` in the prompt must also succeed)"
+                    );
+                    println!(
                         "  Tools run unattended by default. Use /policy ask to require approval."
                     );
                     return;
@@ -567,6 +578,7 @@ fn main() {
                 parsed.provider.as_deref(),
                 parsed.model.as_deref(),
                 parsed.thinking,
+                parsed.goal,
                 &parsed.prompt,
             );
         }
@@ -839,6 +851,7 @@ fn run_review(args: &[String]) {
                 None,
                 None,
                 None,
+                false,
                 &format!("/review --model {}", selection.join(" ")),
             );
             return;
@@ -3067,6 +3080,7 @@ struct ExecArgs {
     level: session::SandboxLevel,
     budget: Option<session::SpendLimit>,
     format: ExecFormat,
+    goal: bool,
     prompt: String,
 }
 
@@ -3105,6 +3119,7 @@ fn parse_exec_args(rest: &[String]) -> Result<ExecArgs, ExecParseError> {
     let mut provider: Option<String> = None;
     let mut model: Option<String> = None;
     let mut thinking = None;
+    let mut goal = false;
     let mut demo = false;
     let mut level = session::SandboxLevel::Off;
     let mut budget = None;
@@ -3208,6 +3223,8 @@ fn parse_exec_args(rest: &[String]) -> Result<ExecArgs, ExecParseError> {
             } else {
                 session::SpendLimit::StopAfter(micro)
             });
+        } else if !flags_done && arg == "--goal" {
+            goal = true;
         } else if !flags_done && arg == "--format" {
             index += 1;
             let Some(name) = rest.get(index) else {
@@ -3247,6 +3264,11 @@ fn parse_exec_args(rest: &[String]) -> Result<ExecArgs, ExecParseError> {
             "--demo cannot be combined with --provider or --model".to_string(),
         ));
     }
+    if demo && goal {
+        return Err(ExecParseError::ExecUsage(
+            "--demo cannot be combined with --goal".to_string(),
+        ));
+    }
     if demo && thinking.is_some() {
         return Err(ExecParseError::ExecUsage(
             "--demo cannot be combined with --thinking".to_string(),
@@ -3266,6 +3288,7 @@ fn parse_exec_args(rest: &[String]) -> Result<ExecArgs, ExecParseError> {
         level,
         budget,
         format,
+        goal,
         prompt,
     })
 }
@@ -3286,6 +3309,7 @@ fn run_exec(
     provider: Option<&str>,
     model: Option<&str>,
     thinking: Option<eve_provider::ThinkingLevel>,
+    goal: bool,
     prompt: &str,
 ) {
     std::fs::create_dir_all(root).unwrap_or_else(|error| {
@@ -3296,6 +3320,7 @@ fn run_exec(
         eprintln!("{error}");
         std::process::exit(1);
     });
+    helpers::stop_with_parent();
     let live = if demo {
         None
     } else if let Some(explicit_provider) = provider {
@@ -3423,7 +3448,11 @@ fn run_exec(
     if ui_wait_secs.is_some() {
         chat.preview_live_text();
     }
-    let result = chat.exec_turn_with_approvals(prompt, true, ui_wait_secs);
+    let result = if goal {
+        chat.exec_goal(prompt, ui_wait_secs)
+    } else {
+        chat.exec_turn_with_approvals(prompt, true, ui_wait_secs)
+    };
     if !matches!(format, ExecFormat::Json | ExecFormat::FinalJson) {
         match result {
             Ok(reply) => {

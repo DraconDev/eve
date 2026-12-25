@@ -155,6 +155,40 @@ Discriminants that matter:
 - Calling an un-offered family (`tools/*` with no `tools` cap)
 is `Protocol` without touching the transport.
 
+A tool that ran and reported a failure (`isError: true`) is
+`Tool(text)`: a failed call in the tool's own words.
+
+## Arguments the gate cannot name
+
+Protocol v0 knows four scalar kinds, and that stays frozen. The model
+reads a server's **own** schema (`render_json`), so it sees allowed words,
+lists and objects. Before the gate, `gate_args` turns every list, object
+and mixed-kind argument into its JSON text, which the gate checks as a
+string. `server_args` turns it back just before the call, and the two are
+exact inverses: text that looks like a number stays text.
+
+## Saved servers (`crates/eve-cli/src/servers.rs`)
+
+`tool-servers.json` sits beside `credentials.env` (0600, atomic, changed
+under a lock). It holds each server's program, arguments, tool choice and
+the projects it is on in.
+
+- Only the user edits it: `eve mcp add|import|on|off|tools|remove`, or
+  **Settings → Browser & tool servers**. Nothing in a project's files can
+  add a server or turn one on, because starting one runs a program with
+  the user's authority. There is no sandbox.
+- A saved server is off everywhere until it is turned on for a project
+  (exact folder). It then starts with every session there that has a model.
+- A server that does not start is a notice, and a line in the model's
+  instructions so it can say so. It never stops the session.
+- `import` copies a command from Pi's `mcp.json`. An entry with `env` is
+  refused, because it may hold passwords.
+- A browser server offers its everyday tools by default; `eve mcp tools
+  <name> all` offers every one. Tools whose name would pass 64 characters
+  on the wire are left out.
+- `--sandbox workspace` and `read-only` neither offer nor run any server's
+  tools: Eve cannot promise what a separate program does.
+
 ## Fixtures & tests (`crates/eve-mcp/tests/mcp.rs`)
 
 Stdio fixture `fixture-mcp <mode> [--receipt <path>]` (argv-driven,

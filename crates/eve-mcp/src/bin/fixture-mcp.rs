@@ -4,7 +4,8 @@
 //!
 //! Usage: `fixture-mcp <mode> [--receipt <path>]`
 //! Modes: good | hang | slow | stall-stdin | die-after=N | bad-version |
-//!        garbage | oversize | probe
+//!        garbage | oversize | probe | rich (a tool with a list and a
+//!        mixed-kind argument, answering that it failed)
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
@@ -112,6 +113,16 @@ fn main() {
             };
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"{version}\",\"capabilities\":{capabilities},\"serverInfo\":{{\"name\":\"fixture-mcp\",\"version\":\"0.1.0\"}}}}}}"
+            )
+        } else if mode == "rich" && trimmed.contains("\"method\":\"tools/list\"") {
+            "{\"jsonrpc\":\"2.0\",\"id\":ID,\"result\":{\"tools\":[{\"name\":\"pick\",\"description\":\"pick one\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"string\"}]},\"mode\":{\"type\":\"string\",\"enum\":[\"near\",\"far\"]},\"keys\":{\"type\":\"array\"}}}}]}}"
+                .replace("ID", &id)
+        } else if mode == "rich" && trimmed.contains("\"method\":\"tools/call\"") {
+            if let Some(path) = &receipt {
+                append(path, &format!("call {}\n", snip(trimmed, 400)));
+            }
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"isError\":true,\"content\":[{{\"type\":\"text\",\"text\":\"nothing to pick\"}}]}}}}"
             )
         } else if trimmed.contains("\"method\":\"tools/list\"") {
             "{\"jsonrpc\":\"2.0\",\"id\":ID,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"echo text\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"}},\"required\":[\"text\"]}},{\"name\":\"fail\",\"description\":\"always fails\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"slow\",\"description\":\"never answers\",\"inputSchema\":{\"type\":\"object\"}}]}}"

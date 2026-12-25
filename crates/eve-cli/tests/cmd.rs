@@ -214,7 +214,7 @@ fn wait_reads_the_reply_for_its_own_command() {
     std::fs::create_dir_all(&root).expect("the root exists");
     let root_arg = root.display().to_string();
 
-    let mut child = Command::new(eve())
+    let child = Command::new(eve())
         .current_dir(&dir)
         .arg("cmd")
         .args([

@@ -310,6 +310,12 @@ The crate exposes registry metadata for host approval catalogs:
 runner; execution remains session-owned and therefore testable with a
 fresh ledger.
 
+Since 2026-12-25 the host also works toward goals by itself
+(`eve exec --goal`, see
+[`goals-helpers-questions-v0.md`](goals-helpers-questions-v0.md)). That does
+not change the decision below: the host opens and closes the goal after a
+separate check, and the working model still has no way to.
+
 **Decision (2026-09-28): they stay unwired, and no host in this
 repository registers them.** The cost of that choice is stated here
 rather than left as "out of scope", because the two branches cost

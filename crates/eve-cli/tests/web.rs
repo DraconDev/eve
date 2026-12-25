@@ -3440,7 +3440,7 @@ fn web_board_reports_a_malformed_goal_journal_as_unavailable() {
     let scratch = Scratch::new("goal-malformed");
     let dir = scratch.path();
     board_seed(dir, "ask");
-    let segments = dir.join("alpha/.eve-chat/goals/segments");
+    let segments = dir.join("alpha/.eve-chat/goals");
     let goals = || {
         BoardWeb::open(dir, true)
             .request(BOARD, None, 200)
@@ -3975,4 +3975,109 @@ fn web_startup_lines_are_one_write() {
             && text.ends_with('\n'),
         "startup came in more than one write: {text:?}"
     );
+}
+
+/// A goal set in the page: the model asks a question, any answer but the one
+/// to that question is refused, the open goal is on show, and it closes when
+/// the separate check agrees. A second goal can be given up.
+#[test]
+fn a_goal_from_the_page_asks_shows_and_closes() {
+    let scratch = Scratch::new("goal");
+    let dir = scratch.path();
+    let creds = dir.join("credentials.env");
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let (base_url, _server) = start_mock_openai(vec![
+        sse_tool_call(
+            "c1",
+            "tool__ask_user",
+            r#"{"question":"Which colour?","options":["Red","Blue"]}"#,
+        ),
+        sse_reply("Red it is."),
+        sse_reply("DONE\nthe colour was asked for"),
+        sse_reply("Should I go on?"),
+        sse_reply("WAITING\ntell it to go on"),
+    ]);
+    write_creds(&creds, &base_url);
+    let mut web = isolated_cmd(&proj, &creds, &dir.join("web-state"))
+        .args(["web", proj.to_str().unwrap(), "--port", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut out = BufReader::new(web.stdout.take().unwrap());
+    let _guard = ChildGuard(Some(web));
+    while !line.contains("http://") {
+        line.clear();
+        assert!(
+            out.read_line(&mut line).unwrap() > 0,
+            "the address is printed"
+        );
+    }
+    let url = line[line.find("http://").unwrap()..].trim();
+    let (addr, token) = url["http://".len()..].split_once("/#").unwrap();
+    let post = |path: &str, body: &str| http_call(addr, "POST", path, token, Some(body));
+    let at = "project=.&key=.eve-chat&session=chat";
+    let wait = |wanted: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (_, run) = http_call(addr, "GET", &format!("/api/v0/run?{at}"), token, None);
+            if run.contains(wanted) {
+                return run;
+            }
+            assert!(Instant::now() < deadline, "no {wanted} in {run}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    // A new chat starts on the model saved for this folder, not on the first
+    // one its provider lists.
+    let models = "/api/v0/models?project=.&key=new&session=new";
+    let (_, before) = http_call(addr, "GET", models, token, None);
+    assert!(!before.contains(r#""model":"saved-model""#), "{before}");
+    let saved = isolated_cmd(&proj, &creds, &dir.join("web-state"))
+        .args(["default", "openai", "saved-model"])
+        .output()
+        .unwrap();
+    assert!(saved.status.success());
+    let (_, after) = http_call(addr, "GET", models, token, None);
+    assert!(after.contains(r#""model":"saved-model""#), "{after}");
+
+    let (status, sent) = post(
+        "/api/v0/prompt?project=.&key=new&session=new&goal=1&policy=ask",
+        "Pick a colour",
+    );
+    assert_eq!(status, 202, "{sent}");
+    let run = wait(r#""ask":{"question":"Which colour?","options":["Red","Blue"]}"#);
+    assert!(run.contains(r#""pending_approval":null"#), "{run}");
+    assert!(run.contains(r#""objective":"Pick a colour""#), "{run}");
+    let qid = run.split(r#""pending_question":{"qid":""#).nth(1).unwrap();
+    let qid = qid.split('"').next().unwrap();
+    // A question is not an approval, and only the open one takes an answer.
+    assert_eq!(
+        post(&format!("/api/v0/approval?{at}&qid={qid}"), "y").0,
+        409
+    );
+    assert_eq!(
+        post(&format!("/api/v0/answer?{at}&qid=ask-other"), "Red").0,
+        409
+    );
+    assert_eq!(post(&format!("/api/v0/answer?{at}&qid={qid}"), " ").0, 400);
+    assert_eq!(
+        post(&format!("/api/v0/answer?{at}&qid={qid}"), "Red").0,
+        202
+    );
+    let run = wait(r#""state":"completed""#);
+    assert!(run.contains(r#""goal":null"#), "met, so closed: {run}");
+
+    assert_eq!(post(&format!("/api/v0/goal?{at}"), "stop").0, 409);
+    let (status, sent) = post(&format!("/api/v0/prompt?{at}&goal=1"), "Go far");
+    assert_eq!(status, 202, "{sent}");
+    let run = wait("waiting for you");
+    assert!(run.contains(r#""objective":"Go far""#), "{run}");
+    wait(r#""state":"completed""#);
+    let (status, sent) = post(&format!("/api/v0/goal?{at}"), "stop");
+    assert_eq!(status, 202, "{sent}");
+    wait(r#""goal":null"#);
 }

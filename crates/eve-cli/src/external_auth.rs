@@ -387,6 +387,12 @@ fn pi_auth_file() -> Option<PathBuf> {
     )
 }
 
+/// Pi's own list of tool servers, for the ones the user may copy to Eve.
+pub(crate) fn pi_tool_servers() -> Option<Vec<u8>> {
+    let path = pi_auth_file()?.with_file_name("mcp.json");
+    read_bounded_file(&path, MAX_AUTH_BYTES)
+}
+
 fn subq_key_file() -> Option<PathBuf> {
     env_path_or_default(
         SUBQ_KEY_FILE_ENV,

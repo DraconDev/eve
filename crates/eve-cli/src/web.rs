@@ -11,8 +11,8 @@ use crate::web_state::{
     agents_json, configure_provider, extensions_json, json_string, load_project_data, models_json,
     mutate_profiles, mutate_sources, parse_session_policy, profiles_json, project_files_json,
     project_prefs_json, project_sources_json, project_trust, prompt_model, read_project_file,
-    save_session_policy, search_workspace, session_prefs_json, set_session_model,
-    settle_turn_boundary, update_prefs, validate_model_id, SearchProject,
+    save_session_policy, search_workspace, servers_action, servers_json, session_prefs_json,
+    set_session_model, settle_turn_boundary, update_prefs, validate_model_id, SearchProject,
 };
 use eve_core::inbox::{self, InboxMessage, UI_ANSWER_FILE, UI_FILE};
 use eve_core::{Sequence, SessionId};
@@ -49,7 +49,7 @@ struct Run {
     outcome: FinalResult,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PendingApproval {
     qid: String,
     scope: String,
@@ -58,6 +58,8 @@ struct PendingApproval {
     destructive: bool,
     reason: String,
     raw: String,
+    /// A question for the user, with nothing to approve.
+    question: Option<crate::ask::Question>,
 }
 
 impl PendingApproval {
@@ -111,7 +113,11 @@ fn read_result(mut stream: impl Read) -> FinalResult {
         Some("cancelled") => ("cancelled", None),
         Some("failed") => {
             let error = field("error").unwrap_or_default().to_ascii_lowercase();
-            let category = if error.contains("session kernel lock held")
+            let category = if error.starts_with("the goal is not met")
+                || error.starts_with("the work could not be checked")
+            {
+                "goal"
+            } else if error.contains("session kernel lock held")
                 || error.contains("locked")
                 || error.contains("already open")
                 || error.contains("in use")
@@ -154,8 +160,20 @@ fn stored_policy(path: &Path) -> &'static str {
 impl Run {
     fn receipt(&self, pending: Option<&PendingApproval>) -> String {
         let approval = pending
+            .filter(|pending| pending.question.is_none())
             .map(PendingApproval::to_json)
             .unwrap_or_else(|| "null".into());
+        let question = pending
+            .and_then(|pending| {
+                let question = pending.question.as_ref()?;
+                Some(format!(
+                    r#"{{"qid":{},"ask":{}}}"#,
+                    json_string(&pending.qid),
+                    question.json()
+                ))
+            })
+            .unwrap_or_else(|| "null".into());
+        let goal = goal_running(&self.session_dir);
         let word = |s: Option<&str>| s.map(json_string).unwrap_or_else(|| "null".into());
         let number = |n: Option<u64>| n.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
         // Both describe a run in flight. A settled run is the journal's story.
@@ -175,7 +193,7 @@ impl Run {
         let elapsed =
             active.then(|| u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX));
         format!(
-            r#"{{"run":{},"state":"{}","elapsed_ms":{},"live":{live},"pending_approval":{approval},"active_policy":{},"next_policy":{},"outcome":{},"category":{},"event_start":{},"event_end":{}}}"#,
+            r#"{{"run":{},"state":"{}","elapsed_ms":{},"live":{live},"pending_approval":{approval},"pending_question":{question},"goal":{goal},"active_policy":{},"next_policy":{},"outcome":{},"category":{},"event_start":{},"event_end":{}}}"#,
             self.id,
             self.state,
             number(elapsed),
@@ -279,6 +297,7 @@ fn parse_confirm_body(qid: &str, body: &str) -> PendingApproval {
         destructive,
         reason,
         raw: trimmed.to_string(),
+        question: None,
     }
 }
 
@@ -317,7 +336,8 @@ impl Answered {
         self.offset = offset;
         for answer in answers {
             if answer.session == session_id
-                && (crate::plain::answer_words(answer.text.trim()).is_some()
+                && (answer.token.starts_with(crate::ask::ID_PREFIX)
+                    || crate::plain::answer_words(answer.text.trim()).is_some()
                     || answer.text.trim() == crate::plain::ALLOW_THE_REST)
             {
                 self.tokens.insert(answer.token);
@@ -344,7 +364,15 @@ fn pending_approvals_in_outbox(
         .filter(|req| req.session == session_id && !answered.contains(&req.token))
         .filter_map(|req| {
             let (method, body) = req.text.split_once('\n').unwrap_or((req.text.as_str(), ""));
-            (method == "confirm").then(|| parse_confirm_body(&req.token, body))
+            match method {
+                "confirm" => Some(parse_confirm_body(&req.token, body)),
+                crate::ask::METHOD => Some(PendingApproval {
+                    qid: req.token.clone(),
+                    question: Some(crate::ask::Question::read(body)?),
+                    ..PendingApproval::default()
+                }),
+                _ => None,
+            }
         })
         .collect()
 }
@@ -359,7 +387,13 @@ fn run_status(host: &Host, params: &Params, stop: bool) -> Result<String, Failur
         return if stop {
             Err((409, "Run unavailable"))
         } else {
-            Ok(r#"{"state":"idle","pending_approval":null}"#.into())
+            drop(runs);
+            let goal = selected(host, params)
+                .and_then(|p| session(&p, params).map(|(path, _)| goal_running(&path)))
+                .unwrap_or_else(|_| "null".to_string());
+            Ok(format!(
+                r#"{{"state":"idle","pending_approval":null,"goal":{goal}}}"#
+            ))
         };
     };
     run.poll();
@@ -865,6 +899,10 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
                 .collect::<Vec<_>>();
             search_workspace(&projects, query_text).map_err(into_api_err)?
         }
+        ("GET", "/api/v0/servers") => {
+            let p = selected(host, &params).map_err(into_api_err)?;
+            servers_json(&p.dir)?
+        }
         ("GET", "/api/v0/extensions") => {
             let p = selected(host, &params).map_err(into_api_err)?;
             extensions_json(&p.dir)
@@ -880,7 +918,8 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
             "/api/v0/harness" | "/api/v0/board" | "/api/v0/prompt" | "/api/v0/stop"
             | "/api/v0/project" | "/api/v0/approval" | "/api/v0/branch" | "/api/v0/sources"
             | "/api/v0/prefs" | "/api/v0/model" | "/api/v0/provider" | "/api/v0/policy"
-            | "/api/v0/profiles" | "/api/v0/fixture" | "/api/v0/image",
+            | "/api/v0/profiles" | "/api/v0/fixture" | "/api/v0/image" | "/api/v0/servers"
+            | "/api/v0/answer" | "/api/v0/goal",
         ) => {
             if headers.get("origin").copied() != Some(format!("http://{}", host.address).as_str()) {
                 return Err(denied);
@@ -931,6 +970,10 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
                     submit(host, &params, text).map_err(into_api_err)?
                 }
                 "/api/v0/approval" => submit_approval(host, &params, text).map_err(into_api_err)?,
+                "/api/v0/answer" => submit_answer(host, &params, text).map_err(into_api_err)?,
+                "/api/v0/goal" if text == "stop" => {
+                    stop_goal(host, &params).map_err(into_api_err)?
+                }
                 "/api/v0/branch" if text.is_empty() => {
                     branch_session(host, &params).map_err(into_api_err)?
                 }
@@ -952,6 +995,10 @@ fn serve(stream: &mut TcpStream, host: &Host) -> Result<(), (u16, String)> {
                 "/api/v0/model" => set_model_route(host, &params, text)?,
                 "/api/v0/provider" => configure_provider(text)?,
                 "/api/v0/policy" => set_policy_route(host, &params, text)?,
+                "/api/v0/servers" => {
+                    let p = selected(host, &params).map_err(into_api_err)?;
+                    servers_action(&p.dir, text)?
+                }
                 "/api/v0/profiles" => mutate_profiles(text)?,
                 _ => return Err(bad),
             }
@@ -1429,7 +1476,7 @@ fn board_route(host: &Host, params: &Params) -> Result<String, Failure> {
 /// the durable segment stream directly and report an unavailable/corrupt
 /// ledger honestly instead of creating a second writer.
 fn goal_projection(root: &Path) -> String {
-    if !root.join("goals/segments").is_dir() {
+    if !root.join("goals").is_dir() {
         return r#"{"present":false,"state":"none","terminal":null}"#.into();
     }
     let mut active: Option<(String, String, u8, String, String, Option<String>)> = None;
@@ -1438,105 +1485,104 @@ fn goal_projection(root: &Path) -> String {
     // Returning false only stops the replay, so remember why it stopped:
     // the state before a malformed record is not the current state.
     let mut intact = true;
-    let result =
-        eve_core::segments::replay_session_dir(&root.join("goals/segments"), &id, |item| {
-            intact = (|| {
-                let eve_core::journal::ReplayItem::Record(record) = item else {
-                    return true;
-                };
-                let event = record.event();
-                if event.kind != eve_core::EventKind::Custom
-                    || event
-                        .plugin
-                        .as_ref()
-                        .is_none_or(|p| p.as_str() != eve_goals::PLUGIN_ID)
-                {
-                    return true;
-                }
-                let Some(body) = event
-                    .payload
-                    .strip_prefix(eve_goals::GOAL_SCHEMA.as_bytes())
-                    .and_then(|v| v.strip_prefix(b"\n"))
-                    .and_then(|v| std::str::from_utf8(v).ok())
-                else {
+    let result = eve_core::segments::replay_session_dir(&root.join("goals"), &id, |item| {
+        intact = (|| {
+            let eve_core::journal::ReplayItem::Record(record) = item else {
+                return true;
+            };
+            let event = record.event();
+            if event.kind != eve_core::EventKind::Custom
+                || event
+                    .plugin
+                    .as_ref()
+                    .is_none_or(|p| p.as_str() != eve_goals::PLUGIN_ID)
+            {
+                return true;
+            }
+            let Some(body) = event
+                .payload
+                .strip_prefix(eve_goals::GOAL_SCHEMA.as_bytes())
+                .and_then(|v| v.strip_prefix(b"\n"))
+                .and_then(|v| std::str::from_utf8(v).ok())
+            else {
+                return false;
+            };
+            let mut fields = BTreeMap::new();
+            for field in body.split_whitespace() {
+                let Some((key, value)) = field.split_once('=') else {
                     return false;
                 };
-                let mut fields = BTreeMap::new();
-                for field in body.split_whitespace() {
-                    let Some((key, value)) = field.split_once('=') else {
+                if fields.insert(key, value).is_some() {
+                    return false;
+                }
+            }
+            let decode = |key: &str| -> Option<String> {
+                let raw = fields.get(key)?;
+                if raw.len() % 2 != 0 {
+                    return None;
+                }
+                let bytes = (0..raw.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).ok())
+                    .collect::<Option<Vec<_>>>()?;
+                String::from_utf8(bytes).ok()
+            };
+            let Some(kind) = fields.get("kind") else {
+                return false;
+            };
+            let Some(goal) = decode("goal") else {
+                return false;
+            };
+            match *kind {
+                "opened" => {
+                    let Some(objective) = decode("objective") else {
                         return false;
                     };
-                    if fields.insert(key, value).is_some() {
+                    active = Some((goal, objective, 0, String::new(), String::new(), None));
+                    terminal = None;
+                }
+                "progress" => {
+                    let Some((current_goal, objective, percent, current, next, checkpoint)) =
+                        active.as_mut()
+                    else {
+                        return false;
+                    };
+                    if *current_goal != goal {
                         return false;
                     }
+                    let Some(raw_percent) =
+                        fields.get("percent").and_then(|v| v.parse::<u8>().ok())
+                    else {
+                        return false;
+                    };
+                    let Some(new_current) = decode("current") else {
+                        return false;
+                    };
+                    let Some(new_next) = decode("next") else {
+                        return false;
+                    };
+                    *percent = raw_percent;
+                    *current = new_current;
+                    *next = new_next;
+                    *checkpoint = fields.get("checkpoint").and_then(|_| decode("checkpoint"));
+                    let _ = objective;
                 }
-                let decode = |key: &str| -> Option<String> {
-                    let raw = fields.get(key)?;
-                    if raw.len() % 2 != 0 {
-                        return None;
+                "completed" | "blocked" => {
+                    if active
+                        .as_ref()
+                        .is_none_or(|(current_goal, ..)| current_goal != &goal)
+                    {
+                        return false;
                     }
-                    let bytes = (0..raw.len())
-                        .step_by(2)
-                        .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).ok())
-                        .collect::<Option<Vec<_>>>()?;
-                    String::from_utf8(bytes).ok()
-                };
-                let Some(kind) = fields.get("kind") else {
-                    return false;
-                };
-                let Some(goal) = decode("goal") else {
-                    return false;
-                };
-                match *kind {
-                    "opened" => {
-                        let Some(objective) = decode("objective") else {
-                            return false;
-                        };
-                        active = Some((goal, objective, 0, String::new(), String::new(), None));
-                        terminal = None;
-                    }
-                    "progress" => {
-                        let Some((current_goal, objective, percent, current, next, checkpoint)) =
-                            active.as_mut()
-                        else {
-                            return false;
-                        };
-                        if *current_goal != goal {
-                            return false;
-                        }
-                        let Some(raw_percent) =
-                            fields.get("percent").and_then(|v| v.parse::<u8>().ok())
-                        else {
-                            return false;
-                        };
-                        let Some(new_current) = decode("current") else {
-                            return false;
-                        };
-                        let Some(new_next) = decode("next") else {
-                            return false;
-                        };
-                        *percent = raw_percent;
-                        *current = new_current;
-                        *next = new_next;
-                        *checkpoint = fields.get("checkpoint").and_then(|_| decode("checkpoint"));
-                        let _ = objective;
-                    }
-                    "completed" | "blocked" => {
-                        if active
-                            .as_ref()
-                            .is_none_or(|(current_goal, ..)| current_goal != &goal)
-                        {
-                            return false;
-                        }
-                        terminal = Some((*kind).to_string());
-                        active = None;
-                    }
-                    _ => return false,
+                    terminal = Some((*kind).to_string());
+                    active = None;
                 }
-                true
-            })();
-            intact
-        });
+                _ => return false,
+            }
+            true
+        })();
+        intact
+    });
     if result.is_err() || !intact {
         return r#"{"present":true,"state":"unavailable","reason":"Goal journal unavailable or corrupt"}"#.into();
     }
@@ -1751,7 +1797,10 @@ fn record_approval(
     }
     run.answered.absorb(path, "chat");
     let pending = pending_approvals_in_outbox(path, "chat", run.outbox_offset, &run.answered);
-    if !pending.iter().any(|item| item.qid == qid) {
+    if !pending
+        .iter()
+        .any(|item| item.qid == qid && item.question.is_none())
+    {
         return Err((409, "Approval request is no longer pending"));
     }
     let message = InboxMessage {
@@ -1765,6 +1814,76 @@ fn record_approval(
         r#"{{"accepted":true,"qid":{},"decision":"{decision}"}}"#,
         json_string(qid)
     ))
+}
+
+/// The user's answer to a question the model asked.
+fn submit_answer(host: &Host, params: &Params, body: &str) -> Result<String, Failure> {
+    let p = selected(host, params)?;
+    let (path, id) = session(&p, params)?;
+    if id.as_str() != "chat" {
+        return Err((409, "Read-only journal"));
+    }
+    let qid = params.get("qid").ok_or((400, "Missing question id"))?;
+    let answer = body.trim();
+    if answer.is_empty() || answer.contains('\0') {
+        return Err((400, "Write or choose an answer"));
+    }
+    if answer.len() > crate::ask::MAX_ANSWER {
+        return Err((413, "That answer is too long"));
+    }
+    let mut runs = host.runs.lock().expect("run table");
+    let run = runs
+        .entries
+        .get_mut(&(p.id.clone(), params["key"].clone()))
+        .ok_or((409, "No active run"))?;
+    run.poll();
+    run.answered.absorb(&path, "chat");
+    let waits = run.state == "running"
+        && pending_approvals_in_outbox(&path, "chat", run.outbox_offset, &run.answered)
+            .iter()
+            .any(|item| &item.qid == qid && item.question.is_some());
+    if !waits {
+        return Err((409, "That question is no longer open"));
+    }
+    inbox::append_ui_answer(
+        &path.join(UI_ANSWER_FILE),
+        &InboxMessage {
+            token: qid.clone(),
+            session: "chat".into(),
+            text: answer.to_string(),
+        },
+    )
+    .map_err(|_| (500, "Cannot record the answer"))?;
+    Ok(r#"{"accepted":true}"#.to_string())
+}
+
+/// The goal a chat is working on by itself, or `null`.
+fn goal_running(root: &Path) -> String {
+    let Some(marked) = crate::goal_run::marked(root) else {
+        return "null".to_string();
+    };
+    let goal = goal_projection(root);
+    let active = eve_provider::parse_json(goal.as_bytes())
+        .ok()
+        .is_some_and(|doc| {
+            let field = |key| doc.get(key).and_then(eve_provider::JVal::as_str);
+            field("state") == Some("active") && field("goal") == Some(&marked)
+        });
+    if active {
+        goal
+    } else {
+        "null".to_string()
+    }
+}
+
+/// Gives up a chat's goal. The chat and its files stay as they are.
+fn stop_goal(host: &Host, params: &Params) -> Result<String, Failure> {
+    let p = selected(host, params)?;
+    let (path, _) = session(&p, params)?;
+    if goal_running(&path) == "null" {
+        return Err((409, "This chat has no open goal"));
+    }
+    launch(host, params, "/goal block Stopped by you", None, true)
 }
 
 fn branch_session(host: &Host, params: &Params) -> Result<String, Failure> {
@@ -2027,6 +2146,17 @@ fn launch(
         .env("EVE_UI_ANSWER_WAIT_SECS", "300")
         .args(["exec", "--format", "final-json", "--session-root"])
         .arg(&path);
+    if board.is_none() {
+        crate::ask::allow(&mut cmd);
+    }
+    // An open goal goes on with whatever the user says next.
+    if board.is_none()
+        && !recovery
+        && !host.demo
+        && (params.get("goal").is_some_and(|goal| goal == "1") || goal_running(&path) != "null")
+    {
+        cmd.arg("--goal");
+    }
     if host.demo {
         cmd.arg("--demo");
     } else if let Some((provider, model)) = model_override {

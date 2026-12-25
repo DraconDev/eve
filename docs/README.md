@@ -6,6 +6,7 @@ New here? Start with the [project README](../README.md).
 
 - [Browser companion](design/web-companion-v0.md)
 - [Plain prompt and scripts](design/plain-cli-v0.md)
+- [Goals, helpers and questions](design/goals-helpers-questions-v0.md)
 - [Slash commands](design/slash-commands-v0.md)
 - [Approvals, trust and sandbox limits](design/safety-yolo-v0.md)
 - [Settings and keys](design/config-secrets-v0.md)

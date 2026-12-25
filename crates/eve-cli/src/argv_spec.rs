@@ -226,6 +226,7 @@ pub const ARGV_SPEC: &[ArgvCommand] = &[
         flags: &[
             "--demo",
             "--format",
+            "--goal",
             "--max-budget-usd",
             "--model",
             "--provider",
@@ -370,12 +371,56 @@ pub const ARGV_SPEC: &[ArgvCommand] = &[
     },
     ArgvCommand {
         name: "mcp",
-        verbs: &[ArgvVerb {
-            name: "probe",
-            flags: &["--", "--args", "--call"],
-            positionals: &[],
-            values: &[],
-        }],
+        verbs: &[
+            ArgvVerb {
+                name: "add",
+                flags: &["--", "--tools"],
+                positionals: &[],
+                values: &[],
+            },
+            ArgvVerb {
+                name: "import",
+                flags: &[],
+                positionals: &[],
+                values: &[],
+            },
+            ArgvVerb {
+                name: "list",
+                flags: &[],
+                positionals: &[],
+                values: &[],
+            },
+            ArgvVerb {
+                name: "off",
+                flags: &[],
+                positionals: &[],
+                values: &[],
+            },
+            ArgvVerb {
+                name: "on",
+                flags: &[],
+                positionals: &[],
+                values: &[],
+            },
+            ArgvVerb {
+                name: "probe",
+                flags: &["--", "--args", "--call"],
+                positionals: &[],
+                values: &[],
+            },
+            ArgvVerb {
+                name: "remove",
+                flags: &[],
+                positionals: &[],
+                values: &[],
+            },
+            ArgvVerb {
+                name: "tools",
+                flags: &[],
+                positionals: &[],
+                values: &[],
+            },
+        ],
         flags: &[],
         positionals: &[],
         values: &[],

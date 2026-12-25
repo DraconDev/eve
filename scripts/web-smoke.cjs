@@ -1495,7 +1495,18 @@ async function main(){
     await page.waitForSelector('#contrib-strip .pill.ok:has-text("Lint: OK")');
     await page.waitForSelector('#more-menu:visible');
     if(process.env.EVE_SCREENSHOTS) await page.screenshot({path:path.join(process.env.EVE_SCREENSHOTS,'more-menu.png')});
+    assert(await page.locator('#start-goal').isDisabled(),'demo mode has no goals');
     await click('#open-settings');
+    // Tool servers: nothing is saved here, and a wrong command says why.
+    await click('#servers');
+    await page.waitForSelector('#panel h3:has-text("Saved")');
+    await page.locator('.server-add summary').click();
+    await page.getByLabel('Name').fill('broken');
+    await page.getByLabel(/^Command, starting/).fill('/nonexistent/server');
+    await page.getByRole('button',{name:'Add and turn on'}).click();
+    await page.waitForSelector('#panel [role=alert]:has-text("did not start")');
+    assert.equal(await page.locator('.server-tools').count(),0);
+    await screenshot('servers');
     await click('#extensions');
     await page.waitForSelector('#panel .pill.ok:has-text("Available")');
     await page.waitForSelector('#panel .pill.off:has-text("Unavailable")');
