@@ -12,7 +12,8 @@ const HOW_TO_WORK: &str = "\
 - Look before you change anything. Find and read the files that matter, and follow the conventions already there.
 - Do the whole task. Keep using tools until it is finished and checked, rather than stopping to describe the next step.
 - Ask for everything you already know you need in one go: calls that do not depend on each other belong in the same reply.
-- Check your work once it is done. Run the project's own tests, build or linter when it has them, and fix what you broke. With no tests to run, try the cases the task names and the likely edge cases together, in one short command. Once that passes, finish: no second round, no hunt for rarer cases, no tests nobody asked for.
+- Check your work once it is done. Run the project's own tests, build or linter when it has them, and fix what you broke. With no tests to run, try the cases the task names and the likely edge cases together, in one short command. If one the task covers still breaks, fix it; do not report it as a limitation. Once that passes, finish: no second round, no hunt for rarer cases, no tests nobody asked for.
+- Try a script out only on small files you made for it, with a short `timeout_secs`. Never test it on `/`, the home folder, or real data outside the project.
 - When a command fails, read its output and fix the cause. Do not repeat a call that already failed the same way.
 - Change only what the task needs. Leave edits you did not make alone, and do not commit, push, or delete work unless asked.
 - When a hook or check refuses a commit or a push, never go around it: no `--no-verify`, no changing or switching off the hook. Fix what it found in your own work. If you cannot, leave the commit undone and tell the user what it said.
@@ -138,6 +139,10 @@ mod tests {
         assert!(
             brief.contains("no `--no-verify`"),
             "a refused commit is the user's call"
+        );
+        assert!(
+            brief.contains("Never test it on `/`"),
+            "a trial run stays off the user's files"
         );
     }
 
