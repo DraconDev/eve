@@ -1465,3 +1465,31 @@ fn hooks_ignore_the_project_layer() {
         "only the user layer subscribes"
     );
 }
+
+/// A project's config came with the project: it can ask for more
+/// confinement than its user did, and never for less.
+#[test]
+fn the_strictest_sandbox_any_layer_asks_for_wins() {
+    let level = |layers: &[(&str, LayerKind)]| {
+        let mut config = Config::default();
+        for (value, kind) in layers {
+            let text = format!("policy.sandbox = {value}\n");
+            config.apply_layer(
+                parse_layer(&text, std::path::Path::new("config")).unwrap(),
+                *kind,
+            );
+        }
+        config.sandbox().map_err(|error| error.to_string())
+    };
+    use LayerKind::{Project, User};
+    assert_eq!(level(&[]), Ok("off"));
+    assert_eq!(level(&[("project", User)]), Ok("project"));
+    assert_eq!(level(&[("project", User), ("off", Project)]), Ok("project"));
+    assert_eq!(
+        level(&[("off", User), ("read-only", Project)]),
+        Ok("read-only")
+    );
+    let refused = level(&[("strict", User)]).unwrap_err();
+    assert!(refused.contains("policy.sandbox"), "{refused}");
+    assert!(refused.contains("workspace"), "{refused}");
+}

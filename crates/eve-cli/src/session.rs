@@ -410,16 +410,20 @@ struct ShellLimits {
 ///   namespace with a read-only minimal root and the project bound
 ///   at `/workspace`; edits resolve actual filesystem targets and
 ///   reject escaping links and multiply-linked files.
+/// - `Project`: commands see the computer read-only and can write
+///   only in the project and a private `/tmp` (see [`crate::jail`]);
+///   edits are held to the project too.
 /// - `ReadOnly`: shells and edits refuse before dispatch; reads
 ///   (`@mentions`, plain chat) are unaffected.
 ///
-/// Workspace is fail-closed: on Linux, unavailable namespace
+/// Both are fail-closed: on Linux, unavailable namespace
 /// setup is an execution error; non-Linux builds reject the level
 /// rather than silently reducing it to CWD changes. See
 /// `docs/design/exec-sandbox-v0.md`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SandboxLevel {
     Off,
+    Project,
     Workspace,
     ReadOnly,
 }
@@ -436,11 +440,21 @@ impl Sandbox {
     pub(crate) fn parse(text: &str) -> Result<SandboxLevel, String> {
         match text {
             "off" => Ok(SandboxLevel::Off),
+            "project" => Ok(SandboxLevel::Project),
             "workspace" => Ok(SandboxLevel::Workspace),
             "read-only" => Ok(SandboxLevel::ReadOnly),
             _ => Err(format!(
-                "unknown sandbox {text:?} (off, workspace, read-only)"
+                "unknown sandbox {text:?} (off, project, workspace, read-only)"
             )),
+        }
+    }
+
+    pub(crate) fn word(level: SandboxLevel) -> &'static str {
+        match level {
+            SandboxLevel::Off => "off",
+            SandboxLevel::Project => "project",
+            SandboxLevel::Workspace => "workspace",
+            SandboxLevel::ReadOnly => "read-only",
         }
     }
 
@@ -474,6 +488,16 @@ impl Sandbox {
     /// agree on what a name does. Network tools stay allowed, exactly
     /// as the old list left them.
     fn check_loadout_tool(&self, name: &str) -> Result<(), String> {
+        if self.level == SandboxLevel::Project
+            && name != SHELL_TOOL
+            && eve_plugin_api::approval::destructive_class(name)
+                == Some(eve_plugin_api::approval::DestructiveClass::Execution)
+        {
+            // A plugin's process starts outside the sandbox.
+            return Err(format!(
+                "sandbox project: {name} would run outside it; use {SHELL_TOOL}"
+            ));
+        }
         if self.level != SandboxLevel::ReadOnly {
             return Ok(());
         }
@@ -492,6 +516,24 @@ impl Sandbox {
         Ok(())
     }
 
+    /// [`Self::check_loadout_tool`], and at `Project` also where a file
+    /// tool would write.
+    fn check_loadout_call(&self, name: &str, args: &[u8]) -> Result<(), String> {
+        self.check_loadout_tool(name)?;
+        if self.level != SandboxLevel::Project || !matches!(name, "fs/write" | "fs/edit") {
+            return Ok(());
+        }
+        let args = eve_provider::parse_json(args).ok();
+        match args
+            .as_ref()
+            .and_then(|args| args.get("path"))
+            .and_then(eve_provider::JVal::as_str)
+        {
+            Some(path) => crate::jail::check_write(&self.root, path),
+            None => Err(format!("sandbox project: {name} names no file")),
+        }
+    }
+
     /// Refuses edit dispatch outside the project root. Workspace
     /// checks canonicalize the actual target and reject symlink
     /// escapes plus multiply-linked files (hardlink aliases).
@@ -501,6 +543,9 @@ impl Sandbox {
         }
         if self.level == SandboxLevel::Off {
             return Ok(PathBuf::from(path));
+        }
+        if self.level == SandboxLevel::Project {
+            crate::jail::check_write(&self.root, path)?;
         }
         resolve_workspace_edit(&self.root, path)
     }
@@ -516,13 +561,22 @@ impl Sandbox {
 
     /// Source root for the Linux namespace runner at `Workspace`
     /// and above; `off` leaves the process CWD untouched.
-    fn workdir(&self) -> Option<&std::path::Path> {
-        if self.level == SandboxLevel::Off {
-            None
-        } else {
-            Some(&self.root)
+    fn workdir(&self) -> Option<Jail<'_>> {
+        match self.level {
+            SandboxLevel::Off => None,
+            level => Some(Jail {
+                level,
+                root: &self.root,
+            }),
         }
     }
+}
+
+/// Where a sandboxed command runs, and how strictly.
+#[derive(Clone, Copy, Debug)]
+struct Jail<'a> {
+    level: SandboxLevel,
+    root: &'a Path,
 }
 
 /// Resolves an existing edit target through the filesystem and
@@ -914,7 +968,7 @@ impl ChatExecutor {
         // the sandbox only by beating the same check twice.
         let sandbox = self.sandbox.borrow().clone();
         if let Some(catalog_entry) = self.loadout_catalog.get(name) {
-            if let Err(reason) = sandbox.check_loadout_tool(name) {
+            if let Err(reason) = sandbox.check_loadout_call(name, args) {
                 return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
             }
             let plugin = catalog_entry.plugin.clone();
@@ -5614,8 +5668,12 @@ impl ChatSession {
             Self::read_keybindings()
         };
         let sandbox: Rc<RefCell<Sandbox>> = Rc::new(RefCell::new(Sandbox {
-            level: SandboxLevel::Off,
-            root: project_dir.clone(),
+            level: if cfg!(test) {
+                SandboxLevel::Off
+            } else {
+                Self::read_sandbox_level()?
+            },
+            root: std::fs::canonicalize(&project_dir).unwrap_or_else(|_| project_dir.clone()),
         }));
         let active_loadout = if cfg!(test) {
             // Unit tests intentionally exercise the durable host path
@@ -6103,6 +6161,28 @@ impl ChatSession {
         )
     }
 
+    /// The level every surface starts with, from `policy.sandbox`.
+    fn read_sandbox_level() -> Result<SandboxLevel, String> {
+        let mut config = eve_config::Config::default();
+        config
+            .load(
+                &eve_config::default_config_path(),
+                eve_config::LayerKind::User,
+            )
+            .map_err(|error| format!("user sandbox config: {error}"))?;
+        config
+            .load(
+                &eve_config::default_project_config_path(),
+                eve_config::LayerKind::Project,
+            )
+            .map_err(|error| format!("project sandbox config: {error}"))?;
+        Sandbox::parse(
+            config
+                .sandbox()
+                .map_err(|error| format!("sandbox config: {error}"))?,
+        )
+    }
+
     fn hard_deny_tools_from_files(
         user_path: &Path,
         project_path: &Path,
@@ -6447,9 +6527,9 @@ impl ChatSession {
                 || (name == ASK_TOOL && !crate::ask::can_ask())
                 // A model offered a tool that only refuses spends its
                 // rounds finding that out.
+                || sandbox.check_loadout_tool(name).is_err()
                 || (sandbox.level == SandboxLevel::ReadOnly
-                    && (matches!(name, SHELL_TOOL | EDIT_TOOL)
-                        || sandbox.check_loadout_tool(name).is_err()))
+                    && matches!(name, SHELL_TOOL | EDIT_TOOL))
         });
         // The catalog knows four kinds of value. A server's own schema also
         // says which words are allowed and what a list holds, and a model
@@ -6939,7 +7019,11 @@ impl ChatSession {
                 .join(", ")
         };
         let (_, trust) = Self::trust_word(self.trust);
-        format!("{approvals}; denied exact tools: {denied}; {trust}")
+        let sandbox = match self.sandbox.borrow().level {
+            SandboxLevel::Off => String::new(),
+            level => format!("; sandbox: {}", Sandbox::word(level)),
+        };
+        format!("{approvals}; denied exact tools: {denied}; {trust}{sandbox}")
     }
 
     fn posture_line(&self) -> String {
@@ -7105,6 +7189,56 @@ impl ChatSession {
             std::fs::canonicalize(&self.project_dir).unwrap_or_else(|_| self.project_dir.clone());
         *self.sandbox.borrow_mut() = Sandbox { level, root };
         self.refresh_tool_defs();
+    }
+
+    /// `/sandbox [level]`: says or sets where commands may write, for this
+    /// chat. A level that cannot be set up here is not taken, so nobody
+    /// finds out one refused command at a time.
+    fn cmd_sandbox(&mut self, word: Option<&str>) {
+        let Some(word) = word else {
+            let level = self.sandbox.borrow().level;
+            self.view.push_system(&format!(
+                "sandbox: {} · {}\n/sandbox off|project|workspace|read-only changes it for this chat; policy.sandbox in your config sets it for all",
+                Sandbox::word(level),
+                match level {
+                    SandboxLevel::Off => "commands run with your own permissions",
+                    SandboxLevel::Project =>
+                        "commands can write only in the project and a private /tmp; the network is open",
+                    SandboxLevel::Workspace =>
+                        "commands see only the project and system tools, and can write nothing",
+                    SandboxLevel::ReadOnly => "no commands and no edits",
+                }
+            ));
+            return;
+        };
+        let level = match Sandbox::parse(word) {
+            Ok(level) => level,
+            Err(reason) => return self.view.push_system(&reason),
+        };
+        let was = self.sandbox.borrow().level;
+        self.set_sandbox(level);
+        if matches!(level, SandboxLevel::Project | SandboxLevel::Workspace) {
+            let sandbox = self.sandbox.borrow().clone();
+            let tried = run_shell(
+                "true",
+                std::time::Duration::from_secs(10),
+                1024,
+                sandbox.workdir(),
+                &mut || false,
+            );
+            let trouble = match tried {
+                Ok((_, None)) => None,
+                Ok((_, Some(reason))) | Err(reason) => Some(reason),
+            };
+            if let Some(reason) = trouble {
+                self.set_sandbox(was);
+                return self.view.push_system(&format!(
+                    "this sandbox does not work here, so it stays {}: {reason}",
+                    Sandbox::word(was)
+                ));
+            }
+        }
+        self.cmd_sandbox(None);
     }
 
     /// Execute one plain-CLI input, exposing only necessary questions
@@ -9919,6 +10053,16 @@ impl ChatSession {
             ""
         };
         let mut brief = crate::brief::working_brief(root, layout);
+        // A refusal the model was told of is one it need not probe.
+        match self.sandbox.borrow().level {
+            SandboxLevel::Project => brief.push_str(
+                "\nCommands run in a sandbox: they can write only in this project and /tmp, .git's hooks and config and Eve's own folders are read-only, processes end with their command, and keys under the home folder are hidden. If a task needs more, say so instead of working around it.",
+            ),
+            SandboxLevel::Workspace => brief.push_str(
+                "\nCommands run in a strict sandbox: the project is at /workspace, read-only, with system tools only. Change files with the edit tools.",
+            ),
+            SandboxLevel::Off | SandboxLevel::ReadOnly => {}
+        }
         if !self.servers_note.is_empty() && self.sandbox.borrow().level == SandboxLevel::Off {
             brief.push('\n');
             brief.push_str(self.servers_note.trim_end());
@@ -11102,7 +11246,7 @@ impl ChatSession {
                 Err(_) => Ok(()),
             }
         } else {
-            sandbox.check_loadout_tool(name)
+            sandbox.check_loadout_call(name, args)
         }
     }
 
@@ -12547,6 +12691,7 @@ impl ChatSession {
                 self.cmd_thinking(args);
             }
             CommandId::Docs => self.cmd_docs(),
+            CommandId::Sandbox => self.cmd_sandbox(invocation.args.first().map(String::as_str)),
             CommandId::Policy if self.fullscreen && invocation.args.is_empty() => self.open_settings(SettingsPage::Policy),
             CommandId::Policy => self.cmd_policy(invocation.args.first().map(String::as_str)),
             CommandId::Trust if self.fullscreen && invocation.args.is_empty() => self.open_settings(SettingsPage::Trust),
@@ -20184,6 +20329,10 @@ fail() {
     exit 125
 }
 trap cleanup EXIT HUP INT TERM
+# Without this the command would keep this namespace's own powers, and
+# with them a way back out of the private root. Named by its target: the
+# private root holds the system's folders and none of the links to them.
+drop=$(command -v setpriv) && drop=$(readlink -f "$drop") || fail "setpriv is missing (it is part of util-linux)"
 mount --make-rprivate / || fail "mount propagation isolation failed"
 mount -t tmpfs -o mode=755,size=128M tmpfs "$jail" || fail "private root mount failed"
 for path in bin usr lib lib64 etc nix/store; do
@@ -20201,7 +20350,7 @@ mount --bind "$workspace" "$jail/workspace" || fail "workspace bind failed"
 # from becoming a shell escape.
 mount -o remount,bind,ro "$jail/workspace" || fail "workspace read-only remount failed"
 status=0
-if chroot "$jail" /bin/sh -c ': > "$1"; cd /workspace && exec /bin/sh -c "$2"' eve-sandbox "$ready" "$command"; then
+if chroot "$jail" /bin/sh -c ': > "$1"; cd /workspace && exec "$3" --bounding-set=-all --inh-caps=-all --no-new-privs /bin/sh -c "$2"' eve-sandbox "$ready" "$command" "$drop"; then
     status=0
 else
     status=$?
@@ -20235,13 +20384,16 @@ const PIPE_WATCH: &str = r#"__eve_pipe() { while [ $# -gt 1 ]; do case $1 in 0|1
 
 fn shell_command(
     command: &str,
-    workdir: Option<&std::path::Path>,
+    workdir: Option<Jail<'_>>,
     marker: Option<&std::path::Path>,
 ) -> Result<std::process::Command, String> {
     let command = format!("{PIPE_WATCH}{command}");
-    if let Some(root) = workdir {
+    if let Some(Jail { level, root }) = workdir {
         #[cfg(target_os = "linux")]
         {
+            if level == SandboxLevel::Project {
+                return crate::jail::command(root, &command, marker.expect("sandbox marker"));
+            }
             let mut spawn = std::process::Command::new("unshare");
             spawn
                 .args(["--user", "--map-root-user", "--mount", "--fork"])
@@ -20252,12 +20404,15 @@ fn shell_command(
                 .arg(root)
                 .arg(command)
                 .arg(marker.expect("workspace marker"));
+            if let Some(path) = crate::jail::resolved_path() {
+                spawn.env("PATH", path);
+            }
             return Ok(spawn);
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (command, root);
-            return Err("sandbox workspace is unavailable on this platform".to_string());
+            let _ = (command, root, level);
+            return Err("the sandbox is unavailable on this platform".to_string());
         }
     }
     let mut spawn = std::process::Command::new("sh");
@@ -20307,7 +20462,7 @@ fn run_shell(
     command: &str,
     timeout: std::time::Duration,
     cap: usize,
-    workdir: Option<&std::path::Path>,
+    workdir: Option<Jail<'_>>,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<(String, Option<String>), String> {
     // The startup marker lives in a private directory this process
@@ -20326,7 +20481,7 @@ fn run_shell(
     };
     let marker = marker_dir.as_ref().map(|dir| dir.join("started"));
     let captured = shell_command(command, workdir, marker.as_deref())
-        .and_then(|spawn| capture_shell(spawn, workdir, timeout, cap, stop));
+        .and_then(|spawn| capture_shell(spawn, workdir.map(|jail| jail.root), timeout, cap, stop));
     let sandbox_started = marker.as_ref().is_none_or(|path| path.exists());
     if let Some(path) = marker_dir {
         let _ = std::fs::remove_dir_all(path);
@@ -27145,7 +27300,10 @@ pub(crate) mod tests {
         sorted.sort();
         assert_eq!(
             sorted,
-            vec!["compact", "edit", "plugin", "policy", "recover", "restore", "trust", "undo"],
+            vec![
+                "compact", "edit", "plugin", "policy", "recover", "restore", "sandbox", "trust",
+                "undo"
+            ],
             "exactly the commands the command table marks destructive are \
              warned about, and no others"
         );
@@ -27197,6 +27355,7 @@ pub(crate) mod tests {
                 ("policy".to_string(), "approval".to_string()),
                 ("recover".to_string(), "approval".to_string()),
                 ("restore".to_string(), "approval".to_string()),
+                ("sandbox".to_string(), "approval".to_string()),
                 ("trust".to_string(), "project".to_string()),
             ],
             "exactly these commands are not builtin, at exactly these trust \
@@ -27312,6 +27471,7 @@ pub(crate) mod tests {
                 "reload",
                 "remember",
                 "restore",
+                "sandbox",
                 "session",
                 "settings",
                 "status",
@@ -35668,6 +35828,42 @@ pub(crate) mod tests {
         assert!(sandbox.check_loadout_tool("fs/edit").is_err());
         assert!(sandbox.check_loadout_tool("fs/write").is_err());
         assert!(sandbox.check_loadout_tool("fs/read").is_ok());
+    }
+
+    /// `project` is for working: the model keeps its shell, its edits and
+    /// its reads, and loses only what would run or write outside.
+    #[test]
+    fn the_project_sandbox_leaves_the_model_its_tools() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        let offered = |session: &ChatSession| -> Vec<String> {
+            session
+                .tool_defs
+                .iter()
+                .map(|def| def.name.clone())
+                .collect()
+        };
+        session.set_sandbox(SandboxLevel::Project);
+        for name in [SHELL_TOOL, EDIT_TOOL] {
+            assert!(offered(&session).iter().any(|def| def == name), "{name}");
+            assert!(session.sandbox.borrow().check_loadout_tool(name).is_ok());
+        }
+        session.set_sandbox(SandboxLevel::ReadOnly);
+        assert!(!offered(&session).iter().any(|def| def == SHELL_TOOL));
+
+        let sandbox = Sandbox {
+            level: SandboxLevel::Project,
+            root: dir.to_path_buf(),
+        };
+        let write = |path: &str| {
+            sandbox.check_loadout_call("fs/write", format!(r#"{{"path":"{path}"}}"#).as_bytes())
+        };
+        assert!(sandbox.check_loadout_tool("bash/run").is_err());
+        assert!(sandbox.check_loadout_call("fs/read", b"{}").is_ok());
+        assert_eq!(write("new.txt"), Ok(()));
+        assert!(write("../new.txt").is_err());
+        assert!(write(".git/config").is_err());
+        assert!(sandbox.check_loadout_call("fs/write", b"{}").is_err());
     }
 
     #[test]

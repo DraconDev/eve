@@ -236,6 +236,9 @@ fn is_secret_like(key: &str) -> bool {
         .any(|suffix| last == *suffix || last.ends_with(&format!("_{suffix}")))
 }
 
+/// `policy.sandbox` values, least strict first.
+const SANDBOX_LEVELS: [&str; 4] = ["off", "project", "workspace", "read-only"];
+
 /// The documented key set. Anything else is [`ConfigError::UnknownKey`].
 fn is_known_key(key: &str) -> bool {
     matches!(
@@ -248,6 +251,7 @@ fn is_known_key(key: &str) -> bool {
             | "plugins.allow"
             | "plugins.dir"
             | "policy.deny_tools"
+            | "policy.sandbox"
             | "policy.destructive_ask" // legacy no-op; retained so old configs do not block startup
             | "session.quota_bytes"
             | "ui.completion_rows"
@@ -410,6 +414,8 @@ pub struct Config {
     /// ordinary per-key values, a higher layer can only add names; it
     /// cannot remove a lower-layer or built-in deny.
     deny_tool_entries: Vec<(String, LayerKind, u32)>,
+    /// Every `policy.sandbox` value with its layer and line.
+    sandbox_entries: Vec<(String, LayerKind, u32)>,
     /// Raw user-layer `virtual.*` entries: (key, value, 1-based
     /// line). Virtual models route turns, so they read the user
     /// layer only — a project config can never reroute the
@@ -434,6 +440,7 @@ impl Default for Config {
             user_allow: (Vec::new(), 0),
             user_dir: None,
             deny_tool_entries: Vec::new(),
+            sandbox_entries: Vec::new(),
             user_virtual: Vec::new(),
             user_hooks: Vec::new(),
         };
@@ -491,6 +498,10 @@ impl Config {
                 self.deny_tool_entries
                     .push((entry.value.clone(), kind, entry.line));
             }
+            if entry.key == "policy.sandbox" {
+                self.sandbox_entries
+                    .push((entry.value.clone(), kind, entry.line));
+            }
             if kind == LayerKind::User {
                 match entry.key.as_str() {
                     "plugins.allow" => {
@@ -528,6 +539,10 @@ impl Config {
         }
         if key == "policy.deny_tools" {
             self.deny_tool_entries
+                .push((value.to_string(), LayerKind::Session, 0));
+        }
+        if key == "policy.sandbox" {
+            self.sandbox_entries
                 .push((value.to_string(), LayerKind::Session, 0));
         }
         self.values
@@ -689,6 +704,26 @@ impl Config {
             }
         }
         Ok(names.into_iter().collect())
+    }
+
+    /// How commands are confined: the strictest level any layer asks for.
+    ///
+    /// A project may ask for more than its user does and never for less:
+    /// its config is a file in a folder that came from somewhere else.
+    pub fn sandbox(&self) -> Result<&'static str, ConfigError> {
+        let mut strictest = 0;
+        for (raw, kind, line) in &self.sandbox_entries {
+            let Some(rank) = SANDBOX_LEVELS.iter().position(|level| level == raw) else {
+                return Err(ConfigError::InvalidValue {
+                    path: self.err_path(*kind),
+                    key: "policy.sandbox".to_string(),
+                    line: if *line == 0 { None } else { Some(*line) },
+                    reason: format!("expected one of {}", SANDBOX_LEVELS.join(", ")),
+                });
+            };
+            strictest = strictest.max(rank);
+        }
+        Ok(SANDBOX_LEVELS[strictest])
     }
 
     fn parse_u64(&self, key: &str) -> Result<(u64, LayerKind), ConfigError> {

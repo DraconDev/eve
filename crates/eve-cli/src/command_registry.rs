@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// Command-specific exec usage shared by help and the argv parser.
-pub const EXEC_USAGE: &str = "eve exec [--session-root <path>] [--provider <name>] [--model <id>] [--thinking <level>] [--goal] [--demo] [--sandbox off|workspace|read-only] [--max-budget-usd <n> | --stop-after-budget-usd <n>] [--format text|json|final-json] [--] <prompt...>";
+pub const EXEC_USAGE: &str = "eve exec [--session-root <path>] [--provider <name>] [--model <id>] [--thinking <level>] [--goal] [--demo] [--sandbox off|project|workspace|read-only] [--max-budget-usd <n> | --stop-after-budget-usd <n>] [--format text|json|final-json] [--] <prompt...>";
 
 /// User-facing command families. The categories are part of the
 /// command contract and are used by generated help and discovery.
@@ -229,6 +229,7 @@ pub enum CommandId {
     Thinking,
     Docs,
     Policy,
+    Sandbox,
     Trust,
     Edit,
     Checkpoint,
@@ -307,6 +308,7 @@ impl CommandId {
             Self::Thinking => "thinking",
             Self::Docs => "docs",
             Self::Policy => "policy",
+            Self::Sandbox => "sandbox",
             Self::Trust => "trust",
             Self::Edit => "edit",
             Self::Checkpoint => "checkpoint",
@@ -1093,6 +1095,14 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "/policy [allow|ask|deny]",
         ),
         spec(
+            CommandId::Sandbox,
+            &[],
+            CommandCategory::TrustPolicy,
+            CommandSurface::Session,
+            "show or set where commands may write",
+            "/sandbox [off|project|workspace|read-only]",
+        ),
+        spec(
             CommandId::Trust,
             &[],
             CommandCategory::TrustPolicy,
@@ -1671,6 +1681,11 @@ fn spec(
         CommandId::Quit => ("", CommandTrust::Builtin, false),
         CommandId::Docs => ("", CommandTrust::Project, false),
         CommandId::Policy => ("[allow|ask|deny]", CommandTrust::Approval, true),
+        CommandId::Sandbox => (
+            "[off|project|workspace|read-only]",
+            CommandTrust::Approval,
+            true,
+        ),
         CommandId::Trust => ("[always|never|forget]", CommandTrust::Project, true),
         CommandId::Edit => ("<path> :: <old> :: <new>", CommandTrust::Approval, true),
         CommandId::Checkpoint => ("[name]", CommandTrust::Builtin, false),

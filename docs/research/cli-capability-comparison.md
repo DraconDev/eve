@@ -21,7 +21,7 @@ competitor was installed or run.
 - **Eve** — the shipped binary in this tree and the code behind it.
   The active key set was read from the line editor in
   `crates/eve-cli/src/plain.rs`; the command set is the registry in
-  `crates/eve-cli/src/command_registry.rs` (seventy-seven commands in seven
+  `crates/eve-cli/src/command_registry.rs` (seventy-eight commands in seven
   groups, counted on 2026-11-28). Bare `eve` opens the
   browser companion; `eve tui` opens fullscreen. The
   provider list from `crates/eve-provider/src/shapes.rs` (twenty-two

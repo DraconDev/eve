@@ -101,7 +101,7 @@ const PROVIDERS: &[&str] = &[
 ];
 
 /// `--sandbox` levels, as `Sandbox::parse` accepts them.
-const SANDBOX_LEVELS: &[&str] = &["off", "workspace", "read-only"];
+const SANDBOX_LEVELS: &[&str] = &["off", "project", "workspace", "read-only"];
 
 /// `plugin new --lang` values, as `PluginLang::parse` accepts them.
 const PLUGIN_LANGS: &[&str] = &["rust", "typescript", "python"];

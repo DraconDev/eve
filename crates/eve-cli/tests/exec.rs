@@ -1678,3 +1678,153 @@ fn exec_explicit_provider_or_model_rejects_demo_and_dash_values() {
         );
     }
 }
+
+/// Whether this machine lets a user make the namespaces the sandboxes are
+/// built from. Where it does not, they refuse to run anything, which the
+/// tests below cannot tell from a command held back.
+#[cfg(target_os = "linux")]
+fn namespaces_allowed() -> bool {
+    let allowed = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "--pid", "--fork"])
+        .args(["mount", "-t", "tmpfs", "tmpfs", "/tmp"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !allowed {
+        eprintln!("skipped: no user namespaces here");
+    }
+    allowed
+}
+
+#[cfg(target_os = "linux")]
+fn sandboxed(
+    dir: &std::path::Path,
+    creds: &std::path::Path,
+    flags: &[&str],
+    command: &str,
+) -> (bool, String) {
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    let root = dir.join(format!("s{}", RUNS.fetch_add(1, Ordering::Relaxed)));
+    let output = Command::new(env!("CARGO_BIN_EXE_eve"))
+        .args(["exec", "--session-root", root.to_str().unwrap()])
+        .args(flags)
+        .args(["--", command])
+        .current_dir(dir.join("app"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").expect("a PATH"))
+        .env("HOME", dir.join("home"))
+        .env("EVE_CONFIG_FILE", dir.join("config"))
+        .env("EVE_PROJECT_CONFIG_FILE", dir.join("project-config"))
+        .env("EVE_CREDENTIALS_FILE", creds)
+        .output()
+        .expect("eve runs");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+/// The `project` level is for real work: files, `/tmp` and commits succeed
+/// inside, and nothing outside changes, by any of the ordinary ways out.
+#[cfg(target_os = "linux")]
+#[test]
+fn exec_project_sandbox_writes_in_the_project_and_nowhere_else() {
+    if !namespaces_allowed() {
+        return;
+    }
+    let (dir, creds) = eve();
+    let (app, outside) = (dir.join("app"), dir.join("outside"));
+    for path in [
+        &app,
+        &outside,
+        &dir.join("home/.ssh"),
+        &app.join(".eve-chat"),
+    ] {
+        std::fs::create_dir_all(path).expect("fixture");
+    }
+    std::fs::write(dir.join("home/.ssh/id"), "private").expect("fixture");
+    assert!(Command::new("git")
+        .args(["init", "-q", "--template="])
+        .current_dir(&app)
+        .status()
+        .expect("git runs")
+        .success());
+    std::fs::create_dir_all(app.join(".git/hooks")).expect("fixture");
+    let project = ["--sandbox", "project"];
+    let (ok, text) = sandboxed(
+        &dir,
+        &creds,
+        &project,
+        "!echo made > made.txt && echo t > /tmp/t && cat /tmp/t && pwd && git add made.txt && git -c user.name=a -c user.email=a@a commit -qm one",
+    );
+    assert!(ok, "{text}");
+    assert!(text.contains(app.to_str().unwrap()), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(app.join("made.txt")).unwrap(),
+        "made\n"
+    );
+
+    let out = outside.display();
+    for command in [
+        format!("!echo held; echo x > {out}/a"),
+        "!echo held; echo x > ~/new".to_string(),
+        "!echo held; cat ~/.ssh/id".to_string(),
+        "!echo held; echo x > .git/hooks/pre-commit".to_string(),
+        "!echo held; mv .git moved".to_string(),
+        "!echo held; echo x > .eve-chat/planted".to_string(),
+        format!("!echo held; unshare -rm sh -c 'mount -o remount,bind,rw /; echo x > {out}/b'"),
+        format!("!echo held; ls -d /proc/{}", std::process::id()),
+    ] {
+        let (ok, text) = sandboxed(&dir, &creds, &project, &command);
+        assert!(!ok, "{command}: {text}");
+        assert!(!text.contains("EVE_SANDBOX"), "it ran: {text}");
+        assert!(text.contains("\nheld"), "it ran: {text}");
+        assert!(!text.contains("private"), "{text}");
+    }
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(!dir.join("home/new").exists());
+    assert_eq!(std::fs::read_dir(app.join(".eve-chat")).unwrap().count(), 0);
+
+    // The setting reaches a run that says nothing, and a flag outranks it.
+    std::fs::write(dir.join("config"), "policy.sandbox = project\n").expect("config");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let private = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(dir.join("config"), private).expect("config is private");
+    }
+    let write = format!("!echo x > {out}/c");
+    let (ok, text) = sandboxed(&dir, &creds, &[], &write);
+    assert!(!ok && !outside.join("c").exists(), "{text}");
+    let (ok, text) = sandboxed(&dir, &creds, &["--sandbox", "off"], &write);
+    assert!(ok && outside.join("c").exists(), "{text}");
+}
+
+/// The strict level's private root is a `chroot`, which a process that
+/// kept the namespace's powers could walk back out of, or make writable.
+#[cfg(target_os = "linux")]
+#[test]
+fn exec_workspace_commands_hold_none_of_the_namespaces_powers() {
+    if !namespaces_allowed() {
+        return;
+    }
+    let (dir, creds) = eve();
+    let app = dir.join("app");
+    std::fs::create_dir_all(&app).expect("fixture");
+    std::fs::write(app.join("seen.txt"), "x").expect("fixture");
+    let strict = ["--sandbox", "workspace"];
+    // The project is there and so are the system's tools.
+    let (ok, text) = sandboxed(&dir, &creds, &strict, "!ls");
+    assert!(ok && text.contains("seen.txt"), "{text}");
+    for command in [
+        "!mkdir /x && chroot /x",
+        "!mount -o remount,bind,rw /workspace; echo x > /workspace/pwned",
+        "!unshare --user --map-root-user true",
+    ] {
+        let (ok, text) = sandboxed(&dir, &creds, &strict, command);
+        assert!(!ok, "{command}: {text}");
+        assert!(!text.contains("EVE_SANDBOX"), "{text}");
+    }
+    let (_, text) = sandboxed(&dir, &creds, &strict, "!mkdir /x; chroot /x");
+    assert!(text.contains("not permitted"), "{text}");
+    assert!(!app.join("pwned").exists());
+}

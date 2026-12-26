@@ -2,7 +2,7 @@
 
 ## `eve exec`
 
-`eve exec [session-root] [--sandbox off|workspace|read-only]
+`eve exec [session-root] [--sandbox off|project|workspace|read-only]
 [--] <prompt...>` runs one headless turn: no TUI, the reply
 prints on stdout, and the exit code says what happened.
 
@@ -39,7 +39,7 @@ prints on stdout, and the exit code says what happened.
   cheapest to get wrong silently — are now driven too: a bad sandbox
   name is refused rather than **defaulted to `off`**, which would hand an
   operator an unsandboxed turn while the command line they typed said
-  otherwise, and the refusal names the three legal levels
+  otherwise, and the refusal names the four legal levels
   (`a_bad_sandbox_name_or_unknown_flag_is_usage_not_a_guess`, which also
   checks that a refused usage line writes no session root). The `workspace`
   path below has no automated coverage **by design** and that is not
@@ -70,6 +70,7 @@ open.
 | Level | Shell | Edit | Reads/chat |
 |---|---|---|---|
 | `off` (default) | normal process CWD, no checks | no checks | unaffected |
+| `project` | commands see the computer read-only and can write only in the project and a private `/tmp`; see below | canonical host-edit target must stay under root and off `.git` and Eve's folders; `fs/write` and `fs/edit` are held to the same | unaffected |
 | `workspace` | host shell uses a Linux private namespace: minimal tmpfs root, read-only system binds, project mounted **read-only** at `/workspace`; loadout subprocesses remain ambient and are not contained | canonical host-edit target must stay under root; symlink escapes and hardlink aliases refuse; scoped loadout filesystem calls retain their plugin-root check | unaffected |
 | `read-only` | host shell and mutating loadout calls are refused before dispatch | host and loadout edits/writes are refused before preview/dispatch | unaffected |
 
@@ -106,15 +107,47 @@ command choosing that code, and any other code is a command talking
 all four combinations and fails if either half of the handshake is
 dropped).
 
-**The mount itself has no hermetic coverage.** Exercising it needs
-namespace privileges a test host may not have, so a gate built on it
-would be environment-dependent and flaky — worse than no gate. The 125
-handshake above *is* pinned without any privilege, and the
-`workspace` tests that do exist (`sandbox_workspace_confines_edits`,
-`sandbox_workspace_edit_links_refuse_end_to_end`) cover the *host edit
-resolver*, which is the `/edit` path, not the shell's mount. The mount,
-the remount and the namespace's own come-up stay verified by
-construction and by reading, and that is the honest state of them.
+The namespace itself is exercised where the machine allows one:
+`exec_project_sandbox_writes_in_the_project_and_nowhere_else` and
+`exec_workspace_commands_hold_none_of_the_namespaces_powers` run real
+commands, and skip on a host without user namespaces, saying so. The 125
+handshake above is pinned without any privilege.
+
+### `project`: for everyday work
+
+A build has to write, so the strict level cannot run one. At `project`
+(`crates/eve-cli/src/jail.rs`) a command runs in its own user, mount and
+process namespaces:
+
+- every mount is made read-only, then the project is made writable again and
+  `/tmp`, `/var/tmp` and `/dev/shm` become private and empty;
+- `.git/hooks`, `.git/config`, `.eve` and `.eve-chat*` stay read-only where
+  they exist, because something outside the sandbox runs or trusts them later;
+- `/run/user`, the Docker, Podman, containerd and system-bus sockets,
+  `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.config/eve`,
+  `~/.config/gh`, `~/.config/gcloud`, `~/.netrc` and `~/.git-credentials`
+  are covered;
+- the command then enters a second user namespace with no way to gain
+  privileges, so the mounts can be neither undone nor made writable;
+- its processes end with it, so a server started in the background does not
+  outlive its command.
+
+Tool servers, helpers and plugin tools that execute commands are off, since
+their processes start outside. A folder that contains the home folder, `/` or
+`/tmp` itself is refused as a project.
+
+What it is not: **a virtual machine or a defence against a determined
+attacker.** The network is open, local services included. Most other files,
+and the environment, can be read. A hard link already in the project still
+reaches its file. A fault in the kernel is a way out. For code you don't
+trust, use a container or a virtual machine.
+
+`policy.sandbox` in the config sets the level for every surface, the browser
+included; `/sandbox` sets it for one chat and `--sandbox` for one run. A
+project's own config can ask for a stricter level than the user's and never a
+looser one (`the_strictest_sandbox_any_layer_asks_for_wins`).
+
+### `workspace`: strict
 
 `workspace` is enforceable for the host shell, not a claim of
 subprocess isolation. The active loadout's `bash/run` child retains
@@ -128,7 +161,9 @@ the project is the only host directory mounted at `/workspace`,
 and that bind is read-only for shell commands. Therefore absolute
 paths, `cd ..`, symlinks, and hardlink aliases cannot modify host
 files: they reach only read-only runtime binds or the namespace's
-disposable tmpfs root. Persistent project writes use `tool/edit`,
+disposable tmpfs root. The command gives up the namespace's own powers before
+it starts (`setpriv`): until 2026-12-26 it kept them, and a program could
+leave the private root and write to the host. Persistent project writes use `tool/edit`,
 which performs the actual-target checks below.
 Namespace setup is fail-closed: if `unshare`, mounts, or `chroot`
 are unavailable, the tool returns a sandbox error and does not run.
@@ -156,4 +191,4 @@ executor re-checks at dispatch. This is a deliberate defense against
 stale approval state and ordinary TOCTOU movement; a future kernel API
 can tighten the final write primitive without changing the ladder.
 
-Recommended CI: `eve exec <root> --sandbox workspace -- <prompt>`.
+Recommended CI: `eve exec <root> --sandbox project -- <prompt>`.

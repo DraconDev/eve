@@ -140,7 +140,9 @@ fn a_saved_server_reaches_only_the_project_it_is_on_in() {
     std::fs::create_dir_all(&one).expect("project");
     std::fs::create_dir_all(&two).expect("project");
     let server = home.join("server");
-    std::fs::copy(fixture_mcp(), &server).expect("copy the fixture");
+    // A link, not a copy: a program another test starts would hold the new
+    // file open for a moment, and one open for writing cannot be run.
+    std::os::unix::fs::symlink(fixture_mcp(), &server).expect("link the fixture");
     let (url, seen) = provider();
     let run = |project: &std::path::Path, args: &[&str]| {
         let output = Command::new(eve())

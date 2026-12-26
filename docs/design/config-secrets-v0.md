@@ -114,6 +114,8 @@ absolute directory holding plugin binaries),
 names that are the CLI's only tool denials — the host ships no
 built-in deny list; user and project lists union;
 `*` and `?` are literal characters, not patterns),
+`policy.sandbox` (default `off`; `off`, `project`, `workspace` or
+`read-only`, and the strictest value of any layer wins),
 `ui.completion_rows` (default 8, **clamped to 3–20** rather than
 refused: the completion list's visible height is the operator's taste,
 and the surface gets the last word on what it can draw — a list that

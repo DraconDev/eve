@@ -38,8 +38,10 @@ before dispatch, and headless calls that require an answer fail.
   persist per canonical project path in `$HOME/.config/eve/trust`
   (`EVE_TRUST_FILE` override), a decisions-only file created 0600 and
   written atomically; they contain no credentials.
-- **Sandbox modes:** `--sandbox off|workspace|read-only` retain their
-  fail-closed scoping for supported tools. `workspace` and `read-only`
+- **Sandbox modes:** `--sandbox off|project|workspace|read-only`,
+  `/sandbox` and `policy.sandbox` set where commands may act, and fail
+  closed. [What each level holds back](exec-sandbox-v0.md). `project`,
+  `workspace` and `read-only`
   still refuse out-of-root writes and mutating calls regardless of the deny
   list; the flag scopes *where* a permitted call may act. It does not
   sandbox subprocess plugins.

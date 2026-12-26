@@ -399,10 +399,10 @@ echoed, and the transcript carries no trace of it.
 the extension, prompt and skill commands merged into one namespace
 with provenance.
 
-**What Eve does.** The registry resolves **78 commands** in seven groups.
+**What Eve does.** The registry resolves **79 commands** in seven groups.
 As of 2026-12-18, **25 are `surface=argv`,
 13 are `surface=argv+session`,
-40 are `surface=session`**. Doctor runs from the shell and within a
+41 are `surface=session`**. Doctor runs from the shell and within a
 session. Bare Eve opens fullscreen in a terminal. The legacy `tui`
 spelling still resolves and is omitted from discovery.
 The 25 argv-only commands are `/plugin`, `/skills`, `/auth`,

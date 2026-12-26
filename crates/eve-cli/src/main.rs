@@ -34,6 +34,7 @@ mod goal_run;
 mod goals;
 mod helpers;
 mod history;
+mod jail;
 mod keybindings;
 mod live_text;
 mod loadout;
@@ -792,6 +793,7 @@ fn main() {
         | CommandId::Thinking
         | CommandId::Docs
         | CommandId::Policy
+        | CommandId::Sandbox
         | CommandId::Trust
         | CommandId::Edit
         | CommandId::Checkpoint
@@ -859,7 +861,7 @@ fn run_review(args: &[String]) {
             }
             run_exec(
                 Path::new(".eve-chat"),
-                session::SandboxLevel::Off,
+                None,
                 None,
                 ExecFormat::Text,
                 false,
@@ -3177,7 +3179,7 @@ struct ExecArgs {
     model: Option<String>,
     thinking: Option<eve_provider::ThinkingLevel>,
     demo: bool,
-    level: session::SandboxLevel,
+    level: Option<session::SandboxLevel>,
     budget: Option<session::SpendLimit>,
     format: ExecFormat,
     goal: bool,
@@ -3221,7 +3223,7 @@ fn parse_exec_args(rest: &[String]) -> Result<ExecArgs, ExecParseError> {
     let mut thinking = None;
     let mut goal = false;
     let mut demo = false;
-    let mut level = session::SandboxLevel::Off;
+    let mut level = None;
     let mut budget = None;
     let mut format = ExecFormat::Text;
     let mut words: Vec<String> = Vec::new();
@@ -3304,7 +3306,7 @@ fn parse_exec_args(rest: &[String]) -> Result<ExecArgs, ExecParseError> {
             let Some(name) = rest.get(index) else {
                 return Err(ExecParseError::FullUsage);
             };
-            level = session::Sandbox::parse(name).map_err(ExecParseError::DirectExit2)?;
+            level = Some(session::Sandbox::parse(name).map_err(ExecParseError::DirectExit2)?);
         } else if !flags_done
             && matches!(arg.as_str(), "--max-budget-usd" | "--stop-after-budget-usd")
         {
@@ -3402,7 +3404,7 @@ fn exec_usage(reason: &str) -> ! {
 #[allow(clippy::too_many_arguments)]
 fn run_exec(
     root: &Path,
-    level: session::SandboxLevel,
+    level: Option<session::SandboxLevel>,
     budget: Option<session::SpendLimit>,
     format: ExecFormat,
     demo: bool,
@@ -3524,7 +3526,10 @@ fn run_exec(
     let stop = stop::StopFlag::new();
     stop::install(&stop);
     chat.set_exec_stop(&stop);
-    chat.set_sandbox(level);
+    // Unsaid, it is what `policy.sandbox` says.
+    if let Some(level) = level {
+        chat.set_sandbox(level);
+    }
     if let Some(cap) = budget {
         if matches!(cap, session::SpendLimit::StopAfter(_)) {
             eprintln!("eve exec: estimated spend is checked between requests. One request can exceed the threshold.");

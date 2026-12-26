@@ -65,6 +65,11 @@ edits, with your own permissions.
 - To approve each call, run `/policy ask` in a session, or choose Ask under
   **Settings → Tools & approvals**.
 - To block a tool by name, list it under `policy.deny_tools` in your config.
+- To let commands write only in your project, run `/sandbox project` in a
+  session, or put `policy.sandbox = project` in `~/.config/eve/config` for
+  every session, the browser's included. It needs Linux and guards against
+  accidents: the network stays open and most files can still be read.
+  [What it holds back](docs/design/exec-sandbox-v0.md#project-for-everyday-work)
 - `eve exec --sandbox read-only` refuses changes for a one-shot run.
 - Plugins run with your permissions and are not sandboxed. Use a container or
   virtual machine for code you don't trust.
