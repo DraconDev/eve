@@ -117,12 +117,18 @@ fn read_result(mut stream: impl Read) -> FinalResult {
                 || error.starts_with("the work could not be checked")
             {
                 "goal"
+            } else if error.contains(crate::open_help::STRAY) {
+                "stray_file"
+            } else if error.contains(crate::open_help::DAMAGED) {
+                "damaged"
             } else if error.contains("session kernel lock held")
                 || error.contains("locked")
                 || error.contains("already open")
                 || error.contains("in use")
             {
                 "session_locked"
+            } else if error.contains("longer than the model takes") {
+                "too_long"
             } else if error.contains("provider")
                 || error.contains("login")
                 || error.contains("credential")
@@ -411,7 +417,21 @@ fn run_status(host: &Host, params: &Params, stop: bool) -> Result<String, Failur
         // restored after it, so a slow disk cannot stall the other routes.
         let mut answered = std::mem::take(&mut run.answered);
         drop(runs);
-        let (path, id) = poll_session(host, params)?;
+        let (path, id) = match poll_session(host, params) {
+            Ok(found) => found,
+            // The first run of a new chat is known here before it has
+            // written its record. It is at work, and has asked nothing yet.
+            Err(missing) => {
+                let mut runs = host.runs.lock().expect("run table");
+                return match runs.entries.get_mut(&key) {
+                    Some(run) if journal(&run.session_dir).is_none() => {
+                        run.answered = answered;
+                        Ok(run.receipt(None))
+                    }
+                    _ => Err(missing),
+                };
+            }
+        };
         answered.absorb(&path, id.as_str());
         let mut pending_list = pending_approvals_in_outbox(&path, id.as_str(), offset, &answered);
         let latest = pending_list.pop();
@@ -569,10 +589,33 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_usual_port_gives_way_but_a_named_one_does_not() {
+        let held = super::bind(Some(0), 0).expect("a free port");
+        let busy = held.local_addr().expect("address").port();
+        let other = super::bind(None, busy).expect("falls back");
+        assert_ne!(other.local_addr().expect("address").port(), busy);
+        assert!(super::bind(Some(busy), 0).is_err());
+    }
+
+    #[test]
     fn result_metadata_is_bounded_and_excludes_private_errors() {
         let failure = super::read_result(br#"{"schema":"eve/final-result-v0","outcome":"failed","error":"session kernel lock held: private details"}"#.as_slice());
         assert_eq!(failure.category, Some("session_locked"));
         assert!(!format!("{failure:?}").contains("private"));
+        for (told, category) in [
+            ("notes.md is not one of Eve's files, and", "stray_file"),
+            (
+                "This chat's record is damaged in locked/seg-000001.evej",
+                "damaged",
+            ),
+        ] {
+            let body = format!(
+                r#"{{"schema":"eve/final-result-v0","outcome":"failed","error":"loop open failed: {told}"}}"#
+            );
+            assert_eq!(super::read_result(body.as_bytes()).category, Some(category));
+        }
+        let long = super::read_result(br#"{"schema":"eve/final-result-v0","outcome":"failed","error":"this message is longer than the model takes, so it was not sent"}"#.as_slice());
+        assert_eq!(long.category, Some("too_long"));
         let mut oversized = std::io::Cursor::new(vec![b'a'; 2 * 1024 * 1024 + 100]);
         assert!(super::read_result(&mut oversized).outcome.is_none());
         assert_eq!(oversized.position(), oversized.get_ref().len() as u64);
@@ -627,7 +670,22 @@ struct Host {
     demo: bool,
 }
 
-pub fn run(root: &Path, port: u16, demo: bool) {
+/// Tried first when the user names no port. The browser keeps permission for
+/// notifications, and what the page saved, per address, port included.
+const USUAL_PORT: u16 = 4173;
+
+/// A port the user named is that port or an error; otherwise the usual one,
+/// or any free one while another Eve has it.
+fn bind(port: Option<u16>, usual: u16) -> std::io::Result<TcpListener> {
+    match port {
+        Some(port) => TcpListener::bind(("127.0.0.1", port)),
+        None => {
+            TcpListener::bind(("127.0.0.1", usual)).or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
+        }
+    }
+}
+
+pub fn run(root: &Path, port: Option<u16>, demo: bool) {
     if let Err(err) = listen(root, port, demo) {
         eprintln!("eve web: {err}");
         std::process::exit(1)
@@ -661,10 +719,10 @@ fn open_browser(url: String) {
     });
 }
 
-fn listen(root: &Path, port: u16, demo: bool) -> std::io::Result<()> {
+fn listen(root: &Path, port: Option<u16>, demo: bool) -> std::io::Result<()> {
     let root = root.canonicalize()?;
     std::fs::read_dir(&root)?;
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let listener = bind(port, USUAL_PORT)?;
     let address = listener.local_addr()?.to_string();
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -1359,6 +1417,16 @@ fn last_modified(path: &Path) -> u64 {
 }
 
 fn workspace(host: &Host) -> String {
+    let live: std::collections::BTreeSet<(String, String)> = {
+        let mut runs = host.runs.lock().expect("run table");
+        runs.entries
+            .iter_mut()
+            .filter_map(|(key, run)| {
+                run.poll();
+                matches!(run.state, "running" | "stopping").then(|| key.clone())
+            })
+            .collect()
+    };
     let projects = discover(&host.root)
         .into_iter()
         .map(|p| {
@@ -1387,7 +1455,7 @@ fn workspace(host: &Host) -> String {
                         cached.approval_default.as_str()
                     };
                     format!(
-                        r#"{{"key":{},"id":{},"title":{},"model":{},"provider":{},"approval":{},"modified":{},"high_water":{}}}"#,
+                        r#"{{"key":{},"id":{},"title":{},"model":{},"provider":{},"approval":{},"modified":{},"running":{},"high_water":{}}}"#,
                         json_string(key),
                         json_string(id.as_str()),
                         json_string(title),
@@ -1395,6 +1463,7 @@ fn workspace(host: &Host) -> String {
                         json_string(cached.provider.as_deref().unwrap_or_default()),
                         json_string(approval_default),
                         last_modified(&path),
+                        live.contains(&(p.id.clone(), key.clone())),
                         high_water
                             .map(|value| value.to_string())
                             .unwrap_or_else(|| "null".into())
@@ -1727,7 +1796,10 @@ fn events(host: &Host, params: &Params) -> Result<String, Failure> {
         .map_err(|_| (500, "Session unavailable"))?;
     let replay = reader.replay(after).map_err(|e| match e {
         eve_frontend::HostError::RecoveryPending => (503, "Waiting for journal recovery"),
-        _ => (500, "Cannot read journal"),
+        _ => (
+            500,
+            "This chat cannot be read. Start a new one to carry on; eve doctor says what is wrong.",
+        ),
     })?;
     let mut body = String::from(r#"{"events":["#);
     let mut more = replay.truncated;
@@ -1979,7 +2051,7 @@ fn preflight_mentions(host: &Host, params: &Params, prompt: &str) -> Result<(), 
     let prompt = prompt.trim();
     // Slash lines and `!escapes` are not prompts; `launch` refuses
     // them for their own reason and their `@` is not a mention.
-    if prompt.is_empty() || prompt.starts_with(['!', '/']) {
+    if prompt.is_empty() || crate::session::is_command(prompt) {
         return Ok(());
     }
     let project = selected(host, params).map_err(into_api_err)?;
@@ -2000,8 +2072,14 @@ fn launch(
     recovery: bool,
 ) -> Result<String, Failure> {
     let prompt = prompt.trim();
-    if prompt.is_empty() || (!recovery && prompt.starts_with(['!', '/'])) || prompt.contains('\0') {
-        return Err((400, "Enter a text prompt. Use the CLI for commands."));
+    if !recovery && crate::session::is_command(prompt) {
+        return Err((
+            400,
+            "A message that starts with ! or a /command runs only in the terminal. To send it as text, put a word in front.",
+        ));
+    }
+    if prompt.is_empty() || prompt.contains('\0') {
+        return Err((400, "Enter a text prompt."));
     }
     let explicit_model = parse_prompt_model_override(host.demo, params)?;
     let p = selected(host, params)?;

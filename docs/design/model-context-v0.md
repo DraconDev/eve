@@ -107,9 +107,9 @@ budget for the request.
 - **A conversation that fits in nothing is empty.** The model is given
   this turn's question alone, which is what it was given before.
 - **The account is the floor.** It is admitted before any turn, and it
-  is not truncated to fit: a summary that says less than it means is
-  not an account, so an account that does not fit takes the
-  conversation with it.
+  is not truncated to fit this bound: an account that does not fit
+  takes the conversation with it. Its own limit, below, keeps that from
+  happening.
 
 The measure is the wire's: the escaped length of every text that goes
 out, plus the tool schemas (`turn::history_bytes`, `turn::tools_bytes`).
@@ -122,6 +122,23 @@ an exchange is admitted or it is not. The walk **stops** at the first
 event that does not fit — it does not pack an older, smaller event
 behind a newer big one, because a hole in the view is a turn the model
 never saw (`docs/design/context-budget-v0.md`).
+
+## The account has a limit
+
+Each compaction folds the account so far into the next one. It was once told
+to keep everything the old one said, so it only grew: in a chat held to a
+40 KB window it went from 1 KB to 24 KB in seven compactions, after which no
+turn fitted any more. Now:
+
+- The account may take an eighth of the window, 2 KB at least and 16 KB at
+  most. The model is asked for fewer words than that, to keep what the
+  operator asked for, ruled or decided, and to shorten the rest. An account
+  that is still too long loses whole lines from its middle and says so.
+- When the conversation does not fit, half its room is cleared, not only the
+  part that sticks out, so the next message does not pay for a summary again.
+  The newest turn stays if it fits at all.
+- The first request of a turn makes room the way later rounds do
+  (`room.rs`), which also cuts down an oversized account from an older chat.
 
 ## What the bound did not fit is what the summary covers
 
@@ -189,6 +206,8 @@ has no note.
   compaction already wrote: the conversation the model is given is read
   from what was already written down.
 - The line surface's bytes. `eve chat`'s piped output is a contract and
-  this change does not touch it.
+  this change does not touch it. (Later, a person at a terminal got a line
+  per finished step and replies broken between words, from `progress.rs`;
+  a run without the terminal editor still prints one settled result.)
 - The account's authority. A ledger still replaces nothing, and a
   summary that predates the `kind=` word is still a ledger.

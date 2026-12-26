@@ -28,7 +28,7 @@ pub use models::{builtin_model, BuiltinModel, BUILTIN_MODELS};
 pub use openai::{
     http_get, http_post_form, parse_models, HttpResponse, ModelInfo, OpenAiAdapter, OutputCap,
     SseParser, MAX_HEADER_BYTES, MAX_HTTP_BODY_BYTES, MAX_LINE_BYTES, MAX_MODELS_BODY_BYTES,
-    MAX_MODELS_LISTED, MAX_RESPONSE_BYTES,
+    MAX_MODELS_LISTED, MAX_RESPONSE_BYTES, WEB_PAGE,
 };
 pub use provider::{
     CancelFlag, ChatImage, ChatMessage, ChatRequest, ChatRole, Chunk, FinishReason, ProviderConfig,

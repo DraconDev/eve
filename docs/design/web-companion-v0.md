@@ -29,7 +29,9 @@ the expected policy and running state again before accepting that action.
 
 For a new web chat, an explicit model choice in this tab takes precedence
 over the project default, then the profile preference, then the first model
-of the sole configured provider. Multiple providers without a selection
+of the sole configured provider. If that first model is known to cost more
+than $3 per million input tokens, the first one known to cost less is used
+instead; the terminal surfaces follow the same rule. Multiple providers without a selection
 require a choice. Eve checks local provider configuration before allocating
 a new journal. The check cannot guarantee that a remote service will accept
 the credentials or model. Existing chats use their saved or remembered

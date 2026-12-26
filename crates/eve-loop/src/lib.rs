@@ -1401,6 +1401,10 @@ pub trait CompactPolicy: core::fmt::Debug {
     /// covered. `Some(bytes)` is the most it may read, and it covers
     /// only what it read: a summary that stands for history it never
     /// saw would be a provenance claim without evidence.
+    ///
+    /// One event larger than all of that comes alone and cut: `detail`
+    /// is then shorter than its `bytes`, and the summary has to say so.
+    /// Left out, it would keep every later event uncovered for good.
     fn detail_cap(&self) -> Option<u64>;
 
     /// Writes the summary that stands for the history `covered` names.
@@ -1646,6 +1650,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         // range it covers is the range it was given.
         let mut candidates: Vec<ContextEvent> = Vec::new();
         let mut detail: Vec<u8> = Vec::new();
+        let mut cut = false;
         self.writer.replay(|item| {
             if let ReplayItem::Record(record) = item {
                 let event = record.event();
@@ -1660,10 +1665,15 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
                     return true;
                 }
                 if let Some(cap) = cap {
-                    if detail.len().saturating_add(event.payload.len()) > cap as usize {
+                    let room = (cap as usize).saturating_sub(detail.len());
+                    let fits = event.payload.len() <= room;
+                    // The oldest event has to go even when it is too big:
+                    // the policy gets its beginning and nothing after it.
+                    if cut || !fits && (room == 0 || !candidates.is_empty()) {
                         return false;
                     }
-                    detail.extend_from_slice(&event.payload);
+                    cut = !fits;
+                    detail.extend_from_slice(&event.payload[..event.payload.len().min(room)]);
                 }
                 candidates.push(ContextEvent {
                     sequence: event.sequence,

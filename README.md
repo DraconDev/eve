@@ -77,7 +77,7 @@ edits, with your own permissions.
 |---|---|
 | `eve` or `eve web` | Browser companion on `127.0.0.1` |
 | `eve tui` | Fullscreen terminal interface |
-| `eve chat` | Plain line-by-line prompt |
+| `eve chat` | Plain line-by-line prompt; on a terminal it lists each step as it finishes |
 | `eve exec "<prompt>"` | One prompt, one result, for scripts |
 | `eve recall "<question>"` | Ask about a saved session |
 
@@ -112,6 +112,8 @@ holds. In the browser, open **+ → Work toward a goal**. In a terminal:
 eve exec --goal "Make the parser accept empty files.
 Check: cargo test -p parser"
 ```
+
+Or in `eve chat`: `/goal start Make the parser accept empty files. Check: cargo test -p parser`
 
 Each time Eve stops, it runs your check command and a separate read-only
 session compares the goal with the files. If something is missing, Eve goes

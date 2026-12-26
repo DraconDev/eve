@@ -624,18 +624,20 @@ fn the_stderr_ring_keeps_the_tail_and_flags_truncation_only_when_bytes_are_dropp
     // asynchronously, so reading it the instant a correlated call
     // returns can observe fewer bytes than the child has written. An
     // earlier version of this fixture did exactly that and flaked once
-    // under host load with an empty tail. Wait for the expected length
-    // instead, bounded so a genuine failure still reports.
+    // under host load with an empty tail, and one that waited for the
+    // length alone read a full ring before the last byte had arrived.
+    // Wait for the final state, bounded so a genuine failure still reports.
     let tail_of = |supervised: &mut Supervisor, name: &str, n: usize| -> (Vec<u8>, bool) {
         supervised
             .spawn(pid(name), &bin, &args1("stderr-exact", &n.to_string()))
             .expect("spawns");
         let _ = supervised.call(&pid(name), "tool/echo", &[8], Duration::from_secs(2));
-        let want = n.min(default_cap);
+        let want = counting(n).split_off(n.saturating_sub(default_cap));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             let (bytes, truncated) = supervised.stderr_tail(&pid(name)).expect("tail");
-            if bytes.len() == want || std::time::Instant::now() >= deadline {
+            let settled = bytes == want && truncated == (n > default_cap);
+            if settled || std::time::Instant::now() >= deadline {
                 return (bytes, truncated);
             }
             std::thread::yield_now();

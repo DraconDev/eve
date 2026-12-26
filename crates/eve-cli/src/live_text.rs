@@ -50,6 +50,13 @@ impl LiveText {
         self.restart();
     }
 
+    /// Replaces the preview with what the run waits for. The first character
+    /// tells the page that this is a state and not the model's text.
+    pub(crate) fn wait(&mut self, words: &str) {
+        self.restart();
+        self.push(&format!("\u{1f}{words}"));
+    }
+
     /// Discards a failed attempt's partial text.
     pub(crate) fn restart(&mut self) {
         self.pending.clear();

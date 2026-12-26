@@ -419,3 +419,134 @@ fn a_goal_that_cannot_be_checked_or_stops_moving_stays_open() {
     assert!(!ok && text.contains("work has stopped"), "{text}");
     assert_eq!(seen.try_iter().count(), 4, "two rounds of talk, no more");
 }
+
+impl GoalRun {
+    /// Types `lines` into `eve chat` and returns all it printed.
+    fn chat(&self, url: &str, lines: &str) -> (Option<i32>, String) {
+        let session = self.session();
+        std::fs::create_dir_all(self.home.join("config")).expect("config");
+        std::fs::write(
+            self.home.join("config/catalog-mock.json"),
+            r#"{"ids":["m1"]}"#,
+        )
+        .expect("model list");
+        let mut child = eve(&self.home, url, &["chat", session.to_str().expect("path")])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("eve runs");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(lines.as_bytes())
+            .expect("type");
+        let output = child.wait_with_output().expect("eve ends");
+        (
+            output.status.code(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    }
+}
+
+#[test]
+fn a_goal_can_be_worked_on_in_the_line_chat() {
+    let run = GoalRun::new("chat");
+    let (url, seen) = goal_model(
+        &[
+            "$touch made.txt",
+            "It is there.",
+            "Which words?",
+            "$echo hello >> made.txt",
+            "Written.",
+        ],
+        &[
+            "NOT DONE\nmade.txt is empty",
+            "WAITING\nthe words",
+            "DONE\nit says hello",
+        ],
+    );
+    // The second start is refused: a goal is open. The plain message goes on
+    // with it, and once it is met the chat is an ordinary one again.
+    let (code, text) = run.chat(
+        &url,
+        "/policy ask\n\
+         /goal start Put my words in made.txt Check: test -f made.txt\ny\n\
+         /goal start Something else\nhello\ny\n/goal\n",
+    );
+    let asked: Vec<(&str, String)> = seen.try_iter().collect();
+    let kinds: Vec<&str> = asked.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(
+        kinds,
+        ["work", "work", "check", "work", "check", "work", "work", "check"],
+        "{text}"
+    );
+    assert!(
+        asked[2].1.contains("`test -f made.txt`. It passed"),
+        "{text}"
+    );
+    assert!(asked[3].1.contains("made.txt is empty"));
+    assert!(text.contains("command=touch made.txt?"), "{text}");
+    assert!(text.contains("Which words?"), "{text}");
+    assert!(text.contains("a goal is already open"), "{text}");
+    assert!(text.contains("Goal met"), "{text}");
+    assert!(text.contains("no active goal"), "{text}");
+    assert_eq!(code, Some(1), "the refused start is a failed line");
+}
+
+/// Ctrl-C ends a chat, and the command the agent had started with it. The
+/// command sends the signal itself, so it is certain to be running.
+#[test]
+fn ctrl_c_in_a_chat_stops_the_running_command_too() {
+    let run = GoalRun::new("ctrl-c");
+    let (url, seen) = goal_model(
+        &["$touch began; kill -INT $PPID; sleep 3; touch outlived"],
+        &[],
+    );
+    let begun = Instant::now();
+    let (_, text) = run.chat(&url, "/policy allow\ndo the long job\n");
+    assert!(begun.elapsed() < Duration::from_secs(20), "{text}");
+    assert_eq!(seen.try_iter().count(), 1, "nothing more is asked: {text}");
+    assert!(run.home.join("project/began").exists(), "{text}");
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(
+        !run.home.join("project/outlived").exists(),
+        "the command ran on: {text}"
+    );
+}
+
+/// A provider that is busy for a while is waited for, and the wait is told:
+/// silence would read as a hang.
+#[test]
+fn a_wait_for_a_busy_provider_is_told() {
+    let run = GoalRun::new("busy");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    std::thread::spawn(move || {
+        for (id, stream) in listener.incoming().enumerate() {
+            let mut stream = stream.expect("accept");
+            request(&mut stream);
+            if id < 2 {
+                let body = r#"{"error":{"message":"Slow down please"}}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            } else {
+                answer(&mut stream, "{\"content\":\"here at last\"}", "stop");
+            }
+        }
+    });
+    let (ok, text) = run.say(&url, false, "hi");
+    assert!(ok && text.contains("here at last"), "{text}");
+    // The first wait is a quarter of a second and is not worth a line.
+    assert_eq!(text.matches("trying again in").count(), 1, "{text}");
+    assert!(
+        text.contains("trying again in 2s: rate limited (HTTP 429): Slow down please"),
+        "{text}"
+    );
+}

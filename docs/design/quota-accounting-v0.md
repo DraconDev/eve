@@ -143,6 +143,18 @@ open visibly (`Corrupt("foreign file in session root")`) — the root is
 core-managed, and silent strangers would break the budget promise
 (`foreign_file_refuses_open`).
 
+Four folders directly under the root are the project's, not the session's:
+`agents`, `commands`, `memory` and `skills`. A project's default root
+(`.eve-chat`) is also where those live, so both walks pass over them: they are
+not charged to the budget and never refuse the open
+(`project_folders_beside_the_session_never_refuse_the_open`).
+
+Files an operating system's file browser leaves in any folder it opens
+(`.DS_Store`, `._*`, `Thumbs.db`, `desktop.ini`, `.directory`, `.localized`)
+are passed over the same way, at any depth. Every other stranger still refuses,
+and the command line then names the file and says to move it out. `eve doctor`
+reports the same as `session-files`.
+
 ## Overhead rule
 
 Accounting must be deterministic without `stat` block-size dependence, so

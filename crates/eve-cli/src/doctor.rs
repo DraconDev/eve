@@ -77,7 +77,11 @@ pub(crate) fn run(args: &[String]) -> i32 {
     check_config(&mut rows);
     rows.push(check_credentials(false));
     check_loadout(&mut rows);
-    check_session_root(Path::new(root.unwrap_or(".eve-chat")), &mut rows);
+    let main_root = Path::new(root.unwrap_or(".eve-chat"));
+    check_session_root(main_root, &mut rows);
+    if root.is_none() {
+        check_other_chats(main_root, &mut rows);
+    }
     rows.push(check_terminal(require_terminal));
     let ready = !rows.iter().any(|check| check.status == Status::Error);
     if format == Some("json") {
@@ -315,6 +319,25 @@ fn check_loadout(rows: &mut Vec<Check>) {
     }
 }
 
+/// The project's other chats, when no single one was asked about. One that
+/// will not open is worth naming and does not make Eve itself unready.
+fn check_other_chats(main_root: &Path, rows: &mut Vec<Check>) {
+    let here = std::path::absolute(main_root).unwrap_or_else(|_| main_root.to_path_buf());
+    for chat in crate::session::list_saved_sessions(main_root) {
+        if chat.root == here {
+            continue;
+        }
+        if let Some(trouble) = crate::open_help::trouble(&chat.root) {
+            rows.push(check(
+                "session-files",
+                Status::Note,
+                Some(trouble.path.clone()),
+                trouble.detail(&chat.root),
+            ));
+        }
+    }
+}
+
 fn check_session_root(root: &Path, rows: &mut Vec<Check>) {
     let root_status = match std::fs::metadata(root) {
         Ok(metadata) if metadata.is_dir() => (Status::Ok, "Directory exists."),
@@ -362,6 +385,14 @@ fn check_session_root(root: &Path, rows: &mut Vec<Check>) {
             Err(error) => (Status::Error, error.to_string()),
         };
         rows.push(check(id, status, Some(path), detail));
+    }
+    if let Some(trouble) = crate::open_help::trouble(root) {
+        rows.push(check(
+            "session-files",
+            Status::Error,
+            Some(trouble.path.clone()),
+            trouble.detail(root),
+        ));
     }
 }
 

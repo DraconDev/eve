@@ -10,8 +10,9 @@ use crate::loadout::{self, ActiveLoadout, LoadoutName, LoadoutStatus, SharedProv
 use crate::turn::TurnSource;
 use eve_cli::command_registry::{CommandId, CommandRegistry};
 use eve_frontend::view::{
-    ActivityPhase, Banner, InputKey, PaletteAction, PaletteCommand, Role, SessionView as ChatView,
-    SettingsPage, StartBlock, StatusSnapshot, StripState, ToolStatus, Welcome,
+    ActivityPhase, Banner, InputKey, PaletteAction, PaletteCommand, Role, RowKind,
+    SessionView as ChatView, SettingsPage, StartBlock, StatusSnapshot, StripState, ToolStatus,
+    Welcome,
 };
 use eve_loop::{
     AgentLoop, CallUsage, CompactPolicy, LoopConfig, ProviderEvent, RunOutcome, SessionPhase,
@@ -92,6 +93,39 @@ fn rich_host_tool(name: &str) -> Option<eve_mcp::McpTool> {
         ASK_TOOL => Some(crate::ask::tool()),
         _ => None,
     }
+}
+
+const FS_READ: &str = "fs/read";
+/// The file reader as the model is offered it: in lines, like search
+/// results and every other line number it sees. The plugin counts bytes
+/// unless it is given a line, and a model that asks for 700 lines and gets
+/// 700 bytes has to ask again.
+const FS_READ_ABOUT: &str = "Read a file in the project folder: whole lines from line number `line` (default 1, the first line), at most `limit` lines. Leave `limit` out to read as much as fits, about 32000 bytes; the end of the result says where to go on.";
+const FS_READ_SCHEMA: &str = r#"{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}"#;
+
+/// A model's read in the plugin's terms. `offset` alone is a byte position,
+/// which is how a file of one huge line is read on; beside `limit` it is
+/// the line number other tools call an offset.
+fn read_in_lines(args: &[u8]) -> Option<Vec<u8>> {
+    let doc = eve_provider::parse_json(args).ok()?;
+    let number = |key: &str| doc.get(key).and_then(eve_provider::JVal::as_u64);
+    let (path, limit) = (doc.get("path")?.as_str()?, number("limit"));
+    let line = match (doc.get("line"), doc.get("offset")) {
+        (Some(_), _) => return None,
+        (None, None) => 1,
+        (None, Some(_)) => {
+            limit?;
+            number("offset")?.max(1)
+        }
+    };
+    let limit = limit.map_or(String::new(), |limit| format!(r#","limit":{limit}"#));
+    Some(
+        format!(
+            r#"{{"path":{},"line":{line}{limit}}}"#,
+            eve_provider::esc(path)
+        )
+        .into_bytes(),
+    )
 }
 /// The exact tool names the host never dispatches.
 ///
@@ -190,6 +224,9 @@ const PROJECT_DOC_TOTAL_MAX: usize = eve_config::discover::DOC_TOTAL_MAX;
 /// per-fact cap bounds the count's damage — this bounds the
 /// sum, with a truncation marker when it bites.
 const MEMORY_TOTAL_MAX: usize = 8 << 10;
+
+/// Most the list of the project's skills takes in one request.
+const SKILLS_TOTAL_MAX: usize = 8 << 10;
 /// Restore parks are unique per call: concurrent restores must never
 /// share a park dir — sharing its lock file turns the second restore
 /// into "parked nothing" and the first's cleanup deletes the second's
@@ -243,6 +280,35 @@ fn load_project_docs(dir: &std::path::Path) -> Vec<ProjectDoc> {
 /// trims before the same test.
 fn command_line(text: &str) -> &str {
     text.trim_start()
+}
+
+/// Whether a line is a slash command, and not a message that opens with a
+/// path or a comment (`/home/me/app crashes`, `/etc/hosts is wrong`,
+/// `// why?`).
+///
+/// A command is one word, or `/owner/name` for a contributed one. So text is
+/// what no command can be, and a pair whose first half is a folder at the
+/// top of this computer. Whoever refuses commands and whoever runs them ask
+/// here, so a line one of them lets pass is never run by the other.
+pub(crate) fn is_slash_command(text: &str) -> bool {
+    let Some(rest) = command_line(text).strip_prefix('/') else {
+        return false;
+    };
+    let word = rest.split(char::is_whitespace).next().unwrap_or_default();
+    match word.split_once('/') {
+        None => !word.starts_with('*'),
+        Some((owner, name)) => {
+            !owner.is_empty()
+                && !owner.starts_with('*')
+                && !name.contains('/')
+                && !Path::new("/").join(owner).is_dir()
+        }
+    }
+}
+
+/// A slash command or a `!` shell line: what may never arrive as a prompt.
+pub(crate) fn is_command(text: &str) -> bool {
+    command_line(text).starts_with('!') || is_slash_command(text)
 }
 
 /// Converts the active validated catalog into provider tool schemas,
@@ -669,6 +735,7 @@ impl ChatExecutor {
         let started = std::time::Instant::now();
         let outcome = self.run_call_inner(ctx, name, args, live);
         let reason = match &outcome {
+            Ok(output) if name == SHELL_TOOL => hidden_pipe_failure(output),
             Ok(_) => String::new(),
             Err(error) => failure_reason(error),
         };
@@ -867,9 +934,13 @@ impl ChatExecutor {
             } else {
                 None
             };
+            let in_lines = (name == FS_READ && plugin.as_str() == "eve-fs")
+                .then(|| read_in_lines(args))
+                .flatten();
+            let args = in_lines.as_deref().unwrap_or(args);
             match loadout.call(&plugin, name, args, live) {
                 Ok(Ok(mut output)) => {
-                    if name == "fs/read" && plugin.as_str() == "eve-fs" {
+                    if name == FS_READ && plugin.as_str() == "eve-fs" {
                         if let Some(note) = unread_note(&sandbox.root, args, &output) {
                             output.extend_from_slice(note.as_bytes());
                         }
@@ -1067,6 +1138,13 @@ fn unread_note(root: &Path, args: &[u8], output: &[u8]) -> Option<String> {
     let args = eve_provider::parse_json(args).ok()?;
     let path = args.get("path")?.as_str()?;
     if let Some(line) = args.get("line").and_then(eve_provider::JVal::as_u64) {
+        // A line longer than one read comes back cut. Only a byte position
+        // can go on from there, and only the first line's is known.
+        if line == 1 && output.len() >= eve_fs::MAX_READ_BYTES && !output.contains(&b'\n') {
+            let (end, total) = (output.len(), std::fs::metadata(root.join(path)).ok()?.len());
+            return ((end as u64) < total)
+                .then(|| format!("\n[bytes 0-{end} of {total}; read on with offset {end}]"));
+        }
         // `got` ends with the last whole line, so the next one is known.
         let next = line.saturating_add(output.split(|byte| *byte == b'\n').count() as u64 - 1);
         let more = output.ends_with(b"\n") && {
@@ -1545,6 +1623,62 @@ fn write_edit_atomic(path: &str, bytes: &[u8]) -> Result<(), std::io::Error> {
     ))
 }
 
+/// The file's text with the anchor replaced, for the preview and the write.
+///
+/// In a file whose lines all end the Windows way, both texts are taken to
+/// mean those endings: a model writes plain newlines, which would match
+/// nothing across lines and leave the file with mixed endings.
+fn replace_once(edit: &Edit, current: &str) -> Result<String, String> {
+    let lines = current.matches('\n').count();
+    let windows = lines > 0 && lines == current.matches("\r\n").count();
+    let ended = |text: &str| {
+        if windows {
+            text.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            text.to_string()
+        }
+    };
+    let (old, new) = (ended(&edit.old), ended(&edit.new));
+    if old == new {
+        return Err(format!(
+            "tool/edit {}: old and new are identical",
+            edit.path
+        ));
+    }
+    match current.matches(&old).count() {
+        1 => Ok(current.replacen(&old, &new, 1)),
+        0 => Err(format!(
+            "tool/edit {}: anchor not found{}",
+            edit.path,
+            nearly_there(current, &old)
+        )),
+        count => Err(format!(
+            "tool/edit {}: anchor matches {count} times, needs exactly one",
+            edit.path
+        )),
+    }
+}
+
+/// Where the anchor would match if spaces at the ends of its lines did not
+/// count. Only said, never applied: in many languages indentation is code.
+fn nearly_there(current: &str, old: &str) -> String {
+    let wanted: Vec<&str> = old.trim_matches('\n').lines().map(str::trim).collect();
+    if wanted.iter().all(|line| line.is_empty()) {
+        return String::new();
+    }
+    let lines: Vec<&str> = current.lines().map(str::trim).collect();
+    lines
+        .windows(wanted.len())
+        .position(|part| part == wanted)
+        .map(|at| {
+            format!(
+                "; line {} differs only in indentation or trailing spaces",
+                at + 1
+            )
+        })
+        .unwrap_or_default()
+}
+
 fn apply_edit(edit: &Edit) -> Result<AppliedEdit, String> {
     if edit.old.is_empty() {
         return Err(format!(
@@ -1596,17 +1730,7 @@ fn apply_edit(edit: &Edit) -> Result<AppliedEdit, String> {
     // invalid bytes as U+FFFD, corrupting a file the anchor matched in.
     let current = String::from_utf8(bytes)
         .map_err(|_| format!("tool/edit {}: binary file, not edited", edit.path))?;
-    match current.matches(&edit.old).count() {
-        0 => return Err(format!("tool/edit {}: anchor not found", edit.path)),
-        1 => {}
-        count => {
-            return Err(format!(
-                "tool/edit {}: anchor matches {count} times, needs exactly one",
-                edit.path
-            ));
-        }
-    }
-    let updated = current.replacen(&edit.old, &edit.new, 1);
+    let updated = replace_once(edit, &current)?;
     write_edit_atomic(&edit.path, updated.as_bytes())
         .map_err(|error| format!("tool/edit {}: write failed: {error}", edit.path))?;
     let mut diff = eve_frontend::view::render_unified_diff(&edit.path, &current, &updated);
@@ -1688,7 +1812,8 @@ pub(crate) struct CallSummary {
     pub(crate) subject: String,
     /// The call's arguments as the transcript row shows them.
     pub(crate) arguments: String,
-    /// Why the call failed, when it failed.
+    /// Why the call failed, when it failed; or what a call that worked
+    /// still left broken (see [`hidden_pipe_failure`]).
     pub(crate) reason: String,
     /// The transcript row the call owns, when the dispatcher knows it.
     pub(crate) row: Option<usize>,
@@ -1787,6 +1912,7 @@ impl TurnSource for LiveSource {
                         }
                     }
                 }
+                let offered: Vec<&str> = request.tools.iter().map(|t| t.name.as_str()).collect();
                 adapter.stream(&rewritten, cancel, &mut |mut event| {
                     if let eve_provider::ProviderEvent::Chunk(
                         eve_provider::Chunk::ToolCallDelta { ref mut name, .. },
@@ -1794,6 +1920,8 @@ impl TurnSource for LiveSource {
                     {
                         if let Some(orig) = wire_to_internal.get(name.as_str()) {
                             *name = orig.clone();
+                        } else if let Some(meant) = tool_meant(name, &offered) {
+                            *name = meant.to_string();
                         }
                     }
                     on_event(event);
@@ -1924,7 +2052,7 @@ fn utf8_suffix(text: &str, max: usize) -> &str {
 /// would also defeat the provider's prompt cache. Reasoning kept from
 /// earlier rounds goes before any output does. Returns how many
 /// outputs were dropped; zero when the history already fits.
-fn trim_chain_history(
+pub(crate) fn trim_chain_history(
     history: &mut [eve_provider::ChatMessage],
     tools: &[eve_provider::ToolDef],
     budget: usize,
@@ -2059,6 +2187,20 @@ fn snapshot_journals(root: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>, S
         files.extend(snapshot_journal(root, dir)?);
     }
     Ok(files)
+}
+
+/// The words after a command as the one value they are, so a name or a
+/// path with spaces is taken whole, with or without quotes around it.
+fn whole(args: &[String]) -> Option<String> {
+    if args.is_empty() {
+        return None;
+    }
+    let text = args.join(" ");
+    let quoted = ['"', '\'']
+        .iter()
+        .find_map(|quote| text.strip_prefix(*quote)?.strip_suffix(*quote))
+        .filter(|inner| !inner.is_empty());
+    Some(quoted.unwrap_or(&text).to_string())
 }
 
 /// Copies the journals plus the assets store into a fresh directory,
@@ -2609,6 +2751,54 @@ pub(crate) fn quarantine_goal_ledger(root: &Path) -> Result<PathBuf, String> {
     moved
         .map(|()| target)
         .map_err(|error| format!("cannot quarantine {}: {error}", goals.display()))
+}
+
+/// A catalog for an error message: all of a short one, and of a long one
+/// the names that share the most words with what was typed.
+pub(crate) fn closest_models(ids: &[String], typed: &str) -> String {
+    const SHOWN: usize = 6;
+    if ids.len() <= SHOWN {
+        return ids.join(", ");
+    }
+    let typed = typed.to_ascii_lowercase();
+    let words: Vec<&str> = typed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut ranked: Vec<(usize, &str)> = ids
+        .iter()
+        .map(|id| {
+            let lower = id.to_ascii_lowercase();
+            let shared = words.iter().filter(|word| lower.contains(**word)).count();
+            (shared, id.as_str())
+        })
+        .collect();
+    ranked.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
+    let shown: Vec<&str> = ranked.iter().take(SHOWN).map(|(_, id)| *id).collect();
+    format!(
+        "closest of {}: {}; /model lists all",
+        ids.len(),
+        shown.join(", ")
+    )
+}
+
+/// The offered tool a model meant by a name that is not one: it reads with
+/// `fs__read` and writes with `fs__write`, so it edits with `fs__edit`,
+/// which is `tool__edit`. Only the family may be wrong, and only one of
+/// Eve's own tools may fit. This runs before the approval gate, which judges
+/// the tool that will really run. A name with a slash is left alone: it can
+/// be a tool that is callable but not offered, such as `fs/edit`.
+fn tool_meant<'a>(name: &str, offered: &[&'a str]) -> Option<&'a str> {
+    let (family, action) = name.split_once("__")?;
+    if family.is_empty() || family == "mcp" || action.is_empty() {
+        return None;
+    }
+    let mut fits = offered.iter().filter(|tool| {
+        tool.split_once('/')
+            .is_some_and(|(of, does)| of != "mcp" && does == action)
+    });
+    let meant = fits.next()?;
+    fits.next().is_none().then_some(*meant)
 }
 
 /// Why `/goal` refuses while the ledger is detached from the live root.
@@ -3163,17 +3353,7 @@ fn stage_edit(edit: &Edit) -> Result<(String, String), String> {
     }
     let current = String::from_utf8(bytes)
         .map_err(|_| format!("tool/edit {}: binary file, not edited", edit.path))?;
-    match current.matches(&edit.old).count() {
-        0 => return Err(format!("tool/edit {}: anchor not found", edit.path)),
-        1 => {}
-        count => {
-            return Err(format!(
-                "tool/edit {}: anchor matches {count} times, needs exactly one",
-                edit.path
-            ));
-        }
-    }
-    let updated = current.replacen(&edit.old, &edit.new, 1);
+    let updated = replace_once(edit, &current)?;
     Ok((current, updated))
 }
 
@@ -3492,10 +3672,13 @@ impl ChatSession {
                 })
             })
             .collect();
-        let (sessions, _skipped) = eve_core::segments::sessions_in_dir(&self.root.join("segments"));
-        let sessions: Vec<crate::complete::Candidate> = sessions
-            .iter()
-            .map(|id| crate::complete::Candidate::described(id.as_str().to_string(), "session"))
+        // The same chats `/resume` lists, not only the one that is open.
+        let sessions: Vec<crate::complete::Candidate> = list_saved_sessions(&self.root)
+            .into_iter()
+            .map(|saved| {
+                let about = saved.name.unwrap_or_else(|| "session".to_string());
+                crate::complete::Candidate::described(saved.id.as_str().to_string(), about)
+            })
             .collect();
         let mut checkpoints: Vec<crate::complete::Candidate> = self
             .checkpoints
@@ -3723,7 +3906,7 @@ impl ChatSession {
         if from_composer
             && (self.live.is_none() || unavailable)
             && self.offline_mode == OfflineMode::RequireProvider
-            && !command.starts_with(['/', '!'])
+            && !is_command(command)
             && !command.eq_ignore_ascii_case("login")
         {
             self.view.replace_draft_range(0, 0, &text);
@@ -3746,7 +3929,7 @@ impl ChatSession {
         // back to a known one. The view owns the bounded
         // buffer and the recall cursor; the session just feeds
         // it the lines it actually submitted.
-        if !command_line(&text).starts_with('/') {
+        if !is_slash_command(&text) {
             self.view.push_history(text.clone());
         }
         // The turn's own span: the lines and the tool calls it
@@ -3755,7 +3938,7 @@ impl ChatSession {
         // error and not an earlier one - a banner that outlived
         // its turn would make every later turn look failed.
         self.view.clear_banner();
-        let first_line = self.view.lines().len();
+        let first_line = self.view.mark();
         let first_call = self.calls.borrow().len();
         // The TUI is not the CLI: a bare `login` typed into the
         // composer names a command the way the slash does, the way
@@ -3768,7 +3951,7 @@ impl ChatSession {
         // argv-only: the registry refuses it in a session by design,
         // so aliasing it here would only rename the refusal.
         let alias = (command.to_ascii_lowercase().as_str() == "login").then_some("login");
-        if command.starts_with('/') {
+        if is_slash_command(command) {
             let result = self.run_slash_with_pump(command, draw, pump);
             if result.quit {
                 return result;
@@ -4598,6 +4781,8 @@ impl ChatSession {
 
 const MODEL_UNAVAILABLE: &str = "model unavailable";
 const CREDENTIALS_REJECTED: &str = "credentials rejected";
+/// Eve's own limit, met before anything was sent: no fault of the provider.
+const TOO_LONG: &str = "too long";
 
 /// What the live provider's last turn proved about it.
 ///
@@ -4655,6 +4840,13 @@ pub(crate) fn provider_failure_detail(error: &eve_provider::ProviderError) -> St
                 None => what,
             }
         }
+        E::Protocol(_) if ProviderLiveness::too_long(error) => {
+            "this message is longer than the model takes, so it was not sent".to_string()
+        }
+        E::Protocol(text) if text == eve_provider::WEB_PAGE => {
+            "the address answered with a web page, not a model: check the server address"
+                .to_string()
+        }
         E::Protocol(_) => "malformed response".to_string(),
         E::Refused { reason, .. } => format!("refused: {reason}"),
         E::Cancelled => "cancelled".to_string(),
@@ -4668,12 +4860,23 @@ fn provider_failure_line(provider: &str, class: &str, detail: &str) -> String {
     if class == CREDENTIALS_REJECTED {
         return format!("provider {provider}: {detail} — /login {provider} to reconnect");
     }
+    if class == TOO_LONG {
+        return format!(
+            "{detail} — send less at once, or pick a model that takes more with /model"
+        );
+    }
     format!(
         "provider {provider} {class} ({detail}) — /model switches · eve login {provider} to fix"
     )
 }
 
 impl ProviderLiveness {
+    /// Whether Eve itself held the request back (`check_history_request`).
+    fn too_long(error: &eve_provider::ProviderError) -> bool {
+        matches!(error, eve_provider::ProviderError::Protocol(text)
+            if text.contains("exceeds context budget"))
+    }
+
     fn of(error: &eve_provider::ProviderError) -> Self {
         let class = match error {
             eve_provider::ProviderError::Transport(_) | eve_provider::ProviderError::Timeout => {
@@ -4683,6 +4886,7 @@ impl ProviderLiveness {
             eve_provider::ProviderError::Status {
                 code: 401 | 403, ..
             } => CREDENTIALS_REJECTED,
+            _ if Self::too_long(error) => TOO_LONG,
             _ => "failing",
         };
         Self {
@@ -4878,7 +5082,7 @@ impl SteerChannel {
             // -rf ..." then ran as a shell escape with ambient user
             // authority.
             let line = command_line(&message.text);
-            if line.starts_with('/') || line.starts_with('!') {
+            if is_command(line) {
                 poll.refused.push(format!(
                     "steered message ignored (a steered message is a prompt, not a command): {}",
                     message.text.lines().next().unwrap_or_default()
@@ -5203,6 +5407,8 @@ pub(crate) struct ChatSession {
     /// says nothing — so this is `None` until the registry publishes
     /// one for the live model.
     context_window: Option<u64>,
+    /// The request size this chat's provider was found to take.
+    learned_budget: Option<crate::room::Learned>,
     /// Thinking level for the live model's turns.
     ///
     /// Session-only like the model choice itself: a level the live
@@ -5286,6 +5492,10 @@ pub(crate) struct ChatSession {
     exec_output_limited: bool,
     /// The web host's preview of the round being written, when it asked.
     live_text: Option<super::live_text::LiveText>,
+    /// `eve exec` as text: a wait is told on stderr, nothing else shows it.
+    say_waits: bool,
+    /// The line chat's running account of a turn, for a person at a terminal.
+    progress: Option<crate::progress::Progress>,
     // A provider error draws a system line, which would otherwise count
     // as a successful headless reply. Keep only this turn's human detail.
     exec_provider_failure: Option<String>,
@@ -5605,6 +5815,7 @@ impl ChatSession {
             spend_limit: None,
             branch,
             context_window,
+            learned_budget: None,
             thinking: eve_provider::ThinkingLevel::Off,
             thinking_applied: None,
             route_counter: 0,
@@ -5622,6 +5833,8 @@ impl ChatSession {
             turn_cancel: std::rc::Rc::new(eve_provider::CancelFlag::new()),
             exec_output_limited: false,
             live_text: None,
+            say_waits: false,
+            progress: None,
             exec_provider_failure: None,
             exec_provider: None,
             fanout_stop: eve_fanout::StopFlag::new(),
@@ -5636,6 +5849,7 @@ impl ChatSession {
             #[cfg(test)]
             restore_fallback_failures: 0,
         };
+        session.learned_budget = crate::room::Learned::load(&session.root);
         session.refresh_tool_defs();
         for problem in &server_problems {
             session.view.push_system(problem);
@@ -6246,7 +6460,10 @@ impl ChatSession {
                 let (server, _) = rest.split_once('/')?;
                 conns.get(server)?.tool(rest)
             });
-            if let Some(tool) = rich_host_tool(&def.name) {
+            if def.name == FS_READ {
+                def.description = FS_READ_ABOUT.to_string();
+                def.parameters_json = FS_READ_SCHEMA.to_string();
+            } else if let Some(tool) = rich_host_tool(&def.name) {
                 def.parameters_json = eve_mcp::render_json(&tool.schema);
             } else if let Some(tool) = own {
                 if matches!(
@@ -6305,7 +6522,9 @@ impl ChatSession {
         self.exec_provider_failure = None;
         self.exec_provider = None;
         self.journal_session_phase(SessionPhase::Running)?;
-        let result = self.goal_rounds(text, wait_ui_secs);
+        let result = self.goal_rounds(text, &mut |chat, prompt| {
+            chat.exec_turn_inner(prompt, wait_ui_secs)
+        });
         self.goal_note.clear();
         let phase = if result.is_ok() {
             SessionPhase::Done
@@ -6316,19 +6535,90 @@ impl ChatSession {
         result
     }
 
-    fn goal_rounds(&mut self, text: &str, wait_ui_secs: Option<u64>) -> Result<String, String> {
+    /// The goal Eve is to keep working on in this session, if one is open.
+    fn open_goal_run(&self) -> Option<eve_goals::GoalState> {
+        let open = self.goals.as_ref()?.active()?.clone();
+        (crate::goal_run::marked(&self.root).as_deref() == Some(open.goal.as_str())).then_some(open)
+    }
+
+    /// The words of a chat line that belong to a goal: `/goal start …`, or
+    /// any message while a goal is open. `None` is an ordinary line.
+    fn goal_words(&self, text: &str) -> Option<String> {
+        let command = command_line(text);
+        if let Some(rest) = command.strip_prefix("/goal") {
+            let rest = rest.trim_start().strip_prefix("start")?;
+            return (rest.starts_with(char::is_whitespace) && !rest.trim().is_empty())
+                .then(|| crate::goal_run::own_line_for_check(rest.trim()));
+        }
+        (!is_command(command) && self.live.is_some() && self.open_goal_run().is_some())
+            .then(|| text.to_string())
+    }
+
+    /// [`Self::exec_goal`] for a person at the keyboard: the same rounds,
+    /// with their approvals asked and their steps shown.
+    fn prompt_goal(
+        &mut self,
+        starts: bool,
+        text: &str,
+        pump: &mut dyn TurnPump,
+        answer: &mut dyn FnMut(&str, &str) -> Result<bool, String>,
+    ) -> Result<Option<String>, String> {
+        if starts && self.live.is_none() {
+            self.note_run_failure();
+            return Err("a goal needs a model to work with. Pick one with /model".to_string());
+        }
+        if let Some(open) = self.open_goal_run() {
+            if starts {
+                self.note_run_failure();
+                return Err("a goal is already open. Send a message to go on with it, or give it up with /goal block <reason>".to_string());
+            }
+            self.goal_progress(&format!(
+                "working toward the goal: {} (/goal block <reason> gives it up)",
+                String::from_utf8_lossy(&open.objective)
+            ));
+        }
+        // A round that failed on the way to a goal that was met is not a
+        // failure of the run.
+        let failed_before = self.run_failed;
+        self.journal_session_phase(SessionPhase::Running)?;
+        let result = self.goal_rounds(text, &mut |chat, prompt| {
+            chat.prompt_turn_inner(prompt, pump, answer, &mut true)?
+                .ok_or_else(|| "the chat ended".to_string())
+        });
+        self.goal_note.clear();
+        self.run_failed = failed_before || result.is_err();
+        let phase = if result.is_ok() {
+            SessionPhase::Done
+        } else {
+            // The error is this line's answer, not the next one's.
+            self.view.clear_banner();
+            SessionPhase::Failed
+        };
+        self.journal_session_phase(phase)?;
+        result.map(Some)
+    }
+
+    fn goal_progress(&mut self, text: &str) {
+        if let Some(progress) = self.progress.as_mut() {
+            progress.note(text);
+        }
+    }
+
+    fn goal_rounds(
+        &mut self,
+        text: &str,
+        turn: &mut dyn FnMut(&mut Self, &str) -> Result<String, String>,
+    ) -> Result<String, String> {
         use crate::goal_run::{self, Goal, Verdict};
-        if command_line(text).starts_with(['/', '!']) {
+        if is_command(text) {
             return Err("a goal is a task in plain words, not a command".to_string());
         }
         if self.goals.is_none() {
             return Err(GOALS_DETACHED.to_string());
         }
         let open = self.goals_mut().active().cloned();
-        let resumed = open
-            .as_ref()
-            .filter(|open| goal_run::marked(&self.root).as_deref() == Some(open.goal.as_str()));
-        let goal = match (&open, resumed) {
+        let resumed = self.open_goal_run();
+        let goal = match (&open, &resumed) {
             (_, Some(open)) => Goal::parse(&String::from_utf8_lossy(&open.objective)),
             (Some(open), None) => {
                 return Err(format!(
@@ -6352,14 +6642,14 @@ impl ChatSession {
         let mut idle = 0;
         for round in 1..=goal_run::MAX_ROUNDS {
             let first_call = self.calls.borrow().len();
-            let turn = self.exec_turn_inner(&prompt, wait_ui_secs);
-            let reply = match turn {
+            let reply = match turn(self, &prompt) {
                 Ok(reply) => reply,
                 // Work that ends on a failed call, or that ran out of its
                 // rounds, is unfinished and not broken: the check says what
                 // is left.
                 Err(error)
                     if !self.exec_was_cancelled()
+                        && !self.turn_cancel.is_cancelled()
                         && !error.starts_with("denied ")
                         && (self.call_failure(first_call).as_ref() == Some(&error)
                             || error.starts_with("follow-up bound reached")) =>
@@ -6378,7 +6668,7 @@ impl ChatSession {
                 .map(|call| goal_run::Ran {
                     command: call.subject.clone(),
                     failed: if call.ok {
-                        String::new()
+                        call.reason.clone()
                     } else {
                         call.reason.lines().next().unwrap_or("failed").to_string()
                     },
@@ -6387,6 +6677,7 @@ impl ChatSession {
             let worked = self.calls.borrow()[first_call..].iter().any(|call| call.ok);
             idle = if worked { 0 } else { idle + 1 };
             self.record_harness("goal-checking", &round.to_string());
+            self.goal_progress("checking the goal");
             let checked = self.run_goal_check(&goal)?;
             let verdict = goal_run::settle(
                 self.ask_goal_checker(&goal, &reply, &ran, checked.as_ref())?,
@@ -6409,6 +6700,7 @@ impl ChatSession {
                 Verdict::NotDone(why) => {
                     self.report_goal(round, "not done yet", &why);
                     self.record_harness("goal-not-done", &why);
+                    self.goal_progress(&format!("not done yet: {why}"));
                     // Two rounds of talk and no work: more of the same
                     // would only cost money.
                     if idle >= 2 {
@@ -6825,7 +7117,11 @@ impl ChatSession {
         pump: &mut dyn TurnPump,
         answer: &mut dyn FnMut(&str, &str) -> Result<bool, String>,
     ) -> Result<Option<String>, String> {
-        let mut track_phase = !command_line(text).starts_with('/');
+        if let Some(words) = self.goal_words(text) {
+            let starts = is_slash_command(text);
+            return self.prompt_goal(starts, &words, pump, answer);
+        }
+        let mut track_phase = !is_slash_command(text);
         if track_phase {
             self.journal_session_phase(SessionPhase::Running)?;
         }
@@ -6853,15 +7149,78 @@ impl ChatSession {
         answer: &mut dyn FnMut(&str, &str) -> Result<bool, String>,
         track_phase: &mut bool,
     ) -> Result<Option<String>, String> {
-        let first_line = self.view.lines().len();
+        // Taken for the turn: the callbacks below borrow the session.
+        let progress = RefCell::new(self.progress.take());
+        let result = self.prompt_turn_shown(text, pump, answer, track_phase, &progress);
+        self.progress = progress.into_inner();
+        result
+    }
+
+    /// The line prompt has nowhere to draw a picker: what one would
+    /// offer is listed instead, under the command that takes the choice.
+    fn list_open_picker(&mut self) {
+        const MOST: usize = 40;
+        let palette = self.view.palette();
+        if !palette.is_open() {
+            return;
+        }
+        let rows = palette.commands();
+        let how = match rows.first().map(PaletteCommand::kind) {
+            Some(RowKind::Session) => "saved chats; continue one with /resume <name>:",
+            Some(RowKind::Model) => "models; switch with /model <provider>/<name>:",
+            Some(RowKind::Provider) => "providers; log in with /login <name>:",
+            _ => return,
+        };
+        let mut said = vec![how.to_string()];
+        said.extend(rows.iter().take(MOST).map(|row| {
+            let name = match row.kind() {
+                RowKind::Model => format!("{}/{}", row.category, row.name),
+                _ => row.name.clone(),
+            };
+            let about = [row.argument_hint.as_str(), row.summary.as_str()]
+                .into_iter()
+                .filter(|text| !text.is_empty() && !name.starts_with(text))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            format!("  {name}  {about}").trim_end().to_string()
+        }));
+        if rows.len() > MOST {
+            said.push(format!("  … and {} more", rows.len() - MOST));
+        }
+        self.view.palette_mut().close();
+        self.view.push_system(&said.join("\n"));
+    }
+
+    fn prompt_turn_shown(
+        &mut self,
+        text: &str,
+        pump: &mut dyn TurnPump,
+        answer: &mut dyn FnMut(&str, &str) -> Result<bool, String>,
+        track_phase: &mut bool,
+        progress: &RefCell<Option<crate::progress::Progress>>,
+    ) -> Result<Option<String>, String> {
+        let first_line = self.view.mark();
         let first_call = self.calls.borrow().len();
-        let mut draw = |_: &ChatView| {};
+        if let Some(progress) = progress.borrow_mut().as_mut() {
+            progress.begin(first_call);
+        }
+        let calls = Rc::clone(&self.calls);
+        let mut draw = |view: &ChatView| {
+            // A call still being recorded holds the list; its line comes
+            // with the next draw.
+            if let (Some(progress), Ok(calls)) =
+                (progress.borrow_mut().as_mut(), calls.try_borrow())
+            {
+                progress.show(view, &calls);
+            }
+        };
         // A line the operator indented by accident is still a command.
         let command = command_line(text);
-        if command.starts_with('/') {
+        if is_slash_command(command) {
             if self.run_slash_with_pump(command, &mut draw, pump).quit {
                 return Ok(None);
             }
+            self.list_open_picker();
         } else {
             self.submit_with_pump(text, &mut draw, pump);
         }
@@ -6892,7 +7251,11 @@ impl ChatSession {
             // exact park; an unpublished park answers by stdin
             // alone.
             let qid = self.publish_ui("confirm", &question).unwrap_or_default();
-            let allowed = match answer(&qid, &question) {
+            let answered = answer(&qid, &question);
+            if let Some(progress) = progress.borrow_mut().as_mut() {
+                progress.forget_line();
+            }
+            let allowed = match answered {
                 Ok(allowed) => {
                     if let Err(error) = self.journal_session_phase(SessionPhase::Running) {
                         self.handle_input_with_pump(InputKey::Char('n'), &mut draw, pump);
@@ -6915,6 +7278,7 @@ impl ChatSession {
                 pump,
             );
         }
+        draw(&self.view);
         if self.fanout_is_running() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
             while self.fanout_is_running() {
@@ -6947,11 +7311,7 @@ impl ChatSession {
         // means the replayed conversation and the resume line both count,
         // which is what the operator asked to see. A turn that merely
         // appended keeps its own baseline untouched.
-        let first_line = if self.view.lines().len() < first_line {
-            0
-        } else {
-            first_line
-        };
+        let first_line = self.view.first_row_since(first_line);
         if let Some(reason) = self.turn_failure(first_line, first_call) {
             self.view.clear_banner();
             self.note_run_failure();
@@ -6977,7 +7337,12 @@ impl ChatSession {
     /// path that turns an operator's line into work goes through
     /// here: the composer's Enter, the command palette's selection,
     /// and the line surface's prompt.
-    fn note_dispatch_outcome(&mut self, first_line: usize, first_call: usize) {
+    fn note_dispatch_outcome(
+        &mut self,
+        since: eve_frontend::view::TranscriptMark,
+        first_call: usize,
+    ) {
+        let first_line = self.view.first_row_since(since);
         let waiting_on_tool = self.pending_tool.is_some()
             && self.calls.borrow().len() == first_call
             && self.view.banner().is_none();
@@ -7035,7 +7400,9 @@ impl ChatSession {
     /// sandbox or the project boundary still counts.
     fn call_failure(&self, first_call: usize) -> Option<String> {
         let calls = self.calls.borrow();
-        let run = &calls[first_call..];
+        // `/new` and `/resume` start the list over: nothing of theirs is
+        // past the end of it.
+        let run = calls.get(first_call..).unwrap_or_default();
         let failed = run.iter().enumerate().find_map(|(index, call)| {
             let recovered = !call.ok
                 && self
@@ -7099,8 +7466,37 @@ impl ChatSession {
             .map(|line| line.text.as_str())
     }
 
+    pub(crate) fn show_progress(&mut self, progress: Option<crate::progress::Progress>) {
+        self.progress = progress;
+    }
+
     pub(crate) fn preview_live_text(&mut self) {
         self.live_text = Some(super::live_text::LiveText::new(&self.root));
+    }
+
+    pub(crate) fn say_waits(&mut self) {
+        self.say_waits = true;
+    }
+
+    /// Tells whoever is looking that the provider turned the request away,
+    /// why, and when the next try is. The words are gone once it starts.
+    fn show_wait(
+        view: &mut ChatView,
+        live: Option<&mut super::live_text::LiveText>,
+        say: bool,
+        why: &eve_provider::ProviderError,
+        wait: std::time::Duration,
+    ) {
+        let detail = crate::plain::printable(&provider_failure_detail(why)).replace('\n', " ");
+        let detail: String = detail.chars().take(160).collect();
+        let words = format!("trying again in {}s: {detail}", wait.as_secs());
+        if let Some(live) = live {
+            live.wait(&words);
+        }
+        if say {
+            eprintln!("eve exec: {words}");
+        }
+        view.set_activity_waiting(Some(words));
     }
 
     fn begin_live_text(&mut self) {
@@ -7119,7 +7515,7 @@ impl ChatSession {
         self.exec_output_limited = false;
         self.exec_provider_failure = None;
         self.exec_provider = None;
-        let track_phase = !command_line(text).starts_with('/');
+        let track_phase = !is_slash_command(text);
         if track_phase {
             self.journal_session_phase(SessionPhase::Running)?;
         }
@@ -7325,13 +7721,13 @@ impl ChatSession {
             self.poll_commands(&mut draw, &mut pump);
         }
         let calls_before = self.calls.borrow().len();
-        let first_line = self.view.lines().len();
+        let first_line = self.view.mark();
         // Same fork as the Enter branch: slash lines run commands,
         // everything else submits a turn. `/quit` is a session-surface
         // request that has no meaning headless, so it is refused here
         // rather than silently ending a queue run.
         let command = command_line(text);
-        if command.starts_with('/') {
+        if is_slash_command(command) {
             if self.run_slash(command, &mut draw).quit {
                 return Err("cannot /quit from a headless turn".to_string());
             }
@@ -7467,11 +7863,7 @@ impl ChatSession {
         // The baseline is captured before this turn's dispatch, so a
         // silent headless turn cannot echo an earlier turn's reply
         // as this turn's success.
-        let first_line = if self.view.lines().len() < first_line {
-            0
-        } else {
-            first_line
-        };
+        let first_line = self.view.first_row_since(first_line);
         self.view
             .settled_reply(first_line)
             .ok_or_else(|| "no reply recorded".to_string())
@@ -7572,10 +7964,16 @@ impl ChatSession {
         self.exec_provider_failure = Some(if liveness.class == CREDENTIALS_REJECTED {
             // The detail already opens with those words.
             format!("provider {provider}: {}", liveness.detail)
+        } else if liveness.class == TOO_LONG {
+            format!("{}; send less at once", liveness.detail)
         } else {
             // A chat hides the cause behind the expand chord; a headless
             // run has none, so it reads the cleaned cause here.
             let cause = match error {
+                // The detail says it already.
+                eve_provider::ProviderError::Protocol(cause) if cause == eve_provider::WEB_PAGE => {
+                    String::new()
+                }
                 eve_provider::ProviderError::Transport(cause)
                 | eve_provider::ProviderError::Protocol(cause) => {
                     format!(": {}", cause.chars().take(200).collect::<String>())
@@ -7588,7 +7986,10 @@ impl ChatSession {
             )
         });
         self.journal_provider_failure(&provider, liveness.class, &liveness.detail, &raw);
-        self.live_failure = Some(liveness);
+        // A message that was too long says nothing about the provider.
+        if liveness.class != TOO_LONG {
+            self.live_failure = Some(liveness);
+        }
     }
 
     /// Journals the raw provider failure so the payload the transcript
@@ -7903,6 +8304,46 @@ impl ChatSession {
         prefix
     }
 
+    /// The project's skills, named for the model: what each is for and
+    /// the file that explains it. The instructions themselves stay in the
+    /// file until the model reads it, so a skill nobody needs costs a
+    /// line. Data like the project docs, under the same trust, and only
+    /// where the agent at work may read files at all.
+    fn skills_prefix(&self) -> String {
+        let may_read = match self.current_agent.as_ref().map(|agent| &agent.tools) {
+            Some(Ok(Some(tools))) => tools.contains("fs/read") || tools.contains(SHELL_TOOL),
+            _ => true,
+        };
+        if self.trust == Some(eve_config::trust::Trust::Never) || !may_read {
+            return String::new();
+        }
+        let root = self.project_dir.join(".eve-chat").join("skills");
+        let Ok(found) = eve_skills::SkillCatalog::discover(&[&root]) else {
+            return String::new();
+        };
+        let mut rows = String::new();
+        for (_, skill) in found.index.iter() {
+            let file = skill.source.join("SKILL.md");
+            let row = format!(
+                "- {}: {} ({})\n",
+                skill.manifest.name,
+                skill.manifest.description,
+                file.strip_prefix(&self.project_dir)
+                    .unwrap_or(&file)
+                    .display()
+            );
+            if rows.len() + row.len() > SKILLS_TOTAL_MAX {
+                rows.push_str("[... more skills not listed]\n");
+                break;
+            }
+            rows.push_str(&row);
+        }
+        if rows.is_empty() {
+            return rows;
+        }
+        format!("<skills>\nRead a skill's file before doing work it covers.\n{rows}</skills>\n\n")
+    }
+
     /// Docs prefix for the provider-bound context: ordered fenced
     /// blocks, hard-capped at the total budget with a marker.
     fn docs_prefix(&self) -> String {
@@ -7919,7 +8360,11 @@ impl ChatSession {
         }
         prefix.push_str("</project-docs>\n\n");
         if prefix.len() > PROJECT_DOC_TOTAL_MAX {
-            prefix.truncate(PROJECT_DOC_TOTAL_MAX);
+            let mut end = PROJECT_DOC_TOTAL_MAX;
+            while !prefix.is_char_boundary(end) {
+                end -= 1;
+            }
+            prefix.truncate(end);
             prefix.push_str("\n[... project docs truncated to 48 KiB]");
         }
         prefix
@@ -8244,6 +8689,7 @@ impl ChatSession {
     /// one and says so by name, rather than a ledger that lies about where
     /// it writes.
     fn reattach_root_state(&mut self, announce: bool) {
+        self.learned_budget = crate::room::Learned::load(&self.root);
         self.detach_goals();
         match open_goal_ledger(&self.root) {
             Ok(ledger) => self.goals = Some(ledger),
@@ -8485,7 +8931,7 @@ impl ChatSession {
                 queue: Rc::clone(queue),
             },
         )
-        .map_err(|error| format!("loop open failed: {error}"))?
+        .map_err(|error| crate::open_help::explain(root, &format!("loop open failed: {error}")))?
         .with_compaction(
             // The summary is the model's own account of what was said:
             // a byte count says how much was elided and nothing about
@@ -8496,7 +8942,10 @@ impl ChatSession {
             // do not fit the model's window, and it names that range.
             // A budget inside the loop would be a second measure of the
             // same thing, and the two would drift.
-            Box::new(crate::summary::ModelPolicy::new(Rc::clone(live_handle))),
+            Box::new(crate::summary::ModelPolicy::new(
+                Rc::clone(live_handle),
+                root,
+            )),
         )
         .map_err(|error| format!("compaction attach failed: {error}"))?;
         // A question asks for the user already: approving it first would ask
@@ -8720,7 +9169,7 @@ impl ChatSession {
                     // fails the run the same way: the same span, the
                     // same banner rule, the same check.
                     self.view.clear_banner();
-                    let first_line = self.view.lines().len();
+                    let first_line = self.view.mark();
                     let first_call = self.calls.borrow().len();
                     let result = self.run_slash_with_pump(&line, draw, pump);
                     if !result.quit {
@@ -8983,6 +9432,10 @@ impl ChatSession {
         // Already the answer: taking it would rewrite the word into
         // itself, so submit what was typed.
         if typed == candidate.text {
+            return EnterPick::None;
+        }
+        let moved = self.view.completion_selected_index() != 0;
+        if !crate::complete::enter_may_take(head, typed, &candidate.text, moved) {
             return EnterPick::None;
         }
         if !self.view.replace_draft_range(start, end, &candidate.text) {
@@ -9336,6 +9789,26 @@ impl ChatSession {
         Ok(())
     }
 
+    /// Request bytes for one round: the estimate, or less when this chat's
+    /// provider has already refused a request that long.
+    fn budget_for(&self, provider: &str, model: &str) -> usize {
+        crate::room::budget(self.learned_budget.as_ref(), provider, model)
+    }
+
+    fn learn_budget(&mut self, provider: &str, model: &str, bytes: usize) {
+        self.view.push_system(&format!(
+            "The chat was longer than {model} takes here, so its oldest parts were left out. Eve keeps to the smaller size from now on."
+        ));
+        let learned = crate::room::Learned {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            bytes,
+        };
+        // Losing the note costs one more refused request, nothing else.
+        let _ = learned.save(&self.root);
+        self.learned_budget = Some(learned);
+    }
+
     fn start_estimated_attempt(
         &mut self,
         messages: &[eve_provider::ChatMessage],
@@ -9347,7 +9820,7 @@ impl ChatSession {
             super::turn::check_history_request(
                 messages,
                 &self.tool_defs,
-                input_budget(provider, model),
+                self.budget_for(provider, model),
             )
             .map_err(|error| error.to_string())?;
             self.agent_loop
@@ -9457,6 +9930,35 @@ impl ChatSession {
         Some(brief)
     }
 
+    /// What a resumed chat may do now, whatever its earlier replies claim.
+    fn capability_state(&self) -> Option<String> {
+        let resumed = self.view.start().is_some_and(|start| {
+            start
+                .facts
+                .iter()
+                .any(|fact| fact.label == eve_frontend::view::START_RESUME_LABEL)
+        });
+        if self.drafting || self.live.is_none() || !resumed {
+            return None;
+        }
+        let known = self.agent_loop.catalog().names();
+        let tools = known
+            .iter()
+            .map(String::as_str)
+            .chain(
+                [SHELL_TOOL, EDIT_TOOL]
+                    .into_iter()
+                    .filter(|name| !known.iter().any(|k| k == name)),
+            )
+            .filter(|name| !self.hard_deny_tools.iter().any(|denied| denied == name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "Current Eve capability state. Tool execution policy is {:?}. Effective tools available in this turn: {tools}. Treat this state as authoritative over earlier assistant claims.",
+            self.policy_rule
+        ))
+    }
+
     fn conversation_room(&self, provider: &LiveProvider, context: &str) -> usize {
         let request = eve_provider::ChatMessage {
             role: eve_provider::ChatRole::User,
@@ -9471,10 +9973,13 @@ impl ChatSession {
         // as a message, like the question, so the accounting is
         // exact rather than a guess subtracted after.
         let mut priced = vec![request];
-        if let Some(brief) = self.working_brief() {
+        for note in [self.working_brief(), self.capability_state()]
+            .into_iter()
+            .flatten()
+        {
             priced.push(eve_provider::ChatMessage {
                 role: eve_provider::ChatRole::System,
-                content: brief,
+                content: note,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
@@ -9492,7 +9997,7 @@ impl ChatSession {
             });
         }
         super::turn::history_budget(
-            input_budget(&provider.name, &provider.model),
+            self.budget_for(&provider.name, &provider.model),
             &priced,
             &self.tool_defs,
         )
@@ -9629,6 +10134,17 @@ impl ChatSession {
                 return false;
             }
         };
+        // One line, however much code was pasted.
+        if let Some(first) = expanded.words.first() {
+            let more = match expanded.words.len() - 1 {
+                0 => String::new(),
+                more => format!(" and {more} more like it"),
+            };
+            self.view.push_system(&format!(
+                "@{}{more}: not a file here, sent as plain text",
+                excerpt(first)
+            ));
+        }
         if let Some(image) = clipboard {
             let (provider, _) = early_provider
                 .as_ref()
@@ -9723,8 +10239,9 @@ impl ChatSession {
             .map(|conversation| conversation.record_of_work())
             .unwrap_or_default();
         let context = format!(
-            "{}{}{}{}{}",
+            "{}{}{}{}{}{}",
             self.docs_prefix(),
+            self.skills_prefix(),
             self.memory_prefix(),
             done,
             branch,
@@ -9744,7 +10261,7 @@ impl ChatSession {
             (Some(provider), Some(conversation)) => {
                 let room = self.conversation_room(provider, &context);
                 let bound = conversation.bounded(room);
-                match bound.dropped {
+                match conversation.to_cover(room) {
                     // The model would lose turns: the account that
                     // stands for them is written first, so this turn
                     // carries the account rather than a gap.
@@ -9793,39 +10310,12 @@ impl ChatSession {
                 replay: None,
             });
         }
-        if !self.drafting
-            && self.live.is_some()
-            && self.view.start().is_some_and(|start| {
-                start
-                    .facts
-                    .iter()
-                    .any(|fact| fact.label == eve_frontend::view::START_RESUME_LABEL)
-            })
-        {
-            let tools = self
-                .agent_loop
-                .catalog()
-                .names()
-                .into_iter()
-                .filter(|name| !self.hard_deny_tools.contains(name))
-                .chain(
-                    [SHELL_TOOL.to_string(), EDIT_TOOL.to_string()]
-                        .into_iter()
-                        .filter(|name| {
-                            !self.hard_deny_tools.contains(name)
-                                && !self.agent_loop.catalog().names().contains(name)
-                        }),
-                )
-                .collect::<Vec<_>>()
-                .join(", ");
+        if let Some(state) = self.capability_state() {
             earlier.insert(
                 0,
                 eve_provider::ChatMessage {
                     role: eve_provider::ChatRole::System,
-                    content: format!(
-                        "Current Eve capability state. Tool execution policy is {:?}. Effective tools available in this turn: {tools}. Treat this state as authoritative over earlier assistant claims.",
-                        self.policy_rule
-                    ),
+                    content: state,
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     images: Vec::new(),
@@ -9962,6 +10452,7 @@ impl ChatSession {
         }
         let mut usage_reported = false;
         let mut replay = None;
+        let mut learned = None;
         let (reply, billed, tool_calls) = match &mut turn_provider {
             Some((provider, via)) => {
                 let mut messages = earlier.clone();
@@ -9973,6 +10464,14 @@ impl ChatSession {
                     images: turn_images.clone(),
                     replay: None,
                 });
+                let budget = self.budget_for(&provider.name, &provider.model);
+                let dropped =
+                    crate::room::make_room(&mut messages, &self.tool_defs, budget, &provider.model);
+                if dropped > 0 {
+                    self.view.push_system(&format!(
+                        "{dropped} older part(s) of the chat left the model's context to make room"
+                    ));
+                }
                 if let Err(error) =
                     self.start_estimated_attempt(&messages, &provider.name, &provider.model)
                 {
@@ -9989,7 +10488,7 @@ impl ChatSession {
                     &mut provider.source,
                     &provider.model,
                     messages,
-                    input_budget(&provider.name, &provider.model),
+                    budget,
                     &self.tool_defs,
                     thinking,
                     if self.spend_limit.is_some() {
@@ -10021,7 +10520,18 @@ impl ChatSession {
                                 pump,
                             );
                         }
+                        super::turn::TurnEvent::Waiting { why, wait } => {
+                            Self::show_wait(
+                                &mut self.view,
+                                self.live_text.as_mut(),
+                                self.say_waits,
+                                why,
+                                wait,
+                            );
+                            Self::repaint_live(&mut self.view, &self.phase_started, draw);
+                        }
                         super::turn::TurnEvent::Retry => {
+                            self.view.set_activity_waiting(None);
                             // Failed attempt painted partial tokens;
                             // reset the line so the retry repaints
                             // clean instead of duplicating them.
@@ -10070,6 +10580,9 @@ impl ChatSession {
                     Ok(outcome) => {
                         usage_reported = outcome.usage_reported;
                         replay = outcome.replay;
+                        learned = outcome
+                            .learned_budget
+                            .map(|bytes| (provider.name.clone(), provider.model.clone(), bytes));
                         self.exec_output_limited = outcome.output_limited;
                         // Registry pricing shadows the static table
                         // (see `round_cost_micro`); unknown models
@@ -10165,6 +10678,9 @@ impl ChatSession {
             ),
         };
         if live_selected {
+            if let Some((provider, model, bytes)) = learned {
+                self.learn_budget(&provider, &model, bytes);
+            }
             // The round reached the provider and answered, so whatever the
             // last failure said, the live pair works again.
             self.live_failure = None;
@@ -10739,7 +11255,7 @@ impl ChatSession {
                     if pending.model_origin || pending.name == "fs/edit" || !allowed {
                         self.retract_proposal_diff(pending.diff_base);
                     }
-                    let first_line = self.view.lines().len();
+                    let first_line = self.view.mark();
                     let first_call = self.calls.borrow().len();
                     dispatch_start = Some((first_line, first_call));
                     self.agent_loop.set_approver(Box::new(OneShot {
@@ -11380,21 +11896,16 @@ impl ChatSession {
             let rounds = chain.rounds;
             let model = chain.model.clone();
             let provider = chain.provider.clone();
-            let budget = input_budget(&provider, &model);
+            let budget = self.budget_for(&provider, &model);
             let dropped = match self.followup.as_mut() {
-                Some(chain) => trim_chain_history(&mut chain.history, &self.tool_defs, budget),
+                Some(chain) => {
+                    crate::room::make_room(&mut chain.history, &self.tool_defs, budget, &model)
+                }
                 None => 0,
             };
             if dropped > 0 {
-                if eve_provider::thinking_is_tied_to_history(&model) {
-                    if let Some(chain) = self.followup.as_mut() {
-                        for message in &mut chain.history {
-                            message.replay = None;
-                        }
-                    }
-                }
                 self.view.push_system(&format!(
-                    "{dropped} older tool outputs left the model's context to make room"
+                    "{dropped} older part(s) of the chat left the model's context to make room"
                 ));
             }
             let Some(chain) = self.followup.as_ref() else {
@@ -11529,7 +12040,7 @@ impl ChatSession {
                 source,
                 &wire_model,
                 history,
-                input_budget(&provider, &wire_model),
+                budget,
                 &self.tool_defs,
                 thinking,
                 if self.spend_limit.is_some() {
@@ -11556,7 +12067,18 @@ impl ChatSession {
                             pump,
                         );
                     }
+                    super::turn::TurnEvent::Waiting { why, wait } => {
+                        Self::show_wait(
+                            &mut self.view,
+                            self.live_text.as_mut(),
+                            self.say_waits,
+                            why,
+                            wait,
+                        );
+                        Self::repaint_live(&mut self.view, &self.phase_started, draw);
+                    }
                     super::turn::TurnEvent::Retry => {
+                        self.view.set_activity_waiting(None);
                         self.view.restart_assistant();
                         if let Some(live) = &mut self.live_text {
                             live.restart();
@@ -11617,6 +12139,9 @@ impl ChatSession {
             };
             self.exec_output_limited = outcome.output_limited;
             self.live_failure = None;
+            if let Some(bytes) = outcome.learned_budget {
+                self.learn_budget(&provider, &model, bytes);
+            }
             self.update_status("provider", "received");
             // Count the round before its usage: the bound is checked at the
             // top of the next iteration, and this round's tokens are billed
@@ -11942,7 +12467,15 @@ impl ChatSession {
         let invocation = match self.commands.resolve_session(line) {
             Ok(invocation) => invocation,
             Err(error) => {
-                self.view.show_error(&error.to_string());
+                let typed = line.trim_start_matches('/');
+                let name = typed.split_whitespace().next().unwrap_or_default();
+                let own = format!("commands/{name}");
+                self.view.show_error(&match self.contrib.resolve(&own) {
+                    Some(_) if self.contrib_allowed() => {
+                        format!("this project's own command {name:?} is typed /{own}")
+                    }
+                    _ => error.to_string(),
+                });
                 return KeyResult::redraw();
             }
         };
@@ -12023,7 +12556,7 @@ impl ChatSession {
                 self.submit_edit(line, rest, draw, pump);
             }
             CommandId::Checkpoint => {
-                self.cmd_checkpoint(invocation.args.first().map(String::as_str))
+                self.cmd_checkpoint(whole(&invocation.args).as_deref())
             }
             CommandId::Goal => {
                 let rest = line.strip_prefix("/goal").unwrap_or("").trim_start();
@@ -12105,9 +12638,9 @@ impl ChatSession {
             // return below carries.
             CommandId::Quit => quit = true,
             CommandId::New => self.cmd_new(),
-            CommandId::Name => self.cmd_name(invocation.args.first().map(String::as_str)),
+            CommandId::Name => self.cmd_name(whole(&invocation.args).as_deref()),
             CommandId::Copy => self.cmd_copy(),
-            CommandId::Export => self.cmd_export(invocation.args.first().map(String::as_str)),
+            CommandId::Export => self.cmd_export(whole(&invocation.args).as_deref()),
             CommandId::Import => self.cmd_import(invocation.args.first().map(String::as_str)),
             CommandId::Image => self.cmd_image(invocation.raw_tail.as_deref()),
             CommandId::Notify => self.cmd_notify(invocation.raw_tail.as_deref()),
@@ -12359,6 +12892,9 @@ impl ChatSession {
         match words.as_slice() {
             [] | ["list"] => {
                 let listed = self.agents.list();
+                for reason in self.agents.skipped.clone() {
+                    self.view.push_system(&format!("left out: {reason}"));
+                }
                 if listed.is_empty() {
                     self.view.push_system(
                         "no agents discovered: add markdown briefs under .eve-chat/agents/",
@@ -12948,7 +13484,11 @@ impl ChatSession {
         });
         let total = rows.len();
         self.view.set_palette_commands(rows);
-        Some(format!("commands: {total} ({contributed} contributed)"))
+        let mut said = format!("commands: {total} ({contributed} contributed)");
+        for reason in self.contrib.skipped.iter().chain(&self.agents.skipped) {
+            said.push_str(&format!("\n  left out: {reason}"));
+        }
+        Some(said)
     }
 
     /// `/completion <bash|zsh|fish>` — emit the shell completion
@@ -13089,6 +13629,16 @@ struct NewSessionPlan {
 fn session_id_for_root_name(raw: &str) -> Result<eve_core::SessionId, String> {
     let stripped = raw.strip_prefix('.').unwrap_or(raw);
     eve_core::SessionId::new(stripped).map_err(|error| error.to_string())
+}
+
+/// The folder the next chat beside `root` would take, for a message.
+pub(crate) fn free_sibling_root(root: &Path) -> Option<PathBuf> {
+    let next = plan_new_root(&absolutize(root)).ok()?.root;
+    // Said the way the root was given: `.eve-chat` answers `.eve-chat-1`.
+    Some(match root.parent() {
+        Some(parent) if root.is_relative() => parent.join(next.file_name()?),
+        _ => next,
+    })
 }
 
 /// Allocates the next sibling root and matching session id for `/new`.
@@ -13367,7 +13917,7 @@ impl ChatSession {
     /// planned it, or strand it.
     fn cmd_new(&mut self) {
         let previous = self.agent_loop.session_id().clone();
-        let plan = match plan_new_root(&self.root) {
+        let plan = match plan_new_root(&absolutize(&self.root)) {
             Ok(plan) => plan,
             Err(reason) => {
                 self.view.show_error(&reason);
@@ -13459,6 +14009,7 @@ impl ChatSession {
         // Carry the current rule into /new, including a stricter policy.
         self.apply_policy_rule(self.policy_rule);
         self.persist_ui_state();
+        self.update_status("startup", "ready");
         self.view.push_system(&format!(
             "new session {session} in {root}; {previous} left on disk",
             session = plan.session,
@@ -13502,6 +14053,7 @@ impl ChatSession {
                 if self.name != value {
                     self.name = value.to_string();
                     self.persist_ui_state();
+                    self.update_status("startup", "ready");
                 }
                 let line = if self.name.is_empty() {
                     "name: cleared".to_string()
@@ -13530,18 +14082,14 @@ impl ChatSession {
     /// open is refused). Hence the target must be outside.
     ///
     /// **How a path is judged.** The root is canonicalized once and
-    /// the target is resolved through the filesystem the same way
-    /// `/import` resolves an input (`cmd_import`): an absolute
-    /// operand is taken verbatim, a relative one is joined onto the
-    /// root, and the *parent* is canonicalized before the leaf is
+    /// the target is resolved through the filesystem: an absolute
+    /// operand is taken verbatim, `~/` is the home folder, a relative
+    /// one is joined onto the project folder, and the *parent* is canonicalized before the leaf is
     /// re-joined, because the target does not exist yet and so
     /// `canonicalize` cannot follow it directly. Canonicalizing the
     /// parent is what catches a symlink planted as the output
-    /// directory. A relative operand therefore always lands in the
-    /// root and is always refused — that is reported as a refusal
-    /// with the reason and the default path, not silently relocated,
-    /// because moving a file the operator named is the kind of
-    /// surprise this command exists to avoid.
+    /// directory. A folder that does not exist is refused by name; the
+    /// file is never put somewhere the operator did not say.
     ///
     /// **The default.** `<root>` is named after its session
     /// (`.eve-chat`, `.eve-chat-1`, ...), and its parent is the
@@ -13559,34 +14107,17 @@ impl ChatSession {
             Some(raw) => {
                 let candidate = {
                     let raw_path = std::path::Path::new(raw);
-                    if raw_path.is_absolute() {
-                        raw_path.to_path_buf()
-                    } else {
-                        root.join(raw_path)
+                    match (raw_path.strip_prefix("~"), std::env::var_os("HOME")) {
+                        (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
+                        _ => self.project_dir.join(raw_path),
                     }
                 };
                 let Some(leaf) = candidate.file_name().map(|s| s.to_os_string()) else {
                     return Err(format!("export: {raw:?} has no file name to write"));
                 };
-                // The deepest ancestor that already exists. An empty
-                // parent means a bare file name joined onto the root,
-                // which is the root itself.
-                let parent = {
-                    let mut dir = candidate.parent();
-                    loop {
-                        match dir {
-                            Some(p) if p.as_os_str().is_empty() => dir = None,
-                            Some(p) if p.exists() => break Some(p),
-                            Some(p) => dir = p.parent(),
-                            None => break None,
-                        }
-                    }
-                };
-                let Some(parent) = parent else {
-                    return Err(format!("export: {raw:?} has no directory to write into"));
-                };
+                let parent = candidate.parent().unwrap_or(&root);
                 let parent = std::fs::canonicalize(parent).map_err(|error| {
-                    format!("export: {raw:?} cannot resolve output directory: {error}")
+                    format!("export: cannot write to {}: {error}", parent.display())
                 })?;
                 parent.join(leaf)
             }
@@ -13609,7 +14140,7 @@ impl ChatSession {
         if target.starts_with(&root) {
             return Err(match requested {
                 Some(raw) => format!(
-                    "export: {raw:?} resolves to {}, inside the session root {}, which the quota ledger refuses to open — a file there makes every later session open fail. Pass an absolute path outside the root, or run /export with no argument (defaults to {})",
+                    "export: {raw:?} resolves to {}, inside the session root {}, and a session refuses to open with a file it does not know in there. Name a file in the project, or run /export with no argument (writes {})",
                     target.display(),
                     root.display(),
                     self.default_export_hint(&root).display(),
@@ -15096,7 +15627,7 @@ impl ChatSession {
     }
 
     fn cmd_goal(&mut self, rest: &str) {
-        const USAGE: &str = "usage: /goal [open <objective> | report <percent> :: <current> :: <next> [:: <checkpoint>] | done | block <reason>]";
+        const USAGE: &str = "usage: /goal [start <what should be true> | open <objective> | report <percent> :: <current> :: <next> [:: <checkpoint>] | done | block <reason>]";
         if self.goals.is_none() {
             self.view.show_error(GOALS_DETACHED);
             return;
@@ -15113,6 +15644,10 @@ impl ChatSession {
                 }
                 self.show_goal_status();
             }
+            // The line chat takes a goal before it gets here.
+            "start" if !tail.is_empty() => self.view.show_error(
+                "/goal start works in `eve chat`. Elsewhere, use `eve exec --goal` or the browser",
+            ),
             "open" => {
                 if tail.is_empty() {
                     self.view.show_error(USAGE);
@@ -15444,7 +15979,7 @@ impl ChatSession {
                     .as_ref()
                     .filter(|live| live.name == provider && ids.contains(&live.model))
                     .map(|live| live.model.clone())
-                    .or_else(|| ids.into_iter().next())
+                    .or_else(|| first_choice(provider, ids))
                     .or_else(|| {
                         recall_model(&self.root)
                             .filter(|(name, _)| name == provider)
@@ -15589,7 +16124,19 @@ impl ChatSession {
         let (provider, id) = match args.as_slice() {
             // A bare id is the live provider's, so it needs one.
             [id] => match self.live.as_ref() {
-                Some(live) => (live.name.clone(), *id),
+                Some(live) => {
+                    // `provider/model`, as Eve itself writes the pair. An id
+                    // may hold a slash of its own, so the catalogs decide.
+                    let pair = id.split_once('/').and_then(|(provider, model)| {
+                        let provider = eve_config::credentials::normalize_provider(provider)?;
+                        let knows = |provider: &str, id: &str| {
+                            read_catalog(provider).iter().any(|known| known == id)
+                        };
+                        (!knows(&live.name, id) && knows(&provider, model))
+                            .then_some((provider, model))
+                    });
+                    pair.unwrap_or_else(|| (live.name.clone(), *id))
+                }
                 None => {
                     self.view
                         .push_system("/model needs a live provider (`eve login` first)");
@@ -15666,14 +16213,14 @@ impl ChatSession {
                 Some(ids) => {
                     self.view.show_error(&format!(
                         "/model {id} is not in the catalog for {provider} ({})",
-                        ids.join(", ")
+                        closest_models(&ids, id)
                     ));
                     return;
                 }
                 None => {
                     self.view.show_error(&format!(
                         "/model {id} is not in the cached catalog for {provider} ({})",
-                        cached.join(", ")
+                        closest_models(&cached, id)
                     ));
                     return;
                 }
@@ -16951,7 +17498,8 @@ impl ChatSession {
             });
             detail.extend_from_slice(block.as_bytes());
         }
-        let mut policy = crate::summary::ModelPolicy::new(std::rc::Rc::clone(&self.live_handle));
+        let mut policy =
+            crate::summary::ModelPolicy::new(std::rc::Rc::clone(&self.live_handle), &self.root);
         match policy.summarize(&events, &detail, &[]) {
             Ok(outcome) => {
                 if let Some(usage) = outcome.usage.as_ref() {
@@ -17392,6 +17940,17 @@ impl ChatSession {
         };
         let saved = list_saved_sessions(&self.root);
         let here = absolutize(&self.root);
+        // The name given with `/name` stands for its chat, when no id is
+        // spelled that way and one chat alone carries it.
+        let mut named = saved
+            .iter()
+            .filter(|entry| entry.name.as_deref() == Some(id));
+        let id = match (named.next(), named.next()) {
+            (Some(entry), None) if !saved.iter().any(|other| other.id.as_str() == id) => {
+                entry.id.as_str()
+            }
+            _ => id,
+        };
         // Already here — even among duplicates — means replay: the
         // operator asked for this conversation, not a move.
         if saved
@@ -19463,6 +20022,36 @@ pub(crate) fn recall_model(root: &std::path::Path) -> Option<(String, String)> {
     Some((provider, model))
 }
 
+/// Input price above which a model is not picked for somebody who has not
+/// chosen one, in micro-USD per million tokens.
+const UNASKED_PRICE_MAX: u64 = 3_000_000;
+
+/// The model a project starts on when nobody has chosen one.
+///
+/// Lists come in the provider's own order, often alphabetical, and the
+/// first name can be the most expensive one on offer. When its price is
+/// known to be high, the first model with a known, lower price is taken
+/// instead. Without such a model, or without prices, the first stays.
+pub(crate) fn first_choice(provider: &str, ids: Vec<String>) -> Option<String> {
+    let price = |id: &String| {
+        let million = eve_provider::Usage {
+            prompt_tokens: 1_000_000,
+            ..Default::default()
+        };
+        round_cost_micro(provider, id, &million).0
+    };
+    let first = ids.first()?;
+    if price(first).is_some_and(|cost| cost > UNASKED_PRICE_MAX) {
+        let fair = ids
+            .iter()
+            .find(|id| price(id).is_some_and(|cost| cost <= UNASKED_PRICE_MAX));
+        if let Some(fair) = fair {
+            return Some(fair.clone());
+        }
+    }
+    ids.into_iter().next()
+}
+
 /// How many per-project model memories are kept.
 ///
 /// The memory is one file per project root, and the set of roots a
@@ -19624,11 +20213,32 @@ fi
 exit "$status"
 "##;
 
+/// What [`PIPE_WATCH`] said in a command's report, without its brackets.
+fn hidden_pipe_failure(report: &[u8]) -> String {
+    String::from_utf8_lossy(report)
+        .lines()
+        .rev()
+        .take(3)
+        .filter_map(|line| line.strip_prefix('[')?.strip_suffix(']'))
+        .find(|line| line.starts_with("part of the pipe failed"))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Runs before the command and speaks after it. A pipe's exit status is
+/// that of its last part, so `cargo test | tail` succeeds when the tests
+/// fail, and `[exit 0]` alone would say they passed. Bash knows the other
+/// parts' codes; the first that failed is named. A part that was only cut
+/// off by its reader (141, as in `yes | head`) did not fail. Other shells
+/// say nothing. The command's own exit status is never changed.
+const PIPE_WATCH: &str = r#"__eve_pipe() { while [ $# -gt 1 ]; do case $1 in 0|141) ;; *) echo "[part of the pipe failed: exit $1]" >&2; return;; esac; shift; done; }; if [ -n "$BASH_VERSION" ]; then trap '__eve_pipe "${PIPESTATUS[@]}"' EXIT; fi; "#;
+
 fn shell_command(
     command: &str,
     workdir: Option<&std::path::Path>,
     marker: Option<&std::path::Path>,
 ) -> Result<std::process::Command, String> {
+    let command = format!("{PIPE_WATCH}{command}");
     if let Some(root) = workdir {
         #[cfg(target_os = "linux")]
         {
@@ -20168,6 +20778,8 @@ pub(crate) struct Expanded {
     mentions: Vec<Mention>,
     chats: Vec<ChatRef>,
     images: Vec<ImageMention>,
+    /// `@words` that name nothing here and went out as they stand.
+    words: Vec<String>,
 }
 
 /// One expanded chat reference: a sibling session directory the line
@@ -20236,6 +20848,8 @@ pub(crate) fn chat_reference(root: &std::path::Path, target: &std::path::Path) -
 /// when inlined bytes would pass [`MAX_MENTION_TOTAL_BYTES`].
 /// Missing paths, directories, and binary (NUL-bearing) files
 /// refuse the whole turn — a loud error, never silent half-context.
+/// A missing name that does not look like a file ([`meant_as_file`])
+/// is a word, such as a decorator in pasted code, and stays text.
 /// Image files (`.png`/`.jpg`/`.gif`/`.webp`) leave the text path:
 /// their bytes ride the turn as parts, with a marker line naming
 /// the token, and the submit path stores a copy under the session
@@ -20271,6 +20885,7 @@ pub(crate) fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expa
             mentions: Vec::new(),
             chats: Vec::new(),
             images: Vec::new(),
+            words: Vec::new(),
         });
     }
     let root = std::fs::canonicalize(root)
@@ -20278,11 +20893,12 @@ pub(crate) fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expa
     let mut mentions: Vec<Mention> = Vec::new();
     let mut chats: Vec<ChatRef> = Vec::new();
     let mut images: Vec<ImageMention> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
     let mut total: usize = 0;
     let mut image_total: usize = 0;
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for token in tokens {
-        if seen.contains_key(&token) {
+        if seen.contains_key(&token) || words.contains(&token) {
             continue;
         }
         let raw = std::path::Path::new(&token);
@@ -20291,8 +20907,17 @@ pub(crate) fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expa
         } else {
             root.join(raw)
         };
-        let target =
-            std::fs::canonicalize(&candidate).map_err(|_| format!("@{token}: cannot read file"))?;
+        let target = match std::fs::canonicalize(&candidate) {
+            Ok(target) => target,
+            Err(error)
+                if error.kind() != std::io::ErrorKind::PermissionDenied
+                    && !meant_as_file(&root, line, &token) =>
+            {
+                words.push(token);
+                continue;
+            }
+            Err(_) => return Err(format!("@{token}: cannot read file")),
+        };
         if !target.starts_with(&root) {
             return Err(format!("@{token}: escapes the project root"));
         }
@@ -20329,6 +20954,12 @@ pub(crate) fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expa
         }
         match std::fs::metadata(&target) {
             Err(_) => return Err(format!("@{token}: cannot read file")),
+            // `@test` above a pasted method, in a project with a `test`
+            // folder: the same word it is without the folder.
+            Ok(meta) if meta.is_dir() && opens_a_pasted_line(line, &token) => {
+                words.push(token);
+                continue;
+            }
             Ok(meta) if meta.is_dir() => return Err(format!("@{token}: is a directory")),
             // A regular file is the only shape `fs::read` returns from.
             // `fs::read` opens the path, and opening a FIFO blocks in
@@ -20438,6 +21069,56 @@ pub(crate) fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expa
         mentions,
         chats,
         images,
+        words,
+    })
+}
+
+/// Endings that make a missing `@name` a mistyped file and not a word.
+const FILE_ENDINGS: &[&str] = &[
+    "bash", "c", "cc", "cfg", "conf", "cpp", "cs", "css", "csv", "diff", "gif", "go", "h", "hpp",
+    "htm", "html", "ini", "ipynb", "java", "jpeg", "jpg", "js", "json", "jsonl", "jsx", "kt",
+    "lock", "log", "lua", "md", "mjs", "nix", "patch", "pdf", "php", "pl", "png", "ps1", "py",
+    "rb", "rs", "rst", "scss", "sh", "sql", "svelte", "svg", "swift", "tex", "toml", "ts", "tsv",
+    "tsx", "txt", "vue", "webp", "xml", "yaml", "yml", "zig", "zsh",
+];
+
+/// Whether an `@name` that is not there was still meant as a file.
+///
+/// Pasted code is full of `@property`, `@app.route` and `@param`, and a
+/// message must not fail for them. A name counts as a file when it was
+/// quoted, starts like a path, ends like a file, continues a folder that
+/// exists, or is the first word of a name with spaces that had to be
+/// quoted; then the typo is reported before anything is sent.
+fn meant_as_file(root: &std::path::Path, line: &str, token: &str) -> bool {
+    token.starts_with(['/', '~', '.'])
+        || line.contains(&format!("@\"{token}"))
+        || token
+            .rsplit_once('.')
+            .is_some_and(|(_, end)| FILE_ENDINGS.contains(&end.to_ascii_lowercase().as_str()))
+        || token
+            .split_once('/')
+            .is_some_and(|(folder, _)| root.join(folder).is_dir())
+        || begins_a_spaced_name(root, token)
+}
+
+/// Whether every `@token` of a message with several lines opens its line,
+/// as a decorator does.
+fn opens_a_pasted_line(line: &str, token: &str) -> bool {
+    let name = format!("@{token}");
+    line.contains('\n')
+        && !token.contains('/')
+        && line
+            .lines()
+            .filter(|row| mention_tokens(row).iter().any(|found| found == token))
+            .all(|row| row.trim_start().starts_with(&name))
+}
+
+fn begins_a_spaced_name(root: &std::path::Path, token: &str) -> bool {
+    let start = format!("{token} ");
+    std::fs::read_dir(root).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(&start))
     })
 }
 
@@ -28246,9 +28927,7 @@ pub(crate) mod tests {
     /// A target that resolves inside the session root is refused
     /// before any write, and the session still opens afterwards.
     ///
-    /// Both halves are the defect. A relative operand is joined
-    /// onto the root, so this is the shape an operator reaches for
-    /// first (`/export inside.jsonl`); the refusal has to name the
+    /// Both halves are the defect. The refusal has to name the
     /// reason and the way out, because the operator's intent —
     /// "write me a file" — is legitimate and needs redirecting
     /// rather than denying.
@@ -28257,6 +28936,7 @@ pub(crate) mod tests {
         let dir = scratch();
         let mut chat = session(&dir, None);
         let mut noop = |_: &ChatView| {};
+        chat.project_dir = dir.clone();
         chat.run_slash("/export inside.jsonl", &mut noop);
         let text = chat.view.copy_text();
         assert!(
@@ -28283,6 +28963,145 @@ pub(crate) mod tests {
                 .contains("export: wrote 0 record(s)"),
             "the session still opens and exports after the refusal"
         );
+    }
+
+    /// The path an operator types first is a file in their project,
+    /// spaces and all, and a folder that is not there is named: it used
+    /// to be dropped from the path, which wrote the file one folder up.
+    #[test]
+    fn export_takes_a_project_path_whole_and_names_a_missing_folder() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let project = outside_the_root(&dir);
+        chat.project_dir = project.clone();
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/export my notes.md", &mut noop);
+        assert!(
+            project.join("my notes.md").is_file(),
+            "{}",
+            chat.view.copy_text()
+        );
+        chat.run_slash("/export missing/notes.md", &mut noop);
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("cannot write to") && text.contains("missing"),
+            "{text}"
+        );
+        assert!(!project.join("notes.md").exists());
+        chat.run_slash("/export \"in quotes.md\"", &mut noop);
+        assert!(project.join("in quotes.md").is_file());
+        chat.run_slash("/name my chat", &mut noop);
+        assert_eq!(chat.name, "my chat");
+        chat.run_slash("/checkpoint a b", &mut noop);
+        assert!(chat.checkpoints.is_empty(), "never saved under half a name");
+    }
+
+    /// `/new` starts the list of calls over; a chat that had run a
+    /// command used to crash on the way back to its prompt.
+    #[test]
+    fn a_new_chat_opens_after_a_command_has_run() {
+        let dir = scratch().join(".eve-chat");
+        std::fs::create_dir_all(&dir).expect("session folder");
+        let mut chat = session(&dir, None);
+        let mut pump = NullPump;
+        let mut answer = |_: &str, _: &str| Ok(true);
+        chat.prompt_turn("!echo old", &mut pump, &mut answer)
+            .expect("command runs");
+        chat.prompt_turn("/name first one", &mut pump, &mut answer)
+            .expect("named");
+        assert_eq!(
+            chat.view.status().expect("shown").state.session,
+            "first one"
+        );
+        chat.prompt_turn("/new", &mut pump, &mut answer)
+            .expect("a new chat opens");
+        assert_eq!(chat.view.status().expect("shown").state.session, "");
+        assert_eq!(chat.root, dir.with_file_name(".eve-chat-1"));
+        chat.prompt_turn("!echo new", &mut pump, &mut answer)
+            .expect("and works");
+        chat.prompt_turn("/name second one", &mut pump, &mut answer)
+            .expect("named");
+        // Typed in full, a chat is itself, whatever else looks like it.
+        let mut draw = |_: &ChatView| {};
+        let first = chat.completion_context().sessions[0].text.clone();
+        for character in format!("/resume {first}").chars() {
+            chat.handle_key_with_pump(InputKey::Char(character), &mut draw, &mut pump);
+        }
+        chat.handle_key_with_pump(InputKey::Enter, &mut draw, &mut pump);
+        assert_eq!(chat.root, dir, "{}", chat.view.copy_text());
+        chat.prompt_turn("/resume second one", &mut pump, &mut answer)
+            .expect("found by its name");
+        assert_eq!(chat.root, dir.with_file_name(".eve-chat-1"));
+    }
+
+    /// The line prompt cannot draw a picker, so it lists the choices.
+    #[test]
+    fn the_line_prompt_lists_what_a_picker_would_offer() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/resume", &mut noop);
+        assert!(chat.view.palette().is_open());
+        chat.list_open_picker();
+        assert!(!chat.view.palette().is_open());
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("/resume <name>") && text.contains("current"),
+            "{text}"
+        );
+    }
+
+    /// The model hears of a project's skills by name, purpose and file,
+    /// unless the project is distrusted; a project's own command typed
+    /// without its prefix is answered with the way to type it.
+    #[test]
+    fn skills_and_own_commands_are_named_where_they_are_needed() {
+        let project = scratch();
+        let mut chat = session(&project, None);
+        chat.project_dir = project.clone();
+        assert_eq!(chat.skills_prefix(), "");
+        let skill = project.join(".eve-chat/skills/lint");
+        std::fs::create_dir_all(&skill).expect("folder");
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: lint\ndescription: How to lint\n---\nRun make lint.\n",
+        )
+        .expect("skill");
+        let told = chat.skills_prefix();
+        assert!(
+            told.contains("- lint: How to lint (.eve-chat/skills/lint/SKILL.md)"),
+            "{told}"
+        );
+        assert!(!told.contains("make lint"));
+        chat.trust = Some(eve_config::trust::Trust::Never);
+        assert_eq!(chat.skills_prefix(), "");
+        chat.trust = None;
+
+        let commands = project.join("commands");
+        std::fs::create_dir_all(&commands).expect("folder");
+        std::fs::write(commands.join("ship.md"), "# ship\n---\nShip.\n").expect("command");
+        std::fs::write(commands.join("odd.md"), "no header\n").expect("command");
+        chat.contrib = crate::command_contrib::ContribIndex::from_directory(&commands);
+        assert_eq!(chat.contrib.skipped.len(), 1);
+        chat.run_slash("/ship now", &mut |_: &ChatView| {});
+        assert!(chat.view.copy_text().contains("is typed /commands/ship"));
+    }
+
+    /// Everything Eve writes beside a session leaves it able to open.
+    #[test]
+    fn a_project_with_facts_and_agents_opens_again() {
+        let project = scratch();
+        let dir = project.join(".eve-chat");
+        std::fs::create_dir_all(&dir).expect("session folder");
+        let mut chat = session(&dir, None);
+        chat.project_dir = project.clone();
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/init", &mut noop);
+        assert!(dir.join("agents/reviewer.md").is_file());
+        std::fs::create_dir_all(dir.join("memory")).expect("folder");
+        std::fs::write(dir.join("memory/facts.log"), "x").expect("facts");
+        drop(chat);
+        let _reopened = session(&dir, None);
     }
 
     /// A symlink planted as the output directory is resolved
@@ -28387,6 +29206,7 @@ pub(crate) mod tests {
             dir.file_name().unwrap().to_string_lossy()
         );
         let mut noop = |_: &ChatView| {};
+        chat.project_dir = dir.clone();
         chat.run_slash(&format!("/export {traversal}"), &mut noop);
         let text = chat.view.copy_text();
         assert!(
@@ -34724,6 +35544,24 @@ pub(crate) mod tests {
             Some("\n[lines 1-2; read on with line 3]")
         );
         assert_eq!(note(r#"{"path":"rows.txt","line":3}"#, "three\n"), None);
+
+        let sent = |args: &str| {
+            read_in_lines(args.as_bytes())
+                .map(|args| String::from_utf8(args).expect("text"))
+                .unwrap_or_else(|| args.to_string())
+        };
+        assert_eq!(sent(r#"{"path":"a"}"#), r#"{"path":"a","line":1}"#);
+        assert_eq!(
+            sent(r#"{"path":"a","limit":700}"#),
+            r#"{"path":"a","line":1,"limit":700}"#
+        );
+        assert_eq!(
+            sent(r#"{"path":"a","offset":1930,"limit":800}"#),
+            r#"{"path":"a","line":1930,"limit":800}"#
+        );
+        for same in [r#"{"path":"a","offset":32768}"#, r#"{"path":"a","line":7}"#] {
+            assert_eq!(sent(same), same);
+        }
     }
 
     /// The four `goal/*` descriptors stay unwired, per
@@ -36309,6 +37147,117 @@ pub(crate) mod tests {
         }
     }
 
+    /// Windows line endings are the file's business, not the model's, and a
+    /// near miss says where it is.
+    #[test]
+    fn an_edit_keeps_windows_endings_and_names_a_near_miss() {
+        let dir = scratch();
+        let path = dir.join("win.txt");
+        let edit = |old: &str, new: &str| Edit {
+            path: path.display().to_string(),
+            old: old.to_string(),
+            new: new.to_string(),
+        };
+        let read = || std::fs::read_to_string(&path).expect("reads");
+        std::fs::write(&path, "one\r\ntwo\r\nthree\r\n").expect("writes");
+        let change = edit("one\ntwo", "one\nand\ntwo");
+        let (_, staged) = stage_edit(&change).expect("the preview matches");
+        apply_edit(&change).expect("matches across lines");
+        assert_eq!(read(), "one\r\nand\r\ntwo\r\nthree\r\n");
+        assert_eq!(staged, read());
+        apply_edit(&edit("three", "3\r\n4")).expect("its own endings work too");
+        assert_eq!(read(), "one\r\nand\r\ntwo\r\n3\r\n4\r\n");
+
+        std::fs::write(&path, "a\r\nb\nc\n").expect("writes");
+        apply_edit(&edit("b\nc", "b\nd")).expect("mixed endings stay as they are");
+        assert_eq!(read(), "a\r\nb\nd\n");
+
+        std::fs::write(&path, "fn a() {\n        go();\n}\n").expect("writes");
+        let refused = |old: &str| apply_edit(&edit(old, "x")).err().expect("refused");
+        assert!(refused("{\n    go();").ends_with("anchor not found"));
+        assert!(refused("    go();  \n}").contains("line 2 differs only in indentation"));
+        assert!(refused("stop();").ends_with("anchor not found"));
+        assert_eq!(read(), "fn a() {\n        go();\n}\n");
+    }
+
+    /// A message may open with a path or a comment; a command stays one.
+    #[test]
+    fn a_line_that_opens_with_a_path_is_a_message() {
+        for text in [
+            "/home/me/app crashes on start",
+            "/usr/bin/foo: No such file, why?",
+            "  /etc/hosts is broken",
+            "// TODO fix this",
+            "/* why */ is this here?",
+            "plain words",
+        ] {
+            assert!(!is_command(text), "{text}");
+        }
+        for text in [
+            "/",
+            "/help",
+            " /model a/b",
+            "/acme/deploy now",
+            "!ls /etc",
+            " !ls",
+        ] {
+            assert!(is_command(text), "{text}");
+        }
+        assert!(!is_slash_command("!ls"));
+
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let reply = chat.exec_turn("/home/me/app crashes on start");
+        assert!(reply.is_ok_and(|reply| reply.contains("/home/me/app crashes")));
+    }
+
+    /// Pasted code is sent; a mistyped file still stops the message.
+    #[test]
+    fn an_at_word_in_pasted_code_is_no_missing_file() {
+        let root = scratch();
+        std::fs::create_dir(root.join("src")).expect("folder");
+        std::fs::create_dir(root.join("my docs")).expect("folder");
+        std::fs::write(root.join("note.txt"), "the note").expect("file");
+        let code = "see @note.txt\n@dataclass\nclass A:\n    @property\n    @x.setter\n    \
+                    @app.route(\"/a\")\n    @property\n * @param {string} a\n@types/node @closure";
+        let sent = expand(&root, code, "code is text");
+        assert!(sent.text.starts_with(code) && sent.text.contains("the note"));
+        assert_eq!(
+            sent.words,
+            [
+                "dataclass",
+                "property",
+                "x.setter",
+                "app.route",
+                "param",
+                "types/node",
+                "closure"
+            ]
+        );
+        let java = "why does this fail?\n@src\nvoid runs() {}";
+        assert_eq!(expand(&root, java, "a decorator is text").words, ["src"]);
+        for typo in [
+            "src",
+            "nope.txt",
+            "src/nope",
+            "my docs/guide",
+            "\"my notes\"",
+            "./nope",
+            "~/nope",
+            "/nope",
+            "a/B.RS",
+        ] {
+            let error = expand_mentions(&root, &format!("read @{typo}")).err();
+            let error = error.unwrap_or_else(|| panic!("{typo} was sent"));
+            let why = if typo == "src" {
+                "is a directory"
+            } else {
+                "cannot read file"
+            };
+            assert!(error.contains(why), "{typo}: {error}");
+        }
+    }
+
     #[test]
     fn mention_budgets_refuse_the_turn_and_truncate_the_file() {
         let dir = scratch();
@@ -36762,6 +37711,40 @@ pub(crate) mod tests {
                 .any(|text| text.contains("[stderr]") && text.contains("boom")),
             "stderr labeled and kept: {shown:?}"
         );
+    }
+
+    /// A pipe that hides a failure says so, and its exit status stays what
+    /// the shell says it is. Only bash can tell, so elsewhere nothing shows.
+    #[test]
+    fn a_failure_hidden_by_a_pipe_is_named() {
+        let run = |command: &str| {
+            let limit = std::time::Duration::from_secs(10);
+            run_shell(command, limit, 4096, None, &mut || false).expect("runs")
+        };
+        let bash = run("echo ${BASH_VERSION:+bash}").0.contains("\nbash");
+        for (command, code) in [
+            ("no-such-program | tail -3", Some(127)),
+            ("true; (exit 3) | cat | cat", Some(3)),
+            ("yes | head -1", None),
+            ("true | true", None),
+            ("printf 'a|b'", None),
+            ("cat <<'E' | cat\nit's\nE", None),
+            ("# note\ntrue", None),
+        ] {
+            let (report, failure) = run(command);
+            assert_eq!(failure, None, "{command}");
+            match code {
+                Some(code) => {
+                    let note = format!("[part of the pipe failed: exit {code}]");
+                    assert_eq!(report.contains(&note), bash, "{report}");
+                    let told = hidden_pipe_failure(report.as_bytes());
+                    assert_eq!(note.contains(&told) && !told.is_empty(), bash, "{report}");
+                }
+                None => assert!(!report.contains("part of the pipe"), "{report}"),
+            }
+        }
+        assert_eq!(run("false | true; exit 5").1.as_deref(), Some("exit 5"));
+        assert_eq!(run("true | false").1.as_deref(), Some("exit 1"));
     }
 
     /// Oversize output truncates with a marker instead of flooding
@@ -38110,6 +39093,14 @@ pub(crate) mod tests {
         ]);
         assert_eq!(fixed, Ok("written".to_string()));
         assert!(bodies[1].contains("ran\\n"), "the call ran");
+
+        // A tool named in the wrong family runs as the one that was meant.
+        let (fixed, bodies) = run(vec![
+            sse_tool_turn("", "call_1", "fs__shell", r#"{"command":"true"}"#),
+            sse_text_turn("ran"),
+        ]);
+        assert_eq!(fixed, Ok("ran".to_string()));
+        assert!(!bodies[1].contains("no catalog entry"), "{}", bodies[1]);
 
         // A made-up tool did nothing, so any later success settles it.
         let made_up = || sse_tool_turn("", "call_1", "tool__read", r#"{"path":"a"}"#);
@@ -40852,7 +41843,8 @@ pub(crate) mod tests {
         let systems = system_lines(&session);
         assert!(
             systems.iter().any(|line| line.contains("stopped")),
-            "the settled report says the run was stopped: {systems:?}"
+            "the settled report says the run was stopped: {systems:?}, banner {:?}",
+            banner_text(&session)
         );
         let rows = crate::fanout::worker_rows(&dir).expect("journal projects");
         assert_eq!(rows.len(), 1, "the promised worker is journaled: {rows:?}");
@@ -40987,10 +41979,15 @@ pub(crate) mod tests {
                 seen.lock().expect("records").push(
                     String::from_utf8_lossy(&raw[head_end..head_end + content_len]).into_owned(),
                 );
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{turn}",
-                    turn.len()
-                );
+                // A turn that brings its own status line is sent as it is.
+                let response = if turn.starts_with("HTTP/1.1 ") {
+                    turn
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{turn}",
+                        turn.len()
+                    )
+                };
                 stream.write_all(response.as_bytes()).expect("responds");
             }
         });
@@ -42264,7 +43261,8 @@ pub(crate) mod tests {
                 .view
                 .lines()
                 .iter()
-                .any(|line| line.text.contains("provider mock failing")),
+                .any(|line| line.text.contains("longer than the model takes")
+                    && !line.text.contains("provider mock")),
             "the breach is said as one human failure line: {:?}",
             session.view.lines()
         );
@@ -42282,6 +43280,94 @@ pub(crate) mod tests {
             session.view.lines()
         );
         assert!(session.followup.is_none(), "breach ends the chain");
+        assert!(
+            session.live_failure.is_none(),
+            "the provider did nothing wrong"
+        );
+    }
+
+    /// An endpoint that takes less than Eve estimated costs one refused
+    /// request, not the task: the round is asked again with less history,
+    /// and the chat keeps to the size that worked, also after a reopen.
+    #[test]
+    fn a_request_refused_for_its_length_is_made_smaller_and_asked_again() {
+        let dir = scratch();
+        let refusal = r#"{"error":{"message":"This model's maximum context length is 8192 tokens","type":"invalid_request_error"}}"#;
+        let (base_url, bodies, server) = script_server(vec![
+            sse_tool_turn(
+                "ok",
+                "call_1",
+                SHELL_TOOL,
+                "{\"command\":\"head -c 39000 /dev/zero | tr '\\\\0' x\"}",
+            ),
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refusal}",
+                refusal.len()
+            ),
+            sse_text_turn("carried on"),
+        ]);
+        let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut live);
+        live.apply_policy_rule(PolicyRule::Allow);
+        type_line(&mut live, "run it");
+        server.join().expect("server drains");
+        let bodies = bodies.lock().expect("reads");
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies[2].len() < bodies[1].len());
+        assert!(bodies[2].contains("run it") && bodies[2].contains("left out to make room"));
+        let said = |text: &str| {
+            live.view
+                .lines()
+                .iter()
+                .any(|line| line.text.contains(text))
+        };
+        assert!(said("carried on") && said("Eve keeps to the smaller size"));
+        assert!(live.live_failure.is_none(), "the refusal was dealt with");
+        let budget = live.budget_for("mock", "m1");
+        assert!(budget < input_budget("mock", "m1"));
+        assert_eq!(live.budget_for("mock", "m2"), input_budget("mock", "m2"));
+        // The summary is one more request to the same endpoint, so what it
+        // reads has to fit the size that worked too.
+        let summary = crate::summary::ModelPolicy::new(Rc::clone(&live.live_handle), &live.root);
+        let reads = eve_loop::CompactPolicy::detail_cap(&summary).expect("a model to ask");
+        assert!(reads < budget as u64, "{reads} of {budget}");
+        drop(live);
+        let reopened = session(&dir, Some(mock_live_on("m1", &base_url)));
+        assert_eq!(reopened.budget_for("mock", "m1"), budget);
+    }
+
+    /// The summary request keeps to a learned limit whole: what it reads,
+    /// the account so far from a roomier model, and the template.
+    #[test]
+    fn a_summary_request_fits_the_size_that_worked() {
+        use eve_loop::CompactPolicy;
+        let dir = scratch();
+        let (base_url, bodies, server) = script_server(vec![sse_text_turn("## Goal\nship")]);
+        crate::room::Learned {
+            provider: "mock".to_string(),
+            model: "m1".to_string(),
+            bytes: 20_000,
+        }
+        .save(&dir)
+        .expect("saves");
+        let live = Rc::new(RefCell::new(Some(mock_live_on("m1", &base_url))));
+        let mut policy = crate::summary::ModelPolicy::new(live, &dir);
+        let detail = vec![b'd'; policy.detail_cap().expect("a model to ask") as usize];
+        let covered = [eve_core::context::ContextEvent {
+            sequence: eve_core::Sequence::new(1).expect("valid"),
+            branch: eve_core::BranchId::new("b").expect("valid"),
+            bytes: 90_000,
+            protected: false,
+        }];
+        let outcome = policy
+            .summarize(&covered, &detail, "- a rule\n".repeat(1800).as_bytes())
+            .expect("a summary");
+        server.join().expect("server drains");
+        let sent = bodies.lock().expect("reads")[0].len();
+        assert!((10_000..20_000).contains(&sent), "{sent}");
+        let summary = String::from_utf8(outcome.summary).expect("text");
+        assert!(summary.starts_with("## Goal\nship"), "{summary}");
+        assert!(summary.contains("of 90000 bytes of one very long message"));
     }
 
     /// A crashed-then-reopened chain replays without duplicating
@@ -42775,6 +43861,32 @@ pub(crate) mod tests {
     /// Corrupt, empty, or half-written memory reads as no memory —
     /// startup must never offer a torn id.
     #[test]
+    fn nobody_starts_on_an_expensive_model_they_did_not_choose() {
+        let pick = |ids: &[&str]| {
+            first_choice(
+                "nobody-publishes-prices",
+                ids.iter().map(|id| id.to_string()).collect(),
+            )
+        };
+        assert_eq!(
+            pick(&["claude-fable-5", "some-video-model", "claude-haiku-5.5"]).as_deref(),
+            Some("claude-haiku-5.5"),
+            "a known lower price wins over a known high one"
+        );
+        assert_eq!(
+            pick(&["claude-fable-5", "some-video-model"]).as_deref(),
+            Some("claude-fable-5"),
+            "a model without a price is not a better guess"
+        );
+        assert_eq!(
+            pick(&["house-model", "claude-haiku-5.5"]).as_deref(),
+            Some("house-model"),
+            "the provider's order stands when its first price is not known to be high"
+        );
+        assert_eq!(pick(&[]), None);
+    }
+
+    #[test]
     fn startup_model_recall_rejects_corrupt_or_empty() {
         let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = startup_memory_home("corrupt-home");
@@ -43118,6 +44230,55 @@ pub(crate) mod tests {
             r#"{"ids":["m1"]}"#,
             "with no marks the file stays byte-identical ids-only"
         );
+    }
+
+    #[test]
+    fn a_tool_named_in_the_wrong_family_is_the_one_meant() {
+        let offered = [
+            "fs/read",
+            "tool/edit",
+            "git/status",
+            "x/status",
+            "mcp/s/find",
+        ];
+        assert_eq!(tool_meant("fs__edit", &offered), Some("tool/edit"));
+        // Two fit, none fits, a server's tool, or half a streamed name.
+        for unclear in [
+            "fs/edit",
+            "fs__status",
+            "fs__remove",
+            "mcp__s__edit",
+            "mcp__edit",
+            "tool__s/find",
+            "edit",
+            "__edit",
+            "fs__ed",
+        ] {
+            assert_eq!(tool_meant(unclear, &offered), None, "{unclear}");
+        }
+    }
+
+    #[test]
+    fn a_model_that_is_not_there_names_the_closest() {
+        let ids: Vec<String> = [
+            "a-1",
+            "b-2",
+            "c-3",
+            "deep-v4",
+            "deep-v4.1-flash",
+            "e",
+            "f",
+            "g",
+        ]
+        .map(String::from)
+        .to_vec();
+        let said = closest_models(&ids, "deep-v4.1-fast");
+        assert!(
+            said.starts_with("closest of 8: deep-v4.1-flash, deep-v4, "),
+            "{said}"
+        );
+        assert!(!said.contains(", g;"), "{said}");
+        assert_eq!(closest_models(&ids[..2], "x"), "a-1, b-2");
     }
 
     /// One tool the catalog cannot represent must not cost the

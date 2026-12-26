@@ -233,7 +233,7 @@ impl fmt::Display for SkillError {
             Self::AlreadyInstalled { path } => {
                 write!(
                     f,
-                    "skill {} is already installed; pass replace to update it",
+                    "skill {} is already installed; pass --replace to update it",
                     path.display()
                 )
             }

@@ -1514,8 +1514,13 @@ fn live_border_title(
     roles: &Roles,
 ) -> Line<'static> {
     let marker = clock_marker(activity.clock);
-    let phase = activity.phase.word();
-    let subject = activity.subject.as_deref().unwrap_or("");
+    let (phase, subject) = match activity.waiting.as_deref() {
+        Some(words) => ("waiting", words),
+        None => (
+            activity.phase.word(),
+            activity.subject.as_deref().unwrap_or(""),
+        ),
+    };
     let elapsed = format_elapsed(activity.elapsed);
     let fixed = display_width(marker) + 1 + display_width(&elapsed) + 4;
     let head_room = width.saturating_sub(fixed);

@@ -16,6 +16,7 @@
 //! written costs the session its summary and nothing else.
 
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use eve_core::context::ContextEvent;
@@ -55,6 +56,41 @@ const TEMPLATE: &str = "\
 /// far is the bigger of the two.
 const SUMMARY_RESERVE_BYTES: u64 = 32 << 10;
 
+/// The longest account kept, whatever the model's window.
+const ACCOUNT_MAX_BYTES: usize = 16 << 10;
+
+/// How long the account may be for a window of `budget` bytes.
+///
+/// Every compaction folds the account so far into the next one. Without a
+/// limit it only grows, until it fills the window it was meant to clear.
+fn account_cap(budget: usize) -> usize {
+    (budget / 8).clamp(2 << 10, ACCOUNT_MAX_BYTES)
+}
+
+/// Holds an account to its limit when the model wrote past it. Whole lines
+/// leave from the middle: the goal and the rules come first, what the model
+/// cannot look up comes last.
+fn hold_to(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    let mut head = cap / 3 * 2;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - cap / 4;
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    let head = text[..head].rfind('\n').unwrap_or(head);
+    let tail = text[tail..].find('\n').map_or(tail, |at| tail + at + 1);
+    format!(
+        "{}\n[part of this summary was left out: it was too long]\n{}",
+        &text[..head],
+        &text[tail..]
+    )
+}
+
 /// The compaction policy that spends the model on the summary.
 ///
 /// The policy holds the session's live provider, so the summary is
@@ -64,13 +100,36 @@ const SUMMARY_RESERVE_BYTES: u64 = 32 << 10;
 #[derive(Debug, Clone)]
 pub struct ModelPolicy {
     live: Rc<RefCell<Option<LiveProvider>>>,
+    root: PathBuf,
 }
 
 impl ModelPolicy {
-    /// A policy that writes with the session's live provider.
-    pub fn new(live: Rc<RefCell<Option<LiveProvider>>>) -> Self {
-        Self { live }
+    /// A policy that writes with the session's live provider, for the chat
+    /// kept in `root`.
+    pub fn new(live: Rc<RefCell<Option<LiveProvider>>>, root: &Path) -> Self {
+        Self {
+            live,
+            root: root.to_path_buf(),
+        }
     }
+
+    /// The same limit the chat's own requests keep to. The note is read
+    /// from the chat's folder each time, because it can be written after
+    /// the policy was made.
+    fn budget(&self, provider: &LiveProvider) -> usize {
+        let learned = crate::room::Learned::load(&self.root);
+        crate::room::budget(learned.as_ref(), &provider.name, &provider.model)
+    }
+}
+
+/// What a summary says about a message it was written from only in part.
+/// Eve adds it, so it does not depend on the model to admit it.
+fn unread_part(covered: &[ContextEvent], detail: &[u8]) -> Option<String> {
+    let bytes: u64 = covered.iter().map(|event| event.bytes).sum();
+    let read = detail.len() as u64;
+    (read < bytes).then(|| {
+        format!("[Only the first {read} of {bytes} bytes of one very long message were read for this summary.]")
+    })
 }
 
 /// The conversation the model is asked to summarise, one block per
@@ -116,15 +175,27 @@ fn transcript(covered: &[ContextEvent], detail: &[u8]) -> String {
 }
 
 /// The prompt the summary is written from.
-fn prompt(covered: &[ContextEvent], detail: &[u8], previous: &[u8]) -> String {
+fn prompt(covered: &[ContextEvent], detail: &[u8], previous: &[u8], cap: usize) -> String {
     let mut prompt = String::from("Summarise the conversation so far. Use this EXACT format:\n\n");
     prompt.push_str(TEMPLATE);
+    // Asked for less than the limit, because models overshoot.
+    prompt.push_str(&format!(
+        "\n\nWrite at most {} words in all. Keep every rule, preference and fact the \
+         operator gave, in their own words. Give finished work one line each, and leave \
+         out what the files themselves can answer.",
+        cap / 10
+    ));
     prompt.push_str("\n\nThe conversation:\n\n");
     prompt.push_str(&transcript(covered, detail));
+    if let Some(note) = unread_part(covered, detail) {
+        prompt.push_str(&note);
+        prompt.push_str("\n\n");
+    }
     if !previous.is_empty() {
         prompt.push_str(
             "This is the summary so far. Fold it into the new summary: the new \
-             summary replaces it and must still say everything it said.\n\n",
+             summary replaces it. What the operator asked for, ruled or decided must \
+             survive; shorten the rest to stay inside the limit.\n\n",
         );
         prompt.push_str(&String::from_utf8_lossy(previous));
         prompt.push_str("\n\n");
@@ -160,10 +231,9 @@ impl eve_loop::CompactPolicy for ModelPolicy {
     /// nothing to read.
     fn detail_cap(&self) -> Option<u64> {
         let provider = self.live.borrow().clone()?;
-        Some(
-            (crate::session::input_budget(&provider.name, &provider.model) as u64)
-                .saturating_sub(SUMMARY_RESERVE_BYTES),
-        )
+        let budget = self.budget(&provider) as u64;
+        // A small window still leaves half of itself for reading.
+        Some(budget - SUMMARY_RESERVE_BYTES.min(budget / 2))
     }
 
     fn summarize(
@@ -187,11 +257,17 @@ impl eve_loop::CompactPolicy for ModelPolicy {
                 usage: None,
             });
         };
+        let budget = self.budget(&provider);
+        let cap = account_cap(budget);
+        // The account so far may date from a model that takes more. It has
+        // to fit the room `detail_cap` left, beside the template.
+        let room = (budget / 4).min(SUMMARY_RESERVE_BYTES as usize / 4 * 3);
+        let previous = hold_to(&String::from_utf8_lossy(previous), room);
         let request = ChatRequest {
             model: provider.model.clone(),
             messages: vec![ChatMessage {
                 role: ChatRole::User,
-                content: prompt(covered, detail, previous),
+                content: prompt(covered, detail, previous.as_bytes(), cap),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
@@ -228,7 +304,7 @@ impl eve_loop::CompactPolicy for ModelPolicy {
         .map_err(|error| {
             summary_stream_failure(&provider, &usage, usage_reported, started, error)
         })?;
-        let summary = text.trim().to_string();
+        let summary = hold_to(text.trim(), cap);
         // The summary call billed like any round: its usage is returned
         // for the loop to journal, not dropped with the stream. No
         // usage chunk means no record — `None`, never a zeroed guess.
@@ -245,6 +321,10 @@ impl eve_loop::CompactPolicy for ModelPolicy {
                 usage: billed.map(Box::new),
             });
         }
+        let summary = match unread_part(covered, detail) {
+            Some(note) => format!("{summary}\n\n{note}"),
+            None => summary,
+        };
         Ok(eve_loop::SummaryOutcome {
             summary: summary.into_bytes(),
             usage: billed,
@@ -342,7 +422,7 @@ mod tests {
         note.extend_from_slice(b"\nfix the failing test");
         let detail = note.clone();
         let covered = vec![event(1, note.len() as u64)];
-        let prompt = prompt(&covered, &detail, b"");
+        let prompt = prompt(&covered, &detail, b"", 8000);
         assert!(
             prompt.contains("## Key Decisions"),
             "the template is in the prompt: {prompt}"
@@ -364,11 +444,39 @@ mod tests {
     /// instead of the session.
     #[test]
     fn the_previous_summary_is_folded_in() {
-        let prompt = prompt(&[], b"", b"## Goal\nship the thing");
+        let prompt = prompt(&[], b"", b"## Goal\nship the thing", 8000);
         assert!(
             prompt.contains("## Goal\nship the thing"),
             "the earlier summary is in the prompt: {prompt}"
         );
+    }
+
+    /// A message read only in part is admitted, to the model and after it.
+    #[test]
+    fn a_message_read_in_part_says_so() {
+        let covered = vec![event(1, 400)];
+        let asked = prompt(&covered, b"zzzzz", b"", 8000);
+        assert!(asked.contains("Only the first 5 of 400 bytes"), "{asked}");
+        assert_eq!(unread_part(&[event(1, 5)], b"zzzzz"), None);
+    }
+
+    /// The account cannot grow past its limit, and says when it was cut.
+    #[test]
+    fn an_account_is_held_to_its_limit() {
+        let asked = prompt(&[], b"", b"", 8000);
+        assert!(asked.contains("at most 800 words"), "{asked}");
+        assert_eq!(hold_to("## Goal\nship", 100), "## Goal\nship");
+        let long = format!(
+            "## Goal\nship\n{}## Critical Context\nthe key is in the safe",
+            "- é step\n".repeat(2000)
+        );
+        let held = hold_to(&long, 3000);
+        assert!(held.len() <= 3000, "{}", held.len());
+        assert!(held.starts_with("## Goal\nship\n"));
+        assert!(held.ends_with("the key is in the safe"));
+        assert!(held.contains("left out: it was too long"));
+        assert_eq!(account_cap(1 << 20), ACCOUNT_MAX_BYTES);
+        assert_eq!(account_cap(40_000), 5000);
     }
 
     /// A session with no model to ask writes a ledger, not an account.
@@ -377,7 +485,7 @@ mod tests {
     /// read that conversation, because there is no model to read it.
     #[test]
     fn a_session_without_a_model_writes_a_ledger() {
-        let mut policy = ModelPolicy::new(Rc::new(RefCell::new(None)));
+        let mut policy = ModelPolicy::new(Rc::new(RefCell::new(None)), Path::new("."));
         assert_eq!(
             policy.kind(),
             eve_loop::SummaryKind::Ledger,

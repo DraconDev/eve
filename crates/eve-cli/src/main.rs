@@ -40,15 +40,18 @@ mod loadout;
 mod mcp;
 mod memory;
 mod oauth;
+mod open_help;
 mod paint;
 mod plain;
 mod plugin;
 mod plugin_provider;
+mod progress;
 mod queue;
 mod recall;
 mod recovery;
 mod repo;
 mod report;
+mod room;
 mod servers;
 mod session;
 mod share;
@@ -91,75 +94,84 @@ fn argv_flag_check(token: &str, command: &str, usage_line: &str) {
     }
 }
 
+/// The usage of the command that was typed, or of all when none was.
 fn usage() -> ! {
-    eprintln!("usage: eve [chat [session-root]]");
-    eprintln!("       eve web [workspace-root] [--port <port>] [--demo]");
-    eprintln!("       {}", EXEC_USAGE);
-    eprintln!("       {}", doctor::USAGE);
-    eprintln!("       eve usage [session-root]");
-    eprintln!("       eve state [session-root]");
-    eprintln!("       eve report [session-root] [--out <file>]");
-    eprintln!(
-        "       eve recall [--session-root <dir>] [--budget-kb <n>] [--provider <p>] [--model <m>] [--dry-run] <question>"
-    );
-    eprintln!("       eve fanout <session-root> <workers> <task words...>");
-    eprintln!("       eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b] [--project <repo>]");
-    eprintln!(
-        "       eve fleet status --dir <dir> [--table] [--follow] [--poll-ms <milliseconds>]"
-    );
-    eprintln!("       eve fleet promote --dir <dir> <session>");
-    eprintln!("       eve worker --session-root <dir> --session <id>");
-    eprintln!("       eve login <provider> [base-url] < key.txt");
-    eprintln!("       eve login --oauth <provider> --device-url <u> --token-url <u> --client-id <id> [--scope <s>]");
-    eprintln!("       eve auth check [provider]");
-    eprintln!("       eve models <provider> [--refresh]");
-    eprintln!("       eve default <provider> <model>");
-    eprintln!("       eve logout <provider>");
-    eprintln!("       eve skills list [skill-root]");
-    eprintln!("       eve skills install <local-dir> [skill-root] [--replace]");
-    eprintln!(
-        "       eve skills run <skill> <tool> [skill-root] [--params <json>] [--timeout <secs>]"
-    );
-    eprintln!("       eve plugin new <name> <dir> [--lang rust|typescript|python]");
-    eprintln!("       eve plugin dev [dir] [--watch]");
-    eprintln!("       eve plugin trace <binary> <frames-file> [--timeout <secs>]");
-    eprintln!("       eve plugin package [--release] <project-dir> <out-dir> [--cargo-bin <path>] [--tar-bin <path>] [--target <triple>]");
-    eprintln!("       eve plugin add <local-path> --name <n> [plugins-dir] [--replace]");
-    eprintln!("       eve plugin add --cargo <project-dir> --name <n> [plugins-dir] [--replace] [--cargo-bin <path>]");
-    eprintln!("       eve plugin add --bundle <file> --sha256 <hex> --name <n> [plugins-dir] [--replace] [--tar-bin <path>]");
-    eprintln!("       eve plugin list [plugins-dir]");
-    eprintln!("       eve plugin status <name> [plugins-dir]");
-    eprintln!("       eve plugin update <name> <local-path> [plugins-dir]");
-    eprintln!("       eve plugin remove <name> [plugins-dir]");
-    eprintln!("       eve plugin approve-build <name> [plugins-dir]");
-    eprintln!("       eve plugin enable|disable <name> [plugins-dir]");
-    eprintln!("       eve plugin loadout");
-    eprintln!("       eve replay <session-segments-dir> <session-id>");
-    eprintln!("       eve run --headless <session-root> [session-id]");
-    eprintln!("       eve list <session-segments-dir>");
-    eprintln!("       eve resume --headless <session-root> <session-id>");
-    eprintln!("       eve eval run <fixtures-dir>");
-    eprintln!("       eve mcp probe [--call <tool> [--args <json>]] -- <binary> [args...]");
-    eprintln!("       eve mcp list|add|import|on|off|tools|remove ...");
-    eprintln!("       eve share keygen|export|verify|import|trust-add|trust-list|trust-remove ...");
-    eprintln!("       eve goals status [session-root] [--json]");
-    eprintln!("       eve goals progress [session-root] [--json]");
-    eprintln!("       eve goals cursor [session-root] [--json]");
-    eprintln!("       eve goals quarantine [session-root]");
-    eprintln!("       eve queue run <queue-file> [--session-root <dir>] [--name <queue>] [--events <path>]");
-    eprintln!("       eve events --dir <session-root> --session <id> [--after <sequence>] [--follow] [--poll-ms <milliseconds>]");
-    eprintln!("       eve steer --dir <session-root> --session <id> <message>");
-    eprintln!("       eve cmd --dir <session-root> --session <id> <command>");
-    eprintln!("       eve worktree <add|list|merge|remove> [--project <dir>] [--name <name>]");
-    eprintln!("       eve queue status [session-root] [--name <queue>] [--json]");
-    eprintln!("       eve answer --dir <session-root> --session <id> <qid> <y|n>");
-    eprintln!(
-        "       eve ui --dir <session-root> --session <id> [--follow] [--poll-ms <milliseconds>]"
-    );
-    eprintln!("       eve completion <bash|zsh|fish>");
-    eprintln!("       eve changes [status|staged|unstaged] [path] | eve review [path]");
-    eprintln!("Run `eve` in a terminal for the local browser companion.");
-    eprintln!("`eve chat` opens the prompt loop. `eve tui` opens the terminal interface. `eve exec` runs one pipe-safe turn.");
+    let lines = [
+        "eve [chat [session-root]]".to_string(),
+        "eve web [workspace-root] [--port <port>] [--demo]".to_string(),
+        EXEC_USAGE.to_string(),
+        doctor::USAGE.to_string(),
+        "eve usage [session-root]".to_string(),
+        "eve state [session-root]".to_string(),
+        "eve report [session-root] [--out <file>]".to_string(),
+        "eve recall [--session-root <dir>] [--budget-kb <n>] [--provider <p>] [--model <m>] [--dry-run] <question>".to_string(),
+        "eve fanout <session-root> <workers> <task words...>".to_string(),
+        "eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b] [--project <repo>]".to_string(),
+        "eve fleet status --dir <dir> [--table] [--follow] [--poll-ms <milliseconds>]".to_string(),
+        "eve fleet promote --dir <dir> <session>".to_string(),
+        "eve worker --session-root <dir> --session <id>".to_string(),
+        "eve login <provider> [base-url] < key.txt".to_string(),
+        "eve login --oauth <provider> --device-url <u> --token-url <u> --client-id <id> [--scope <s>]".to_string(),
+        "eve auth check [provider]".to_string(),
+        "eve models <provider> [--refresh]".to_string(),
+        "eve default <provider> <model>".to_string(),
+        "eve logout <provider>".to_string(),
+        "eve skills list [skill-root]".to_string(),
+        "eve skills install <local-dir> [skill-root] [--replace]".to_string(),
+        "eve skills run <skill> <tool> [skill-root] [--params <json>] [--timeout <secs>]".to_string(),
+        "eve plugin new <name> <dir> [--lang rust|typescript|python]".to_string(),
+        "eve plugin dev [dir] [--watch]".to_string(),
+        "eve plugin trace <binary> <frames-file> [--timeout <secs>]".to_string(),
+        "eve plugin package [--release] <project-dir> <out-dir> [--cargo-bin <path>] [--tar-bin <path>] [--target <triple>]".to_string(),
+        "eve plugin add <local-path> --name <n> [plugins-dir] [--replace]".to_string(),
+        "eve plugin add --cargo <project-dir> --name <n> [plugins-dir] [--replace] [--cargo-bin <path>]".to_string(),
+        "eve plugin add --bundle <file> --sha256 <hex> --name <n> [plugins-dir] [--replace] [--tar-bin <path>]".to_string(),
+        "eve plugin list [plugins-dir]".to_string(),
+        "eve plugin status <name> [plugins-dir]".to_string(),
+        "eve plugin update <name> <local-path> [plugins-dir]".to_string(),
+        "eve plugin remove <name> [plugins-dir]".to_string(),
+        "eve plugin approve-build <name> [plugins-dir]".to_string(),
+        "eve plugin enable|disable <name> [plugins-dir]".to_string(),
+        "eve plugin loadout".to_string(),
+        "eve replay <session-segments-dir> <session-id>".to_string(),
+        "eve run --headless <session-root> [session-id]".to_string(),
+        "eve list [session-root]".to_string(),
+        "eve resume --headless <session-root> <session-id>".to_string(),
+        "eve eval run <fixtures-dir>".to_string(),
+        "eve mcp probe [--call <tool> [--args <json>]] -- <binary> [args...]".to_string(),
+        "eve mcp list|add|import|on|off|tools|remove ...".to_string(),
+        "eve share keygen|export|verify|import|trust-add|trust-list|trust-remove ...".to_string(),
+        "eve goals status [session-root] [--json]".to_string(),
+        "eve goals progress [session-root] [--json]".to_string(),
+        "eve goals cursor [session-root] [--json]".to_string(),
+        "eve goals quarantine [session-root]".to_string(),
+        "eve queue run <queue-file> [--session-root <dir>] [--name <queue>] [--events <path>]".to_string(),
+        "eve events --dir <session-root> --session <id> [--after <sequence>] [--follow] [--poll-ms <milliseconds>]".to_string(),
+        "eve steer --dir <session-root> --session <id> <message>".to_string(),
+        "eve cmd --dir <session-root> --session <id> <command>".to_string(),
+        "eve worktree <add|list|merge|remove> [--project <dir>] [--name <name>]".to_string(),
+        "eve queue status [session-root] [--name <queue>] [--json]".to_string(),
+        "eve answer --dir <session-root> --session <id> <qid> <y|n>".to_string(),
+        "eve ui --dir <session-root> --session <id> [--follow] [--poll-ms <milliseconds>]".to_string(),
+        "eve completion <bash|zsh|fish>".to_string(),
+        "eve changes [status|staged|unstaged] [path] | eve review [path]".to_string(),
+    ];
+    let command = std::env::args().nth(1).unwrap_or_default();
+    let of_command = |line: &&String| line.split_whitespace().nth(1) == Some(&*command);
+    let own: Vec<&String> = lines.iter().filter(of_command).collect();
+    let shown = if own.is_empty() {
+        lines.iter().collect()
+    } else {
+        own
+    };
+    for (index, line) in shown.iter().enumerate() {
+        let lead = if index == 0 { "usage:" } else { "      " };
+        eprintln!("{lead} {line}");
+    }
+    if shown.len() == lines.len() {
+        eprintln!("Run `eve` in a terminal for the local browser companion.");
+        eprintln!("`eve chat` opens the prompt loop. `eve tui` opens the terminal interface. `eve exec` runs one pipe-safe turn.");
+    }
     std::process::exit(2);
 }
 
@@ -455,7 +467,7 @@ fn main() {
         CommandId::Web => {
             let rest: Vec<String> = args.collect();
             let mut root = None;
-            let mut port = 4173_u16;
+            let mut port = None;
             let mut demo = false;
             let mut index = 0;
             while index < rest.len() {
@@ -470,10 +482,10 @@ fn main() {
                         let Some(value) = rest.get(index) else {
                             usage()
                         };
-                        port = value.parse().unwrap_or_else(|_| {
+                        port = Some(value.parse().unwrap_or_else(|_| {
                             eprintln!("eve web: --port must be a number");
                             std::process::exit(2);
-                        });
+                        }));
                     }
                     value if value.starts_with('-') => {
                         eprintln!("eve web: unknown flag {value:?}");
@@ -518,7 +530,7 @@ fn main() {
             // no escape sequence ever.
             use std::io::IsTerminal;
             if implicit && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                web::run(Path::new("."), 0, false);
+                web::run(Path::new("."), None, false);
             } else {
                 run_plain(root);
             }
@@ -688,7 +700,7 @@ fn main() {
                 .as_slice()
             {
                 [provider] => (*provider, false),
-                [provider, "--refresh"] => (*provider, true),
+                [provider, "--refresh"] | ["--refresh", provider] => (*provider, true),
                 _ => usage(),
             };
             run_models(provider, force_refresh);
@@ -724,10 +736,13 @@ fn main() {
         }
         CommandId::List => {
             let (dir, extra) = (args.next(), args.next());
-            let (Some(dir), None) = (dir, extra) else {
+            if extra.is_some() {
                 usage();
-            };
-            list(&argv_path(dir, "list", "eve list <session-segments-dir>"));
+            }
+            match dir {
+                Some(dir) => list(&argv_path(dir, "list", "eve list [session-root]")),
+                None => list_project(),
+            }
         }
         CommandId::Resume => {
             let (flag, dir, session, extra) = (args.next(), args.next(), args.next(), args.next());
@@ -1243,6 +1258,10 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> ! {
             if args.next().is_some() {
                 usage();
             }
+            if !root.exists() {
+                eprintln!("no skills installed in {}", root.display());
+                std::process::exit(0);
+            }
             recover_skills_root(&root);
             let report =
                 eve_skills::SkillCatalog::discover(&[Path::new(&root)]).unwrap_or_else(|error| {
@@ -1255,7 +1274,12 @@ fn run_skills(mut args: impl Iterator<Item = String>) -> ! {
                     .into_iter()
                     .map(|descriptor| descriptor.name)
                     .collect();
-                println!("{}\t{}", skill.manifest.name, tools.join(","));
+                println!(
+                    "{}\t{}\t{}",
+                    skill.manifest.name,
+                    tools.join(","),
+                    skill.manifest.description
+                );
             }
             if !report.malformed.is_empty() || !report.collisions.is_empty() {
                 eprintln!(
@@ -2536,10 +2560,28 @@ fn run_headless(root: &Path, session: Option<&str>, require_history: bool) {
         std::process::exit(1);
     }
 }
-/// `eve list`: read-only session listing over a segments directory.
+/// Bare `eve list`: the chats of the project in this folder, by the names
+/// `/resume` takes, each with where it is and what it was called.
+fn list_project() {
+    let saved: Vec<_> = session::list_saved_sessions(Path::new(".eve-chat"))
+        .into_iter()
+        .filter(|entry| entry.root.join("segments").is_dir())
+        .collect();
+    for entry in &saved {
+        let name = entry.name.as_deref().unwrap_or_default();
+        let row = format!("{}\t{}\t{name}", entry.id, entry.root.display());
+        println!("{}", plain::printable(row.trim_end()));
+    }
+    eprintln!("sessions={}", saved.len());
+}
+
+/// `eve list <dir>`: read-only session listing over a session root or its
+/// segments directory.
 /// One session id per line on stdout; the skip count on stderr. Never
 /// fatal: a missing directory lists as empty with one skip.
 fn list(dir: &Path) {
+    let inside = dir.join("segments");
+    let dir = if inside.is_dir() { &inside } else { dir };
     let (sessions, skipped) = eve_core::segments::sessions_in_dir(dir);
     for session in &sessions {
         println!("{session}");
@@ -2748,6 +2790,61 @@ fn named_provider(
     discover_explicit_live(provider, Some(id), None).ok()
 }
 
+/// The models of a provider that was logged in and never asked for them:
+/// the first use asks, and keeps the answer, so a login is all it takes to
+/// start. A provider with a registry of its own is left to `eve models`.
+fn first_catalog(
+    entries: &eve_config::credentials::CredentialEntries,
+    provider: &str,
+    url: &str,
+    key: &str,
+) -> Result<Vec<String>, String> {
+    let told = |error: &eve_provider::ProviderError| {
+        format!(
+            "{provider}: could not list its models at {url}: {}{}",
+            session::provider_failure_detail(error),
+            address_hint(error, url)
+        )
+    };
+    if !registry_url(&eve_config::credentials::catalog_url(entries, provider)).is_empty() {
+        return Err(format!(
+            "{provider}: credentials selected but no cached model; pass `--model <id>` or run `eve models {provider}`"
+        ));
+    }
+    let mut config = eve_provider::ProviderConfig::new(url, key, "models");
+    config.connect_timeout = std::time::Duration::from_secs(5);
+    config.idle_timeout = std::time::Duration::from_secs(10);
+    let shape = eve_provider::shape_for_provider(provider);
+    let models = eve_provider::OpenAiAdapter::with_shape(&config, shape)
+        .and_then(|adapter| adapter.list_models())
+        .map_err(|error| told(&error))?;
+    let ids: Vec<String> = models.into_iter().map(|model| model.id).collect();
+    if ids.is_empty() {
+        return Err(format!(
+            "{provider}: it lists no models; pass `--model <id>`"
+        ));
+    }
+    if let Err(error) = session::write_model_cache(provider, &ids) {
+        eprintln!("catalog cache write: {error}");
+    }
+    Ok(ids)
+}
+
+/// What a "not found" from a provider's address most often comes down to.
+fn address_hint(error: &eve_provider::ProviderError, url: &str) -> String {
+    let versioned = url
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .is_some_and(|last| last.starts_with('v'));
+    match error {
+        eve_provider::ProviderError::Status { code: 404, .. } if !versioned => {
+            format!("; check the address {url}, most end in /v1")
+        }
+        _ => String::new(),
+    }
+}
+
 fn discover_explicit_live(
     provider: &str,
     model: Option<&str>,
@@ -2769,9 +2866,7 @@ fn discover_explicit_live(
         .map_err(|error| format!("{provider}: {error}"))?;
     let chosen_model = match model {
         Some(explicit) => explicit.to_string(),
-        None => session::read_catalog(provider)
-            .into_iter()
-            .next()
+        None => session::first_choice(provider, session::read_catalog(provider))
             .or_else(|| {
                 external_auth::pi_catalog_models(provider)
                     .into_iter()
@@ -2785,11 +2880,14 @@ fn discover_explicit_live(
                     .filter(|(saved_provider, _)| saved_provider == provider)
                     .map(|(_, saved_model)| saved_model)
             })
-            .ok_or_else(|| {
-                format!(
-                    "{provider}: credentials selected but no cached model; pass `--model <id>` or run `eve models {provider}`"
-                )
-            })?,
+            .map_or_else(
+                || {
+                    let ids = first_catalog(&entries, provider, url, &creds.api_key)?;
+                    session::first_choice(provider, ids)
+                        .ok_or_else(|| format!("{provider}: it lists no models"))
+                },
+                Ok,
+            )?,
     };
     Ok(session::LiveProvider {
         name: creds.provider,
@@ -2867,9 +2965,7 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
                 continue;
             }
         };
-        let Some(model) = session::read_catalog(&name)
-            .into_iter()
-            .next()
+        let Some(model) = session::first_choice(&name, session::read_catalog(&name))
             .or_else(|| {
                 external_auth::pi_catalog_models(&name)
                     .into_iter()
@@ -2885,11 +2981,15 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
                 .and_then(session::recall_model)
                 .filter(|(provider, _)| provider == &name)
                 .map(|(_, model)| model);
-            let Some(model) = rescued else {
-                failures.push(format!(
-                    "{name}: credentials selected but no cached model; run `eve models {name}`"
-                ));
-                continue;
+            let model = match rescued {
+                Some(model) => model,
+                None => match first_catalog(&entries, &name, url, &creds.api_key) {
+                    Ok(ids) => session::first_choice(&name, ids).unwrap_or_default(),
+                    Err(error) => {
+                        failures.push(error);
+                        continue;
+                    }
+                },
             };
             ready.push(session::LiveProvider {
                 name,
@@ -3274,7 +3374,7 @@ fn parse_exec_args(rest: &[String]) -> Result<ExecArgs, ExecParseError> {
             "--demo cannot be combined with --thinking".to_string(),
         ));
     }
-    if demo && prompt.trim_start().starts_with(['/', '!']) {
+    if demo && session::is_command(&prompt) {
         return Err(ExecParseError::ExecUsage(
             "--demo accepts a prompt only".to_string(),
         ));
@@ -3447,6 +3547,8 @@ fn run_exec(
         });
     if ui_wait_secs.is_some() {
         chat.preview_live_text();
+    } else if format == ExecFormat::Text {
+        chat.say_waits();
     }
     let result = if goal {
         chat.exec_goal(prompt, ui_wait_secs)
@@ -3794,6 +3896,7 @@ fn run_login(provider: &str, base_url: Option<&str>) {
         ),
         None => println!("logged in as {provider} ({})", path.display()),
     }
+    println!("next: `eve auth check {provider}` tries the key, `eve chat` starts");
 }
 
 /// Pure validation for `eve default <provider> <model>`: the
@@ -3847,6 +3950,16 @@ fn run_default(provider: &str, model: &str) {
     match session::recall_model(root) {
         Some((saved, saved_model)) if saved == provider && saved_model == model => {
             println!("default model saved: {provider}/{model}");
+            let listed = session::read_catalog(&provider);
+            if !listed.is_empty() && !listed.iter().any(|id| id == model) {
+                eprintln!(
+                    "note: {provider} does not list {model} ({})",
+                    session::closest_models(&listed, model).replace(
+                        "/model lists all",
+                        &format!("`eve models {provider}` lists all")
+                    )
+                );
+            }
         }
         _ => {
             eprintln!("eve default: could not persist the default (no catalog dir)");
@@ -4124,7 +4237,18 @@ fn check_one(
     drop(creds);
     match adapter.list_models() {
         Ok(models) => Ok(format!("{name}: ok ({} model(s), {source})", models.len())),
-        Err(error) => Err(format!("{name}: FAIL {error}")),
+        Err(error) => {
+            let detail = match &error {
+                eve_provider::ProviderError::Status { .. } => {
+                    session::provider_failure_detail(&error)
+                }
+                other => other.to_string(),
+            };
+            Err(format!(
+                "{name}: FAIL {detail}{}",
+                address_hint(&error, &url)
+            ))
+        }
     }
 }
 
@@ -4288,7 +4412,7 @@ fn dollars_per_million_to_micro(usd: f64) -> Option<u64> {
 }
 
 /// Registry cost rows for one provider: walks the models.dev
-/// envelope (`{provider: {models: {id: {cost: {input, output}}}}}`)
+/// envelope (`{provider: {models: {id: {cost: {input, output, cache_read}}}}}`)
 /// and converts each priced model. Never errors — an empty vec
 /// simply skips the overlay write. Other envelopes carry no
 /// costs and yield nothing.
@@ -4318,6 +4442,10 @@ fn extract_overlay_rates(provider: &str, body: &[u8]) -> Vec<eve_provider::Overl
             id,
             prompt_per_million_micro: prompt,
             completion_per_million_micro: completion,
+            cache_read_per_million_micro: cost
+                .get("cache_read")
+                .and_then(|n| n.as_f64())
+                .and_then(dollars_per_million_to_micro),
         });
     }
     rates
@@ -4428,9 +4556,13 @@ fn write_pricing_overlay(
         }
         body.push_str(&eve_provider::esc(&rate.id));
         body.push_str(&format!(
-            ":{{\"prompt\":{},\"completion\":{}}}",
+            ":{{\"prompt\":{},\"completion\":{}",
             rate.prompt_per_million_micro, rate.completion_per_million_micro
         ));
+        if let Some(cached) = rate.cache_read_per_million_micro {
+            body.push_str(&format!(",\"cache_read\":{cached}"));
+        }
+        body.push('}');
     }
     body.push_str("},\"windows\":{");
     for (index, window) in windows.iter().enumerate() {
@@ -4924,7 +5056,8 @@ fn run_models(provider: &str, force_refresh: bool) {
             eve_provider::ProviderError::Status { .. } => session::provider_failure_detail(&error),
             other => other.to_string(),
         };
-        eprintln!("models fetch failed: {provider}: {detail}");
+        let hint = address_hint(&error, &url);
+        eprintln!("models fetch failed: {provider}: {detail}{hint}");
         std::process::exit(1);
     });
     let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();

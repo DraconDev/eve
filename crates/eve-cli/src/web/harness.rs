@@ -28,10 +28,7 @@ pub(super) fn action(host: &Host, params: &Params, text: &str) -> Result<String,
             .get("token")
             .filter(|t| t.len() == 36 && t.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
             .ok_or((400, "Invalid token"))?;
-        if text.trim().is_empty()
-            || text.trim_start().starts_with(['!', '/'])
-            || text.contains('\0')
-        {
+        if text.trim().is_empty() || crate::session::is_command(text) || text.contains('\0') {
             return Err((400, "Steer accepts plain instructions only"));
         }
         inbox::append(

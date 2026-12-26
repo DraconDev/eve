@@ -101,6 +101,15 @@ impl Working {
         WORKING.store(true, Ordering::SeqCst);
         Self(())
     }
+
+    /// Runs `ask` while the turn waits for the person: nothing is running
+    /// then, so a request to end has nothing to wait for.
+    pub(crate) fn paused<T>(ask: impl FnOnce() -> T) -> T {
+        WORKING.store(false, Ordering::SeqCst);
+        let answer = ask();
+        WORKING.store(true, Ordering::SeqCst);
+        answer
+    }
 }
 
 impl Drop for Working {
@@ -109,17 +118,16 @@ impl Drop for Working {
     }
 }
 
-/// Ends an interactive session properly on a plain `kill` or a closed
-/// terminal. Ctrl-C is left alone: there it is a key.
+/// Ends an interactive session properly on Ctrl-C, a plain `kill` or a
+/// closed terminal. While a line is edited Ctrl-C is a key and never
+/// arrives here; during a turn it does, and still always ends the session.
 ///
 /// The returned flag cancels the running turn, so the command the agent had
 /// started stops too. Once the turn has settled, or after [`TURN_GRACE`],
 /// `restore` hands the terminal back and the process ends by that signal.
 pub(crate) fn end_session_on_signal(restore: impl Fn() + Send + 'static) -> StopFlag {
     let stop = StopFlag::new();
-    let mut wanted = end_signals();
-    wanted.retain(|signal| *signal != signal_hook::consts::SIGINT);
-    match signal_hook::iterator::Signals::new(wanted) {
+    match signal_hook::iterator::Signals::new(end_signals()) {
         Ok(mut signals) => {
             let raised = stop.clone();
             std::thread::spawn(move || {

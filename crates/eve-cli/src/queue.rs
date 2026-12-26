@@ -251,7 +251,7 @@ impl ItemRunner for TurnRunner<'_> {
         // the queue's own session — including `/fanout`, which would
         // nest a fan-out inside a queue with no depth cap. Refuse it
         // the way a worker refuses such a brief.
-        if task.trim_start().starts_with('/') || task.trim_start().starts_with('!') {
+        if crate::session::is_command(&task) {
             return Err("a queue item must be a task, not a session command".to_string());
         }
         // Headless has no approver: a pending Ask fails the item

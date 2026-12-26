@@ -277,6 +277,20 @@ fn rank<'a>(
         .collect()
 }
 
+/// Whether Enter may put `picked` in place of the `typed` word.
+///
+/// A fragment of a command's name or of a mentioned file is there to be
+/// finished. A value after a command is not: a loose match would run the
+/// command on something the operator never named - another chat, another
+/// checkpoint - so only a pick that goes on from what was typed is taken,
+/// or one the operator moved to.
+pub(crate) fn enter_may_take(head: &str, typed: &str, picked: &str, moved: bool) -> bool {
+    moved
+        || head.trim().is_empty()
+        || typed.starts_with('@')
+        || picked.to_lowercase().starts_with(&typed.to_lowercase())
+}
+
 /// Candidates for the token ending at `cursor` in `line`, or `None`
 /// when this position has no completion source. An empty candidate
 /// list and `None` both leave the line untouched in the editor; the
@@ -387,7 +401,7 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
             Source::fixed(&["default", "coding"], token, "tool loadout").menu("loadouts")
         }
         "goal" if arg_index == 0 => Source::fixed(
-            &["open", "report", "done", "block", "status"],
+            &["start", "open", "report", "done", "block", "status"],
             token,
             "goal ledger",
         )
@@ -1236,6 +1250,15 @@ mod tests {
     /// input, so the completer has to survive it: 86 three-byte
     /// characters are 258 bytes, and the floor two bytes back is
     /// inside the first of them.
+    #[test]
+    fn enter_never_swaps_a_typed_value_for_a_loose_match() {
+        assert!(enter_may_take("", "/mo", "/model", false));
+        assert!(enter_may_take("see ", "@main", "@src/main.rs", false));
+        assert!(enter_may_take("/resume ", "ch", "chat-1", false));
+        assert!(!enter_may_take("/resume ", "chat", "eve-chat-1", false));
+        assert!(enter_may_take("/resume ", "chat", "eve-chat-1", true));
+    }
+
     #[test]
     fn a_long_non_ascii_token_does_not_panic() {
         let ctx = ctx();

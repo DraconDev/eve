@@ -122,10 +122,10 @@ execution — approval is not executability
   parent directory, which is the project directory holding
   `.eve-chat`, and named after the root so two sessions sharing a
   parent cannot collide on one bare name. An explicit path is
-  resolved the way `/import` resolves its input: absolute operands
-  verbatim, relative ones joined onto the root (which is always
-  refused, there being no safe path under the root), with the
-  parent canonicalized before the leaf is re-joined so a symlink
+  taken whole, spaces included: absolute operands verbatim, `~/`
+  from the home folder, relative ones joined onto the project
+  folder. A folder that does not exist is refused by name. The
+  parent is canonicalized before the leaf is re-joined so a symlink
   planted as the output directory cannot smuggle a file in. The
   exporter
   refuses a second call to the same path

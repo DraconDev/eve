@@ -233,6 +233,8 @@ Anthropic wire. Other MiniMax plan models are not registered.
    `login_matrix_covers_tabled_vendors_without_base_url`.
 2. `eve models <provider>` fetches the vendor's list through its
    shape and caches ids (offline after that; `--refresh` forces).
+   A provider that was logged in and never asked for its list is asked once,
+   by the first chat or run that needs a model.
 3. `/model` lists every authed provider's cached catalog with the
    provider per row (`model_picker_lists_every_authed_provider_and_switches_between_them`);
    selecting a foreign row switches provider and model together and

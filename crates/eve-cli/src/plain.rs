@@ -225,9 +225,15 @@ fn settle(
         let _ = write!(diagnostics, "{line}").and_then(|_| diagnostics.flush());
     };
     busy(diagnostics, true);
+    let width = paint.and_then(|_| terminal_width());
+    chat.show_progress(paint.zip(width).map(|(palette, width)| {
+        crate::progress::Progress::new(Box::new(std::io::stderr()), palette.clone(), width)
+    }));
     let result = chat.prompt_turn(text, pump, &mut |id, detail| {
         busy(diagnostics, false);
-        let answer = question(input, diagnostics, id, detail, &ui_root, &ui_session);
+        let answer = crate::stop::Working::paused(|| {
+            question(input, diagnostics, id, detail, &ui_root, &ui_session)
+        });
         busy(diagnostics, true);
         answer
     });
@@ -240,7 +246,19 @@ fn settle(
             // exactly what the plain loop has always printed.
             let clean = printable(&reply);
             let rendered = match paint {
-                Some(palette) => render_reply(palette, text.trim_start().starts_with('/'), &clean),
+                Some(palette) => {
+                    // A goal's answer is the model's, not a command's.
+                    let line = text.trim_start();
+                    let command =
+                        crate::session::is_slash_command(line) && !line.starts_with("/goal start ");
+                    // A command's answer wears a two-column bar.
+                    let bar = if command { 2 } else { 0 };
+                    let clean = match width {
+                        Some(width) => crate::progress::wrap_reply(&clean, width - bar),
+                        None => clean,
+                    };
+                    render_reply(palette, command, &clean)
+                }
                 None => clean,
             };
             writeln!(output, "{rendered}")
@@ -1690,7 +1708,7 @@ impl Editor {
         }
         // An exact name is already the answer; taking the pick would
         // only rewrite it into itself.
-        if tail == picked {
+        if tail == picked || !crate::complete::enter_may_take(head, tail, &picked, self.pick != 0) {
             return false;
         }
         // A directory pick is a *move*: it lands in the line, with no
@@ -2188,7 +2206,17 @@ fn login_choices() -> Vec<String> {
 /// with nowhere to send it reads as a login and never works.
 pub(crate) fn login_endpoint(provider: &str, base_url: Option<&str>) -> Result<String, String> {
     if let Some(url) = base_url {
-        return Ok(url.to_string());
+        // An address nothing can connect to would be stored all the same,
+        // and one broken provider holds up the others.
+        let sound = (url.starts_with("https://") || url.starts_with("http://"))
+            && !url.contains(char::is_whitespace);
+        return if sound {
+            Ok(url.to_string())
+        } else {
+            Err(format!(
+                "the address must start with http:// or https://, got {url:?}; nothing stored"
+            ))
+        };
     }
     if eve_provider::default_base_url(provider).is_some() {
         return Ok(String::new());

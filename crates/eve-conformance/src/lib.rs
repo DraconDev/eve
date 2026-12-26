@@ -685,6 +685,9 @@ fn run_tool(
     }
 }
 
+/// How long a cancel is offered to a child whose pipe is busy.
+const CANCEL_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
 fn run_cancel(
     supervisor: &mut Supervisor,
     target: &PluginTarget,
@@ -723,7 +726,15 @@ fn run_cancel(
         let worker = scope.spawn(|| supervisor.call(&id, &method, &params, deadline));
         // Either pipe interleaving settles cooperatively: the
         // fixture remembers an early notify.
-        let enqueued = control.try_notify(CANCEL_EVENT, b"{}");
+        // A refusal can also mean that the call itself is being written
+        // at this moment, which says nothing about the child: ask again
+        // until it lands, the call is over, or a dead child is certain.
+        let give_up = std::time::Instant::now() + CANCEL_RETRY;
+        let mut enqueued = control.try_notify(CANCEL_EVENT, b"{}");
+        while !enqueued && !worker.is_finished() && std::time::Instant::now() < give_up {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            enqueued = control.try_notify(CANCEL_EVENT, b"{}");
+        }
         (worker.join(), enqueued)
     });
     let alive = supervisor.is_running(&id);

@@ -226,3 +226,20 @@ fn identity_transfer_coding_is_accepted() {
     assert_eq!(got.status, 200);
     assert_eq!(got.body, b"0123");
 }
+
+/// A wrong address often serves a website, with a 200: it is named as that
+/// and not read as a broken reply. An error page keeps its status.
+#[test]
+fn a_web_page_is_not_a_reply() {
+    let ask = |response: &'static str| {
+        let (base, _rx) = serve_once(response);
+        let (ct, it) = timeouts();
+        http_get(&base, &[], MAX_HTTP_BODY_BYTES, ct, it)
+    };
+    let page = ask("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<html>");
+    assert!(
+        matches!(&page, Err(eve_provider::ProviderError::Protocol(text)) if text == eve_provider::WEB_PAGE)
+    );
+    let missing = ask("HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<html>");
+    assert_eq!(missing.expect("an answer").status, 404);
+}

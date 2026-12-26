@@ -526,6 +526,47 @@ fn image_assets_are_accounted_by_place_and_reopen() {
     );
 }
 
+/// The project's commands, agents, skills and remembered facts share
+/// the default session root. They must never lock the session out, nor
+/// be charged to it; the same names anywhere deeper are still foreign.
+#[test]
+fn project_folders_beside_the_session_never_refuse_the_open() {
+    let dir = root("project-folders");
+    let set_dir = dir.join("set.segments");
+    let quota = QuotaConfig {
+        budget_bytes: 1 << 20,
+    };
+    let open = || {
+        LockedSegmentWriter::create_or_recover_with_quota(
+            &set_dir,
+            session(),
+            WriteMode::Strict,
+            seg_config(),
+            quota,
+        )
+    };
+    drop(open().unwrap());
+    let before = QuotaLedger::scan(quota, &dir).unwrap().usage();
+    for file in [
+        "agents/reviewer.md",
+        "commands/ship.md",
+        "memory/facts.log",
+        "skills/lint/SKILL.md",
+    ] {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "text").unwrap();
+    }
+    // Opening either folder in a file browser is enough to leave these.
+    std::fs::write(dir.join(".DS_Store"), "text").unwrap();
+    std::fs::write(set_dir.join("Thumbs.db"), "text").unwrap();
+    drop(open().expect("a project with its own folders reopens"));
+    assert_eq!(QuotaLedger::scan(quota, &dir).unwrap().usage(), before);
+    std::fs::create_dir_all(set_dir.join("agents")).unwrap();
+    std::fs::write(set_dir.join("agents/reviewer.md"), "text").unwrap();
+    assert!(QuotaLedger::scan(quota, &dir).is_err(), "deeper is foreign");
+}
+
 #[test]
 fn foreign_file_refuses_open() {
     let dir = root("foreign");

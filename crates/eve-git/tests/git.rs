@@ -717,15 +717,18 @@ fn a_status_call_never_refreshes_the_index() {
     let repo = init_repo(&git, "indexlock");
     let index = repo.join(".git/index");
 
-    /// Rewrites `base.txt` and moves its mtime past the index's own,
-    /// which is the stat mismatch that makes git re-read the entry
-    /// and rewrite it when optional locks are permitted.
-    fn stale(repo: &Path, tag: &str) {
+    /// Moves the mtime of `base.txt` past the index's own and leaves its
+    /// content alone: git re-reads the file, finds it unchanged, and
+    /// records the new time when optional locks are permitted. A changed
+    /// file gives it nothing to record, so the index then only moved by
+    /// luck of timing.
+    fn stale(repo: &Path, hours: u64) {
         let path = repo.join("base.txt");
-        std::fs::write(&path, format!("base\nstale {tag}\n")).expect("fixture writes");
         std::fs::File::open(&path)
             .expect("fixture file opens")
-            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+            .set_modified(
+                std::time::SystemTime::now() + std::time::Duration::from_secs(3600 * hours),
+            )
             .expect("fixture mtime moves past the index");
     }
 
@@ -736,7 +739,7 @@ fn a_status_call_never_refreshes_the_index() {
     }
 
     // Control: this fixture really can provoke a refresh.
-    stale(&repo, "control");
+    stale(&repo, 1);
     let before = inode(&index);
     let bare = std::process::Command::new(&git)
         .args([
@@ -760,7 +763,7 @@ fn a_status_call_never_refreshes_the_index() {
     );
 
     // The claim under test, over a freshly staled cache.
-    stale(&repo, "plugin");
+    stale(&repo, 2);
     let before = inode(&index);
     let mut supervised = spawn(&git);
     let out = status(&mut supervised, &repo);

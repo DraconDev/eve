@@ -19,6 +19,9 @@ use crate::redact::{token_clean, token_clean_with_key};
 use crate::shapes::{ApiShape, SseStreamState};
 use crate::{parse_json_floats, JVal};
 
+/// What a [`ProviderError::Protocol`] says when the address serves a
+/// website and not an API.
+pub const WEB_PAGE: &str = "the address answered with a web page";
 /// Total response body ceiling (headers excluded).
 ///
 /// This counts wire bytes, not answer text: a stream spends some 300
@@ -787,7 +790,13 @@ impl OpenAiAdapter {
         let mut content_length = None;
         for line in lines {
             let lower = line.to_lowercase();
-            if let Some(value) = lower.strip_prefix("transfer-encoding:") {
+            if let Some(value) = lower.strip_prefix("content-type:") {
+                // A sign-in page, a proxy or an address without its `/v1`
+                // answers 200 as well, and is no model's reply.
+                if (200..300).contains(&code) && value.trim_start().starts_with("text/html") {
+                    return Err(ProviderError::Protocol(WEB_PAGE.to_string()));
+                }
+            } else if let Some(value) = lower.strip_prefix("transfer-encoding:") {
                 if transfer_coding.is_some() {
                     return Err(ProviderError::Protocol(
                         "duplicate transfer-encoding".to_string(),

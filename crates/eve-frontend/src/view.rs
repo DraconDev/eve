@@ -302,6 +302,13 @@ struct CompletionPopup {
     no_match: Option<&'static str>,
 }
 
+/// A place in the transcript; see [`SessionView::mark`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptMark {
+    line: usize,
+    cuts: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteCommand {
     pub name: String,
@@ -1528,6 +1535,9 @@ pub struct Activity {
     /// answers, the call while a tool runs. `None` when the step has
     /// no subject to name.
     pub subject: Option<String>,
+    /// Set while the provider turned a request away and the next try has
+    /// not started: why, and when it will.
+    pub waiting: Option<String>,
     /// The frame's clock: how many times the frame has been drawn
     /// since the run went live.
     ///
@@ -2134,6 +2144,8 @@ pub struct SessionView {
     /// recognise a line's wording to find the fact would break the
     /// moment the wording changed.
     approvals: Vec<ApprovalFact>,
+    /// Where the transcript was cut back to, each time it was.
+    cuts: Vec<usize>,
     /// Whether the results are drawn expanded.
     ///
     /// One flag for every result, like the reference implementation's
@@ -2556,6 +2568,7 @@ impl Default for SessionView {
             redo: Vec::new(),
             calls: Vec::new(),
             approvals: Vec::new(),
+            cuts: Vec::new(),
             results_expanded: false,
             activity: None,
             queued: Vec::new(),
@@ -3934,6 +3947,7 @@ impl SessionView {
         self.activity = Some(Activity {
             phase,
             subject,
+            waiting: None,
             clock,
             elapsed: std::time::Duration::ZERO,
         });
@@ -3948,6 +3962,14 @@ impl SessionView {
     pub fn set_activity_elapsed(&mut self, elapsed: std::time::Duration) {
         if let Some(activity) = self.activity.as_mut() {
             activity.elapsed = elapsed;
+        }
+    }
+
+    /// Says that the run waits to ask the provider again, or that the wait
+    /// is over.
+    pub fn set_activity_waiting(&mut self, waiting: Option<String>) {
+        if let Some(activity) = self.activity.as_mut() {
+            activity.waiting = waiting;
         }
     }
 
@@ -4466,14 +4488,30 @@ impl SessionView {
             .map(|entry| entry.text.as_str())
     }
 
+    /// The end of the transcript now, to ask later what came after it.
+    pub fn mark(&self) -> TranscriptMark {
+        TranscriptMark {
+            line: self.lines.len(),
+            cuts: self.cuts.len(),
+        }
+    }
+
+    /// The first row recorded since `mark`. A transcript cleared or cut
+    /// back in between is new from the cut on, however long it has grown
+    /// again: its length alone cannot tell.
+    pub fn first_row_since(&self, mark: TranscriptMark) -> usize {
+        let cuts = self.cuts.get(mark.cuts..).unwrap_or_default();
+        cuts.iter().copied().fold(mark.line, usize::min)
+    }
+
     /// The reply a turn that recorded these lines settles with.
     ///
     /// The assistant's own text is the answer. A turn that ended on
     /// a call has no assistant text of its own, and the call's result
     /// is what the operator was shown — so the result answers, in the
-    /// order the transcript put it in. A slash read reports through a
-    /// system line, and the approval note that trails a call's output
-    /// is not an answer at all.
+    /// order the transcript put it in. A slash read reports through
+    /// system lines, one per row, and all of them are its answer. The
+    /// approval note that trails a call's output is not an answer.
     ///
     /// `since` is the transcript row the turn started at: a reply
     /// must never echo an earlier turn's result, the same rule the
@@ -4496,11 +4534,14 @@ impl SessionView {
             .map(|line| line.text.clone())
             .or_else(|| self.last_result_text(since).map(str::to_string))
             .or_else(|| {
-                lines
+                let said: Vec<&str> = lines
                     .iter()
-                    .rev()
-                    .find(|line| line.role == Role::System && !line.text.starts_with("[approval "))
-                    .map(|line| line.text.clone())
+                    .filter(|line| {
+                        line.role == Role::System && !line.text.starts_with("[approval ")
+                    })
+                    .map(|line| line.text.as_str())
+                    .collect();
+                (!said.is_empty()).then(|| said.join("\n"))
             })
     }
 
@@ -4707,6 +4748,7 @@ impl SessionView {
     pub fn clear_transcript(&mut self) {
         self.changes = DiffView::default();
         self.re_stick();
+        self.cuts.push(0);
         self.lines.clear();
         self.tools.clear();
         // The per-call rows and the approval facts belong to the lines
@@ -4728,6 +4770,7 @@ impl SessionView {
         let Some(index) = self.lines.iter().rposition(|line| line.role == Role::User) else {
             return false;
         };
+        self.cuts.push(index);
         let tail: Vec<ChatLine> = self.lines.split_off(index);
         // The results of the rows that were cut go with them: a
         // result whose row is gone would answer a question the

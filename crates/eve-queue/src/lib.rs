@@ -312,7 +312,7 @@ impl Queue {
             let Some(tab) = text.find('\t') else {
                 return Err(QueueError::Parse {
                     line,
-                    reason: "missing tab separator",
+                    reason: "no tab; each line is a name, a tab, then the task",
                 });
             };
             let (id, rest) = text.split_at(tab);

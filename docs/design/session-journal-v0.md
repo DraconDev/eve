@@ -93,7 +93,9 @@ an interrupted repair stays visible in every later replay
 recovered tail is ordered before the first post-repair record
 (`recovered_tail_is_ordered_before_first_post_repair_record`), a corrupt
 complete frame or a failed intent creation is never truncated away
-(`corrupt_complete_frames_and_failed_intent_creation_do_not_truncate`), and
+(`corrupt_complete_frames_and_failed_intent_creation_do_not_truncate`), a tail
+of nothing but zeros longer than a length field, which a power loss can leave, is dropped with the same
+evidence (`a_tail_of_zeros_is_dropped_and_other_bytes_are_not`), and
 an interruption between intent and truncation retries with full evidence
 (`interruption_between_intent_and_truncation_retries_with_full_evidence`).
 Storage I/O, corruption, incompatibility and validation errors

@@ -341,7 +341,10 @@ pub(super) fn read(host: &Host, params: &Params) -> Result<String, Failure> {
         eve_core::writer::WriterError::Journal(
             eve_core::journal::JournalError::RecoveryPending,
         ) => (503, "Waiting for journal recovery"),
-        _ => (500, "Cannot read journal"),
+        _ => (
+            500,
+            "This chat cannot be read. Start a new one to carry on; eve doctor says what is wrong.",
+        ),
     })?;
     let rows = turns
         .into_iter()

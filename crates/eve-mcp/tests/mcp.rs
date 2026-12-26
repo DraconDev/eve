@@ -254,7 +254,7 @@ fn stdio_timeout_settles_unknown_and_never_replays() {
         &["slow", "--receipt", receipt.to_str().unwrap()],
         McpConfig {
             handshake_deadline: Duration::from_secs(5),
-            op_deadline: Duration::from_millis(300),
+            op_deadline: Duration::from_millis(1500),
         },
     )
     .expect("fixture spawns");

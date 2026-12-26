@@ -176,7 +176,8 @@ guesses that a dead fan-out's worker is still working.
   handle before it tries the session lock. (Ctrl-C in an interactive
   session still always quits, the same way it does in every other
   state — it is the operator's emergency stop and the surface
-  must never trap it.)
+  must never trap it. A turn that is running gets two seconds to stop
+  its command first, so nothing is left behind.)
 - **Stamped depth, carved budgets, no streaming.** A worker cannot
   spawn (it refuses session-command briefs, and its approval catalog is not
   staged). The depth the parent stamps on a child is in the `Spawned`

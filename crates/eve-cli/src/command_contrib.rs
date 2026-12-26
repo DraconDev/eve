@@ -61,6 +61,8 @@ pub struct ContribIndex {
     /// kept verbatim so the call site can re-expand `{args}` on
     /// dispatch without re-reading the asset file.
     bodies: std::collections::BTreeMap<String, String>,
+    /// Why each file that is no command was left out.
+    pub skipped: Vec<String>,
 }
 
 impl ContribIndex {
@@ -96,7 +98,12 @@ impl ContribIndex {
             bodies.insert(qualified, asset.body.clone());
         }
         rows.sort_by(|left, right| left.qualified.cmp(&right.qualified));
-        Self { rows, bodies }
+        let skipped = report.malformed.iter().map(ToString::to_string).collect();
+        Self {
+            rows,
+            bodies,
+            skipped,
+        }
     }
 
     /// Resolve a qualified `/owner/command` token to its body.

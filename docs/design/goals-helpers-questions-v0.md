@@ -17,6 +17,12 @@ eve exec --goal "Make the parser accept empty files.
 Check: cargo test -p parser"
 ```
 
+In `eve chat`, use `/goal start <goal>`. Typed on one line, the goal may end in
+` Check: <command>`. The chat asks for approvals as usual, and shows each check
+that sent the work back. While that goal is open, every message goes on with it,
+also when it was started in the browser. `/goal block <reason>` gives it up.
+`/goal open` only keeps a record and starts no work.
+
 A line that starts with `Check:` names a command that must succeed. It runs
 in the project, as the user, without an approval prompt: the user wrote it.
 
@@ -39,8 +45,9 @@ The working model cannot close its own goal: the `goal/*` tools remain
 unwired, and only the host writes the verdict. The checker is still a model
 and can be wrong, so a check command is the stronger proof.
 
-A goal sent while another one is running waits in the open browser tab.
-Closing the tab loses the ones that have not started.
+A goal or message sent while the chat is working waits in the browser. It is
+sent when the chat finishes, also after you open another chat. Closing the
+tab keeps it: it goes out the next time an Eve page sees that chat finished.
 
 ## Helpers
 
@@ -66,6 +73,9 @@ model asks in its reply instead.
 ## Alerts
 
 **Settings → General → Alerts** asks the browser for permission to notify
-when a turn ends or needs an answer. The tab title changes either way. Only
-the chat that is open in the tab is watched, and a notification never
-contains chat text.
+when a turn ends or needs an answer. The tab title changes either way. Every
+chat the page saw working is watched, not only the open one, but a page must
+stay open. A notification never contains chat text.
+
+Browsers keep that permission per address. `eve` and `eve web` therefore use
+port 4173, or a free one while it is taken; `--port` names another.

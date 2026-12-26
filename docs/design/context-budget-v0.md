@@ -192,7 +192,10 @@ trait CompactPolicy {
   what was said — and the whole range is covered. `Some(bytes)` is the
   most it may read, and **only what it read is covered**: a summary
   that stands for a turn it never saw would be a provenance claim
-  without evidence (`only_what_the_policy_read_is_covered`).
+  without evidence (`only_what_the_policy_read_is_covered`). One event
+  larger than that comes alone and cut, and the stored summary says how
+  much of it was read; skipped, it would keep everything after it
+  uncovered for good (`a_turn_past_the_cap_is_cut_and_not_a_dead_end`).
 - `previous` is the summary that already stands for the history before
   this one, so the account describes the session rather than the slice
   that fell out this time
@@ -250,3 +253,21 @@ in `crates/eve-core/src/context.rs` (`selects_most_recent_fitting_suffix`,
 `the_walk_stops_at_the_first_event_that_does_not_fit`), and the
 workspace-wide EVE-03
 gates and repeated default-parallel runs cover the rest.
+
+## When the estimate is wrong
+
+The budget is an estimate: a published window when there is one, the model's
+family otherwise. An endpoint may take less. When it refuses a request for its
+length (HTTP 400, 413 or 422 with words such as "maximum context length"), the
+turn makes room and asks again, at most four times:
+
+1. old reasoning, then old tool outputs;
+2. whole earlier exchanges, oldest first;
+3. the middle of long recent tool outputs.
+
+The current request is never shortened. If nothing is left to drop, the
+refusal stands. The size that worked is kept in `context-limit.cache` in the
+session, for that provider and model only, so the next message starts from it.
+The summary call keeps to it as well.
+A run with a spend limit sends one request per admission and does not ask
+again. The journal keeps everything; only the model's view is shorter.

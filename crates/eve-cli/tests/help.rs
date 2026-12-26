@@ -144,7 +144,7 @@ fn every_command_help_line_matches_the_full_usage() {
             &["run", "--headless", "--help"],
             "eve run --headless <session-root> [session-id]",
         ),
-        (&["list", "--help"], "eve list <session-segments-dir>"),
+        (&["list", "--help"], "eve list [session-root]"),
         (
             &["resume", "--headless", "--help", "some-session"],
             "eve resume --headless <session-root> <session-id>",
@@ -310,4 +310,38 @@ fn login_without_a_provider_lists_the_choices() {
     assert!(asked.status.success(), "{asked:?}");
     assert_eq!(String::from_utf8(asked.stdout).unwrap(), text);
     assert!(!creds.exists(), "asking for help stores nothing");
+}
+
+/// A command used wrongly answers with its own usage, not everybody's, and
+/// a session name that is not there is a wrong name, not a broken history.
+#[test]
+fn a_misused_command_is_answered_about_itself() {
+    let dir = std::env::temp_dir().join(format!("eve-misuse-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("folder");
+    let eve = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_eve"))
+            .args(args)
+            .current_dir(&dir)
+            .env("HOME", &dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("eve runs");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert_eq!(
+        eve(&["models"]).1,
+        "usage: eve models <provider> [--refresh]\n"
+    );
+    assert!(eve(&["skills", "list"])
+        .1
+        .starts_with("no skills installed"));
+    eve(&["exec", "--demo", "hello"]);
+    assert!(eve(&["list"]).0.starts_with("chat\t"));
+    assert_eq!(eve(&["list", ".eve-chat"]).0, "chat\n");
+    let (_, wrong) = eve(&["events", "--dir", ".eve-chat", "--session", "chta"]);
+    assert!(wrong.contains("no session \"chta\"") && wrong.contains("it holds chat"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

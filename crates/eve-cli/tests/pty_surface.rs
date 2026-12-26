@@ -1566,7 +1566,9 @@ fn bare_eve_resolves_an_ambiguous_start_inside_the_model_picker() {
         listener.local_addr().expect("socket address")
     );
     let server = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        // Counted from the start, so it covers every step before the call on
+        // a machine running all the other terminal tests beside this one.
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
         let mut stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -2441,7 +2443,13 @@ fn fresh_profile_edit(binary: &str, size: (u16, u16)) {
 /// the signal itself, so it is certain to be running when it lands.
 #[test]
 fn a_kill_stops_the_running_command_and_hands_the_terminal_back() {
-    for (surface, ready, exit) in [("chat", "eve>", 143), ("tui", "Enter to send", 1)] {
+    // The full-screen app may notice the stopped turn and leave by itself (1)
+    // before the signal ends it (143): both hand the terminal back.
+    let surfaces: [(&str, &str, &[i32]); 2] = [
+        ("chat", "eve>", &[143]),
+        ("tui", "Enter to send", &[1, 143]),
+    ];
+    for (surface, ready, exits) in surfaces {
         let dir = scratch(&format!("kill-{surface}"));
         let run = run_surface_command(
             &format!("kill-{surface}"),
@@ -2460,7 +2468,12 @@ fn a_kill_stops_the_running_command_and_hands_the_terminal_back() {
                 wait_for: &[Evidence::once("__EVE_EXIT__")],
             },
         );
-        assert_eq!(run.exit, exit, "{surface}: {:?}", run.screen);
+        assert!(
+            exits.contains(&run.exit),
+            "{surface} ended with {}: {:?}",
+            run.exit,
+            run.screen
+        );
         std::thread::sleep(Duration::from_secs(4));
         assert!(
             !dir.join("outlived").exists(),

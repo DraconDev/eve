@@ -56,8 +56,12 @@ Look at {args} and report issues in priority order.
   nothing rather than failing, and the whitespace separating the name
   from the arguments is consumed while the arguments' own trailing
   whitespace is left as the caller wrote it.
-- No frontmatter, no YAML, no includes, no directives: anything beyond
-  the shape above is body text, not behavior.
+- A file may open with a `---` block of `key: value` lines instead, the way
+  Claude Code writes its commands and agents. The file stem is then the name,
+  `description` is the description (cut at the same cap), `$ARGUMENTS` in the
+  body means `{args}`, and an agent's `tools` become its allowlist under
+  Eve's names; a tool Eve has no counterpart for is left out, which only
+  narrows it. Every other key is ignored: no includes, no directives.
 
 ## Discovery and collisions (`eve-commands`)
 
@@ -128,7 +132,7 @@ unexecuted.
   session ids in sorted order. Foreign/corrupt files are skipped with
   a count, never fatal, never interpreted. The CLI prints one id per
   line plus the skip count to stderr.
-- CLI surface: `eve list <segments-dir>` and
+- CLI surface: `eve list [session-root]` and
   `eve resume --headless <root> <session-id>` (the latter reopens the
   existing session through the same scripted loop as `run` and fails
   when the session has no history — resuming nothing is an error, not

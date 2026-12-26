@@ -6,6 +6,7 @@ const http=require('node:http');
 const {spawn:start,execFileSync}=require('node:child_process');
 const {once}=require('node:events');
 const {runReadingSmoke}=require('./web-smoke-reading.cjs');
+const {runAwaySmoke}=require('./web-smoke-away.cjs');
 
 // However this script ends, the servers it started end with it.
 const started=[];
@@ -1027,6 +1028,20 @@ async function runMentionSmoke(browser){
     assert((await page.locator('#mentions .mention-option').allTextContents()).some(t=>t.includes('@'+sibling)));
     await capture(page,'mentions-open');
 
+    // Enter can come before the list has caught up with the typing: the
+    // pick is one that fits the text, and replaces all of it.
+    const hasty=await page.evaluate(()=>{
+      const input=document.querySelector('#prompt');
+      input.setRangeText('not',1,1,'end');
+      input.dispatchEvent(new Event('input'));
+      input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',cancelable:true}));
+      return input.value;
+    });
+    assert.equal(hasty,'@notes.txt ','a hasty pick leaves no letters behind');
+    await page.fill('#prompt','');
+    await page.type('#prompt','@');
+    await page.waitForSelector('#mentions .mention-option:has-text("@notes.txt")');
+
     // 2. Typing narrows it, and picking inserts an explicit reference.
     await page.type('#prompt','not');
     // The list is fetched while typing, so wait for the narrowed answer
@@ -1530,6 +1545,8 @@ async function main(){
     await page.locator('.turn-head .msg-more-trigger').first().click();
     await page.locator('.turn-head .msg-menu button:has-text("Save excerpt")').first().click();
     await page.waitForSelector('#status:has-text("Saved to project")');
+    // The next look at the chat must not wipe the answer to a click.
+    assert.match(await page.evaluate(()=>{showState(view);return document.querySelector('#status').textContent;}),/Saved to project/);
     await click('#more');
     await click('#open-settings');
     await click('#context');
@@ -1694,6 +1711,7 @@ async function main(){
     await runMultiProviderGeminiSmoke(browser);
     await runSubqAndPiBridgeSmoke(browser);
     await runReadingSmoke(browser,eveBin);
+    await runAwaySmoke({browser,spawn,eveBin,stateRoot});
     console.log('Eve browser smoke passed');
   } finally {await browser.close();}
 }

@@ -1880,15 +1880,13 @@ fn resolve_active_model(
         providers.iter().filter(|p| p.configured).collect();
     if configured_providers.len() == 1 {
         let only = configured_providers[0];
-        if let Some(first_model) = only
-            .catalog_ids
-            .first()
-            .or_else(|| only.models.first().map(|m| &m.id))
+        if let Some(first_model) = crate::session::first_choice(&only.id, only.catalog_ids.clone())
+            .or_else(|| only.models.first().map(|m| m.id.clone()))
         {
             return ActiveModelView {
                 source: "auto",
                 provider: Some(only.id.clone()),
-                model: Some(first_model.clone()),
+                model: Some(first_model),
                 configured: true,
                 note: format!("Auto-selected single configured provider ({})", only.id),
             };

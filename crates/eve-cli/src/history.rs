@@ -31,6 +31,9 @@ use eve_core::ids::{BranchId, SessionId};
 use eve_core::versioning::Sequence;
 use eve_provider::{ChatMessage, ChatRole};
 
+/// What the account is introduced with.
+pub(crate) const ACCOUNT_LEAD: &str = "Summary of the conversation so far:\n\n";
+
 /// One thing said in the conversation, and where it sits in the
 /// journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,7 +374,30 @@ pub struct Bound {
     pub dropped: Option<(u64, u64)>,
 }
 
+impl Bound {
+    /// Whether any turn made it in, besides the account.
+    fn has_turns(&self) -> bool {
+        self.messages.iter().any(|m| m.role != ChatRole::System)
+    }
+}
+
 impl Conversation {
+    /// The range to summarise when the conversation outgrew `room`.
+    ///
+    /// Covering only what does not fit would leave the window full, and the
+    /// next message would pay for another summary. So half the room is
+    /// cleared, unless that would take the newest turn as well.
+    pub fn to_cover(&self, room: usize) -> Option<(u64, u64)> {
+        let tight = self.bounded(room);
+        tight.dropped?;
+        let roomy = self.bounded(room / 2);
+        if roomy.has_turns() {
+            roomy.dropped
+        } else {
+            tight.dropped
+        }
+    }
+
     /// Reads the conversation out of the journal.
     ///
     /// It is read *before* the turn's own note is journalled, so the
@@ -476,7 +502,7 @@ impl Conversation {
         if let Some(account) = &self.account {
             messages.push(ChatMessage {
                 role: ChatRole::System,
-                content: format!("Summary of the conversation so far:\n\n{account}"),
+                content: format!("{ACCOUNT_LEAD}{account}"),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 images: Vec::new(),
@@ -629,6 +655,28 @@ mod tests {
         assert_eq!(exchanges.len(), 1);
         assert!(exchanges[0].question.is_none());
         assert_eq!(exchanges[0].answers.len(), 1);
+    }
+
+    /// A summary clears half the room, so the next message does not need
+    /// another one, and the newest turn is never summarised away for it.
+    #[test]
+    fn an_outgrown_conversation_clears_half_the_room() {
+        let text = "x".repeat(1000);
+        let conversation = |count: u64| Conversation {
+            exchanges: (0..count)
+                .map(|n| exchange(n * 2 + 1, &text, &[("ok", n * 2 + 2)]))
+                .collect(),
+            account: None,
+            work: Default::default(),
+        };
+        let each = conversation(1).exchanges[0].bytes();
+        assert_eq!(conversation(8).to_cover(each * 8), None, "it all fits");
+        assert_eq!(conversation(9).to_cover(each * 8), Some((1, 10)));
+        assert_eq!(
+            conversation(3).to_cover(each + each / 2),
+            Some((1, 4)),
+            "the newest turn stays although it takes more than half"
+        );
     }
 
     /// An exchange, as the conversation holds it.

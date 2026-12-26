@@ -106,6 +106,9 @@ const BUSY_BACKOFF_MS: [u64; 5] = [250, 2_000, 5_000, 12_000, 25_000];
 /// is not there has to be reported soon, so there are only two.
 const DROPPED_BACKOFF_MS: [u64; 2] = [100, 1_000];
 
+/// Shorter waits pass unmentioned: a line that flashes by explains nothing.
+const WAIT_WORTH_SAYING: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// How long to wait before trying again after `attempt` failed, or `None`
 /// when trying again is pointless.
 fn retry_wait(error: &ProviderError, attempt: u32) -> Option<std::time::Duration> {
@@ -160,6 +163,9 @@ pub struct TurnOutcome {
     /// Wall time from first attempt start to return, in ms
     /// (includes backoff sleeps between retries).
     pub elapsed_ms: u64,
+    /// The request size that worked after the provider refused a longer
+    /// one (see [`crate::room`]).
+    pub learned_budget: Option<usize>,
 }
 
 /// One complete provider-originated call ready for the durable loop.
@@ -359,6 +365,12 @@ fn retryable(error: &ProviderError) -> bool {
 pub enum TurnEvent<'a> {
     /// One live text fragment, in stream order.
     Fragment(&'a str),
+    /// An attempt failed and the next one starts only after `wait`, which
+    /// is long enough for a person to wonder. `Retry` follows.
+    Waiting {
+        why: &'a ProviderError,
+        wait: std::time::Duration,
+    },
     /// Attempt failed with a retryable error and will restart
     /// after backoff; the turn text restarts from empty.
     Retry,
@@ -541,13 +553,43 @@ pub fn stream_turn_with_history(
     on_event: &mut dyn FnMut(TurnEvent<'_>),
 ) -> Result<TurnOutcome, ProviderError> {
     check_history_request(&messages, tools, max_context_bytes)?;
-    let request = ChatRequest {
+    let mut request = ChatRequest {
         model: model.to_string(),
         messages,
         tools: tools.to_vec(),
         thinking,
     };
-    run_turn(source, &request, max_attempts, cancel, on_event)
+    let mut learned = None;
+    let mut shrinks = 0;
+    loop {
+        match run_turn(source, &request, max_attempts, cancel, on_event) {
+            Ok(outcome) => {
+                return Ok(TurnOutcome {
+                    learned_budget: learned,
+                    ..outcome
+                })
+            }
+            // One attempt means one admitted request: the caller counts them.
+            Err(error)
+                if max_attempts > 1
+                    && shrinks < crate::room::MAX_SHRINKS
+                    && crate::room::is_too_long(&error) =>
+            {
+                shrinks += 1;
+                learned = crate::room::shrink(&mut request.messages, tools, model);
+                if learned.is_none() {
+                    return Err(error);
+                }
+                on_event(TurnEvent::Retry);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Wire bytes of a history and the tools that ride along.
+pub(crate) fn request_bytes(messages: &[ChatMessage], tools: &[ToolDef]) -> usize {
+    history_bytes(messages).saturating_add(tools_bytes(tools))
 }
 
 pub(crate) fn check_history_request(
@@ -555,7 +597,7 @@ pub(crate) fn check_history_request(
     tools: &[ToolDef],
     max_context_bytes: usize,
 ) -> Result<(), ProviderError> {
-    let bytes = history_bytes(messages).saturating_add(tools_bytes(tools));
+    let bytes = request_bytes(messages, tools);
     if bytes > max_context_bytes {
         return Err(ProviderError::Protocol(format!(
             "request {bytes} bytes exceeds context budget {max_context_bytes}"
@@ -765,6 +807,7 @@ fn run_turn(
                     usage,
                     usage_reported: usage_reported || attempt_usage_reported,
                     elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                    learned_budget: None,
                 });
             }
             Err(error)
@@ -774,6 +817,9 @@ fn run_turn(
                 accumulate_usage(&mut usage, attempt_usage);
                 usage_reported |= attempt_usage_reported;
                 if let Some(wait) = retry_wait(&error, attempt) {
+                    if wait >= WAIT_WORTH_SAYING {
+                        on_event(TurnEvent::Waiting { why: &error, wait });
+                    }
                     wait_to_retry(wait, cancel, on_event);
                 }
                 on_event(TurnEvent::Retry);
@@ -1131,7 +1177,7 @@ mod tests {
             &mut |event| match event {
                 TurnEvent::Fragment(fragment) => seen.push(fragment.to_string()),
                 TurnEvent::Retry => retries += 1,
-                TurnEvent::Heartbeat => {}
+                TurnEvent::Heartbeat | TurnEvent::Waiting { .. } => {}
             },
         )
         .expect("recovers after idle timeout");
@@ -1486,7 +1532,7 @@ mod tests {
             &mut |event| match event {
                 TurnEvent::Fragment(fragment) => shown.push_str(fragment),
                 TurnEvent::Retry => panic!("first attempt succeeds"),
-                TurnEvent::Heartbeat => {}
+                TurnEvent::Heartbeat | TurnEvent::Waiting { .. } => {}
             },
         )
         .expect("streams");
@@ -1604,7 +1650,7 @@ mod tests {
                     retries += 1;
                     view.restart_assistant();
                 }
-                TurnEvent::Heartbeat => {}
+                TurnEvent::Heartbeat | TurnEvent::Waiting { .. } => {}
             },
         )
         .expect("recovers after mid-stream truncation");
@@ -1699,7 +1745,7 @@ mod tests {
             &mut |event| match event {
                 TurnEvent::Fragment(fragment) => seen.push(fragment.to_string()),
                 TurnEvent::Retry => panic!("first attempt succeeds"),
-                TurnEvent::Heartbeat => {}
+                TurnEvent::Heartbeat | TurnEvent::Waiting { .. } => {}
             },
         )
         .expect("streams");
@@ -1809,7 +1855,7 @@ mod tests {
             &mut |event| match event {
                 TurnEvent::Fragment(fragment) => seen.push(fragment.to_string()),
                 TurnEvent::Retry => retries += 1,
-                TurnEvent::Heartbeat => {}
+                TurnEvent::Heartbeat | TurnEvent::Waiting { .. } => {}
             },
         )
         .expect("recovers");
@@ -1835,7 +1881,7 @@ mod tests {
             &mut |event| match event {
                 TurnEvent::Fragment(_) => seen += 1,
                 TurnEvent::Retry => panic!("refused before any socket"),
-                TurnEvent::Heartbeat => {}
+                TurnEvent::Heartbeat | TurnEvent::Waiting { .. } => {}
             },
         )
         .unwrap_err();
@@ -1868,7 +1914,7 @@ mod tests {
             &mut |event| match event {
                 TurnEvent::Fragment(_) => seen += 1,
                 TurnEvent::Retry => panic!("401 never retries"),
-                TurnEvent::Heartbeat => {}
+                TurnEvent::Heartbeat | TurnEvent::Waiting { .. } => {}
             },
         )
         .unwrap_err();
@@ -1910,7 +1956,7 @@ mod tests {
             &mut |event| match event {
                 TurnEvent::Fragment(_) => seen += 1,
                 TurnEvent::Retry => panic!("a filtered answer must never retry"),
-                TurnEvent::Heartbeat => {}
+                TurnEvent::Heartbeat | TurnEvent::Waiting { .. } => {}
             },
         )
         .unwrap_err();

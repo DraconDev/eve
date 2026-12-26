@@ -124,6 +124,34 @@ pub fn is_session_state_scratch(name: &str) -> bool {
         && sequence.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// Whether an entry directly under the session root is one of the
+/// project's own folders, not part of the session.
+///
+/// A project's default session root is also where people and Eve keep
+/// its commands, agents, skills and remembered facts. Those files carry
+/// any name, outlive the session and are read by their own loaders, so
+/// both storage walks pass over them: not charged, and never a reason
+/// to refuse the open.
+pub fn is_project_folder(name: &str) -> bool {
+    ["agents", "commands", "memory", "skills"].contains(&name)
+}
+
+/// Whether a file was left by the operating system's file browser.
+///
+/// Opening a folder in one is enough to create these, so they say nothing
+/// about the session: both storage walks pass over them, uncharged.
+pub fn is_desktop_litter(name: &str) -> bool {
+    [
+        ".DS_Store",
+        ".directory",
+        ".localized",
+        "Thumbs.db",
+        "desktop.ini",
+    ]
+    .contains(&name)
+        || name.starts_with("._")
+}
+
 /// Classifies one file name into its accounted category, with the
 /// file's place: `in_assets` is true when the file sits directly under
 /// the session root's `assets` directory, the one place the image
@@ -240,6 +268,9 @@ impl QuotaLedger {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let kind = entry.file_type()?;
+            if depth == 0 && entry.file_name().to_str().is_some_and(is_project_folder) {
+                continue;
+            }
             if kind.is_symlink() {
                 return Err(WriterError::Journal(JournalError::Corrupt(
                     "foreign file in session root",
@@ -263,6 +294,9 @@ impl QuotaLedger {
                 .ok_or(WriterError::Journal(JournalError::Corrupt(
                     "foreign file in session root",
                 )))?;
+            if is_desktop_litter(name) {
+                continue;
+            }
             classify_and_charge(
                 name,
                 in_assets,

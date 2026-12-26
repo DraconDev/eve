@@ -1238,3 +1238,102 @@ fn a_custom_pi_provider_is_offered_with_its_own_address() {
     assert!(!home.join("ran").exists(), "no command ran");
     std::fs::remove_dir_all(&home).ok();
 }
+
+/// A login is all it takes: the first run asks the provider for its models
+/// itself, says what is wrong with a key or an address, and an address
+/// nothing can connect to is never stored.
+#[test]
+fn a_first_run_after_login_finds_its_own_model() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let dir = std::env::temp_dir().join(format!("eve-first-run-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("folder");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+    let address = format!("http://{}", listener.local_addr().expect("address"));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("connection");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let (mut head, mut length) = (String::new(), 0usize);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let (status, kind, body) = if !head.contains(" /v1/") {
+                ("404 Not Found", "text/plain", "nothing here")
+            } else if !head.contains("sk-right-key-1234") {
+                (
+                    "401 Unauthorized",
+                    "application/json",
+                    r#"{"error":{"message":"Incorrect API key"}}"#,
+                )
+            } else if head.starts_with("GET") {
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"object":"list","data":[{"id":"only-model"}]}"#,
+                )
+            } else {
+                (
+                    "200 OK",
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"hi there\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let eve = |args: &[&str], input: &str| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_eve"))
+            .args(args)
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("eve starts");
+        let _ = child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input.as_bytes());
+        let out = child.wait_with_output().expect("eve ends");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    let v1 = format!("{address}/v1");
+    let refused = eve(&["login", "corp", "127.0.0.1/v1"], "sk-right-key-1234");
+    assert!(refused.contains("nothing stored"), "{refused}");
+    eve(&["login", "corp", &v1], "sk-wrong-key-1234");
+    let wrong = eve(&["exec", "hello"], "");
+    assert!(wrong.contains("credentials rejected (HTTP 401)"), "{wrong}");
+    eve(&["login", "corp", &address], "sk-right-key-1234");
+    let lost = eve(&["exec", "hello"], "");
+    assert!(lost.contains("most end in /v1"), "{lost}");
+    eve(&["login", "corp", &v1], "sk-right-key-1234");
+    let answered = eve(&["exec", "hello"], "");
+    assert!(answered.contains("hi there"), "{answered}");
+    let unlisted = eve(&["default", "corp", "only-modle"], "");
+    assert!(
+        unlisted.contains("does not list only-modle (only-model)"),
+        "{unlisted}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

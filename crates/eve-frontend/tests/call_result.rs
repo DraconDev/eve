@@ -247,6 +247,35 @@ fn a_reply_never_echoes_an_earlier_turns_result() {
     );
 }
 
+/// A command that reports in several rows answers with every row.
+#[test]
+fn a_command_that_reports_in_rows_answers_with_all_of_them() {
+    let mut view = SessionView::new();
+    view.push_system("an earlier command");
+    let since = view.lines().len();
+    view.push_system("tokens: 5");
+    view.push_system("[approval bash/run: Granted - for this session]");
+    view.push_system("cost: $0");
+    assert_eq!(
+        view.settled_reply(since).as_deref(),
+        Some("tokens: 5\ncost: $0")
+    );
+}
+
+/// A transcript that started over is all new, even once it is as long as
+/// the one it replaced.
+#[test]
+fn a_rebuilt_transcript_is_new_however_long_it_is() {
+    let mut view = SessionView::new();
+    view.push_system("old");
+    let mark = view.mark();
+    assert_eq!(view.first_row_since(mark), 1);
+    view.clear_transcript();
+    view.push_system("new session");
+    let since = view.first_row_since(mark);
+    assert_eq!(view.settled_reply(since).as_deref(), Some("new session"));
+}
+
 /// The approval note trails a call's output and is not an answer: it
 /// says what the operator decided, not what came back.
 #[test]

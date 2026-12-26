@@ -204,6 +204,21 @@ pub(crate) fn stream_through(plan: &Plan, through: u64) -> Result<(), String> {
     stream_range(plan, Some(through), &mut emit)
 }
 
+/// Why a journal could not be read. A session it never held is a wrong
+/// name, not a damaged history.
+fn read_error(segments: &std::path::Path, session: &str, error: &str) -> String {
+    let (held, _) = eve_core::segments::sessions_in_dir(segments);
+    if held.is_empty() || held.iter().any(|id| id.as_str() == session) {
+        return format!("events: read {}: {error}", segments.display());
+    }
+    let held: Vec<&str> = held.iter().map(|id| id.as_str()).collect();
+    format!(
+        "events: no session {session:?} in {}; it holds {}",
+        segments.display(),
+        held.join(", ")
+    )
+}
+
 fn stream_range(
     plan: &Plan,
     through: Option<u64>,
@@ -238,7 +253,7 @@ fn stream_range(
         };
         let page = runner
             .replay(cursor)
-            .map_err(|error| format!("events: read {}: {error}", segments.display()))?;
+            .map_err(|error| read_error(&segments, &plan.session, &error.to_string()))?;
         let mut last = after;
         for event in &page.events {
             if through.is_some_and(|end| event.sequence > end) {
@@ -340,7 +355,7 @@ fn follow(plan: &Plan) -> Result<(), String> {
         // changed and the next poll reads again rather than trusting a
         // shape that is already stale.
         let now = eve_core::segments::segment_set_shape(&segments)
-            .map_err(|error| format!("events: read {}: {error}", segments.display()))?;
+            .map_err(|error| read_error(&segments, &plan.session, &error.to_string()))?;
         if !force && shape.as_ref() == Some(&now) {
             nap(&stop, interval);
             continue;
@@ -434,20 +449,31 @@ mod tests {
         let scratch = eve_test_support::scratch::scratch("eve-receipt-range");
         let root = scratch.as_path();
         let session = SessionId::new("chat").unwrap();
+        // A program another test starts holds a copy of this lock until it
+        // begins running, so one just let go can read as held for a moment.
         let open_writer = || {
-            LockedSegmentWriter::create_or_recover_with_quota(
-                &root.join("segments"),
-                session.clone(),
-                WriteMode::Strict,
-                SegmentConfig {
-                    max_segment_bytes: 1 << 20,
-                },
-                QuotaConfig {
-                    budget_bytes: 1 << 20,
-                },
-            )
-            .unwrap()
-            .0
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match LockedSegmentWriter::create_or_recover_with_quota(
+                    &root.join("segments"),
+                    session.clone(),
+                    WriteMode::Strict,
+                    SegmentConfig {
+                        max_segment_bytes: 1 << 20,
+                    },
+                    QuotaConfig {
+                        budget_bytes: 1 << 20,
+                    },
+                ) {
+                    Ok((writer, _)) => return writer,
+                    Err(eve_core::writer::WriterError::Lock(_))
+                        if std::time::Instant::now() < end =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("open: {error}"),
+                }
+            }
         };
         let append = |writer: &mut LockedSegmentWriter, sequence: u64| {
             let event = EventEnvelope {

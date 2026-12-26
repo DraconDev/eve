@@ -124,6 +124,14 @@ the existing bidirectional `ToolCatalog` validator. This makes the installed
 skill's tools visible to approval policy while leaving execution to an
 explicit host executor.
 
+## What the model is told
+
+Every request in a project that is not distrusted carries one line per
+installed skill under `.eve-chat/skills`: its name, its description and the
+path of its `SKILL.md`, at most 8 KiB in all. The instructions stay in the
+file until the model reads it with its ordinary file tools. The list grants
+nothing, and a skill's scripts still run only through `eve skills run`.
+
 ## Bounds and gates
 
 The crate enforces 64 KiB `SKILL.md`, 16 KiB frontmatter, 16 KiB tool

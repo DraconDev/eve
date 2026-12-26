@@ -393,6 +393,13 @@ function notice(message = '', retry) {
   $('retry').onclick = retry || null;
 }
 
+// The answer to a click. The chat is read again every moment, and a plain
+// notice can be gone before it was seen; this one stays until the next typing.
+function tell(message) {
+  if (view) view.flash = message;
+  notice(message);
+}
+
 // The composer's status line sits behind an open dialog, so a failure raised
 // from a panel is repeated inside the dialog that caused it.
 function fail(message, retry) {
@@ -2976,6 +2983,7 @@ function approvalSubject(fact) {
 
 function describe({event, tag, fact}) {
   if (tag === 'eve/provider-failure-v0' && fact) {
+    if (fact.class === 'too long') return 'Message too long · ' + fact.detail;
     return 'Provider error · ' + (fact.provider || 'provider') + ' · ' + (fact.detail || fact.class || 'failed');
   }
   if (fact?.kind === 'approval') return [decisionLabel(fact.decision), fact.tool, approvalSubject(fact)].filter(Boolean).join(' · ');
@@ -3211,7 +3219,8 @@ function openGoalForm() {
       check.value.trim() && 'Check: ' + check.value.trim()].filter(Boolean).join('\n');
     if (!task.value.trim()) { said.textContent = 'Say what should be done.'; return; }
     if (bytes(text) > 4000) { said.textContent = 'A goal can be up to 4,000 characters. Put longer notes in a file and name it.'; return; }
-    if (/^[/!]/.test(text)) { said.textContent = 'A goal is a task in plain words, not a command.'; return; }
+    // `/word` and `/owner/word` are commands; the host knows for certain.
+    if (/^(!|\/(?![/*])[^\s/]*(\/[^\s/]*)?(\s|$))/.test(text)) { said.textContent = 'A goal is a task in plain words, not a command.'; return; }
     dialog.close();
     input.value = text;
     input.dispatchEvent(new Event('input'));
@@ -3258,7 +3267,7 @@ function renderGoal(v) {
     stop.disabled = true;
     try {
       await api('goal', {project: v.p.id, key: v.s.key, session: v.s.id}, 'stop');
-      notice('Goal given up. The files stay as they are.');
+      tell('Goal given up. The files stay as they are.');
     } catch (err) { stop.disabled = false; fail(err.message); }
     follow(v);
   });
@@ -3284,7 +3293,11 @@ function alertUser(v, before, after) {
   if (!alertsOn()) return;
   // Chat text stays out: a notification can show on a locked screen.
   const note = new Notification(said, {body: label(v.p), tag: 'eve-' + v.p.id + v.s.key});
-  note.onclick = () => { window.focus(); note.close(); };
+  note.onclick = () => {
+    window.focus(); note.close();
+    const p = workspace.projects.find(p => p.id === v.p.id);
+    if (p && !(view?.p.id === v.p.id && view.s.key === v.s.key)) select(p, v.s.key);
+  };
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) document.title = PAGE_TITLE; });
 function alertSettings() {
@@ -3302,7 +3315,7 @@ function alertSettings() {
     flip.disabled = blocked;
     flip.textContent = alertsOn() ? 'Turn off' : 'Turn on';
     small.textContent = blocked ? 'Your browser blocks notifications from this page. The tab title still changes.'
-      : alertsOn() ? 'On, for the open chat while you are in another tab or window.' : 'Off. The tab title still changes.';
+      : alertsOn() ? 'On, while you are in another tab or window.' : 'Off. The tab title still changes.';
   };
   draw();
   row.append(about, flip);
@@ -3334,10 +3347,12 @@ function turnSettings(items) {
   return info;
 }
 
+// Kept beyond the tab, so closing it does not lose what was lined up.
 const queueKey=v=>keyFor('queued',v.p.id,v.s.key);
-function queued(v) {return JSON.parse(sessionStorage.getItem(queueKey(v)) || '[]');}
+function queued(v) {return JSON.parse(localStorage.getItem(queueKey(v)) || '[]');}
 function saveQueue(v,list) {
-  sessionStorage.setItem(queueKey(v),JSON.stringify(list));
+  if (list.length) localStorage.setItem(queueKey(v),JSON.stringify(list));
+  else localStorage.removeItem(queueKey(v));
   if(v===view) renderQueue(v);
 }
 function renderQueue(v) {
@@ -3347,9 +3362,11 @@ function renderQueue(v) {
   for(const [index,item] of list.entries()){
     const row=element('div',null,'line');
     row.append(element('span',(item.state || (item.goal ? 'Next goal' : 'Next'))+' · '+item.text,'meta'));
-    const remove=()=>saveQueue(v,list.filter((_,i)=>i!==index));
+    // The list may have moved on in another tab: take out this message only.
+    const same=(entry,i)=>item.id ? entry.id===item.id : i===index && entry.text===item.text;
+    const remove=()=>saveQueue(v,queued(v).filter((entry,i)=>!same(entry,i)));
     row.append(button('Recall',()=>{
-      if(input.value) {notice('Clear your composer before recalling a message.');return;}
+      if(input.value) {tell('Clear your composer before recalling a message.');return;}
       input.value=item.text;
       input.dispatchEvent(new Event('input'));
       remove();input.focus();
@@ -3357,6 +3374,10 @@ function renderQueue(v) {
     box.append(row);
   }
 }
+// Another tab changed the queue of the chat that is open here.
+addEventListener('storage',event=>{
+  if(view && (event.key===null || event.key===queueKey(view))) renderQueue(view);
+});
 function enqueue(){
   const v=view, text=input.value, list=queued(v);
   if(!text.trim() || bytes(text)>PROMPT_LIMIT || list.length>=8 || !isRunning(v)) return;
@@ -3378,18 +3399,77 @@ async function drainQueue(v) {
     item.id = crypto.randomUUID();
     saveQueue(v, list);
   }
-  const itemId = item.id;
-  item.state='Check journal before retry';
-  saveQueue(v,list);
   sending=true; controls();
-  try {
-    const result=await api('prompt',{project:v.p.id,key:v.s.key,session:v.s.id,...(item.goal ? {goal:'1'} : {})},item.text);
-    sessionStorage.setItem(keyFor('last', v.p.id, v.s.key), item.text);
-    const current = queued(v);
-    saveQueue(v, current.filter(entry => entry.id !== itemId));
-    v.run={run:result.run,state:'running'};
-  } catch(err) {fail(err.message);}
+  try { await sendQueued(v, item.id); }
+  catch(err) {fail(err.message);}
   finally {sending=false;controls();}
+}
+// Eve turned the message itself down before anything started, so there is no
+// activity to check and sending it again unchanged cannot help.
+const refused = err => err.status === 400 || err.status === 422;
+// Something else is running, so nothing was started and the turn still comes.
+const busy = err => err.status === 409;
+// Sends one queued message, once: two tabs may be watching the same chat.
+// True when it has to go on waiting: another tab may have sent the message
+// before it after this one last looked.
+async function sendQueued(v, id) {
+  return navigator.locks.request(queueKey(v), async () => {
+    const list = queued(v), item = list.find(entry => entry.id === id);
+    if (!item || item.state) return false;
+    item.state = 'Check journal before retry';
+    saveQueue(v, list);
+    let result;
+    try {
+      result = await api('prompt', {project: v.p.id, key: v.s.key, session: v.s.id, ...(item.goal ? {goal: '1'} : {})}, item.text);
+    } catch (err) {
+      const mark = state => saveQueue(v, queued(v).map(entry => entry.id === id ? {...entry, state} : entry));
+      if (busy(err)) { mark(undefined); return true; }
+      if (refused(err)) mark('Not sent');
+      throw err;
+    }
+    sessionStorage.setItem(keyFor('last', v.p.id, v.s.key), item.text);
+    saveQueue(v, queued(v).filter(entry => entry.id !== id));
+    v.run = {run: result.run, state: 'running'};
+    return false;
+  });
+}
+
+// Chats at work that are not the open one: their dot, their queue and their
+// alerts go on as if they were.
+const elsewhere = new Map();
+let elsewhereTimer = 0;
+function watchElsewhere(p, s, run) {
+  if (s.key === 'new' || s.id !== 'chat') return;
+  elsewhere.set(JSON.stringify([p.id, s.key]), {p, s, run});
+  if (!elsewhereTimer) elsewhereTimer = setTimeout(followElsewhere, 1500);
+}
+async function followElsewhere() {
+  for (const [key, chat] of [...elsewhere]) {
+    const {p, s} = chat;
+    const open = () => view?.p.id === p.id && view.s.key === s.key;
+    const gone = () => open() || elsewhere.get(key) !== chat;
+    if (open()) { elsewhere.delete(key); continue; }
+    try {
+      const run = await api('run', {project: p.id, key: s.key, session: s.id});
+      if (gone()) continue;
+      alertUser(chat, chat.run, run);
+      chat.run = run;
+      const next = queued(chat)[0];
+      if (run.state === 'completed' && !run.goal && next?.id && !next.state && await sendQueued(chat, next.id)) continue;
+      if (gone()) continue;
+      const state = chat.run.pending_approval || chat.run.pending_question ? 'waiting' : chat.run.state === 'completed' ? 'done' : chat.run.state;
+      if (!isRunning(chat)) elsewhere.delete(key);
+      if (prefs(p, s).state !== state) {
+        save({...read('prefs', p.id, s.key), state}, 'prefs', p.id, s.key);
+        if (view) rail();
+      }
+    } catch (err) {
+      // Not listening for a moment is no reason to give a chat up, nor is
+      // a queued message it would not take: that one is marked by now.
+      if (err.status && !refused(err)) elsewhere.delete(key);
+    }
+  }
+  elsewhereTimer = elsewhere.size ? setTimeout(followElsewhere, 1500) : 0;
 }
 $('steer-now').onclick=async()=>{
   const v=view,text=input.value;
@@ -4353,21 +4433,21 @@ function resendPrompt(v, text, submit) {
   if (view !== v || sending || !text || isRunning(v)) return;
   if (!['new', 'chat'].includes(v.s.id)) return;
   if (input.value && input.value !== text) {
-    notice('Save or clear your draft before retrying.');
+    tell('Save or clear your draft before retrying.');
     return;
   }
   input.value = text;
   input.dispatchEvent(new Event('input'));
   input.focus();
   if (submit && !$('send').disabled) $('composer').requestSubmit();
-  else notice('Prompt loaded into composer · press Enter to resend');
+  else tell('Prompt loaded into composer · press Enter to resend');
 }
 
 /** Walk up the turn tree to the prompt a reply answers. */
 function flashPrompt(v, beforeSeq) {
   const marker = [...v.turns].reverse().find(turn => turn.sequence && turn.sequence < beforeSeq);
   if (!marker?.node?.isConnected) {
-    notice('No earlier prompt in this chat.');
+    tell('No earlier prompt in this chat.');
     return;
   }
   marker.node.classList.add('hit');
@@ -4515,7 +4595,7 @@ function appendEvent(v, event) {
             sequence: event.sequence,
             text: body.slice(0, 4000)
           }));
-          notice(body.length > 4000 ? 'Saved the first 4,000 characters' : 'Saved to project sources');
+          tell(body.length > 4000 ? 'Saved the first 4,000 characters' : 'Saved to project sources');
         } catch (err) {
           fail(err.message);
         }
@@ -4550,18 +4630,18 @@ function appendEvent(v, event) {
       const card = element('div', null, 'card provider-error');
       card.dataset.seq = String(event.sequence || 0);
       const head = element('div', null, 'line');
-      head.append(element('b', 'Provider error · ' + (fact.provider || 'provider')));
+      head.append(element('b', fact.class === 'too long' ? 'Message too long' : 'Provider error · ' + (fact.provider || 'provider')));
       if (event.sequence) head.append(element('span', '#' + event.sequence, 'turn-seq'));
       const detailText = fact.detail || fact.class || 'Provider request failed';
       card.append(head, element('p', detailText));
       if (fact.raw && fact.raw.trim() && fact.raw.trim() !== detailText) {
         const rawDetails = element('details');
-        rawDetails.append(element('summary', 'Upstream response'), element('pre', fact.raw.trim()));
+        rawDetails.append(element('summary', fact.class === 'too long' ? 'Sizes' : 'Upstream response'), element('pre', fact.raw.trim()));
         card.append(rawDetails);
       }
       const actions = element('div', null, 'actions');
       actions.append(
-        button('Configure provider', () => openConnect(fact.provider)),
+        ...(fact.class === 'too long' ? [] : [button('Configure provider', () => openConnect(fact.provider))]),
         button('Switch model', () => openModels()),
         copy(fact.raw || detailText)
       );
@@ -4786,13 +4866,16 @@ function renderLiveTurn(v) {
     box.append(strip);
   }
   const live = v.run.live;
-  const text = live && v.lastReply <= live.after ? live.text : '';
+  let text = live && v.lastReply <= live.after ? live.text : '';
+  // Not the model's words: it is busy, and Eve says when it tries again.
+  const waiting = text.startsWith('\u001f') ? text.slice(1) : '';
+  if (waiting) text = '';
   const body = box.querySelector('.live-text');
   const arrived = Math.max(0, text.length - (v.liveTarget || '').length);
   v.liveTarget = text;
   v.liveClipped = Boolean(live?.clipped);
   flowLiveText(v, body);
-  let doing = text ? 'Writing…' : 'Thinking…', mode = 'thinking';
+  let doing = waiting ? 'The model is busy · ' + waiting : text ? 'Writing…' : 'Thinking…', mode = 'thinking';
   for (const group of v.calls.values()) {
     if ('inflight' in group.dataset && group.firstChild?.textContent) {
       doing = [...group.firstChild.children].map(part => part.textContent).filter(Boolean).join(' ');
@@ -4901,14 +4984,35 @@ function controls() {
  */
 function failureMessage(run) {
   return ({
+    stray_file: 'A file that is not one of Eve\u2019s is in this chat\u2019s folder · nothing was sent · eve doctor in a terminal names it; move it out, then send again.',
+    damaged: 'This chat\u2019s record is damaged · nothing was sent · start a new chat to carry on; eve doctor in a terminal names the file.',
     session_locked: 'Another Eve process is writing this journal · nothing was sent · close the other window, then retry.',
     provider: 'The provider refused the turn · the prompt was kept, not spent · check the key and model under Models.',
+    too_long: 'The message is longer than this model takes · nothing was sent · send less at once, or pick a model that takes more.',
     startup: 'This journal could not be opened · nothing was sent · check the folder still exists, then reopen the chat.',
     goal: 'The goal is not met yet · send a message to go on, or stop the goal below.',
     execution: 'A tool call failed and the run stopped there · earlier calls stand · review Activity before rerunning.',
     policy_save: 'The approval policy did not save · the previous policy is still in force · set it again before sending.',
     output_limit: 'The reply hit the output limit · it is partial, not complete · review the changes, then continue.'
   })[run.category] || 'The run failed · see Activity for the last event · check provider settings if it repeats.';
+}
+
+/** Whether the run ended before the message reached the chat's record. */
+function neverOpened(run) {
+  return run.state === 'failed' && ['startup', 'session_locked', 'stray_file', 'damaged'].includes(run.category);
+}
+
+/**
+ * Puts a message back in the box when the chat could not be opened. The
+ * record never held it, so the thread has no row for it and no failure
+ * to show: without this the words are simply gone.
+ */
+function returnUnsent(v) {
+  const key = keyFor('last', v.p.id, v.s.key), text = sessionStorage.getItem(key);
+  if (!neverOpened(v.run) || !text || input.value) return;
+  sessionStorage.removeItem(key);
+  input.value = text;
+  input.dispatchEvent(new Event('input'));
 }
 
 function showState(v) {
@@ -4922,6 +5026,7 @@ function showState(v) {
   if (v.discovering) return notice('Opening journal…');
   if (v.s.id !== 'chat' && v.s.key !== 'new') return notice('Read-only journal');
   if (v.run.state === 'interrupted') return notice('Interrupted · review activity before resuming');
+  if (neverOpened(v.run)) return notice(failureMessage(v.run));
   if (v.run.category !== 'policy_save' && composerState(v) === 'failed') return notice();
   if (v.run.state === 'partial' || v.run.category === 'policy_save') {
     if (input.value && v.run.category !== 'policy_save') return notice();
@@ -4954,6 +5059,8 @@ async function follow(v) {
     if (stale()) return;
     alertUser(v, v.run, run);
     v.run = run;
+    v.heard = true;
+    if (!v.discovering) returnUnsent(v);
     renderGoal(v);
     v.startedAt = run.elapsed_ms == null ? 0 : performance.now() - run.elapsed_ms;
     if (run.active_policy) v.s.approval = run.active_policy;
@@ -5011,12 +5118,20 @@ async function follow(v) {
     controls(); showState(v);
     await drainQueue(v);
     if(stale()) return;
+    if (v.ready && v.sendWhenReady !== undefined) {
+      const same = v.sendWhenReady === input.value;
+      delete v.sendWhenReady;
+      // Text changed since is still being written.
+      if (same && isRunning(v)) enqueue();
+      else if (same && !$('send').disabled) $('composer').requestSubmit();
+    }
     scrollToBottom(v);
     updateJumpBottom();
     schedule(v, data.truncated ? 20 : isRunning(v) ? 250 : 2200);
   } catch (err) {
     if (stale()) return;
     v.ready = false; controls();
+    delete v.sendWhenReady;
     if (err.status === 404 && err.message === 'Project unavailable') return load(history.state);
     // The journal is read while the run writes it: a new chat is listed a
     // moment before it can be opened, and a half-written record asks for
@@ -5027,7 +5142,10 @@ async function follow(v) {
       schedule(v, 150);
       return;
     }
-    notice(err.message, () => follow(v));
+    // Why the last message was not sent matters more than the same record
+    // refusing to be read.
+    if (err.status >= 500 && neverOpened(v.run)) notice(failureMessage(v.run));
+    else notice(err.message, () => follow(v));
     schedule(v, 4000);
   }
 }
@@ -5037,7 +5155,11 @@ function select(p, key, method = 'pushState', focusSeq = 0) {
   modelsData = null;
   $('close').disabled = false;
   dialog.oncancel = null;
-  if (view) { clearTimeout(view.timer); view.epoch++; }
+  if (view) {
+    clearTimeout(view.timer); view.epoch++;
+    // One left before it could say whether it is at work is asked once more.
+    if (isRunning(view) || !view.heard) watchElsewhere(view.p, view.s, isRunning(view) ? view.run : null);
+  }
   closeDockMenu();
   toggleMoreMenu(false);
   if (dialog.open) dialog.close();
@@ -5227,12 +5349,23 @@ async function loadMentions() {
 }
 
 function pickMention(item) {
-  const span = mentionState.span;
-  if (!span) return;
+  if (!mentionState.span) return;
+  // Letters typed since the list was fetched belong to the reference too.
+  const now = mentionToken();
+  const span = now?.start === mentionState.span.start ? now : mentionState.span;
   input.setRangeText(item.insert + ' ', span.start, span.end, 'end');
   input.dispatchEvent(new Event('input'));
   closeMentions();
   input.focus();
+}
+
+// The marked entry, unless the text has moved on and only another one, or
+// none, still fits it.
+function markedMention() {
+  const typed = (mentionToken()?.query || '').toLowerCase();
+  const {items, index, span} = mentionState;
+  if (typed === (span?.query || '').toLowerCase()) return items[index];
+  return [items[index], ...items].find(item => item?.label.toLowerCase().includes(typed));
 }
 
 function moveMention(step) {
@@ -5251,9 +5384,10 @@ input.onkeydown = e => {
       moveMention(e.key === 'ArrowDown' ? 1 : -1);
       return;
     }
-    if ((e.key === 'Enter' || e.key === 'Tab') && !e.isComposing && mentionState.items.length) {
+    const marked = (e.key === 'Enter' || e.key === 'Tab') && !e.isComposing && markedMention();
+    if (marked) {
       e.preventDefault();
-      pickMention(mentionState.items[mentionState.index]);
+      pickMention(marked);
       return;
     }
     if (e.key === 'Escape') {
@@ -5266,6 +5400,8 @@ input.onkeydown = e => {
     e.preventDefault();
     if (isRunning(view)) enqueue();
     else if (!$('send').disabled) $('composer').requestSubmit();
+    // The chat is still being read: it goes out when that is done.
+    else if (view && !view.ready && !sending) view.sendWhenReady = input.value;
   }
 };
 
@@ -5282,6 +5418,12 @@ $('composer').onsubmit = async e => {
   }
   closeMentions();
   const v = view, text = input.value, stop = isRunning(v);
+  if (!stop && text.trim() === '/new' && !direct(v.p)) {
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
+    select(v.p, 'new');
+    return;
+  }
   v.flash = '';
   const query = {project: v.p.id, key: v.s.key, session: v.s.id};
   const pendingModel = (!stop && v.s.key === 'new' && !workspace.demo) ? resolvedActiveModel(v) : null;
@@ -5341,10 +5483,7 @@ $('composer').onsubmit = async e => {
     if (v !== view && view?.ready) showState(view);
     if (v === view) {
       if (error) {
-        // A refused reference is the whole message: the prompt was never
-        // sent, so there is no activity to check and nothing to resend
-        // until the mention itself changes.
-        const said = error.status === 422 ? error.message : error.message + ' Check activity before resending.';
+        const said = refused(error) ? error.message : error.message + ' Check activity before resending.';
         if (error.status === 404 && error.message === 'Project unavailable') {
           v.ready = false;
           controls();
@@ -5352,7 +5491,8 @@ $('composer').onsubmit = async e => {
         } else if (error.status === 422 && error.message.includes('Open Models')) {
           notice(said);
           openModels();
-        } else notice(said, () => { input.focus(); follow(v); });
+        } else if (refused(error)) tell(said);
+        else notice(said, () => { input.focus(); follow(v); });
         if (v.s.key !== 'new') schedule(v, 4000);
       } else {
         follow(v);
@@ -5377,6 +5517,9 @@ async function load(route, method = 'replaceState') {
       return;
     }
     theme(activeProfile()?.theme || 'eclipse');
+    for (const p of data.projects) for (const s of p.sessions) {
+      if (s.running || ['running', 'stopping', 'waiting'].includes(prefs(p, s).state)) watchElsewhere(p, s, s.running ? {state: 'running'} : null);
+    }
     select(project, route?.project === project.id ? route.session : undefined, method);
   } catch (err) {
     if (id !== generation) return;

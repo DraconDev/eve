@@ -64,6 +64,15 @@ impl Goal {
     }
 }
 
+/// A goal typed on one line may end in ` Check: command`; the check gets the
+/// line of its own that [`Goal::parse`] looks for.
+pub(crate) fn own_line_for_check(text: &str) -> String {
+    match text.rsplit_once(" Check: ") {
+        Some((goal, command)) if !text.contains('\n') => format!("{goal}\nCheck: {command}"),
+        _ => text.to_string(),
+    }
+}
+
 pub(crate) fn mark(root: &Path, goal: Option<&str>) -> Result<(), String> {
     let path = root.join(MARK);
     match goal {
@@ -248,6 +257,12 @@ mod tests {
         assert_eq!(goal.check.as_deref(), Some("cargo test"));
         assert!(goal.note().contains("Fix the parser."));
         assert_eq!(Goal::parse("Check: ").check, None);
+        let typed = Goal::parse(&own_line_for_check("Fix it. Check: make test"));
+        assert_eq!(typed.check.as_deref(), Some("make test"));
+        assert_eq!(
+            own_line_for_check("Fix\nSee Check: it"),
+            "Fix\nSee Check: it"
+        );
         assert_eq!(Goal::parse("See Check: this").check, None);
     }
 

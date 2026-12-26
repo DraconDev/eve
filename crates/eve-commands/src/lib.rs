@@ -122,6 +122,80 @@ impl<'a> ResolvedCommand<'a> {
     }
 }
 
+/// Reads a file that opens with a `---` block of `key: value` lines, the
+/// way Claude Code writes its commands and agents. The file's own name is
+/// the name; of the block, the description and an agent's tools count. A
+/// long description is shortened: it was written for a model to read, and
+/// here it is one row of a list.
+fn parse_frontmatter(stem: &str, text: &str, file: PathBuf) -> Result<CommandAsset, AssetError> {
+    if !valid_name(stem) {
+        return Err(AssetError::BadName {
+            file,
+            reason: "lowercase ASCII alnum + `-`, 1..=64 chars".to_string(),
+        });
+    }
+    let mut lines = text.lines().skip(1);
+    let mut header = Vec::new();
+    let closed = lines.by_ref().any(|line| {
+        let end = line.trim_end() == "---";
+        if !end {
+            header.push(line);
+        }
+        end
+    });
+    if !closed {
+        return Err(AssetError::MissingSeparator { file });
+    }
+    let value = |key: &str| {
+        header.iter().find_map(|line| {
+            let value = line.strip_prefix(key)?.strip_prefix(':')?.trim();
+            let bare = ['"', '\'']
+                .iter()
+                .find_map(|quote| value.strip_prefix(*quote)?.strip_suffix(*quote));
+            Some(bare.unwrap_or(value).to_string())
+        })
+    };
+    let mut description: String = value("description")
+        .unwrap_or_default()
+        .chars()
+        .take(MAX_DESC_CHARS)
+        .collect();
+    if let Some(tools) = value("tools").filter(|tools| !tools.is_empty()) {
+        // Their tools under the names they have here. One Eve has no
+        // counterpart for is left out, which can only narrow the agent.
+        let mut names: Vec<&str> = tools
+            .trim_matches(['[', ']'])
+            .split(',')
+            .flat_map(|tool| match tool.trim().trim_matches(['"', '\'']) {
+                "Read" => &["fs/read"][..],
+                "Edit" | "MultiEdit" => &["fs/edit", "tool/edit"],
+                "Write" => &["fs/write"],
+                "Glob" | "LS" => &["fs/list"],
+                "Bash" => &["bash/run", "tool/shell"],
+                _ => &[],
+            })
+            .copied()
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        description.push_str(&format!("\n@tools: {names:?}"));
+    }
+    // Their word for what was typed after the command, in ours.
+    let body = lines
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("$ARGUMENTS", "{args}");
+    if body.trim().is_empty() {
+        return Err(AssetError::EmptyBody { file });
+    }
+    Ok(CommandAsset {
+        name: stem.to_string(),
+        description,
+        body,
+        source: file,
+    })
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_LEN
@@ -134,6 +208,13 @@ fn valid_name(name: &str) -> bool {
 /// name must match; `source` is recorded for diagnostics.
 pub fn parse_asset(stem: &str, text: &str, source: &Path) -> Result<CommandAsset, AssetError> {
     let file = source.to_path_buf();
+    if text
+        .lines()
+        .next()
+        .is_some_and(|line| line.trim_end() == "---")
+    {
+        return parse_frontmatter(stem, text, file);
+    }
     let bad_name = |reason: &str| AssetError::BadName {
         file: file.clone(),
         reason: reason.to_string(),
@@ -725,4 +806,23 @@ fn args_are_substituted_once_and_are_never_rescanned() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file written for Claude Code is read as it stands; one whose block
+/// never closes is still refused.
+#[test]
+fn a_frontmatter_file_is_a_command_under_its_own_name() {
+    let source = Path::new("x.md");
+    let text = "---\nname: Other\ndescription: \"Checks it\"\ntools: Read, Grep, Bash\n---\nLook at $ARGUMENTS.\n";
+    let asset = parse_asset("check", text, source).expect("read");
+    assert_eq!(asset.name, "check");
+    assert_eq!(
+        asset.description,
+        "Checks it\n@tools: [\"bash/run\", \"fs/read\", \"tool/shell\"]"
+    );
+    assert_eq!(asset.body, "Look at {args}.");
+    assert!(matches!(
+        parse_asset("check", "---\ndescription: x\n", source),
+        Err(AssetError::MissingSeparator { .. })
+    ));
 }

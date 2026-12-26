@@ -376,3 +376,43 @@ fn an_unaligned_or_oversized_recovery_sidecar_refuses_every_open_path() {
 
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// A power loss can leave the file longer than what was written, with
+/// zeros where the bytes should be. That holds no record, so opening
+/// drops it; anything else after the last record still refuses.
+#[test]
+fn a_tail_of_zeros_is_dropped_and_other_bytes_are_not() {
+    let root = std::env::temp_dir().join(format!("eve09-zero-tail-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("session");
+    let mut journal = Journal::create_file(&path, SessionId::new("s").unwrap()).unwrap();
+    journal.append(&raw(1)).unwrap();
+    drop(journal);
+    let good = std::fs::read(&path).unwrap();
+    for zeros in [5, 4096, 9000] {
+        let mut bytes = good.clone();
+        bytes.resize(good.len() + zeros, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(Journal::check_file(&path, None).unwrap().is_some());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "checking changes nothing"
+        );
+        let (journal, notice) = Journal::recover(&path).unwrap();
+        assert_eq!(notice.unwrap().retained_bytes, good.len() as u64);
+        drop(journal);
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+
+        *bytes.last_mut().unwrap() = 7;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(Journal::check_file(&path, None).is_err());
+        assert!(Journal::recover(&path).is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "refused, so untouched"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -235,10 +235,16 @@ async function runReadingSmoke(browser,eveBin){
     await page.route(/\/api\/v0\/(run|events)\?/,route=>early<4
       ? route.fulfill({status:[404,500,503,404][early++],contentType:'application/json',body:'{"error":"Session unavailable"}'})
       : route.continue());
-    const sent=Date.now();
+    // What the page chooses to wait, not what a busy machine makes of it.
+    await page.evaluate(()=>{
+      const real=window.setTimeout;
+      window.waits=[];
+      window.setTimeout=(run,ms,...rest)=>{window.waits.push(ms||0);return real(run,ms,...rest);};
+    });
     await page.press('#prompt','Enter');
     await page.waitForSelector('.live-label:has-text("Running sleep 2; echo slow_ok")');
-    assert(Date.now()-sent<3500,'the first turn must show before the old four second wait');
+    const waits=await page.evaluate(()=>window.waits);
+    assert(waits.length && !waits.includes(4000),'the first turn must not sit out the old four second wait: '+waits);
     assert.equal(early,4);
     await page.waitForSelector('#events details[data-inflight] > summary .state-dot.running');
     await shot('running');
@@ -320,7 +326,7 @@ async function runReadingSmoke(browser,eveBin){
     await page.fill('#prompt','ask me');
     await page.press('#prompt','Enter');
     await page.waitForSelector('#approval:has-text("echo no")');
-    assert.match(await page.locator('#approval').innerText(),/Eve wants to run a command/);
+    await page.waitForSelector('#approval:has-text("Eve wants to run a command")');
     await page.click('#approval button.deny');
     await page.waitForSelector('#approval:has-text("echo one")');
     await page.click('#approval button.approve:not(.yolo)');

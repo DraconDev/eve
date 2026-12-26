@@ -235,13 +235,13 @@ fn the_registry_overlay_shadows_the_static_table_and_matches_exactly() {
 /// existing fixture, since they all use round token counts.
 #[test]
 fn absurd_token_counts_saturate_instead_of_wrapping_into_a_refund() {
-    // The version the doc names. A v2 table has to break this
+    // The version the doc names. A v4 table has to break this
     // deliberately, which is what makes the on-disk records readable
     // later: the point of journalling a version is that a reader can
     // tell which prices produced a number.
     assert_eq!(
-        PRICING_VERSION, 2,
-        "docs/design/usage-ledger-v0.md: the v2 table, `PRICING_VERSION = 2`"
+        PRICING_VERSION, 3,
+        "docs/design/usage-ledger-v0.md: the v3 table, `PRICING_VERSION = 3`"
     );
 
     // The anchor: a real million each, at the documented gpt-4o row

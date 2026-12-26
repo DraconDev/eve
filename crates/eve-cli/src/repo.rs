@@ -140,7 +140,7 @@ fn is_chat_record(path: &str) -> bool {
     let (Some(name), true) = (rest.last(), ours) else {
         return false;
     };
-    if ["agents", "commands", "memory", "skills"].contains(&rest[0]) {
+    if eve_core::quota::is_project_folder(rest[0]) {
         return false;
     }
     eve_core::quota::classify_name(name, rest[0] == "assets" && rest.len() > 1).is_ok()

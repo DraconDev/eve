@@ -90,7 +90,7 @@ pub fn snapshot_storage(
 fn count_by_category(
     root: &Path,
 ) -> Result<(CategoryUsage, CategoryUsage), Box<dyn std::error::Error>> {
-    use eve_core::quota::{accounted_len, classify_name};
+    use eve_core::quota::{accounted_len, classify_name, is_desktop_litter, is_project_folder};
     let mut files = CategoryUsage::default();
     let mut bytes = CategoryUsage::default();
     // Mirrors the ledger walk by *sharing* its classifier: the name →
@@ -118,6 +118,9 @@ fn count_by_category(
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let kind = entry.file_type()?;
+            if depth == 0 && entry.file_name().to_str().is_some_and(is_project_folder) {
+                continue;
+            }
             if kind.is_symlink() {
                 return Err("foreign file in session root".into());
             }
@@ -138,6 +141,9 @@ fn count_by_category(
                 .to_str()
                 .ok_or("foreign file in session root")?
                 .to_string();
+            if is_desktop_litter(&name) {
+                continue;
+            }
             let category = classify_name(&name, in_assets)
                 .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?;
             let cost = accounted_len(entry.metadata()?.len());

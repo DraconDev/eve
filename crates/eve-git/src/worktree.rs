@@ -431,7 +431,11 @@ fn current_branch(
 /// Merges a worktree's branch into the repository's current branch.
 ///
 /// The merge is refused before it starts when the repository's working
-/// tree is dirty — a merge over uncommitted work can lose it — and a
+/// tree is dirty — a merge over uncommitted work can lose it. Files git
+/// does not track are no such work: git itself refuses to write over one,
+/// and Eve's own chat folder is one. It is refused as well when the
+/// worktree holds work nobody committed, which the merge would leave out
+/// without a word. A
 /// merge that conflicts is aborted, so the repository is left as it was
 /// found rather than mid-conflict for someone else to clean up.
 pub fn merge(
@@ -446,7 +450,7 @@ pub fn merge(
     let status = crate::run_git(
         git,
         repository,
-        &["status", "--porcelain=v1", "--untracked-files=all"],
+        &["status", "--porcelain=v1", "--untracked-files=no"],
         timeout,
     )?;
     if !String::from_utf8_lossy(&status).trim().is_empty() {
@@ -455,12 +459,31 @@ pub fn merge(
         )));
     }
     let worktrees = list(git, repository, timeout)?;
-    if !worktrees
+    let Some(source) = worktrees
         .iter()
-        .any(|worktree| worktree.branch.as_deref() == Some(branch.as_str()))
-    {
+        .find(|worktree| worktree.branch.as_deref() == Some(branch.as_str()))
+    else {
         return Err(WorktreeError::Refused(format!(
             "no worktree is on {branch}; nothing to merge"
+        )));
+    };
+    let left = crate::run_git(
+        git,
+        &source.path,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--",
+            ".",
+            ":(exclude,glob).eve-chat*/**",
+        ],
+        timeout,
+    )?;
+    if !String::from_utf8_lossy(&left).trim().is_empty() {
+        return Err(WorktreeError::Refused(format!(
+            "the worktree {} has uncommitted changes the merge would leave out; commit them there first",
+            source.path.display()
         )));
     }
     match crate::run_git(git, repository, &["merge", "--no-edit", &branch], timeout) {

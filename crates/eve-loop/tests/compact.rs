@@ -1313,3 +1313,55 @@ fn only_what_the_policy_read_is_covered() {
     let ranges = summary_ranges(&records);
     assert_eq!(ranges, vec![(1, 1)], "the header names only what was read");
 }
+
+/// Policy that keeps the sizes it was told and the bytes it was given.
+#[derive(Debug, Clone, Default)]
+struct SizesPolicy(Rc<RefCell<Vec<(Vec<u64>, usize)>>>);
+
+impl CompactPolicy for SizesPolicy {
+    fn kind(&self) -> SummaryKind {
+        SummaryKind::Account
+    }
+
+    fn detail_cap(&self) -> Option<u64> {
+        Some(5)
+    }
+
+    fn summarize(
+        &mut self,
+        covered: &[ContextEvent],
+        detail: &[u8],
+        _previous: &[u8],
+    ) -> Result<SummaryOutcome, SummaryFailure> {
+        self.0
+            .borrow_mut()
+            .push((covered.iter().map(|e| e.bytes).collect(), detail.len()));
+        Ok(SummaryOutcome {
+            summary: b"covered history summarized".to_vec(),
+            usage: None,
+        })
+    }
+}
+
+/// A turn larger than the policy may read does not end summaries for good.
+///
+/// It comes alone, cut to the cap and with its full size, so the policy
+/// can say what it did not read; the turn after it is covered next.
+#[test]
+fn a_turn_past_the_cap_is_cut_and_not_a_dead_end() {
+    let dir = root("cap-single");
+    let policy = SizesPolicy::default();
+    let seen = policy.0.clone();
+    let mut loopy = open_loop(
+        &dir.join("run.segments"),
+        branch("b"),
+        Box::new(policy),
+        turns(&[&[b'z'; 400], b"tiny"]),
+    );
+    loopy.run(0).expect("run completes");
+    for _ in 0..2 {
+        let pass = loopy.compact_range(seq(1), seq(4)).expect("the pass runs");
+        assert_eq!((pass.done, pass.failed), (1, 0));
+    }
+    assert_eq!(*seen.borrow(), vec![(vec![400], 5), (vec![4], 4)]);
+}

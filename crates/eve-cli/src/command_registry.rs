@@ -857,7 +857,7 @@ const ARGV_HELP: &[(&str, &[(&str, &str)])] = &[
         "Look back",
         &[
             ("eve recall \"<question>\"", "ask about a whole session"),
-            ("eve list <segments-dir>", "list saved sessions"),
+            ("eve list [session-root]", "list saved sessions"),
             ("eve usage", "show recorded token use"),
         ],
     ),
@@ -1034,7 +1034,7 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandCategory::Session,
             CommandSurface::Argv,
             "list durable sessions",
-            "eve list <segments-dir>",
+            "eve list [session-root]",
         ),
         spec(
             CommandId::Resume,
@@ -1367,8 +1367,8 @@ fn builtin_specs() -> Vec<CommandSpec> {
             &[],
             CommandCategory::Session,
             CommandSurface::Session,
-            "track the session-owned goal",
-            "/goal [open <objective> | report <percent> :: <current> :: <next> [:: <checkpoint>] | done | block <reason>]",
+            "work toward a goal until it is met, or keep a record of one",
+            "/goal [start <what should be true> | open <objective> | report <percent> :: <current> :: <next> [:: <checkpoint>] | done | block <reason>]",
         ),
         spec(
             CommandId::Fanout,

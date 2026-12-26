@@ -319,6 +319,30 @@ fn a_dirty_repository_refuses_the_merge_before_it_starts() {
     );
 }
 
+/// Eve's own chat folder is untracked in both places and stops no merge;
+/// work nobody committed in the worktree is not passed over in silence.
+#[test]
+fn a_merge_minds_uncommitted_work_and_not_untracked_files() {
+    let repo = init_repo("untracked");
+    let added = worktree(&repo, &["add", "--name", "s-1"]);
+    assert!(added.status.success());
+    let tree = repo.with_file_name(format!(
+        "{}-worktrees/s-1",
+        repo.file_name().expect("name").to_string_lossy()
+    ));
+    for root in [&repo, &tree] {
+        std::fs::create_dir_all(root.join(".eve-chat")).expect("chat folder");
+        std::fs::write(root.join(".eve-chat/session.cache"), "x").expect("chat");
+    }
+    std::fs::write(tree.join("new.txt"), "work\n").expect("work");
+    let refused = worktree(&repo, &["merge", "--name", "s-1"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr_of(&refused));
+    assert!(stderr_of(&refused).contains("commit them there first"));
+    std::fs::remove_file(tree.join("new.txt")).expect("cleared");
+    let merged = worktree(&repo, &["merge", "--name", "s-1"]);
+    assert!(merged.status.success(), "{}", stderr_of(&merged));
+}
+
 #[test]
 fn a_name_that_could_be_a_path_is_refused() {
     let repo = init_repo("name");

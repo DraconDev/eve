@@ -713,8 +713,35 @@ pub struct RecoveryNotice {
     pub last_complete: Option<Sequence>,
 }
 
+/// Whether everything from `start` to the end of the file is zeros.
+///
+/// A file system that lost power can keep a file's new length without the
+/// bytes written into it, which then read back as zeros. No frame starts
+/// with a zero length, so a run of zeros reaching the end holds no record.
+/// A zero length field with nothing after it is not such a run: that is a
+/// malformed frame, and it is refused like any other.
+fn zeros_to_end(storage: &mut File, start: u64) -> Result<bool, JournalError> {
+    const LENGTH_FIELD: u64 = 4;
+    if storage.seek(SeekFrom::End(0))? <= start + LENGTH_FIELD {
+        return Ok(false);
+    }
+    storage.seek(SeekFrom::Start(start))?;
+    let mut chunk = [0; 4096];
+    loop {
+        match storage.read(&mut chunk) {
+            Ok(0) => return Ok(true),
+            Ok(count) if chunk[..count].iter().any(|byte| *byte != 0) => return Ok(false),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 /// Read-only recovery planning. Invalid complete records, invalid lengths,
 /// partial headers and I/O errors are never classified as torn final frames.
+/// The one exception is a tail of nothing but zeros, which a power loss
+/// leaves behind and which cannot hold a record.
 pub(crate) fn plan_recovery_continuing(
     storage: &mut File,
     prev_high: Option<Sequence>,
@@ -728,6 +755,14 @@ pub(crate) fn plan_recovery_continuing(
             Ok(Some(record)) => high = Some(record.event.sequence),
             Ok(None) => return Ok(None),
             Err(JournalError::Corrupt("truncated frame/header")) => {
+                let end = storage.seek(SeekFrom::End(0))?;
+                return Ok(Some(RecoveryNotice {
+                    retained_bytes: start,
+                    original_bytes: end,
+                    last_complete: high,
+                }));
+            }
+            Err(JournalError::RecordSize) if zeros_to_end(storage, start)? => {
                 let end = storage.seek(SeekFrom::End(0))?;
                 return Ok(Some(RecoveryNotice {
                     retained_bytes: start,
@@ -801,6 +836,17 @@ impl Journal<File> {
         let mut journal = Self::sync_file_and_namespace_continuing(path, storage, prev_high)?;
         journal.recovery_history = history;
         Ok((journal, notice))
+    }
+
+    /// Reads a journal file the way [`Self::recover_continuing`] would,
+    /// changing nothing: `Some` is the unfinished tail opening it would
+    /// repair, and an error is what opening it would refuse.
+    pub fn check_file(
+        path: &Path,
+        prev_high: Option<Sequence>,
+    ) -> Result<Option<RecoveryNotice>, JournalError> {
+        load_evidence(path)?;
+        plan_recovery_continuing(&mut File::open(path)?, prev_high)
     }
 
     /// Creation and reopen paths share this namespace rule: the journal is

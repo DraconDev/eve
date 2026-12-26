@@ -7,6 +7,14 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// One test at a time: a program started by one inherits, until it begins
+/// running, the lock another is holding, and would keep it held.
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn standalone(root: &Path) -> PathBuf {
     let bin = root.join("install/bin");
     fs::create_dir_all(&bin).expect("isolated install");
@@ -74,6 +82,7 @@ fn status<'a>(report: &'a JVal, id: &str) -> Option<&'a str> {
 
 #[test]
 fn doctor_checks_a_fresh_install_without_spawning_tools_or_creating_a_session() {
+    let _turn = alone();
     let temp = eve_test_support::scratch::scratch("eve-doctor-clean");
     let project = temp.as_path();
     let eve = standalone(project);
@@ -109,6 +118,7 @@ fn doctor_checks_a_fresh_install_without_spawning_tools_or_creating_a_session() 
 
 #[test]
 fn doctor_aggregates_startup_failures_and_redacts_bad_config_content() {
+    let _turn = alone();
     let temp = eve_test_support::scratch::scratch("eve-doctor-broken");
     let project = temp.as_path();
     let eve = standalone(project);
@@ -155,6 +165,7 @@ fn doctor_aggregates_startup_failures_and_redacts_bad_config_content() {
 
 #[test]
 fn doctor_reports_live_writer_locks_and_leaves_owner_records_intact() {
+    let _turn = alone();
     let temp = eve_test_support::scratch::scratch("eve-doctor-lock");
     let project = temp.as_path();
     let eve = standalone(project);
@@ -185,4 +196,49 @@ fn doctor_reports_live_writer_locks_and_leaves_owner_records_intact() {
         assert_eq!(fs::read(&path).expect("owner record"), before);
     }
     assert!(!session.join("segments").exists() && !session.join("goals").exists());
+}
+
+/// A chat that will not open is named with its file, whichever of the
+/// project's chats it is; only the one in question makes Eve unready.
+#[test]
+fn a_chat_that_will_not_open_is_named() {
+    let _turn = alone();
+    let root = std::env::temp_dir().join(format!("eve-doctor-files-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let project = root.join("project");
+    for chat in [".eve-chat", ".eve-chat-1"] {
+        fs::create_dir_all(project.join(chat).join("segments")).expect("chat folder");
+    }
+    let eve = standalone(&root);
+    let git = companions(&eve);
+    let files = |args: &[&str]| -> Vec<(String, String)> {
+        let report = report(&doctor(&eve, &project, &git, args));
+        let Some(JVal::Arr(checks)) = report.get("checks") else {
+            panic!("checks listed");
+        };
+        let field = |check: &JVal, key| {
+            check
+                .get(key)
+                .and_then(JVal::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        checks
+            .iter()
+            .filter(|check| field(check, "id") == "session-files")
+            .map(|check| (field(check, "status"), field(check, "detail")))
+            .collect()
+    };
+    assert!(files(&[]).is_empty());
+    fs::write(project.join(".eve-chat-1/segments/seg-000001.evej"), "junk").expect("damage");
+    let found = files(&[]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "note");
+    assert!(found[0].1.contains("seg-000001.evej"), "{found:?}");
+    assert!(files(&["--session-root", ".eve-chat"]).is_empty());
+    fs::write(project.join(".eve-chat/notes.md"), "mine").expect("stray");
+    let found = files(&["--session-root", ".eve-chat"]);
+    assert_eq!(found[0].0, "error");
+    assert!(found[0].1.contains("notes.md"), "{found:?}");
+    fs::remove_dir_all(root).expect("remove fixture");
 }

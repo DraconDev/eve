@@ -36,6 +36,8 @@ pub struct AgentDef {
 #[derive(Debug, Default)]
 pub struct AgentIndex {
     defs: std::collections::BTreeMap<String, AgentDef>,
+    /// Why each file that is no agent was left out.
+    pub skipped: Vec<String>,
 }
 
 impl AgentIndex {
@@ -75,7 +77,8 @@ impl AgentIndex {
                 },
             );
         }
-        Self { defs }
+        let skipped = report.malformed.iter().map(ToString::to_string).collect();
+        Self { defs, skipped }
     }
 
     /// An agent by name, case-insensitively. `None` means unknown —

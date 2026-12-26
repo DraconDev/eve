@@ -12,7 +12,7 @@ use crate::{builtin_model, Usage};
 
 /// Version of the estimate table below. Journaled with every cost
 /// so readers can tell which prices produced a number.
-pub const PRICING_VERSION: u32 = 2;
+pub const PRICING_VERSION: u32 = 3;
 
 /// Micro-USD per million tokens: `(prompt, completion)`. Values
 /// are list-price approximations, not quotes.
@@ -25,7 +25,7 @@ struct Rate {
     completion_per_million_micro: u64,
 }
 
-/// v2 estimate table. Ordered: specific ids before family
+/// v3 estimate table. Ordered: specific ids before family
 /// prefixes (`gpt-4o-mini` must precede `gpt-4o`).
 const RATES: &[Rate] = &[
     Rate {
@@ -173,7 +173,7 @@ pub fn cost_estimate_usd_micro(model: &str, usage: &Usage) -> Option<u64> {
         prompt *= 5;
         completion *= 5;
     }
-    Some(apply_rate(&lower, usage, prompt, completion))
+    Some(apply_rate(&lower, usage, prompt, completion, None))
 }
 
 fn prompt_side_tokens(usage: &Usage) -> u64 {
@@ -185,9 +185,19 @@ fn prompt_side_tokens(usage: &Usage) -> u64 {
 
 /// What cached input costs against fresh input, in thousandths:
 /// `(read, write)`. Claude publishes a discount for reading its cache and
-/// a surcharge for writing it; everything else is priced as fresh input,
-/// which can only overstate the bill.
+/// a surcharge for writing it. DeepSeek publishes a read price too: about
+/// a quarter of fresh input up to V3, and two to three hundredths since V4.
+/// Everything else is priced as fresh input, which can only overstate the
+/// bill.
 fn cache_permille(model: &str) -> (u128, u128) {
+    if model.contains("deepseek") {
+        let read = if model.contains("deepseek-v4") {
+            30
+        } else {
+            260
+        };
+        return (read, 1_000);
+    }
     if !model.contains("claude") {
         return (1_000, 1_000);
     }
@@ -212,16 +222,26 @@ fn apply_rate(
     usage: &Usage,
     prompt_per_million_micro: u64,
     completion_per_million_micro: u64,
+    cache_read_per_million_micro: Option<u64>,
 ) -> u64 {
-    // Cached input is still billed, so it is never priced at zero.
-    let (read, write) = cache_permille(model);
+    // Cached input is still billed, so it is never priced at zero unless a
+    // registry says so.
+    let (mut read, write) = cache_permille(model);
+    let mut published = 0;
+    if let Some(rate) = cache_read_per_million_micro {
+        read = 0;
+        published = usage.cache_read_tokens as u128 * rate as u128 / 1_000_000;
+    }
     let input_milli = usage.prompt_tokens as u128 * 1_000
         + usage.cache_read_tokens as u128 * read
         + usage.cache_write_tokens as u128 * write;
     let prompt = (input_milli / 1_000).saturating_mul(prompt_per_million_micro as u128) / 1_000_000;
     let completion =
         usage.completion_tokens as u128 * completion_per_million_micro as u128 / 1_000_000;
-    prompt.saturating_add(completion).min(u64::MAX as u128) as u64
+    prompt
+        .saturating_add(published)
+        .saturating_add(completion)
+        .min(u64::MAX as u128) as u64
 }
 
 /// Pricing version journaled when the number came from a
@@ -243,6 +263,8 @@ pub struct OverlayRate {
     pub prompt_per_million_micro: u64,
     /// Micro-USD per million completion tokens.
     pub completion_per_million_micro: u64,
+    /// Micro-USD per million cached prompt tokens, when published.
+    pub cache_read_per_million_micro: Option<u64>,
 }
 
 /// One registry-supplied context window: an exact model id with the
@@ -281,8 +303,8 @@ impl PricingOverlay {
 }
 
 /// Decodes an overlay file
-/// (`{"rates":{"<id>":{"prompt":P,"completion":C},…},
-/// "windows":{"<id>":N}}`, integers only). Extra fields are ignored;
+/// (`{"rates":{"<id>":{"prompt":P,"completion":C,"cache_read":R},…},
+/// "windows":{"<id>":N}}`, integers only, `cache_read` optional). Extra fields are ignored;
 /// anything malformed yields an empty overlay — a stale or
 /// hand-edited pricing file must degrade to static pricing, never
 /// fail the turn. The two tables are independent: a file may carry
@@ -310,6 +332,7 @@ pub fn parse_overlay(body: &[u8]) -> PricingOverlay {
                 id: id.clone(),
                 prompt_per_million_micro: prompt,
                 completion_per_million_micro: completion,
+                cache_read_per_million_micro: row.get("cache_read").and_then(|n| n.as_u64()),
             });
         }
     }
@@ -346,6 +369,7 @@ pub fn overlay_price(model: &str, usage: &Usage, overlay: &PricingOverlay) -> Op
         usage,
         rate.prompt_per_million_micro,
         rate.completion_per_million_micro,
+        rate.cache_read_per_million_micro,
     ))
 }
 
@@ -402,6 +426,29 @@ mod tests {
         assert_eq!(
             cost_estimate_usd_micro("gpt-4o", &cached),
             cost_estimate_usd_micro("gpt-4o", &usage(1_750_000, 0))
+        );
+    }
+
+    /// A long chat is mostly cached input: at the fresh price it looks many
+    /// times dearer than it is, and a spend limit ends it early.
+    #[test]
+    fn a_published_cache_price_is_used() {
+        let mut cached = usage(0, 0);
+        cached.cache_read_tokens = 1_000_000;
+        let estimate = |model| cost_estimate_usd_micro(model, &cached);
+        assert_eq!(estimate("deepseek-v4.1-flash"), Some(8_100));
+        assert_eq!(estimate("deepseek-chat"), Some(70_200));
+        let priced = |row: &str| {
+            let overlay = parse_overlay(format!(r#"{{"rates":{{"m":{row}}}}}"#).as_bytes());
+            overlay_price("m", &cached, &overlay)
+        };
+        assert_eq!(
+            priced(r#"{"prompt":120000,"completion":480000,"cache_read":2400}"#),
+            Some(2_400)
+        );
+        assert_eq!(
+            priced(r#"{"prompt":120000,"completion":480000}"#),
+            Some(120_000)
         );
     }
 
